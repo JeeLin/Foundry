@@ -1,0 +1,33 @@
+{
+  "name": "@agentfleet/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bunx vite",
+    "type-check": "vue-tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run --environment happy-dom",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.2",
+    "@stylistic/eslint-plugin": "^5.6.1",
+    "@vitejs/plugin-vue": "^6.0.1",
+    "@vitest/coverage-v8": "^4.0.18",
+    "@vue/test-utils": "^2.6.0",
+    "eslint": "^9.39.2",
+    "eslint-plugin-vue": "^10.5.0",
+    "globals": "^17.0.0",
+    "happy-dom": "^21.0.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.46.4",
+    "vite": "^7.1.12",
+    "vitest": "^4.0.18",
+    "vue-eslint-parser": "^10.2.0",
+    "vue-tsc": "^3.1.1"
+  }
+}

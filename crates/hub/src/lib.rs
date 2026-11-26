@@ -1,0 +1,35 @@
+use include_dir::{include_dir, Dir};
+
+static WEB_DIST: Dir<'_> = include_dir!("$AF_WEB_DIST");
+
+/// Returns the bytes of the embedded `index.html`, when present.
+pub fn index_html() -> Option<&'static [u8]> {
+    WEB_DIST.get_file("index.html").map(|file| file.contents())
+}
+
+/// Returns the bytes of an embedded asset by its relative path, when present.
+pub fn asset(path: &str) -> Option<&'static [u8]> {
+    WEB_DIST.get_file(path).map(|file| file.contents())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{asset, index_html};
+
+    #[test]
+    fn index_html_is_present_and_non_empty() {
+        let html = index_html().expect("index.html should be embedded");
+        assert!(!html.is_empty());
+    }
+
+    #[test]
+    fn asset_finds_index_html() {
+        let html = asset("index.html").expect("index.html should be an embedded asset");
+        assert!(!html.is_empty());
+    }
+
+    #[test]
+    fn asset_returns_none_for_missing_file() {
+        assert!(asset("definitely-missing-file").is_none());
+    }
+}
