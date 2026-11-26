@@ -7,10 +7,18 @@ describe('dev hub bind', () => {
     expect(parseDevHubBind('127.0.0.1:8080')).toEqual({ host: '127.0.0.1', port: 8080 })
   })
 
-  it.each(['', '127.0.0.1', '127.0.0.1:', ':8080', '127.0.0.1:8080:extra'])(
-    'rejects invalid bind %j',
-    (bind) => {
-      expect(() => parseDevHubBind(bind)).toThrow('invalid DEV_HUB_BIND')
-    },
-  )
+  it.each([
+    '',
+    '127.0.0.1',
+    '127.0.0.1:',
+    ':8080',
+    '127.0.0.1:8080:extra',
+    '127.0.0.1:abc',
+    '127.0.0.1:0',
+    '127.0.0.1:-1',
+    '127.0.0.1:65536',
+    '127.0.0.1:1.5',
+  ])('rejects invalid bind %j', (bind) => {
+    expect(() => parseDevHubBind(bind)).toThrow('invalid DEV_HUB_BIND')
+  })
 })

@@ -95,7 +95,8 @@ c2_offenders() {
           if (p ~ /^cfg[[:space:]]*\(/) {
             inner = p
             sub(/^cfg[[:space:]]*\(/, "", inner); sub(/\)$/, "", inner)
-            if (inner == "test" || inner ~ /(^|[^A-Za-z0-9_])test([^A-Za-z0-9_]|$)/ && inner !~ /(^|[^A-Za-z0-9_])not([^A-Za-z0-9_]|$)/) return 1
+            if (inner == "test") return 1
+            if (inner ~ /^all[[:space:]]*\(/ && inner ~ /(^|[^A-Za-z0-9_])test([^A-Za-z0-9_]|$)/ && inner !~ /(^|[^A-Za-z0-9_])not([^A-Za-z0-9_]|$)/) return 1
           } else if (p == "test" || p == "should_panic" || p == "ignore") {
             return 1
           }
@@ -321,6 +322,11 @@ pub fn bad() {
 fn production_only() {
     panic!("fixture");
 }
+
+#[cfg(feature = "test-utils")]
+fn helper() {
+    std::fs::read("nope").expect("fixture");
+}
 EOF
 }
 
@@ -408,7 +414,7 @@ run_gate C6 'proxy table exists with /login + /setup bypass' check_c6 "$root"
 
 printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
-run_negative C2 'production forbidden patterns including cfg(not(test))' check_c2 neg_c2_setup
+run_negative C2 'production forbidden patterns incl cfg(not(test)) + cfg(feature="test-utils")' check_c2 neg_c2_setup
 run_negative C3 'Dockerfile plus non-loopback mise switch' check_c3 neg_c3_setup
 run_negative C4 'npm run in package.json scripts' check_c4 neg_c4_setup
 run_negative C5 'Vite bound to loopback only' check_c5 neg_c5_setup

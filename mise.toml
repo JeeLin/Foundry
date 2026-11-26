@@ -51,13 +51,13 @@ run = "cd packages/web && bun run build"
 description = "Full gate suite; every gate is a dependency, recorded individually"
 depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]
 
-# Local development: Hub binds all interfaces on port 8080 (AFHUB_BIND).
+# Local development: Hub binds loopback 127.0.0.1:8080 (AFHUB_BIND).
 [tasks.dev-hub]
 description = "Rust hub watch; bind address comes from AFHUB_BIND"
 run = "cargo watch -x 'run -p hub'"
 
 [tasks.dev-web]
-description = "Vite dev server via bun on loopback 3002"
+description = "Vite dev server via bun for external access on port 3002 (see vite.config.ts)"
 run = "cd packages/web && bun run dev"
 
 [tasks.dev]
