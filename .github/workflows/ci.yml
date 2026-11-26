@@ -12,20 +12,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install mise
+      - name: Install mise with project tools
         uses: jdx/mise-action@v2
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt, llvm-tools-preview
+          install: true
+          cache: true
 
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
+      - name: Install Rust components
+        run: rustup component add clippy rustfmt llvm-tools-preview
 
-      - name: Install Rust and frontend tools
+      - name: Install Rust helper tools
         run: |
           cargo install cargo-llvm-cov --locked
           cargo install cargo-watch --locked

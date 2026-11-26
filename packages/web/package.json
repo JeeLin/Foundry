@@ -8,6 +8,7 @@
     "type-check": "vue-tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run --environment happy-dom",
+    "test:coverage": "vitest run --environment happy-dom --coverage",
     "build": "vite build"
   },
   "dependencies": {

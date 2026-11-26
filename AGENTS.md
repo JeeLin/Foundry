@@ -2,20 +2,12 @@
 
 只写「不读就会做错」的事。
 
-## 当前状态（先认清，别按旧仓库的假设动手）
+## 当前状态（先认清，别按空仓库的假设动手）
 
-- 当前分支 `develop`，是从空根切出的**孤儿分支**（无父提交），唯一提交 `dd23c02 chore: start over on a clean root`。
-- 仓库现在**只有 5 个文档**，没有任何代码、`Cargo.toml`、`mise.toml`、前端工程或构建脚本。
-- 旧 `main` 完整保留，但它的文档、约束编号、目录结构、代码**一律不继承**——用户明确裁定。
-- 现在实际存在的文件：
-
-| 文件 | 作用 |
-|---|---|
-| `docs/ROADMAP.md` | 五阶段路线，每阶段的目标 / 能力 / 验收 / 不做什么 |
-| `docs/architecture/stage0.md` | 阶段 0 后端技术设计（crate、ACP 投影、协议、SQLite、登录） |
-| `docs/architecture/stage0-frontend.md` | 阶段 0 页面清单与数据契约 |
-| `docs/architecture/design-language.md` | 设计语言占位，**未开始** |
-| `docs/PRODUCT.md`、`docs/DEVELOPMENT.md` | 产品边界与里程碑规划 |
+- 当前分支 `develop`，是从空根切出的孤儿分支（无父提交）；起始提交 `dd23c02 chore: start over on a clean root`，v0.1.0 骨架与门禁已在其后提交。
+- 仓库现在已有 Rust workspace、hub crate、Vue 3 + Bun 前端骨架、mise / CI / `scripts/check.sh` 门禁；里程碑的准确状态以 `.mdflow/milestones/` 为准（该目录 gitignored，属于本地流程产物）。
+- 旧 `main` 完整保留，但它的文档、约束编号、目录结构、代码一律不继承——用户明确裁定。
+- 仓库事实以文件树为准；根目录地图见 `docs/DEVELOPMENT.md`，产品边界见 `docs/PRODUCT.md`。
 
 ## 产品是什么
 
@@ -39,12 +31,15 @@
 13. 类型投影：字段名照抄 ACP、枚举不重命名、我们加的字段带 `af_` 前缀。
 14. 深色、等宽、高信息密度、键盘优先；不编进度百分比、不做打字机、不做气泡头像。
 
-下面两条是**写代码时就要遵守的约定**，虽然 `Cargo.toml` / 前端工程还不存在：
-- 所有 Rust 依赖都收敛到根 `Cargo.toml` 的 `[workspace.dependencies]`：版本与来源只在根声明一次，子 crate 一律 `xxx.workspace = true`，不得在子 crate 里直接写版本号、git、path 或 source。
-- 前端命令用 `bun`，不用 `npm run`。
+## 写代码时就要遵守的约定
 
-## 流程要求（用户明确裁定，工具链还没建，建时照此配置）
+- 所有 Rust 依赖都收敛到根 `Cargo.toml` 的 `[workspace.dependencies]`：版本与来源只在根声明一次，子 crate 一律 `xxx.workspace = true`，不得在子 crate 里直接写版本号、git、path 或 source；dev/build 依赖同样适用。
+- 前端命令用 `bun`，不用 `npm run`。
+- 本地 dev Hub 的 bind 地址只允许一个真相源：`packages/web/dev-hub.config.json`；`mise.toml` 只允许保留与其一致的镜像值，前端代理必须从 JSON 派生，不得再写死端口。
+- 编译期嵌入必须保证 `AF_WEB_DIST` 在所有 build.rs 返回路径上都已发出，避免 `include_dir!` 报无关错误。
+
+## 流程要求（用户明确裁定）
 
 - 每个里程碑、每一步都必须人工审核，无自动放行。
-- 行覆盖率门槛 **100%**。
+- 行覆盖率门槛 **100%**，Rust 与前端都适用。
 - `mise run ci` 要逐项记录命令 / 阈值 / 实际值，不能用聚合命令代替逐项记录。

@@ -1,6 +1,6 @@
 # DEVELOPMENT.md
 
-开发规划：里程碑列表与承接关系。**目前为空，待规划。**
+开发规划：里程碑列表与承接关系。当前从 v0.1.0「骨架与门禁」开始，后续里程碑按阶段路线逐步追加。
 
 ## 规划依据
 
@@ -15,7 +15,7 @@
 - 设计语言与组件样式尚未设计，相关页面实现前需先完成 `design-language.md`。
 - 所有 Rust 依赖收敛到根 `Cargo.toml` 的 `[workspace.dependencies]`，子 crate 一律 `xxx.workspace = true`。
 - 生产代码禁 `unwrap` / `expect` / `panic!` / 裸切片 / `let _ =` 吞错；非必要不使用 `panic` 等会直接退出的代码，错误向上传递并给可读原因（测试断言除外）。
-- 工具链（`Cargo.toml` / `mise.toml` / 前端工程 / `scripts/check.sh`）尚不存在，第一个里程碑需先建骨架。
+- 工具链版本由 `mise.toml [tools]` 固定（`rust=1.99.0`、`bun=latest`、`node=24`）；本地与 CI 使用同一份配置，避免覆盖率与 clippy 结果跨工具链漂移。
 
 ## 里程碑划分
 

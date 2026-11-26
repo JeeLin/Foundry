@@ -4,7 +4,7 @@ static WEB_DIST: Dir<'_> = include_dir!("$AF_WEB_DIST");
 
 /// Returns the bytes of the embedded `index.html`, when present.
 pub fn index_html() -> Option<&'static [u8]> {
-    WEB_DIST.get_file("index.html").map(|file| file.contents())
+    asset("index.html")
 }
 
 /// Returns the bytes of an embedded asset by its relative path, when present.

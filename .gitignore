@@ -2,3 +2,5 @@
 /target/
 node_modules/
 packages/web/dist/
+
+packages/web/coverage/

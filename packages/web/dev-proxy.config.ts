@@ -1,7 +1,7 @@
 import type { ProxyOptions } from 'vite'
+import { HUB_HTTP, HUB_WS } from './dev-hub.config'
 
-export const HUB_HTTP = 'http://127.0.0.1:8080'
-export const HUB_WS = 'ws://127.0.0.1:8080'
+export { HUB_HTTP, HUB_WS } from './dev-hub.config'
 
 type Bypass = NonNullable<ProxyOptions['bypass']>
 

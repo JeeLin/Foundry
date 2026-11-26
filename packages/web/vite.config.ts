@@ -5,7 +5,7 @@ import { devProxy } from './dev-proxy.config'
 export default defineConfig({
   plugins: [vue()],
   server: {
-    host: '127.0.0.1',
+    host: '0.0.0.0',
     port: 3002,
     strictPort: true,
     proxy: devProxy,

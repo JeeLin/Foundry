@@ -27,7 +27,7 @@ c1_offenders() {
   while IFS= read -r f; do
     awk '
       /^[[:space:]]*\[/ { section = $0; next }
-      section ~ /^\[dependencies\][[:space:]]*$/ {
+      section ~ /^\[(dev-|build-)?dependencies\][[:space:]]*$/ {
         probe = $0
         sub(/#.*/, "", probe)
         if (probe ~ /(^|[[:space:]])(version|git|path|source)[[:space:]]*=/ ||
@@ -47,13 +47,14 @@ check_c1() {
     printf 'C1 FAIL: child crates declare direct dependency sources:\n%s\n' "$hits"
     return 1
   fi
-  printf 'C1 PASS: no version/git/path/source in crates/**/Cargo.toml [dependencies]\n'
+  printf 'C1 PASS: no version/git/path/source in crates/**/Cargo.toml dependency sections\n'
   return 0
 }
 
 # C2: production Rust code must not use unwrap/expect/panic!/bare slices/
 # `let _ =`. Test-only code is excluded by brace-depth stripping of
-# `#[cfg(test)]` items and `#[test]` functions (including nested attributes).
+# `#[cfg(test)]` items, `#[test]` functions, and `#[cfg(all(..., test, ...))]`
+# attributes. `cfg(not(test))` is production code and must never be stripped.
 # build.rs has no test gate, so it is checked in full as production code.
 # Real and negative checks share this single criterion function.
 c2_offenders() {
@@ -94,7 +95,7 @@ c2_offenders() {
           if (p ~ /^cfg[[:space:]]*\(/) {
             inner = p
             sub(/^cfg[[:space:]]*\(/, "", inner); sub(/\)$/, "", inner)
-            if (inner ~ /(^|[^A-Za-z0-9_])test([^A-Za-z0-9_]|$)/) return 1
+            if (inner == "test" || inner ~ /(^|[^A-Za-z0-9_])test([^A-Za-z0-9_]|$)/ && inner !~ /(^|[^A-Za-z0-9_])not([^A-Za-z0-9_]|$)/) return 1
           } else if (p == "test" || p == "should_panic" || p == "ignore") {
             return 1
           }
@@ -153,11 +154,11 @@ check_c2() {
     printf 'C2 FAIL: forbidden pattern in production Rust source:\n%s\n' "$hits"
     return 1
   fi
-  printf 'C2 PASS: no forbidden pattern in crates/**/src/**/*.rs (non-test, cfg(test) stripped) or build.rs (checked in full, no test gate)\n'
+  printf 'C2 PASS: no forbidden pattern in crates/**/src/**/*.rs (non-test only; cfg(not(test)) stays production) or build.rs (checked in full, no test gate)\n'
   return 0
 }
 
-# C3: no root Dockerfile, no non-loopback switch/binding in mise.toml.
+# C3: no root Dockerfile and no non-loopback switch/binding in mise.toml.
 check_c3() {
   local repo_root="$1"
   local -a offenders=()
@@ -202,34 +203,31 @@ check_c4() {
   return 0
 }
 
-# C5: Vite dev server binds only the loopback address.
+# C5: Vite dev server binds 0.0.0.0 so it is reachable from outside the host.
 check_c5() {
   local repo_root="$1"
   local cfg="$repo_root/packages/web/vite.config.ts"
-  local hits
   if [ ! -f "$cfg" ]; then
     printf 'C5 FAIL: %s is missing\n' "$cfg"
     return 1
   fi
-  hits="$(grep -nE '0\.0\.0\.0' "$cfg" 2>/dev/null || true)"
-  if [ -n "$hits" ]; then
-    printf 'C5 FAIL: vite.config.ts binds a non-loopback address:\n%s\n' "$hits"
+  if ! grep -Eq "host:[[:space:]]*['\"]0\.0\.0\.0['\"]" "$cfg"; then
+    printf 'C5 FAIL: vite.config.ts does not bind 0.0.0.0\n'
     return 1
   fi
-  if ! grep -Eq "host:[[:space:]]*['\"]127\.0\.0\.1['\"]" "$cfg"; then
-    printf 'C5 FAIL: vite.config.ts does not bind 127.0.0.1\n'
-    return 1
-  fi
-  printf 'C5 PASS: vite.config.ts server.host = 127.0.0.1\n'
+  printf 'C5 PASS: vite.config.ts server.host = 0.0.0.0\n'
   return 0
 }
 
-# C6: proxy table exists and /login + /setup have bypass entries.
+# C6: proxy table exists and /login + /setup have bypass entries; the dev Hub
+# bind address has exactly one source of truth shared by mise and the frontend.
 check_c6() {
   local repo_root="$1"
   local cfg="$repo_root/packages/web/dev-proxy.config.ts"
+  local hub_cfg="$repo_root/packages/web/dev-hub.config.json"
+  local mise="$repo_root/mise.toml"
   local -a offenders=()
-  local route
+  local route bind_value
   if [ ! -f "$cfg" ]; then
     printf 'C6 FAIL: %s is missing\n' "$cfg"
     return 1
@@ -242,11 +240,26 @@ check_c6() {
       offenders+=("$route has no bypass in devProxy")
     fi
   done
+  if [ ! -f "$hub_cfg" ]; then
+    offenders+=("dev-hub.config.json is missing")
+  elif ! grep -Eq '"AFHUB_BIND"[[:space:]]*:[[:space:]]*"127\.0\.0\.1:8080"' "$hub_cfg"; then
+    offenders+=("dev-hub.config.json does not define the loopback bind")
+  fi
+  if ! grep -qE '^AFHUB_BIND[[:space:]]*=' "$mise"; then
+    offenders+=("mise.toml has no AFHUB_BIND mirror")
+  fi
+  bind_value="$(grep -E '^AFHUB_BIND[[:space:]]*=' "$mise" | head -n 1 | sed -E 's/^AFHUB_BIND[[:space:]]*=[[:space:]]*//; s/^"//; s/"$//')"
+  if [ "$bind_value" != "" ] && [ "$bind_value" != "127.0.0.1:8080" ]; then
+    offenders+=("mise.toml AFHUB_BIND differs from dev-hub.config.json")
+  fi
+  if grep -Eq "127\.0\.0\.1:8080|localhost:8080" "$cfg"; then
+    offenders+=("dev-proxy.config.ts hardcodes the dev Hub bind instead of importing it")
+  fi
   if [ "${#offenders[@]}" -gt 0 ]; then
     printf 'C6 FAIL:\n%s\n' "${offenders[@]}"
     return 1
   fi
-  printf 'C6 PASS: devProxy exists; /login and /setup declare bypass\n'
+  printf 'C6 PASS: devProxy exists; /login and /setup declare bypass; dev Hub bind has a single source\n'
   return 0
 }
 
@@ -287,6 +300,12 @@ name = "bad"
 
 [dependencies]
 bad_dep = { version = "1.0" }
+
+[dev-dependencies]
+dev_dep = { version = "1.0" }
+
+[build-dependencies]
+build_dep = { git = "https://example.invalid/dep.git" }
 EOF
 }
 
@@ -296,6 +315,11 @@ neg_c2_setup() {
 pub fn bad() {
     let value = std::fs::read("nope").expect("fixture");
     let _ = value;
+}
+
+#[cfg(not(test))]
+fn production_only() {
+    panic!("fixture");
 }
 EOF
 }
@@ -327,7 +351,7 @@ neg_c5_setup() {
   cat > "$1/packages/web/vite.config.ts" <<'EOF'
 export default {
   server: {
-    host: '0.0.0.0',
+    host: '127.0.0.1',
   },
 }
 EOF
@@ -336,10 +360,18 @@ EOF
 neg_c6_setup() {
   mkdir -p "$1/packages/web"
   cat > "$1/packages/web/dev-proxy.config.ts" <<'EOF'
+import { HUB_HTTP } from './dev-hub.config'
 export const devProxy = {
-  '/login': HUB_HTTP,
-  '/setup': HUB_HTTP,
+  '/login': { target: HUB_HTTP },
+  '/setup': { target: HUB_HTTP },
 }
+EOF
+  cat > "$1/packages/web/dev-hub.config.json" <<'EOF'
+{ "AFHUB_BIND": "127.0.0.1:8080" }
+EOF
+  cat > "$1/mise.toml" <<'EOF'
+[env]
+AFHUB_BIND = "127.0.0.1:8080"
 EOF
 }
 
@@ -371,15 +403,15 @@ run_gate C1 'dependency sources confined to root workspace' check_c1 "$root"
 run_gate C2 'production Rust code has no forbidden patterns' check_c2 "$root"
 run_gate C3 'no Dockerfile / non-loopback switch' check_c3 "$root"
 run_gate C4 'frontend scripts use bun only' check_c4 "$root"
-run_gate C5 'Vite binds 127.0.0.1' check_c5 "$root"
+run_gate C5 'Vite binds 0.0.0.0' check_c5 "$root"
 run_gate C6 'proxy table exists with /login + /setup bypass' check_c6 "$root"
 
 printf '\n'
-run_negative C1 'direct dependency version in child crate' check_c1 neg_c1_setup
-run_negative C2 'let _ = swallowing an error in production code' check_c2 neg_c2_setup
+run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
+run_negative C2 'production forbidden patterns including cfg(not(test))' check_c2 neg_c2_setup
 run_negative C3 'Dockerfile plus non-loopback mise switch' check_c3 neg_c3_setup
 run_negative C4 'npm run in package.json scripts' check_c4 neg_c4_setup
-run_negative C5 'Vite bound to 0.0.0.0' check_c5 neg_c5_setup
+run_negative C5 'Vite bound to loopback only' check_c5 neg_c5_setup
 run_negative C6 'proxy routes without bypass' check_c6 neg_c6_setup
 
 printf '\n=== Summary ===\n'

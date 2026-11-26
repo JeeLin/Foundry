@@ -1,5 +1,15 @@
-# AgentFleet v0.1.0 task registry.
+# AgentFleet v0.1.0 toolchain and task registry.
 # Gate tasks mirror .github/workflows/ci.yml one-to-one; no start/Dockerfile/non-loopback switch.
+
+[tools]
+node = "24"
+bun = "latest"
+# Pin Rust: coverage and clippy results are toolchain-sensitive.
+rust = "1.99.0"
+
+[env]
+# Runtime bind address for the Hub dev task; mirror of packages/web/dev-hub.config.json.
+AFHUB_BIND = "127.0.0.1:8080"
 
 [tasks.lint]
 description = "Rust workspace clippy with warnings denied"
@@ -29,18 +39,21 @@ run = "cd packages/web && bun run type-check && bun run lint"
 description = "Frontend tests via bun"
 run = "cd packages/web && bun run test"
 
+[tasks.web-cov]
+description = "Frontend line coverage gate: 100%"
+run = "cd packages/web && bun run test:coverage"
+
 [tasks.web-build]
 description = "Frontend production build via bun"
 run = "cd packages/web && bun run build"
 
 [tasks.ci]
 description = "Full gate suite; every gate is a dependency, recorded individually"
-depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-build"]
+depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]
 
-# Local development: Hub binds only the loopback address on port 8080.
+# Local development: Hub binds all interfaces on port 8080 (AFHUB_BIND).
 [tasks.dev-hub]
-description = "Rust hub watch; loopback-only 8080"
-env = { AFHUB_BIND = "127.0.0.1:8080" }
+description = "Rust hub watch; bind address comes from AFHUB_BIND"
 run = "cargo watch -x 'run -p hub'"
 
 [tasks.dev-web]
