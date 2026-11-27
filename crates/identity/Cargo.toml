@@ -7,3 +7,5 @@ version.workspace = true
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
 sha2.workspace = true
 rand_core.workspace = true
+hex.workspace = true
+serde_json.workspace = true

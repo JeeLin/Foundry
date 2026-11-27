@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::{Command, Heartbeat, HelloPacket};
-use serde::{Deserialize, Serialize};
+use protocol::{Command, HeartbeatPacket, HelloAck, HelloPacket};
 use storage::{Device, Storage};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
@@ -77,12 +76,6 @@ impl From<identity::IdentityError> for IngressError {
     }
 }
 
-/// Acknowledgement returned to a node after a valid hello.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HelloAck {
-    pub ok: bool,
-}
-
 /// Verify a hello packet and register the device as online.
 pub fn handle_hello(
     packet: &HelloPacket,
@@ -118,11 +111,46 @@ pub fn handle_hello(
     Ok(HelloAck { ok: true })
 }
 
-/// Record a heartbeat, refreshing the device's online status and metadata.
-pub fn handle_heartbeat(hb: &Heartbeat, storage: &Storage) -> Result<(), IngressError> {
+/// Record a signed heartbeat, refreshing the device's online status and
+/// metadata. The claimed node_id/fingerprint are re-derived from the packet's
+/// public key; an unregistered or spoofed device is rejected.
+pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(), IngressError> {
+    let hb = &packet.heartbeat;
+    let claimed_fingerprint = fingerprint_from_public_key(&packet.public_key)?;
+    let valid = identity::verify_heartbeat_claim(&identity::HeartbeatClaim {
+        public_key_bytes: &packet.public_key,
+        signature_bytes: &packet.signature,
+        claimed_node_id: &hb.node_id,
+        claimed_fingerprint: &claimed_fingerprint,
+        timestamp: hb.timestamp,
+        node_version: &hb.node_version,
+        capabilities: &hb.capabilities,
+        load: &hb.load,
+        sessions: &hb.sessions,
+    })?;
+    if !valid {
+        return Err(IngressError::Unauthorized(
+            "heartbeat identity or signature rejected".into(),
+        ));
+    }
+    let existing = storage.get_device(&hb.node_id)?;
+    if existing.is_none() {
+        return Err(IngressError::Unauthorized(
+            "heartbeat from unregistered device".into(),
+        ));
+    }
+    let fingerprint = existing
+        .and_then(|device| {
+            if device.fingerprint.is_empty() {
+                None
+            } else {
+                Some(device.fingerprint)
+            }
+        })
+        .ok_or_else(|| IngressError::Unauthorized("registered device has no fingerprint".into()))?;
     storage.upsert_device(&Device {
         node_id: hb.node_id.clone(),
-        fingerprint: String::new(),
+        fingerprint,
         status: "online".into(),
         last_heartbeat: Some(hb.timestamp),
         meta_json: serde_json::json!({
@@ -137,6 +165,11 @@ pub fn handle_heartbeat(hb: &Heartbeat, storage: &Storage) -> Result<(), Ingress
     Ok(())
 }
 
+fn fingerprint_from_public_key(public_key: &[u8]) -> Result<String, IngressError> {
+    let vk = identity::verifying_key_from_bytes(public_key)?;
+    Ok(identity::fingerprint(&vk))
+}
+
 /// Mark a device offline after its connection ends.
 pub fn mark_disconnected(node_id: &str, storage: &Storage) -> Result<(), IngressError> {
     storage.mark_offline(node_id)?;
@@ -146,15 +179,16 @@ pub fn mark_disconnected(node_id: &str, storage: &Storage) -> Result<(), Ingress
 /// Parse a configured bind address, with a readable error on failure.
 pub fn bind_addr(raw: &str) -> Result<SocketAddr, IngressError> {
     raw.parse()
-        .map_err(|e| IngressError::Bind(format!("invalid AFHUB_BIND {raw}: {e}")))
+        .map_err(|e| IngressError::Bind(format!("invalid bind address {raw}: {e}")))
 }
 
-/// Current Unix time in milliseconds, used for hello registration timestamps.
-fn now_millis() -> i64 {
+/// Current Unix time in milliseconds, with a readable error on clock failure.
+fn now_millis() -> Result<i64, IngressError> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        .map_err(|error| IngressError::Bind(format!("system clock before epoch: {error}")))?;
+    i64::try_from(duration.as_millis())
+        .map_err(|error| IngressError::Bind(format!("timestamp out of range: {error}")))
 }
 
 /// Handle a single decoded command on an established connection.
@@ -168,16 +202,18 @@ pub fn handle_command(
 ) -> Result<(Option<String>, bool), IngressError> {
     match result {
         Ok(Command::Hello(packet)) => {
-            let ack = handle_hello(&packet, storage, now_millis())?;
+            let ack = handle_hello(&packet, storage, now_millis()?)?;
             let text = protocol::encode(&ack)?;
             *registered = Some(packet.hello.node_id.clone());
             Ok((Some(text), false))
         }
-        Ok(Command::Heartbeat(hb)) => {
-            handle_heartbeat(&hb, storage)?;
-            if registered.is_none() {
-                *registered = Some(hb.node_id.clone());
+        Ok(Command::Heartbeat(packet)) => {
+            if registered.as_deref() != Some(packet.heartbeat.node_id.as_str()) {
+                return Err(IngressError::Unauthorized(
+                    "heartbeat requires a prior hello on this connection".into(),
+                ));
             }
+            handle_heartbeat(&packet, storage)?;
             Ok((None, false))
         }
         Ok(Command::Shutdown) => Ok((None, true)),
@@ -208,19 +244,21 @@ impl StorageActor {
         match command {
             Ok(Command::Hello(packet)) => {
                 let node_id = packet.hello.node_id.clone();
-                self.apply(move |storage| handle_hello(&packet, storage, now_millis()).map(|_| ()))
+                let timestamp = now_millis()?;
+                self.apply(move |storage| handle_hello(&packet, storage, timestamp).map(|_| ()))
                     .await?;
                 let text = protocol::encode(&HelloAck { ok: true })?;
                 *registered = Some(node_id);
                 Ok((Some(text), false))
             }
-            Ok(Command::Heartbeat(hb)) => {
-                let node_id = hb.node_id.clone();
-                self.apply(move |storage| handle_heartbeat(&hb, storage))
-                    .await?;
-                if registered.is_none() {
-                    *registered = Some(node_id);
+            Ok(Command::Heartbeat(packet)) => {
+                if registered.as_deref() != Some(packet.heartbeat.node_id.as_str()) {
+                    return Err(IngressError::Unauthorized(
+                        "heartbeat requires a prior hello on this connection".into(),
+                    ));
                 }
+                self.apply(move |storage| handle_heartbeat(&packet, storage))
+                    .await?;
                 Ok((None, false))
             }
             Ok(Command::Shutdown) => Ok((None, true)),
@@ -369,6 +407,7 @@ mod tests {
     use identity::{
         canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
     };
+    use protocol::Heartbeat;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::AsyncWriteExt;
@@ -437,6 +476,28 @@ mod tests {
             capabilities: vec!["acp".to_owned()],
             load: serde_json::json!({ "cpu": 0.25 }),
             sessions: vec!["s1".to_owned()],
+        }
+    }
+
+    fn valid_heartbeat_packet(key_pair: &KeyPair, timestamp: i64) -> HeartbeatPacket {
+        let vk = key_pair.public_key();
+        let id = node_id(&vk);
+        let fp = fingerprint(&vk);
+        let heartbeat = sample_heartbeat(&id, timestamp);
+        let msg = identity::canonical_heartbeat(
+            &id,
+            &fp,
+            heartbeat.timestamp,
+            &heartbeat.node_version,
+            &heartbeat.capabilities,
+            &heartbeat.load,
+            &heartbeat.sessions,
+        );
+        let signature = sign(key_pair, msg.as_bytes());
+        HeartbeatPacket {
+            heartbeat,
+            signature: signature_bytes(&signature),
+            public_key: public_key_bytes(&vk),
         }
     }
 
@@ -518,6 +579,62 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_rejects_unregistered_spoofed_and_tampered_packets() {
+        let (_db, storage) = sample_storage();
+        let key_pair = KeyPair::generate();
+        let mut packet = valid_heartbeat_packet(&key_pair, 321);
+        let error = handle_heartbeat(&packet, &storage).expect_err("unregistered heartbeat");
+        assert!(error.to_string().contains("unregistered device"));
+
+        let hello = valid_packet(&key_pair);
+        handle_hello(&hello, &storage, 100).expect("register device");
+        packet.heartbeat.node_id = "00000000000000000000000000000000".to_owned();
+        let error = handle_heartbeat(&packet, &storage).expect_err("spoofed node id");
+        assert!(!error.to_string().is_empty());
+
+        let mut packet = valid_heartbeat_packet(&key_pair, 322);
+        packet.heartbeat.load = serde_json::json!({ "cpu": 0.99 });
+        let error = handle_heartbeat(&packet, &storage).expect_err("tampered payload");
+        assert!(!error.to_string().is_empty());
+        let device = storage
+            .get_device(&hello.hello.node_id)
+            .expect("get device")
+            .expect("device exists");
+        assert_eq!(device.last_heartbeat, Some(100));
+        assert_eq!(device.fingerprint, hello.hello.fingerprint);
+    }
+
+    #[test]
+    fn heartbeat_rejects_invalid_signature_bytes_and_missing_fingerprint() {
+        let (_db, storage) = sample_storage();
+        let key_pair = KeyPair::generate();
+
+        // A malformed signature makes verify_heartbeat return Err (not Ok(false)).
+        let mut bad_sig = valid_heartbeat_packet(&key_pair, 401);
+        bad_sig.signature = vec![0; 5];
+        let error = handle_heartbeat(&bad_sig, &storage).expect_err("invalid signature bytes");
+        assert_eq!(error.to_string(), "invalid Ed25519 signature");
+
+        // A registered device with no fingerprint must not accept a heartbeat.
+        let hello = valid_packet(&key_pair);
+        storage
+            .upsert_device(&Device {
+                node_id: hello.hello.node_id.clone(),
+                fingerprint: String::new(),
+                status: "online".into(),
+                last_heartbeat: None,
+                meta_json: "{}".into(),
+                created_at: 1,
+            })
+            .expect("register device without fingerprint");
+        let packet = valid_heartbeat_packet(&key_pair, 402);
+        let error = handle_heartbeat(&packet, &storage).expect_err("missing fingerprint");
+        assert!(error
+            .to_string()
+            .contains("registered device has no fingerprint"));
+    }
+
+    #[test]
     fn invalid_public_key_and_signature_bytes_rejected() {
         let db = TempDb::new();
         let storage = Storage::open(&db.path()).expect("open storage");
@@ -549,7 +666,7 @@ mod tests {
             "offline"
         );
 
-        let hb = sample_heartbeat(&packet.hello.node_id, 999);
+        let hb = valid_heartbeat_packet(&key_pair, 999);
         handle_heartbeat(&hb, &storage).expect("handle heartbeat");
         let device = storage
             .get_device(&packet.hello.node_id)
@@ -557,6 +674,7 @@ mod tests {
             .expect("device exists");
         assert_eq!(device.status, "online");
         assert_eq!(device.last_heartbeat, Some(999));
+        assert_eq!(device.fingerprint, packet.hello.fingerprint);
         // Storage::upsert_device intentionally preserves created_at on conflict.
         assert_eq!(device.created_at, 100);
         assert_eq!(
@@ -594,7 +712,7 @@ mod tests {
         let addr = bind_addr("127.0.0.1:8080").expect("valid bind");
         assert_eq!(addr.to_string(), "127.0.0.1:8080");
         let error = bind_addr("not-an-address").expect_err("invalid bind");
-        assert!(error.to_string().contains("invalid AFHUB_BIND"));
+        assert!(error.to_string().contains("invalid bind address"));
         assert!(matches!(error, IngressError::Bind(_)));
     }
 
@@ -651,12 +769,19 @@ mod tests {
         let ack: HelloAck = protocol::decode(&reply).expect("decode ack");
         assert_eq!(ack, HelloAck { ok: true });
 
-        let mut registered = None;
+        let mut registered = Some(packet.hello.node_id.clone());
+        let mut unregistered: Option<String> = None;
+        assert!(handle_command(
+            Ok(Command::Heartbeat(valid_heartbeat_packet(&key_pair, 41))),
+            &storage,
+            &mut unregistered,
+        )
+        .expect_err("heartbeat without a prior hello is rejected")
+        .to_string()
+        .contains("prior hello"));
+        assert!(unregistered.is_none());
         let (reply, stop) = handle_command(
-            Ok(Command::Heartbeat(sample_heartbeat(
-                &packet.hello.node_id,
-                42,
-            ))),
+            Ok(Command::Heartbeat(valid_heartbeat_packet(&key_pair, 42))),
             &storage,
             &mut registered,
         )
@@ -711,14 +836,20 @@ mod tests {
         assert_eq!(ack, HelloAck { ok: true });
         assert_eq!(registered.as_deref(), Some(packet.hello.node_id.as_str()));
 
-        // A heartbeat from an unregistered node must enroll it in the actor too.
-        registered = None;
+        // A heartbeat without a prior hello must be rejected by the actor too.
+        let mut unregistered = None;
+        let error = actor
+            .handle_command(
+                Ok(Command::Heartbeat(valid_heartbeat_packet(&key_pair, 54))),
+                &mut unregistered,
+            )
+            .await
+            .expect_err("heartbeat through actor without hello");
+        assert!(error.to_string().contains("prior hello"));
+
         let (reply, stop) = actor
             .handle_command(
-                Ok(Command::Heartbeat(sample_heartbeat(
-                    &packet.hello.node_id,
-                    55,
-                ))),
+                Ok(Command::Heartbeat(valid_heartbeat_packet(&key_pair, 55))),
                 &mut registered,
             )
             .await
@@ -824,7 +955,7 @@ mod tests {
         let ack: HelloAck = protocol::decode(text.as_ref()).expect("decode ack");
         assert_eq!(ack, HelloAck { ok: true });
 
-        let hb = sample_heartbeat(&packet.hello.node_id, 777);
+        let hb = valid_heartbeat_packet(&key_pair, 777);
         let hb_frame = protocol::encode(&Command::Heartbeat(hb)).expect("encode heartbeat");
         ws.send(Message::Text(hb_frame.into()))
             .await
@@ -1105,7 +1236,7 @@ mod tests {
 
     #[test]
     fn now_millis_returns_positive_epoch_millis() {
-        let now = now_millis();
+        let now = now_millis().expect("system clock");
         assert!(now > 1_600_000_000_000);
     }
 }

@@ -15,8 +15,14 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Hello(HelloPacket),
-    Heartbeat(Heartbeat),
+    Heartbeat(HeartbeatPacket),
     Shutdown,
+}
+
+/// Acknowledgement returned by the Hub after a valid hello handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloAck {
+    pub ok: bool,
 }
 
 /// Three logical channels; behavior contract only (阶段 0 可在单条 WebSocket 上多路复用).
@@ -92,6 +98,16 @@ pub struct Heartbeat {
     pub sessions: Vec<String>,
 }
 
+/// Signed heartbeat proof. The Hub re-derives the node identity from the raw
+/// public key and verifies the signature before accepting any status update,
+/// so an unregistered peer cannot spoof another `node_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeartbeatPacket {
+    pub heartbeat: Heartbeat,
+    pub signature: Vec<u8>,
+    pub public_key: Vec<u8>,
+}
+
 /// Errors returned by the frame codec.
 #[derive(Debug)]
 pub enum ProtocolError {
@@ -122,11 +138,6 @@ impl Error for ProtocolError {
     }
 }
 
-/// Known values of the `command` tag. Unknown values must be ignored, never crash.
-fn is_known_command(value: &str) -> bool {
-    matches!(value, "hello" | "heartbeat" | "shutdown")
-}
-
 /// Encode a serializable value as a JSON frame string.
 pub fn encode<T: Serialize>(value: &T) -> Result<String, ProtocolError> {
     serde_json::to_string(value).map_err(ProtocolError::Encode)
@@ -134,16 +145,19 @@ pub fn encode<T: Serialize>(value: &T) -> Result<String, ProtocolError> {
 
 /// Decode a JSON frame string into the requested type.
 ///
-/// Invalid JSON produces `Decode`; an unknown `command` tag produces
-/// `UnknownType` so the caller can ignore the frame without panicking.
+/// Invalid JSON produces `Decode`. An unknown `command` tag produces
+/// `UnknownType` so the caller can ignore the frame without panicking. The set
+/// of known tags comes from serde's own enum derive (no second hardcoded list):
+/// serde reports an unknown variant with a message beginning `unknown variant`.
 pub fn decode<T: DeserializeOwned>(input: &str) -> Result<T, ProtocolError> {
     let json: serde_json::Value = serde_json::from_str(input).map_err(ProtocolError::Decode)?;
-    if let Some(command) = json.get("command").and_then(serde_json::Value::as_str) {
-        if !is_known_command(command) {
-            return Err(ProtocolError::UnknownType);
+    serde_json::from_value(json).map_err(|error| {
+        if error.to_string().starts_with("unknown variant") {
+            ProtocolError::UnknownType
+        } else {
+            ProtocolError::Decode(error)
         }
-    }
-    serde_json::from_value(json).map_err(ProtocolError::Decode)
+    })
 }
 
 /// Return the unique channel key `"{node_id}/{channel}"`.
@@ -205,6 +219,22 @@ mod tests {
         }
     }
 
+    fn sample_heartbeat_packet() -> HeartbeatPacket {
+        HeartbeatPacket {
+            heartbeat: sample_heartbeat(),
+            signature: vec![0xca, 0xfe, 0xba, 0xbe, 0x00, 0x7f],
+            public_key: vec![0x01; 32],
+        }
+    }
+
+    #[test]
+    fn heartbeat_packet_round_trip() {
+        let packet = sample_heartbeat_packet();
+        let frame = encode(&packet).expect("encode heartbeat packet");
+        let decoded: HeartbeatPacket = decode(&frame).expect("decode heartbeat packet");
+        assert_eq!(decoded, packet);
+    }
+
     #[test]
     fn hello_packet_round_trip() {
         let packet = sample_hello_packet();
@@ -218,7 +248,7 @@ mod tests {
     fn command_round_trip() {
         for command in [
             Command::Hello(sample_hello_packet()),
-            Command::Heartbeat(sample_heartbeat()),
+            Command::Heartbeat(sample_heartbeat_packet()),
             Command::Shutdown,
         ] {
             let frame = encode(&command).expect("encode command");
@@ -231,7 +261,7 @@ mod tests {
     fn command_envelope_round_trip() {
         for command in [
             Command::Hello(sample_hello_packet()),
-            Command::Heartbeat(sample_heartbeat()),
+            Command::Heartbeat(sample_heartbeat_packet()),
             Command::Shutdown,
         ] {
             let envelope = CommandEnvelope {

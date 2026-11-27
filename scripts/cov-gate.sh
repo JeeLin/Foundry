@@ -15,6 +15,11 @@ trap 'rm -f "$cov_file"' EXIT
 cd "$root" || exit 1
 
 mise exec -- cargo llvm-cov clean --workspace >/dev/null 2>&1
+clean_rc=$?
+if [ "$clean_rc" -ne 0 ]; then
+  echo "cov-gate FAIL: cargo llvm-cov clean exited $clean_rc" >&2
+  exit "$clean_rc"
+fi
 mise exec -- cargo llvm-cov --workspace --all-targets --text --output-path "$cov_file" --fail-under-lines 0 >/dev/null 2>&1
 cov_rc=$?
 if [ "$cov_rc" -ne 0 ]; then

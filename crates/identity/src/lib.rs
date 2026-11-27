@@ -9,14 +9,22 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
-/// Errors returned when parsing public keys or signatures from bytes.
+/// Errors returned when parsing keys/signatures or reading the key store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityError {
     /// Byte sequence is not a valid Ed25519 public key.
     InvalidPublicKey,
     /// Byte sequence is not a valid Ed25519 signature.
     InvalidSignature,
+    /// Byte sequence is not a valid Ed25519 signing key.
+    InvalidSigningKey,
+    /// Persistent key store could not be created, read, or is world-readable.
+    KeyStore(String),
 }
 
 impl fmt::Display for IdentityError {
@@ -24,6 +32,8 @@ impl fmt::Display for IdentityError {
         match self {
             Self::InvalidPublicKey => write!(f, "invalid Ed25519 public key"),
             Self::InvalidSignature => write!(f, "invalid Ed25519 signature"),
+            Self::InvalidSigningKey => write!(f, "invalid Ed25519 signing key"),
+            Self::KeyStore(msg) => write!(f, "device key store error: {msg}"),
         }
     }
 }
@@ -65,6 +75,48 @@ impl KeyPair {
     pub fn public_key(&self) -> VerifyingKey {
         self.signing.verifying_key()
     }
+
+    /// Load the 0600-persisted signing key from `path`, or generate and store
+    /// a fresh one on first use. Rejects files with permissions looser than 0600.
+    pub fn load_or_generate(path: &Path) -> Result<Self, IdentityError> {
+        if path.exists() {
+            let mode = std::fs::metadata(path)
+                .map_err(|error| IdentityError::KeyStore(error.to_string()))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(IdentityError::KeyStore(format!(
+                    "{} has insecure permissions {mode:o}; expected 0600",
+                    path.display()
+                )));
+            }
+            let hex = std::fs::read_to_string(path)
+                .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
+            let bytes = hex::decode(hex.trim()).map_err(|_| IdentityError::InvalidSigningKey)?;
+            let array: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| IdentityError::InvalidSigningKey)?;
+            let signing = SigningKey::from_bytes(&array);
+            return Ok(Self { signing });
+        }
+
+        let key_pair = Self::generate();
+        let bytes = key_pair.signing.to_bytes();
+        let encoded = hex::encode(bytes);
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
+        file.write_all(encoded.as_bytes())
+            .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
+        Ok(key_pair)
+    }
 }
 
 /// Derive a stable 32-character lowercase-hex fingerprint from a public key:
@@ -103,6 +155,64 @@ pub fn verify(public_key: &VerifyingKey, msg: &[u8], signature: &Signature) -> b
 /// Build the canonical string covered by a hello signature.
 pub fn canonical_hello(node_id: &str, fingerprint: &str, capabilities: &[String]) -> String {
     format!("{}|{}|{}", node_id, fingerprint, capabilities.join(","))
+}
+
+/// Build the canonical string covered by a heartbeat signature. Every field
+/// that affects device identity or status bookkeeping must be included.
+pub fn canonical_heartbeat(
+    node_id: &str,
+    fingerprint: &str,
+    timestamp: i64,
+    node_version: &str,
+    capabilities: &[String],
+    load: &serde_json::Value,
+    sessions: &[String],
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        node_id,
+        fingerprint,
+        timestamp,
+        node_version,
+        capabilities.join(","),
+        load,
+        sessions.join(",")
+    )
+}
+
+/// Fully verify a signed heartbeat from byte-level inputs, re-deriving the
+/// claimed node_id and fingerprint from the public key instead of trusting the
+/// heartbeat body.
+pub struct HeartbeatClaim<'a> {
+    pub public_key_bytes: &'a [u8],
+    pub signature_bytes: &'a [u8],
+    pub claimed_node_id: &'a str,
+    pub claimed_fingerprint: &'a str,
+    pub timestamp: i64,
+    pub node_version: &'a str,
+    pub capabilities: &'a [String],
+    pub load: &'a serde_json::Value,
+    pub sessions: &'a [String],
+}
+
+pub fn verify_heartbeat_claim(claim: &HeartbeatClaim<'_>) -> Result<bool, IdentityError> {
+    let public_key = verifying_key_from_bytes(claim.public_key_bytes)?;
+    let signature = signature_from_bytes(claim.signature_bytes)?;
+    let expected_id = node_id(&public_key);
+    let expected_fp = fingerprint(&public_key);
+    if expected_id != claim.claimed_node_id || expected_fp != claim.claimed_fingerprint {
+        return Ok(false);
+    }
+    let msg = canonical_heartbeat(
+        claim.claimed_node_id,
+        claim.claimed_fingerprint,
+        claim.timestamp,
+        claim.node_version,
+        claim.capabilities,
+        claim.load,
+        claim.sessions,
+    );
+    Ok(verify(&public_key, msg.as_bytes(), &signature))
 }
 
 /// Export a public key as 32 raw bytes (for wire transport).
@@ -249,6 +359,104 @@ mod tests {
             IdentityError::InvalidSignature.to_string(),
             "invalid Ed25519 signature"
         );
+        assert_eq!(
+            IdentityError::InvalidSigningKey.to_string(),
+            "invalid Ed25519 signing key"
+        );
+        assert_eq!(
+            IdentityError::KeyStore("bad".into()).to_string(),
+            "device key store error: bad"
+        );
+    }
+
+    #[test]
+    fn load_or_generate_reuses_key_and_rejects_loose_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-identity-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("device.key");
+
+        let first = KeyPair::load_or_generate(&path).expect("generate");
+        let second = KeyPair::load_or_generate(&path).expect("reuse");
+        assert_eq!(first.public_key(), second.public_key());
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+            let loaded = KeyPair::load_or_generate(&path);
+            assert!(matches!(
+                loaded,
+                Err(IdentityError::KeyStore(ref msg)) if msg.contains("insecure permissions 644")
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_heartbeat_rejects_spoofed_node_id_and_tampered_fields() {
+        let key_pair = KeyPair::generate();
+        let public_key = key_pair.public_key();
+        let id = node_id(&public_key);
+        let fp = fingerprint(&public_key);
+        let caps = vec!["acp".into()];
+        let load = serde_json::json!({"cpu": 1});
+        let sessions = vec!["s1".into()];
+        let msg = canonical_heartbeat(&id, &fp, 123, "v1", &caps, &load, &sessions);
+        let signature = signature_bytes(&sign(&key_pair, msg.as_bytes()));
+        let pub_bytes = public_key_bytes(&public_key);
+
+        assert!(verify_heartbeat_claim(&HeartbeatClaim {
+            public_key_bytes: &pub_bytes,
+            signature_bytes: &signature,
+            claimed_node_id: &id,
+            claimed_fingerprint: &fp,
+            timestamp: 123,
+            node_version: "v1",
+            capabilities: &caps,
+            load: &load,
+            sessions: &sessions,
+        })
+        .unwrap());
+        assert!(!verify_heartbeat_claim(&HeartbeatClaim {
+            public_key_bytes: &pub_bytes,
+            signature_bytes: &signature,
+            claimed_node_id: "victim",
+            claimed_fingerprint: &fp,
+            timestamp: 123,
+            node_version: "v1",
+            capabilities: &caps,
+            load: &load,
+            sessions: &sessions,
+        })
+        .unwrap());
+        let tampered = serde_json::json!({"cpu": 99});
+        assert!(!verify_heartbeat_claim(&HeartbeatClaim {
+            public_key_bytes: &pub_bytes,
+            signature_bytes: &signature,
+            claimed_node_id: &id,
+            claimed_fingerprint: &fp,
+            timestamp: 123,
+            node_version: "v1",
+            capabilities: &caps,
+            load: &tampered,
+            sessions: &sessions,
+        })
+        .unwrap());
     }
 
     #[test]

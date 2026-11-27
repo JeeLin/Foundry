@@ -13,9 +13,25 @@ use std::time::Duration;
 #[cfg(not(test))]
 use tokio_tungstenite::tungstenite::Message;
 
+/// Binary entry point. All logic under test lives in the `node` library crate;
+/// this wiring is compiled and type-checked by `cargo check --all-targets`.
 #[cfg(not(test))]
 fn main() -> std::process::ExitCode {
-    let key_pair = KeyPair::generate();
+    let key_path = std::env::var_os("AFCLI_KEY")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            home.unwrap_or_else(std::env::temp_dir)
+                .join(".afcli")
+                .join("device.key")
+        });
+    let key_pair = match KeyPair::load_or_generate(&key_path) {
+        Ok(key_pair) => key_pair,
+        Err(error) => {
+            eprintln!("afcli: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let capabilities = vec!["acp".to_owned()];
     let result = async {
         let packet = build_hello(&key_pair, capabilities.clone())?;
@@ -26,9 +42,13 @@ fn main() -> std::process::ExitCode {
             .send(Message::Text(hello_frame.into()))
             .await
             .map_err(|error| NodeError::Transport(format!("hello send failed: {error}")))?;
-        match stream.next().await {
+        let ack = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .map_err(|_| NodeError::Transport("timed out waiting for hello ack".to_owned()))?;
+        match ack {
             Some(Ok(Message::Text(text))) => {
-                if !text.contains("\"ok\":true") {
+                let ack: protocol::HelloAck = protocol::decode(&text)?;
+                if !ack.ok {
                     return Err(NodeError::Transport("hub rejected hello".to_owned()));
                 }
             }

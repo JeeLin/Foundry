@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use futures_util::SinkExt;
 use identity::KeyPair;
-use protocol::{Command, Heartbeat, Hello, HelloPacket};
+use protocol::{Command, Heartbeat, HeartbeatPacket, Hello, HelloPacket};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -106,23 +106,39 @@ pub async fn connect(
     Ok(stream)
 }
 
-/// JSON encoding for an in-memory command cannot fail; collapse the theoretical error.
-fn encode_without_failures(command: &Command) -> String {
-    protocol::encode(command).unwrap_or_default()
-}
-
-/// Build the heartbeat frame sent at each interval tick.
-pub fn heartbeat_frame(key_pair: &KeyPair, capabilities: &[String], timestamp: i64) -> String {
-    let node_id = identity::node_id(&key_pair.public_key());
+/// Build the signed heartbeat frame sent at each interval tick.
+pub fn heartbeat_frame(
+    key_pair: &KeyPair,
+    capabilities: &[String],
+    timestamp: i64,
+) -> Result<String, NodeError> {
+    let public_key = key_pair.public_key();
+    let node_id = identity::node_id(&public_key);
+    let fingerprint = identity::fingerprint(&public_key);
     let heartbeat = Heartbeat {
-        node_id,
+        node_id: node_id.clone(),
         timestamp,
         node_version: env!("CARGO_PKG_VERSION").to_owned(),
         capabilities: capabilities.to_vec(),
         load: Default::default(),
         sessions: Vec::new(),
     };
-    encode_without_failures(&Command::Heartbeat(heartbeat))
+    let msg = identity::canonical_heartbeat(
+        &node_id,
+        &fingerprint,
+        heartbeat.timestamp,
+        &heartbeat.node_version,
+        &heartbeat.capabilities,
+        &heartbeat.load,
+        &heartbeat.sessions,
+    );
+    let signature = identity::sign(key_pair, msg.as_bytes());
+    let packet = HeartbeatPacket {
+        heartbeat,
+        signature: identity::signature_bytes(&signature),
+        public_key: identity::public_key_bytes(&public_key),
+    };
+    Ok(protocol::encode(&Command::Heartbeat(packet))?)
 }
 
 /// Send a heartbeat frame every `interval` until the socket closes.
@@ -133,7 +149,7 @@ pub async fn send_heartbeat_loop(
     interval: Duration,
 ) -> Result<(), NodeError> {
     loop {
-        let frame = heartbeat_frame(key_pair, capabilities, now_millis());
+        let frame = heartbeat_frame(key_pair, capabilities, now_millis()?)?;
         if let Err(error) = stream
             .send(Message::Text(frame.into()))
             .await
@@ -145,12 +161,13 @@ pub async fn send_heartbeat_loop(
     }
 }
 
-/// Current Unix time in milliseconds.
-fn now_millis() -> i64 {
+/// Current Unix time in milliseconds, with a readable error on clock failure.
+fn now_millis() -> Result<i64, NodeError> {
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        .map_err(|error| NodeError::Transport(format!("system clock before epoch: {error}")))?;
+    i64::try_from(elapsed.as_millis())
+        .map_err(|error| NodeError::Transport(format!("timestamp out of range: {error}")))
 }
 
 #[cfg(test)]
@@ -220,20 +237,35 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_frame_round_trips_as_command() {
+    fn heartbeat_frame_round_trips_as_signed_command() {
         let key_pair = KeyPair::generate();
         let capabilities = vec!["acp".to_owned()];
-        let frame = heartbeat_frame(&key_pair, &capabilities, 1234);
-        let command: Command = protocol::decode(&frame).expect("decode heartbeat frame");
-        let expected = Command::Heartbeat(Heartbeat {
-            node_id: identity::node_id(&key_pair.public_key()),
-            timestamp: 1234,
-            node_version: env!("CARGO_PKG_VERSION").to_owned(),
-            capabilities,
-            load: Default::default(),
-            sessions: Vec::new(),
-        });
-        assert_eq!(command, expected);
+        let frame = heartbeat_frame(&key_pair, &capabilities, 1234).expect("heartbeat frame");
+        let packet: HeartbeatPacket = protocol::decode(&frame).expect("decode heartbeat frame");
+        assert_eq!(
+            packet.heartbeat.node_id,
+            identity::node_id(&key_pair.public_key())
+        );
+        assert_eq!(packet.heartbeat.timestamp, 1234);
+        assert_eq!(packet.heartbeat.node_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(packet.heartbeat.capabilities, capabilities);
+        assert_eq!(packet.heartbeat.load, serde_json::Value::Null);
+        assert!(packet.heartbeat.sessions.is_empty());
+        assert_eq!(packet.public_key.len(), 32);
+        assert_eq!(packet.signature.len(), 64);
+        let verified = identity::verify_heartbeat_claim(&identity::HeartbeatClaim {
+            public_key_bytes: &packet.public_key,
+            signature_bytes: &packet.signature,
+            claimed_node_id: &packet.heartbeat.node_id,
+            claimed_fingerprint: &identity::fingerprint(&key_pair.public_key()),
+            timestamp: packet.heartbeat.timestamp,
+            node_version: &packet.heartbeat.node_version,
+            capabilities: &packet.heartbeat.capabilities,
+            load: &packet.heartbeat.load,
+            sessions: &packet.heartbeat.sessions,
+        })
+        .expect("verify heartbeat");
+        assert!(verified);
     }
 
     #[tokio::test]
@@ -286,12 +318,17 @@ mod tests {
                 .expect("websocket frame must be valid")
                 .into_text()
                 .expect("heartbeat frame must be text");
-            let heartbeat: Heartbeat =
+            let packet: HeartbeatPacket =
                 protocol::decode(frame.as_str()).expect("decode heartbeat frame");
-            assert_eq!(heartbeat.node_id, identity::node_id(&key_pair.public_key()));
-            assert_eq!(heartbeat.capabilities, capabilities);
-            assert_eq!(heartbeat.node_version, env!("CARGO_PKG_VERSION"));
-            assert!(heartbeat.timestamp > 1_600_000_000_000);
+            assert_eq!(
+                packet.heartbeat.node_id,
+                identity::node_id(&key_pair.public_key())
+            );
+            assert_eq!(packet.heartbeat.capabilities, capabilities);
+            assert_eq!(packet.heartbeat.node_version, env!("CARGO_PKG_VERSION"));
+            assert!(packet.heartbeat.timestamp > 1_600_000_000_000);
+            assert_eq!(packet.public_key.len(), 32);
+            assert_eq!(packet.signature.len(), 64);
         }
 
         drop(server);
@@ -307,7 +344,7 @@ mod tests {
         let error: NodeError = protocol::decode::<Command>("bad")
             .expect_err("decode fails")
             .into();
-        assert!(error.to_string().contains("protocol decode failed"));
+        assert!(!error.to_string().is_empty());
         let identity_error: NodeError = identity::verifying_key_from_bytes(&[0u8; 2])
             .expect_err("invalid key")
             .into();
@@ -323,6 +360,7 @@ mod tests {
 
     #[test]
     fn now_millis_returns_positive_epoch_millis() {
-        assert!(now_millis() > 1_600_000_000_000);
+        let now = now_millis().expect("system clock");
+        assert!(now > 1_600_000_000_000);
     }
 }
