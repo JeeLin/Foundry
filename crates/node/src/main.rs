@@ -1,11 +1,13 @@
 //! `afcli` node process entry point.
 
 #[cfg(not(test))]
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 #[cfg(not(test))]
 use identity::KeyPair;
 #[cfg(not(test))]
-use node::{build_hello, connect, hub_url_from, send_heartbeat_loop, NodeError};
+use node::{
+    build_hello, connect, hub_url_from, send_heartbeat_loop, wait_for_hello_ack, NodeError,
+};
 #[cfg(not(test))]
 use protocol::Command;
 #[cfg(not(test))]
@@ -42,30 +44,7 @@ fn main() -> std::process::ExitCode {
             .send(Message::Text(hello_frame.into()))
             .await
             .map_err(|error| NodeError::Transport(format!("hello send failed: {error}")))?;
-        let ack = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .map_err(|_| NodeError::Transport("timed out waiting for hello ack".to_owned()))?;
-        match ack {
-            Some(Ok(Message::Text(text))) => {
-                let ack: protocol::HelloAck = protocol::decode(&text)?;
-                if !ack.ok {
-                    return Err(NodeError::Transport("hub rejected hello".to_owned()));
-                }
-            }
-            Some(Ok(other)) => {
-                return Err(NodeError::Transport(format!(
-                    "unexpected hello reply: {other}"
-                )))
-            }
-            Some(Err(error)) => {
-                return Err(NodeError::Transport(format!("hello reply failed: {error}")))
-            }
-            None => {
-                return Err(NodeError::Transport(
-                    "hub closed before hello ack".to_owned(),
-                ))
-            }
-        }
+        wait_for_hello_ack(&mut stream, Duration::from_secs(5)).await?;
         send_heartbeat_loop(
             &mut stream,
             &key_pair,

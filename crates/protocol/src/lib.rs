@@ -25,45 +25,6 @@ pub struct HelloAck {
     pub ok: bool,
 }
 
-/// Three logical channels; behavior contract only (阶段 0 可在单条 WebSocket 上多路复用).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Channel {
-    Control,
-    Data,
-    Bulk,
-}
-
-/// Event kinds carried by an event frame.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Event {
-    Heartbeat {
-        heartbeat: Heartbeat,
-    },
-    Session {
-        session_id: String,
-        payload: serde_json::Value,
-    },
-}
-
-/// Hub → node command frame.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CommandEnvelope {
-    pub node_id: String,
-    pub command: Command,
-    pub payload: serde_json::Value,
-}
-
-/// node → Hub event frame.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EventEnvelope {
-    pub node_id: String,
-    pub channel: Channel,
-    pub seq: Option<u64>,
-    pub payload: serde_json::Value,
-}
-
 /// Hello handshake body (`node_id + fingerprint + capabilities`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -160,18 +121,6 @@ pub fn decode<T: DeserializeOwned>(input: &str) -> Result<T, ProtocolError> {
     })
 }
 
-/// Return the unique channel key `"{node_id}/{channel}"`.
-pub fn channel_key(node_id: &str, channel: Channel) -> String {
-    format!(
-        "{node_id}/{}",
-        match channel {
-            Channel::Control => "control",
-            Channel::Data => "data",
-            Channel::Bulk => "bulk",
-        }
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,59 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn command_envelope_round_trip() {
-        for command in [
-            Command::Hello(sample_hello_packet()),
-            Command::Heartbeat(sample_heartbeat_packet()),
-            Command::Shutdown,
-        ] {
-            let envelope = CommandEnvelope {
-                node_id: "node-a".to_owned(),
-                command,
-                payload: serde_json::json!({ "reason": "bye" }),
-            };
-            let frame = encode(&envelope).expect("encode command envelope");
-            let decoded: CommandEnvelope = decode(&frame).expect("decode command envelope");
-            assert_eq!(decoded, envelope);
-        }
-    }
-
-    #[test]
-    fn event_round_trip() {
-        for event in [
-            Event::Heartbeat {
-                heartbeat: sample_heartbeat(),
-            },
-            Event::Session {
-                session_id: "s1".to_owned(),
-                payload: serde_json::json!({ "text": "hi" }),
-            },
-        ] {
-            let frame = encode(&event).expect("encode event");
-            let decoded: Event = decode(&frame).expect("decode event");
-            assert_eq!(decoded, event);
-        }
-    }
-
-    #[test]
-    fn event_envelope_round_trip_with_and_without_seq() {
-        for seq in [Some(42_u64), None] {
-            let envelope = EventEnvelope {
-                node_id: "node-a".to_owned(),
-                channel: Channel::Data,
-                seq,
-                payload: serde_json::json!({ "text": "hi" }),
-            };
-            let frame = encode(&envelope).expect("encode event envelope");
-            let decoded: EventEnvelope = decode(&frame).expect("decode event envelope");
-            assert_eq!(decoded, envelope);
-        }
-        let without_seq: EventEnvelope = decode(r#"{"node_id":"n","channel":"data","payload":{}}"#)
-            .expect("missing seq decodes as None");
-        assert_eq!(without_seq.seq, None);
-    }
-
-    #[test]
     fn unknown_type_is_error_not_panic() {
         let result: Result<Command, ProtocolError> = decode(r#"{"command":"__unknown__"}"#);
         let error = result.expect_err("unknown command must fail");
@@ -339,28 +235,6 @@ mod tests {
         let error = result.expect_err("shape mismatch must fail");
         assert!(error.to_string().contains("protocol decode failed"));
         assert!(Error::source(&error).is_some());
-    }
-
-    #[test]
-    fn channel_key_is_unique_per_node_and_channel() {
-        let mut keys = std::collections::HashSet::new();
-        for node in ["node-a", "node-b"] {
-            for channel in [Channel::Control, Channel::Data, Channel::Bulk] {
-                let key = channel_key(node, channel);
-                assert!(keys.insert(key.clone()), "duplicate key: {key}");
-                let expected = format!(
-                    "{}/{}",
-                    node,
-                    match channel {
-                        Channel::Control => "control",
-                        Channel::Data => "data",
-                        Channel::Bulk => "bulk",
-                    }
-                );
-                assert_eq!(key, expected);
-            }
-        }
-        assert_eq!(keys.len(), 6);
     }
 
     struct AlwaysFails;

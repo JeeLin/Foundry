@@ -1,5 +1,9 @@
 use std::path::Path;
 
+/// Canonical device status values shared by all producers.
+pub const DEVICE_STATUS_ONLINE: &str = "online";
+pub const DEVICE_STATUS_OFFLINE: &str = "offline";
+
 #[derive(Debug)]
 pub enum StorageError {
     Open(rusqlite::Error),
@@ -117,8 +121,8 @@ impl Storage {
 
     pub fn mark_offline(&self, node_id: &str) -> Result<(), StorageError> {
         self.conn.execute(
-            "UPDATE device SET status = 'offline' WHERE node_id = ?1",
-            rusqlite::params![node_id],
+            "UPDATE device SET status = ?2 WHERE node_id = ?1",
+            rusqlite::params![node_id, DEVICE_STATUS_OFFLINE],
         )?;
         Ok(())
     }
@@ -168,7 +172,7 @@ mod tests {
         Device {
             node_id: node_id.to_string(),
             fingerprint: "a1b2c3d4e5f60718".to_string(),
-            status: "online".to_string(),
+            status: DEVICE_STATUS_ONLINE.to_string(),
             last_heartbeat: Some(100),
             meta_json: "{}".to_string(),
             created_at: 1,

@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use protocol::{Command, HeartbeatPacket, HelloAck, HelloPacket};
-use storage::{Device, Storage};
+use storage::{Device, Storage, DEVICE_STATUS_ONLINE};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -103,7 +103,7 @@ pub fn handle_hello(
     storage.upsert_device(&Device {
         node_id: packet.hello.node_id.clone(),
         fingerprint: packet.hello.fingerprint.clone(),
-        status: "online".into(),
+        status: DEVICE_STATUS_ONLINE.into(),
         last_heartbeat: Some(now),
         meta_json: serde_json::json!({ "capabilities": packet.hello.capabilities }).to_string(),
         created_at: now,
@@ -151,7 +151,7 @@ pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(
     storage.upsert_device(&Device {
         node_id: hb.node_id.clone(),
         fingerprint,
-        status: "online".into(),
+        status: DEVICE_STATUS_ONLINE.into(),
         last_heartbeat: Some(hb.timestamp),
         meta_json: serde_json::json!({
             "node_version": hb.node_version,
@@ -191,37 +191,65 @@ fn now_millis() -> Result<i64, IngressError> {
         .map_err(|error| IngressError::Bind(format!("timestamp out of range: {error}")))
 }
 
-/// Handle a single decoded command on an established connection.
-///
-/// Returns `true` when the caller should stop reading (shutdown or disconnect).
-/// This decision helper is kept separate from socket I/O for direct testing.
-pub fn handle_command(
+/// The single source of command semantics: both the synchronous test entry
+/// point and the async storage actor reduce a frame to one of these actions.
+enum CommandDecision {
+    Hello {
+        packet: protocol::HelloPacket,
+        timestamp: i64,
+    },
+    Heartbeat(protocol::HeartbeatPacket),
+    Shutdown,
+    Ignore,
+}
+
+fn decide_command(
     result: Result<Command, protocol::ProtocolError>,
-    storage: &Storage,
-    registered: &mut Option<String>,
-) -> Result<(Option<String>, bool), IngressError> {
+    registered: &Option<String>,
+) -> Result<CommandDecision, IngressError> {
     match result {
-        Ok(Command::Hello(packet)) => {
-            let ack = handle_hello(&packet, storage, now_millis()?)?;
-            let text = protocol::encode(&ack)?;
-            *registered = Some(packet.hello.node_id.clone());
-            Ok((Some(text), false))
-        }
+        Ok(Command::Hello(packet)) => Ok(CommandDecision::Hello {
+            packet,
+            timestamp: now_millis()?,
+        }),
         Ok(Command::Heartbeat(packet)) => {
             if registered.as_deref() != Some(packet.heartbeat.node_id.as_str()) {
                 return Err(IngressError::Unauthorized(
                     "heartbeat requires a prior hello on this connection".into(),
                 ));
             }
+            Ok(CommandDecision::Heartbeat(packet))
+        }
+        Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
+        Err(error) => {
+            let _ignored: protocol::ProtocolError = error;
+            Ok(CommandDecision::Ignore)
+        }
+    }
+}
+
+/// Handle a decoded command against an owned storage connection. The actor
+/// path executes the same decisions through [`decide_command`].
+///
+/// Returns `true` when the caller should stop reading (shutdown or disconnect).
+pub fn handle_command(
+    result: Result<Command, protocol::ProtocolError>,
+    storage: &Storage,
+    registered: &mut Option<String>,
+) -> Result<(Option<String>, bool), IngressError> {
+    match decide_command(result, registered)? {
+        CommandDecision::Hello { packet, timestamp } => {
+            let ack = handle_hello(&packet, storage, timestamp)?;
+            let text = protocol::encode(&ack)?;
+            *registered = Some(packet.hello.node_id.clone());
+            Ok((Some(text), false))
+        }
+        CommandDecision::Heartbeat(packet) => {
             handle_heartbeat(&packet, storage)?;
             Ok((None, false))
         }
-        Ok(Command::Shutdown) => Ok((None, true)),
-        Err(error) => {
-            // Unknown tags and malformed frames are ignored; the connection lives on.
-            let _ignored: protocol::ProtocolError = error;
-            Ok((None, false))
-        }
+        CommandDecision::Shutdown => Ok((None, true)),
+        CommandDecision::Ignore => Ok((None, false)),
     }
 }
 
@@ -241,31 +269,22 @@ impl StorageActor {
         command: Result<Command, protocol::ProtocolError>,
         registered: &mut Option<String>,
     ) -> Result<(Option<String>, bool), IngressError> {
-        match command {
-            Ok(Command::Hello(packet)) => {
+        match decide_command(command, registered)? {
+            CommandDecision::Hello { packet, timestamp } => {
                 let node_id = packet.hello.node_id.clone();
-                let timestamp = now_millis()?;
                 self.apply(move |storage| handle_hello(&packet, storage, timestamp).map(|_| ()))
                     .await?;
                 let text = protocol::encode(&HelloAck { ok: true })?;
                 *registered = Some(node_id);
                 Ok((Some(text), false))
             }
-            Ok(Command::Heartbeat(packet)) => {
-                if registered.as_deref() != Some(packet.heartbeat.node_id.as_str()) {
-                    return Err(IngressError::Unauthorized(
-                        "heartbeat requires a prior hello on this connection".into(),
-                    ));
-                }
+            CommandDecision::Heartbeat(packet) => {
                 self.apply(move |storage| handle_heartbeat(&packet, storage))
                     .await?;
                 Ok((None, false))
             }
-            Ok(Command::Shutdown) => Ok((None, true)),
-            Err(error) => {
-                let _ignored: protocol::ProtocolError = error;
-                Ok((None, false))
-            }
+            CommandDecision::Shutdown => Ok((None, true)),
+            CommandDecision::Ignore => Ok((None, false)),
         }
     }
 
@@ -621,7 +640,7 @@ mod tests {
             .upsert_device(&Device {
                 node_id: hello.hello.node_id.clone(),
                 fingerprint: String::new(),
-                status: "online".into(),
+                status: DEVICE_STATUS_ONLINE.into(),
                 last_heartbeat: None,
                 meta_json: "{}".into(),
                 created_at: 1,

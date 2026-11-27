@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use identity::KeyPair;
 use protocol::{Command, Heartbeat, HeartbeatPacket, Hello, HelloPacket};
 use tokio::net::TcpStream;
@@ -107,6 +107,45 @@ pub async fn connect(
 }
 
 /// Build the signed heartbeat frame sent at each interval tick.
+/// Decode and validate a hello acknowledgement frame.
+///
+/// Keeping this small parser in the library gives tests a stable entry point
+/// for the ack contract without depending on the binary's `main` wiring.
+pub fn parse_hello_ack(text: &str) -> Result<(), NodeError> {
+    let ack: protocol::HelloAck = protocol::decode(text)?;
+    if ack.ok {
+        Ok(())
+    } else {
+        Err(NodeError::Transport("hub rejected hello".to_owned()))
+    }
+}
+
+/// Wait for the Hub's hello acknowledgement with a bounded timeout.
+///
+/// Keeping the wait in the library makes every failure branch testable without
+/// depending on the binary's `main` wiring.
+pub async fn wait_for_hello_ack<S>(
+    stream: &mut WebSocketStream<S>,
+    timeout: Duration,
+) -> Result<(), NodeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let ack = tokio::time::timeout(timeout, stream.next())
+        .await
+        .map_err(|_| NodeError::Transport("timed out waiting for hello ack".to_owned()))?;
+    match ack {
+        Some(Ok(Message::Text(text))) => parse_hello_ack(&text),
+        Some(Ok(Message::Close(_))) | None => Err(NodeError::Transport(
+            "hub closed before hello ack".to_owned(),
+        )),
+        Some(Ok(other)) => Err(NodeError::Transport(format!(
+            "unexpected hello reply: {other}"
+        ))),
+        Some(Err(error)) => Err(NodeError::Transport(format!("hello reply failed: {error}"))),
+    }
+}
+
 pub fn heartbeat_frame(
     key_pair: &KeyPair,
     capabilities: &[String],
@@ -175,7 +214,28 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use std::net::TcpListener as StdTcpListener;
+    use tokio::io::{duplex, DuplexStream};
     use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
+
+    #[test]
+    fn parse_hello_ack_accepts_ok_true() {
+        let text = protocol::encode(&protocol::HelloAck { ok: true }).expect("encode ack");
+        parse_hello_ack(&text).expect("ack accepted");
+    }
+
+    #[test]
+    fn parse_hello_ack_rejects_ok_false() {
+        let text = protocol::encode(&protocol::HelloAck { ok: false }).expect("encode ack");
+        let error = parse_hello_ack(&text).expect_err("ack rejected");
+        assert_eq!(error.to_string(), "hub rejected hello");
+    }
+
+    #[test]
+    fn parse_hello_ack_rejects_invalid_json() {
+        let error = parse_hello_ack("not-json").expect_err("invalid ack");
+        assert!(matches!(error, NodeError::Protocol(_)));
+    }
 
     #[test]
     fn build_hello_produces_verifiable_signature() {
@@ -337,6 +397,135 @@ mod tests {
             .expect("heartbeat loop must stop after the socket closes")
             .expect("heartbeat task must not panic");
         assert!(result.is_err());
+    }
+
+    async fn ack_pair() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
+        let (client_raw, server_raw) = duplex(4096);
+        let (client_res, server_res) = tokio::join!(
+            client_async("ws://localhost/", client_raw),
+            accept_async(server_raw)
+        );
+        let (client, _) = client_res.expect("client websocket handshake");
+        let server = server_res.expect("server websocket handshake");
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn wait_for_hello_ack_accepts_typed_ok() {
+        let (mut client, mut server) = ack_pair().await;
+        let text = protocol::encode(&protocol::HelloAck { ok: true }).expect("encode ack");
+        server
+            .send(Message::Text(text.into()))
+            .await
+            .expect("send ack");
+        wait_for_hello_ack(&mut client, Duration::from_secs(2))
+            .await
+            .expect("ack accepted");
+    }
+
+    #[tokio::test]
+    async fn wait_for_hello_ack_rejects_unexpected_binary() {
+        let (mut client, mut server) = ack_pair().await;
+        server
+            .send(Message::Binary(
+                tokio_tungstenite::tungstenite::Bytes::from_static(&[1, 2, 3]),
+            ))
+            .await
+            .expect("send binary reply");
+        let error = wait_for_hello_ack(&mut client, Duration::from_secs(2))
+            .await
+            .expect_err("binary reply rejected");
+        assert!(error.to_string().starts_with("unexpected hello reply"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_hello_ack_rejects_ok_false() {
+        let (mut client, mut server) = ack_pair().await;
+        let text = protocol::encode(&protocol::HelloAck { ok: false }).expect("encode ack");
+        server
+            .send(Message::Text(text.into()))
+            .await
+            .expect("send ack");
+        let error = wait_for_hello_ack(&mut client, Duration::from_secs(2))
+            .await
+            .expect_err("ack rejected");
+        assert_eq!(error.to_string(), "hub rejected hello");
+    }
+
+    #[tokio::test]
+    async fn wait_for_hello_ack_times_out() {
+        let (mut client, _server) = ack_pair().await;
+        let error = wait_for_hello_ack(&mut client, Duration::from_millis(20))
+            .await
+            .expect_err("timeout");
+        assert_eq!(error.to_string(), "timed out waiting for hello ack");
+    }
+
+    #[tokio::test]
+    async fn wait_for_hello_ack_rejects_closed_connection() {
+        let (mut client, mut server) = ack_pair().await;
+        server
+            .send(Message::Close(None))
+            .await
+            .expect("send close frame");
+        let error = wait_for_hello_ack(&mut client, Duration::from_secs(2))
+            .await
+            .expect_err("closed before ack");
+        assert_eq!(error.to_string(), "hub closed before hello ack");
+    }
+
+    #[tokio::test]
+    async fn wait_for_hello_ack_rejects_transport_error() {
+        let (mut client, server) = ack_pair().await;
+        drop(server);
+        let error = wait_for_hello_ack(&mut client, Duration::from_secs(2))
+            .await
+            .expect_err("transport error");
+        assert!(error.to_string().starts_with("hello reply failed"));
+    }
+
+    #[tokio::test]
+    async fn handshake_helper_sends_hello_and_parses_typed_ack() {
+        let key_pair = KeyPair::generate();
+        let capabilities = vec!["acp".to_owned()];
+        let packet = build_hello(&key_pair, capabilities.clone()).expect("build hello");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind websocket listener");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+        let ack_text = protocol::encode(&protocol::HelloAck { ok: true }).expect("encode ack");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut ws = accept_async(tcp).await.expect("handshake");
+            let incoming = ws
+                .next()
+                .await
+                .expect("frame")
+                .expect("valid frame")
+                .into_text()
+                .expect("text");
+            let decoded: protocol::HelloPacket = protocol::decode(&incoming).expect("hello frame");
+            ws.send(Message::Text(ack_text.into()))
+                .await
+                .expect("send ack");
+            decoded
+        });
+        let mut stream = connect(&url).await.expect("connect");
+        let hello_frame = protocol::encode(&Command::Hello(packet.clone())).expect("encode hello");
+        stream
+            .send(Message::Text(hello_frame.into()))
+            .await
+            .expect("send hello");
+        let reply = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("ack timeout")
+            .expect("ack frame")
+            .expect("valid frame")
+            .into_text()
+            .expect("ack text");
+        parse_hello_ack(&reply).expect("ack ok");
+        let received = server.await.expect("server task");
+        assert_eq!(received, packet);
     }
 
     #[test]

@@ -154,7 +154,24 @@ pub fn verify(public_key: &VerifyingKey, msg: &[u8], signature: &Signature) -> b
 
 /// Build the canonical string covered by a hello signature.
 pub fn canonical_hello(node_id: &str, fingerprint: &str, capabilities: &[String]) -> String {
-    format!("{}|{}|{}", node_id, fingerprint, capabilities.join(","))
+    format!(
+        "{}|{}|{}",
+        node_id,
+        fingerprint,
+        canonical_strings(capabilities)
+    )
+}
+
+fn canonical_strings(values: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str(&values.len().to_string());
+    for value in values {
+        out.push('|');
+        out.push_str(&value.len().to_string());
+        out.push(':');
+        out.push_str(value);
+    }
+    out
 }
 
 /// Build the canonical string covered by a heartbeat signature. Every field
@@ -174,9 +191,9 @@ pub fn canonical_heartbeat(
         fingerprint,
         timestamp,
         node_version,
-        capabilities.join(","),
+        canonical_strings(capabilities),
         load,
-        sessions.join(",")
+        canonical_strings(sessions)
     )
 }
 
@@ -306,7 +323,7 @@ mod tests {
         let capabilities = vec!["acp".to_owned(), "ping".to_owned()];
         let first = canonical_hello("node-1", "abc123", &capabilities);
         assert_eq!(first, canonical_hello("node-1", "abc123", &capabilities));
-        assert_eq!(first, "node-1|abc123|acp,ping");
+        assert_eq!(first, "node-1|abc123|2|3:acp|4:ping");
 
         let reordered = vec!["ping".to_owned(), "acp".to_owned()];
         assert_ne!(first, canonical_hello("node-1", "abc123", &reordered));
@@ -483,6 +500,25 @@ mod tests {
         assert_eq!(
             verify_hello(&pub_bytes, &[0u8; 5], &id, &fp, &caps),
             Err(IdentityError::InvalidSignature)
+        );
+    }
+    #[test]
+    fn canonical_encodings_bind_array_boundaries() {
+        let two = vec!["acp".to_owned(), "session/list".to_owned()];
+        let one = vec!["acp,session/list".to_owned()];
+        assert_ne!(
+            canonical_hello("n", "f", &two),
+            canonical_hello("n", "f", &one)
+        );
+        assert_ne!(
+            canonical_heartbeat("n", "f", 1, "v", &two, &serde_json::json!({}), &[]),
+            canonical_heartbeat("n", "f", 1, "v", &one, &serde_json::json!({}), &[])
+        );
+        let sessions_two = vec!["a".to_owned(), "b".to_owned()];
+        let sessions_one = vec!["a,b".to_owned()];
+        assert_ne!(
+            canonical_heartbeat("n", "f", 1, "v", &[], &serde_json::json!({}), &sessions_two),
+            canonical_heartbeat("n", "f", 1, "v", &[], &serde_json::json!({}), &sessions_one)
         );
     }
 }
