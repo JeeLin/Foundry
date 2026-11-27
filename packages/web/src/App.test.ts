@@ -1,9 +1,10 @@
-import { mount } from '@vue/test-utils'
+import { mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import DeviceTable from './components/DeviceTable.vue'
 import LoginPanel from './components/LoginPanel.vue'
 import type { DeviceView } from './components/DeviceTable.vue'
+import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 
 vi.mock('./api', () => ({
   login: vi.fn(),
@@ -40,6 +41,30 @@ async function setup() {
   return wrapper
 }
 
+interface AuthField {
+  selector: string
+  value: string
+}
+
+async function submitAuthCredentials(options: {
+  mode?: 'setup'
+  fields: AuthField[]
+  expectedAlert: string
+}): Promise<VueWrapper> {
+  const wrapper = mount(App, { attachTo: document.body })
+  if (options.mode === 'setup') {
+    await wrapper.get('#af-setup-tab').trigger('click')
+  }
+  for (const field of options.fields) {
+    const input = wrapper.get(field.selector)
+    ;(input.element as HTMLInputElement).value = field.value
+    await input.trigger('input')
+  }
+  await wrapper.get('form').trigger('submit')
+  await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe(options.expectedAlert))
+  return wrapper
+}
+
 describe('App', () => {
   beforeEach(() => {
     mockedLogin.mockReset()
@@ -70,12 +95,10 @@ describe('App', () => {
 
   it('shows the API error and stays on the login panel when login fails', async () => {
     mockedLogin.mockRejectedValue(new Error('密码错误'))
-    const wrapper = mount(App, { attachTo: document.body })
-    const input = wrapper.get('#af-password')
-    ;(input.element as HTMLInputElement).value = 'wrong'
-    await input.trigger('input')
-    await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('密码错误'))
+    const wrapper = await submitAuthCredentials({
+      fields: [{ selector: '#af-password', value: 'wrong' }],
+      expectedAlert: '密码错误',
+    })
     expect(mockedLogin).toHaveBeenCalledWith('wrong')
     expect(mockedFetch).not.toHaveBeenCalled()
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
@@ -95,14 +118,14 @@ describe('App', () => {
       {
         node_id: 'node-01',
         fingerprint: 'ab:cd:ef:01',
-        status: 'online',
+        status: DEVICE_STATUS_ONLINE,
         last_heartbeat: '2026-11-28T01:02:03.000Z',
         created_at: '2026-11-27T22:10:00.000Z',
       },
       {
         node_id: 'node-02',
         fingerprint: '12:34:56:78',
-        status: 'offline',
+        status: DEVICE_STATUS_OFFLINE,
         last_heartbeat: '—',
         created_at: '2026-11-27T22:14:00.000Z',
       },
@@ -126,12 +149,10 @@ describe('App', () => {
 
   it('shows a non-Error login failure as a string', async () => {
     mockedLogin.mockRejectedValue('plain login failure')
-    const wrapper = mount(App, { attachTo: document.body })
-    const input = wrapper.get('#af-password')
-    ;(input.element as HTMLInputElement).value = 'wrong'
-    await input.trigger('input')
-    await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('plain login failure'))
+    await submitAuthCredentials({
+      fields: [{ selector: '#af-password', value: 'wrong' }],
+      expectedAlert: 'plain login failure',
+    })
   })
 
   it('sets the initial password from a setup token and fetches devices', async () => {
@@ -154,16 +175,14 @@ describe('App', () => {
 
   it('shows a setup API error and stays on the setup panel', async () => {
     mockedSetup.mockRejectedValue(new Error('密码错误'))
-    const wrapper = mount(App, { attachTo: document.body })
-    await wrapper.get('#af-setup-tab').trigger('click')
-    const token = wrapper.get('#af-setup-token')
-    ;(token.element as HTMLInputElement).value = 'wrong-token'
-    await token.trigger('input')
-    const password = wrapper.get('#af-setup-password')
-    ;(password.element as HTMLInputElement).value = 'pw'
-    await password.trigger('input')
-    await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('密码错误'))
+    const wrapper = await submitAuthCredentials({
+      mode: 'setup',
+      fields: [
+        { selector: '#af-setup-token', value: 'wrong-token' },
+        { selector: '#af-setup-password', value: 'pw' },
+      ],
+      expectedAlert: '密码错误',
+    })
     expect(mockedSetup).toHaveBeenCalledWith('wrong-token', 'pw')
     expect(mockedFetch).not.toHaveBeenCalled()
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
@@ -171,16 +190,14 @@ describe('App', () => {
 
   it('shows a non-Error setup failure as a string', async () => {
     mockedSetup.mockRejectedValue('plain setup failure')
-    const wrapper = mount(App, { attachTo: document.body })
-    await wrapper.get('#af-setup-tab').trigger('click')
-    const token = wrapper.get('#af-setup-token')
-    ;(token.element as HTMLInputElement).value = 'token'
-    await token.trigger('input')
-    const password = wrapper.get('#af-setup-password')
-    ;(password.element as HTMLInputElement).value = 'pw'
-    await password.trigger('input')
-    await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('plain setup failure'))
+    await submitAuthCredentials({
+      mode: 'setup',
+      fields: [
+        { selector: '#af-setup-token', value: 'token' },
+        { selector: '#af-setup-password', value: 'pw' },
+      ],
+      expectedAlert: 'plain setup failure',
+    })
   })
 
   it('shows a non-Error device failure as a string', async () => {
@@ -223,7 +240,7 @@ describe('DeviceTable', () => {
     {
       node_id: 'node-a',
       fingerprint: 'aa:bb',
-      status: 'online',
+      status: DEVICE_STATUS_ONLINE,
       last_heartbeat: '刚刚',
       created_at: '2026-11-20',
     },
@@ -262,7 +279,7 @@ describe('DeviceTable', () => {
       props: {
         devices: [
           ...devices,
-          { ...devices[0]!, node_id: 'node-b', status: 'offline' as const },
+          { ...devices[0]!, node_id: 'node-b', status: DEVICE_STATUS_OFFLINE },
         ],
         loading: false,
       },

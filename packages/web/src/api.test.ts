@@ -1,5 +1,8 @@
+import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fetchDevices, formatDeviceTime, login, setup } from './api'
+import DeviceTable from './components/DeviceTable.vue'
+import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 
 describe('formatDeviceTime', () => {
   it('shows a dash for null and ISO time for a millisecond value', () => {
@@ -76,7 +79,7 @@ describe('fetchDevices', () => {
           {
             node_id: 'node-a',
             fingerprint: 'aa:bb',
-            status: 'online',
+            status: DEVICE_STATUS_ONLINE,
             last_heartbeat: Date.UTC(2026, 10, 28, 1, 2, 3),
             created_at: Date.UTC(2026, 10, 27, 1, 2, 3),
           },
@@ -99,18 +102,53 @@ describe('fetchDevices', () => {
       {
         node_id: 'node-a',
         fingerprint: 'aa:bb',
-        status: 'online',
+        status: DEVICE_STATUS_ONLINE,
         last_heartbeat: '2026-11-28T01:02:03.000Z',
         created_at: '2026-11-27T01:02:03.000Z',
       },
       {
         node_id: 'node-b',
         fingerprint: 'cc:dd',
-        status: 'offline',
+        status: DEVICE_STATUS_OFFLINE,
         last_heartbeat: '—',
         created_at: '2026-11-27T01:02:04.000Z',
       },
     ])
+  })
+
+  it('normalizes a non-canonical server status such as up to offline', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        devices: [
+          {
+            node_id: 'node-up',
+            fingerprint: 'ee:ff',
+            status: 'up',
+            last_heartbeat: Date.UTC(2026, 10, 28, 1, 2, 5),
+            created_at: Date.UTC(2026, 10, 27, 1, 2, 5),
+          },
+        ],
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const devices = await fetchDevices()
+
+    expect(devices).toEqual([
+      {
+        node_id: 'node-up',
+        fingerprint: 'ee:ff',
+        status: DEVICE_STATUS_OFFLINE,
+        last_heartbeat: '2026-11-28T01:02:05.000Z',
+        created_at: '2026-11-27T01:02:05.000Z',
+      },
+    ])
+
+    const wrapper = mount(DeviceTable, { props: { devices, loading: false } })
+    expect(wrapper.findAll('.af-status--offline').length).toBe(1)
+    expect(wrapper.text()).toContain('离线')
   })
 
   it('throws a readable error on 401', async () => {

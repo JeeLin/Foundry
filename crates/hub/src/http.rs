@@ -29,6 +29,10 @@ const SESSION_COOKIE: &str = "af_session";
 /// stays authoritative. `/ws` remains an explicit alias for the Vite dev
 /// proxy; both paths are declared together here.
 const WS_PATHS: [&str; 2] = ["/", "/ws"];
+/// Embedded assets are content-hashed by Vite, so they can be cached forever.
+/// The same policy is applied to every embedded asset path: the Hub only
+/// serves files from its build-time embedded bundle, never mutable uploads.
+const ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const UNAUTHORIZED: &str = "unauthorized";
 const DEVICE_ONLINE_THRESHOLD_MS: i64 = 15_000;
 
@@ -64,23 +68,25 @@ impl AppState {
     }
 }
 
-/// Shared page selector. Production embeds `index.html` through `include_dir`;
-/// tests inject a missing asset to exercise the 404 decision without mutating
-/// global state or excluding production code from coverage.
+/// Selector for the HTML served by non-upgrade page requests.
 type HtmlSource = Arc<dyn Fn() -> Option<&'static [u8]> + Send + Sync>;
+/// Selector for an embedded asset by its path relative to `packages/web/dist`.
+type AssetSource = Arc<dyn Fn(&str) -> Option<&'static [u8]> + Send + Sync>;
 
-/// Source for the HTML served by non-upgrade root requests.
-struct RootPage {
-    source: HtmlSource,
+/// Source for the embedded web bundle. Production reads `include_dir` assets;
+/// tests inject stable in-memory bytes so no checked-out build output is
+/// required and every response branch can be asserted without cfg exclusions.
+struct WebSource {
+    html: HtmlSource,
+    asset: AssetSource,
 }
 
-impl RootPage {
+impl WebSource {
     fn embedded() -> Self {
-        Self::from_source(Arc::new(crate::index_html))
-    }
-
-    fn from_source(source: HtmlSource) -> Self {
-        Self { source }
+        Self {
+            html: Arc::new(crate::index_html),
+            asset: Arc::new(crate::asset),
+        }
     }
 }
 
@@ -115,13 +121,13 @@ struct DevicePayload {
     created_at: i64,
 }
 
-/// Build the complete HTTP/ingress router.
+/// Build the complete HTTP/ingress router with the embedded web bundle.
 pub fn router(state: AppState) -> Router {
-    router_with_page(state, RootPage::embedded())
+    router_with_web_source(state, WebSource::embedded())
 }
 
-fn router_with_page(state: AppState, page: RootPage) -> Router {
-    let RootPage { source } = page;
+fn router_with_web_source(state: AppState, web: WebSource) -> Router {
+    let WebSource { html, asset } = web;
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/setup", post(setup))
@@ -131,14 +137,14 @@ fn router_with_page(state: AppState, page: RootPage) -> Router {
         .route("/api/me", get(me))
         .route("/api/devices", get(devices));
     for path in WS_PATHS {
-        router = router.route(path, get(root));
+        router = router.route(path, get(websocket_or_page));
     }
     router
-        .route("/assets/{*path}", get(asset))
-        .fallback(get(fallback))
+        .route("/assets/{*path}", get(asset_handler))
+        .fallback(get(websocket_or_page))
         .layer(DefaultBodyLimit::disable())
         .layer(CookieManagerLayer::new())
-        .with_state((state, source))
+        .with_state((state, html, asset))
 }
 
 /// Bind and serve the Hub on an already validated loopback address.
@@ -169,7 +175,7 @@ async fn healthz() -> &'static str {
 }
 
 async fn setup(
-    State((state, _)): State<(AppState, HtmlSource)>,
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     cookies: Cookies,
     Json(request): Json<SetupRequest>,
 ) -> Response {
@@ -184,7 +190,7 @@ async fn setup(
 }
 
 async fn login(
-    State((state, _)): State<(AppState, HtmlSource)>,
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     cookies: Cookies,
     Json(request): Json<LoginRequest>,
 ) -> Response {
@@ -196,7 +202,10 @@ async fn login(
     finish_auth(result, &cookies)
 }
 
-async fn logout(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cookies) -> Response {
+async fn logout(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
     let result = match cookie_value(&cookies) {
         Some(token) => auth_result(state.auth.lock(), |auth| auth.logout(&token)),
         None => Ok(()),
@@ -211,7 +220,7 @@ async fn logout(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cooki
 }
 
 async fn change_password(
-    State((state, _)): State<(AppState, HtmlSource)>,
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     cookies: Cookies,
     Json(request): Json<PasswordRequest>,
 ) -> Response {
@@ -236,7 +245,10 @@ fn finish_auth(result: Result<Option<String>, HttpError>, cookies: &Cookies) -> 
     }
 }
 
-async fn me(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cookies) -> Response {
+async fn me(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
     let now = match now_for(&state) {
         Ok(now) => now,
         Err(response) => return *response,
@@ -247,11 +259,15 @@ async fn me(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cookies) 
     };
     match result {
         Ok(true) => StatusCode::OK.into_response(),
-        Ok(false) | Err(_) => unauthorized(),
+        Ok(false) => unauthorized(),
+        Err(response) => *response,
     }
 }
 
-async fn devices(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cookies) -> Response {
+async fn devices(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
     let now = match now_for(&state) {
         Ok(now) => now,
         Err(response) => return *response,
@@ -262,7 +278,8 @@ async fn devices(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cook
     };
     match authorized {
         Ok(true) => {}
-        Ok(false) | Err(_) => return unauthorized(),
+        Ok(false) => return unauthorized(),
+        Err(response) => return *response,
     }
     let result = storage_result(state.storage.lock(), |storage| storage.list_devices());
     match result {
@@ -292,9 +309,12 @@ fn device_status(last_heartbeat: Option<i64>, now: i64) -> &'static str {
     }
 }
 
-async fn root(
+/// Both the `/` and `/ws` routes and the SPA fallback take the same inputs:
+/// a node's bare WebSocket upgrade is delegated to ingress, while a normal
+/// page request receives the embedded `index.html`.
+async fn websocket_or_page(
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    State((state, source)): State<(AppState, HtmlSource)>,
+    State((state, source, _)): State<(AppState, HtmlSource, AssetSource)>,
 ) -> Response {
     match upgrade {
         Ok(upgrade) => upgrade.on_upgrade(move |socket| serve_socket(socket, state)),
@@ -302,10 +322,13 @@ async fn root(
     }
 }
 
-async fn asset(request: http::request::Parts) -> Response {
+async fn asset_handler(
+    State((_, _, asset)): State<(AppState, HtmlSource, AssetSource)>,
+    request: http::request::Parts,
+) -> Response {
     let requested = request.uri.path().trim_start_matches("/assets/");
     let embedded_path = format!("assets/{requested}");
-    match crate::asset(&embedded_path) {
+    match asset(embedded_path.as_str()) {
         Some(bytes) => asset_response(requested, bytes),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -329,20 +352,13 @@ fn content_type_for(path: &str) -> &'static str {
 
 fn asset_response(path: &str, bytes: &'static [u8]) -> Response {
     (
-        [(http::header::CONTENT_TYPE, content_type_for(path))],
+        [
+            (http::header::CONTENT_TYPE, content_type_for(path)),
+            (http::header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
+        ],
         bytes.to_vec(),
     )
         .into_response()
-}
-
-async fn fallback(
-    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    State((state, source)): State<(AppState, HtmlSource)>,
-) -> Response {
-    match upgrade {
-        Ok(upgrade) => upgrade.on_upgrade(move |socket| serve_socket(socket, state)),
-        Err(_) => root_response(&source),
-    }
 }
 
 fn root_response(source: &HtmlSource) -> Response {
@@ -543,7 +559,7 @@ fn unauthorized() -> Response {
 }
 
 fn auth_error(error: AuthError) -> HttpError {
-    server_error("auth state error", error)
+    server_error("auth error", error)
 }
 
 fn lock_error(error: impl std::fmt::Display) -> HttpError {
@@ -560,7 +576,11 @@ fn storage_error(error: storage::StorageError) -> HttpError {
 
 fn server_error(prefix: &str, detail: impl std::fmt::Display) -> HttpError {
     eprintln!("hub {prefix}: {detail}");
-    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    // Keep the detailed reason on stderr only (never leak internals to
+    // clients); return a readable, generic 500 body so clients can tell an
+    // internal failure apart from a credential error.
+    let message = format!("{prefix}: server error");
+    Box::new((StatusCode::INTERNAL_SERVER_ERROR, message).into_response())
 }
 
 #[cfg(test)]
@@ -597,7 +617,7 @@ mod tests {
         /// clock (or other injected field) has been changed.
         fn restate(&mut self, state: AppState) {
             self.state = state.clone();
-            self.app = router_with_page(state, RootPage::embedded());
+            self.app = router_with_web_source(state, WebSource::embedded());
         }
 
         async fn request(
@@ -636,7 +656,7 @@ mod tests {
         let now = protocol::now_millis().expect("read clock");
         let (auth, setup_token) = AuthState::open(&db.path(), now).expect("open auth state");
         let state = AppState::with_clock(auth, storage, clock);
-        let app = router_with_page(state.clone(), RootPage::embedded());
+        let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
             db: Some(db),
             app,
@@ -869,9 +889,12 @@ mod tests {
     async fn root_with_missing_embedded_page_returns_not_found() {
         let missing: HtmlSource = Arc::new(|| None);
         assert_eq!(root_response(&missing).status(), StatusCode::NOT_FOUND);
-        let page = RootPage::from_source(missing);
+        let web = WebSource {
+            html: missing,
+            asset: Arc::new(|_| None),
+        };
         let fixture = fixture();
-        let app = router_with_page(fixture.state.clone(), page);
+        let app = router_with_web_source(fixture.state.clone(), web);
         let response = app
             .clone()
             .oneshot(
@@ -935,22 +958,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assets_served_from_embedded_dist_with_content_types() {
+    async fn assets_served_from_injected_source_with_type_and_cache_headers() {
+        // Stable in-memory assets: no Vite content hash, no dependency on a
+        // gitignored packages/web/dist directory. Production uses the same
+        // handler with `WebSource::embedded()` backed by `crate::asset`.
+        const TEST_JS: &[u8] = b"console.log('af-test-asset');";
+        const TEST_CSS: &[u8] = b".af-test { color: red; }";
         let fixture = fixture();
+        let web = WebSource {
+            html: Arc::new(crate::index_html),
+            asset: Arc::new(|path| match path {
+                "assets/stable.js" => Some(TEST_JS),
+                "assets/stable.css" => Some(TEST_CSS),
+                _ => None,
+            }),
+        };
+        let app = router_with_web_source(fixture.state.clone(), web);
         for (path, content_type, expected) in [
             (
-                "/assets/index-CYsgJ7S7.js",
+                "/assets/stable.js",
                 "text/javascript; charset=utf-8",
-                crate::asset("assets/index-CYsgJ7S7.js").expect("embedded js"),
+                TEST_JS,
             ),
-            (
-                "/assets/index-D2uUCVSC.css",
-                "text/css; charset=utf-8",
-                crate::asset("assets/index-D2uUCVSC.css").expect("embedded css"),
-            ),
+            ("/assets/stable.css", "text/css; charset=utf-8", TEST_CSS),
         ] {
-            let response = fixture.request(Method::GET, path, "", None).await;
-            assert_eq!(response.status(), StatusCode::OK);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            let unknown = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/assets/unknown.bin")
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
             assert_eq!(
                 response
                     .headers()
@@ -958,9 +1011,20 @@ mod tests {
                     .expect("content type")
                     .to_str()
                     .expect("content type string"),
-                content_type
+                content_type,
+                "{path}"
             );
-            assert_eq!(body_text(response).await.as_bytes(), expected);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .expect("cache control")
+                    .to_str()
+                    .expect("cache control string"),
+                ASSET_CACHE_CONTROL,
+                "{path}"
+            );
+            assert_eq!(body_text(response).await.as_bytes(), expected, "{path}");
         }
     }
 
@@ -1158,7 +1222,7 @@ mod tests {
                 "/api/me",
                 String::new(),
                 Some(session.clone()),
-                StatusCode::UNAUTHORIZED,
+                StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (
                 "devices",
@@ -1166,12 +1230,40 @@ mod tests {
                 "/api/devices",
                 String::new(),
                 Some(session),
-                StatusCode::UNAUTHORIZED,
+                StatusCode::INTERNAL_SERVER_ERROR,
             ),
         ];
         for (name, method, uri, body, cookie, expected) in cases {
             let response = fixture.request(method, uri, &body, cookie.as_deref()).await;
             assert_eq!(response.status(), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn poisoned_auth_lock_returns_readable_500_for_me_and_devices() {
+        // A poisoned auth mutex is an internal failure, not a bad credential.
+        // Both read endpoints must surface the real 500 (with a body that
+        // names the failing subsystem), never disguise it as a 401.
+        let mut fixture = fixture();
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        poison_auth(&fixture.state);
+        fixture.restate(fixture.state.clone());
+        for uri in ["/api/me", "/api/devices"] {
+            let response = fixture.request(Method::GET, uri, "", Some(&session)).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{uri}"
+            );
+            let body = body_text(response).await;
+            assert!(body.contains("state lock poisoned"), "{uri}: {body}");
+            assert!(body.contains("server error"), "{uri}: {body}");
         }
     }
 
@@ -1303,7 +1395,7 @@ mod tests {
         TestSocket,
         tokio::task::JoinHandle<Result<(), std::io::Error>>,
     ) {
-        let (addr, task) = start_server(router_with_page(state, RootPage::embedded())).await;
+        let (addr, task) = start_server(router_with_web_source(state, WebSource::embedded())).await;
         let (stream, _) = connect_async(format!("ws://{addr}{path}"))
             .await
             .expect("connect websocket");
@@ -1802,9 +1894,9 @@ mod tests {
     #[tokio::test]
     async fn serve_socket_frame_errors_end_the_connection() {
         let fixture = fixture();
-        let (addr, task) = start_server(router_with_page(
+        let (addr, task) = start_server(router_with_web_source(
             fixture.state.clone(),
-            RootPage::embedded(),
+            WebSource::embedded(),
         ))
         .await;
         {

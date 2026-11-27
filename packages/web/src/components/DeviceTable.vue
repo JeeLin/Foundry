@@ -1,15 +1,17 @@
 <script setup lang="ts">
+import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from '../device-status'
+
 export interface DeviceView {
   node_id: string
   fingerprint: string
-  status: 'online' | 'offline'
+  status: typeof DEVICE_STATUS_ONLINE | typeof DEVICE_STATUS_OFFLINE
   last_heartbeat: string
   created_at: string
 }
 
 const STATUS_PRESENTATION = {
-  online: { label: '在线', className: 'af-status--online' },
-  offline: { label: '离线', className: 'af-status--offline' },
+  [DEVICE_STATUS_ONLINE]: { label: '在线', className: 'af-status--online' },
+  [DEVICE_STATUS_OFFLINE]: { label: '离线', className: 'af-status--offline' },
 } as const
 
 defineProps<{

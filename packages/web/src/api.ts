@@ -1,4 +1,5 @@
 import type { DeviceView } from './components/DeviceTable.vue'
+import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 
 interface DevicePayload {
   node_id: string
@@ -47,7 +48,7 @@ export async function fetchDevices(): Promise<DeviceView[]> {
   return payload.devices.map((device) => ({
     node_id: device.node_id,
     fingerprint: device.fingerprint,
-    status: device.status === 'online' ? 'online' : 'offline',
+    status: device.status === DEVICE_STATUS_ONLINE ? DEVICE_STATUS_ONLINE : DEVICE_STATUS_OFFLINE,
     last_heartbeat: formatDeviceTime(device.last_heartbeat),
     created_at: formatDeviceTime(device.created_at),
   }))
