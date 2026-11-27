@@ -136,14 +136,11 @@ pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(
             "heartbeat identity or signature rejected".into(),
         ));
     }
-    let existing = storage.get_device(&hb.node_id)?;
-    if existing.is_none() {
+    let Some(existing) = storage.get_device(&hb.node_id)? else {
         return Err(IngressError::Unauthorized(
             "heartbeat from unregistered device".into(),
         ));
-    }
-    let existing = existing
-        .ok_or_else(|| IngressError::Unauthorized("registered device has no fingerprint".into()))?;
+    };
     if existing.fingerprint.is_empty() {
         return Err(IngressError::Unauthorized(
             "registered device has no fingerprint".into(),
