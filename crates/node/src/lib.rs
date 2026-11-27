@@ -89,7 +89,7 @@ pub fn hub_url_from(
 ) -> Result<String, NodeError> {
     match get_bind("AFHUB_BIND") {
         Ok(bind) => hub_url(&bind),
-        Err(std::env::VarError::NotPresent) => hub_url("127.0.0.1:8080"),
+        Err(std::env::VarError::NotPresent) => hub_url(protocol::DEFAULT_HUB_BIND),
         Err(error) => Err(NodeError::Address(format!(
             "invalid AFHUB_BIND environment value: {error}"
         ))),

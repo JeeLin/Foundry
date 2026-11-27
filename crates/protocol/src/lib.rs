@@ -10,6 +10,10 @@ use std::fmt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+/// Default Hub bind address, shared by the Hub listener and the afcli client.
+/// One source of truth so the bind side and the connect side cannot drift.
+pub const DEFAULT_HUB_BIND: &str = "127.0.0.1:8080";
+
 /// Message types carried by a command frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]

@@ -1,6 +1,7 @@
 #[cfg(not(test))]
 fn main() -> std::process::ExitCode {
-    let bind = std::env::var("AFHUB_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let bind =
+        std::env::var("AFHUB_BIND").unwrap_or_else(|_| protocol::DEFAULT_HUB_BIND.to_owned());
     let db_path = std::env::var_os("AFHUB_DB")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {

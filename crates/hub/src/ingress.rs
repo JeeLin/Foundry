@@ -178,8 +178,15 @@ pub fn mark_disconnected(node_id: &str, storage: &Storage) -> Result<(), Ingress
 
 /// Parse a configured bind address, with a readable error on failure.
 pub fn bind_addr(raw: &str) -> Result<SocketAddr, IngressError> {
-    raw.parse()
-        .map_err(|e| IngressError::Bind(format!("invalid bind address {raw}: {e}")))
+    let addr: SocketAddr = raw
+        .parse()
+        .map_err(|e| IngressError::Bind(format!("invalid bind address {raw}: {e}")))?;
+    if !addr.ip().is_loopback() {
+        return Err(IngressError::Bind(format!(
+            "invalid bind address {raw}: only loopback binding is allowed"
+        )));
+    }
+    Ok(addr)
 }
 
 /// Current Unix time in milliseconds, with a readable error on clock failure.
@@ -222,7 +229,7 @@ fn decide_command(
         }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
         Err(error) => {
-            let _ignored: protocol::ProtocolError = error;
+            eprintln!("ingress ignoring undecodable frame: {error}");
             Ok(CommandDecision::Ignore)
         }
     }
@@ -609,12 +616,30 @@ mod tests {
         handle_hello(&hello, &storage, 100).expect("register device");
         packet.heartbeat.node_id = "00000000000000000000000000000000".to_owned();
         let error = handle_heartbeat(&packet, &storage).expect_err("spoofed node id");
-        assert!(!error.to_string().is_empty());
+        assert!(
+            matches!(error, IngressError::Unauthorized(_)),
+            "spoofed node id must be Unauthorized, got {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("heartbeat identity or signature rejected"),
+            "spoofed node id must fail signature verification, got {error}"
+        );
 
         let mut packet = valid_heartbeat_packet(&key_pair, 322);
         packet.heartbeat.load = serde_json::json!({ "cpu": 0.99 });
         let error = handle_heartbeat(&packet, &storage).expect_err("tampered payload");
-        assert!(!error.to_string().is_empty());
+        assert!(
+            matches!(error, IngressError::Unauthorized(_)),
+            "tampered load must be Unauthorized, got {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("heartbeat identity or signature rejected"),
+            "tampered load must fail signature verification, got {error}"
+        );
         let device = storage
             .get_device(&hello.hello.node_id)
             .expect("get device")
@@ -733,6 +758,20 @@ mod tests {
         let error = bind_addr("not-an-address").expect_err("invalid bind");
         assert!(error.to_string().contains("invalid bind address"));
         assert!(matches!(error, IngressError::Bind(_)));
+
+        for non_loopback in ["0.0.0.0:8080", "192.168.1.10:8080", "[::]:8080"] {
+            let error = bind_addr(non_loopback).expect_err("non-loopback bind rejected");
+            assert!(
+                matches!(error, IngressError::Bind(_)),
+                "{non_loopback} must be Bind, got {error:?}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("only loopback binding is allowed"),
+                "{non_loopback} must explain the loopback rule, got {error}"
+            );
+        }
     }
 
     #[test]

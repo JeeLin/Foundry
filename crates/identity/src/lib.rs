@@ -115,6 +115,10 @@ impl KeyPair {
             .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
         file.write_all(encoded.as_bytes())
             .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
+        file.flush()
+            .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
+        file.sync_all()
+            .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
         Ok(key_pair)
     }
 }
