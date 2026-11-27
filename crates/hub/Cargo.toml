@@ -4,15 +4,21 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+axum.workspace = true
 futures-util.workspace = true
 identity.workspace = true
+hex.workspace = true
 include_dir.workspace = true
 protocol.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 storage.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+tower-cookies.workspace = true
 
 [dev-dependencies]
 test-support.workspace = true
+tower.workspace = true

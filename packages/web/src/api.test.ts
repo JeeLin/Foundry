@@ -1,0 +1,98 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { fetchDevices, formatDeviceTime, login } from './api'
+
+describe('formatDeviceTime', () => {
+  it('shows a dash for null and ISO time for a millisecond value', () => {
+    expect(formatDeviceTime(null)).toBe('—')
+    expect(formatDeviceTime(Date.UTC(2026, 10, 28, 1, 2, 3))).toBe('2026-11-28T01:02:03.000Z')
+  })
+})
+
+describe('login', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('posts the password and resolves on success', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(login('typed-secret')).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledWith('/api/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'typed-secret' }),
+    })
+  })
+
+  it('throws readable errors for 401 and server failures', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 401 })))
+    await expect(login('bad')).rejects.toThrow('密码错误')
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })))
+    await expect(login('bad')).rejects.toThrow('登录失败：HTTP 503')
+  })
+})
+
+describe('fetchDevices', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('returns normalized devices from the API', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        devices: [
+          {
+            node_id: 'node-a',
+            fingerprint: 'aa:bb',
+            status: 'online',
+            last_heartbeat: Date.UTC(2026, 10, 28, 1, 2, 3),
+            created_at: Date.UTC(2026, 10, 27, 1, 2, 3),
+          },
+          {
+            node_id: 'node-b',
+            fingerprint: 'cc:dd',
+            status: 'unexpected',
+            last_heartbeat: null,
+            created_at: Date.UTC(2026, 10, 27, 1, 2, 4),
+          },
+        ],
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const devices = await fetchDevices()
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/devices', { credentials: 'same-origin' })
+    expect(devices).toEqual([
+      {
+        node_id: 'node-a',
+        fingerprint: 'aa:bb',
+        status: 'online',
+        last_heartbeat: '2026-11-28T01:02:03.000Z',
+        created_at: '2026-11-27T01:02:03.000Z',
+      },
+      {
+        node_id: 'node-b',
+        fingerprint: 'cc:dd',
+        status: 'offline',
+        last_heartbeat: '—',
+        created_at: '2026-11-27T01:02:04.000Z',
+      },
+    ])
+  })
+
+  it('throws a readable error on 401', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 401 })))
+    await expect(fetchDevices()).rejects.toThrow('未登录或会话已过期')
+  })
+
+  it('throws a readable error on server failure', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })))
+    await expect(fetchDevices()).rejects.toThrow('HTTP 500')
+  })
+})

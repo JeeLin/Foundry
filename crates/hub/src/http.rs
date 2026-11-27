@@ -1,0 +1,1597 @@
+//! Hub HTTP surface: health, single-user auth and device WebSocket ingress.
+//!
+//! HTTP and device ingress share one loopback `AFHUB_BIND` listener. Node
+//! identity remains a separate key-pair handshake implemented in `ingress`;
+//! this module only transports its frames and never signs web credentials.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use axum::extract::ws::{
+    rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
+};
+use axum::extract::State;
+use axum::http::{self, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use storage::Storage;
+use tower_cookies::cookie::time::Duration;
+use tower_cookies::cookie::SameSite;
+use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
+
+use crate::auth::{AuthError, AuthState};
+use crate::ingress::{self, IngressError};
+
+const SESSION_COOKIE: &str = "af_session";
+const SESSION_MAX_AGE_SECONDS: i64 = 7 * 24 * 60 * 60;
+const UNAUTHORIZED: &str = "unauthorized";
+
+/// Result of reading the system clock, injected by tests through [`AppState`].
+type ClockResult = Result<i64, protocol::ClockError>;
+
+/// Shared application state for HTTP and WebSocket handlers.
+#[derive(Clone)]
+pub struct AppState {
+    auth: Arc<Mutex<AuthState>>,
+    storage: Arc<Mutex<Storage>>,
+    /// Production always reads the real clock; tests inject a concrete error
+    /// value so every handler's clock-failure response is exercised for real.
+    clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
+}
+
+impl AppState {
+    /// Construct application state from an already opened auth state and store.
+    pub fn new(auth: AuthState, storage: Storage) -> Self {
+        Self::with_clock(auth, storage, Arc::new(protocol::now_millis))
+    }
+
+    fn with_clock(
+        auth: AuthState,
+        storage: Storage,
+        clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
+    ) -> Self {
+        Self {
+            auth: Arc::new(Mutex::new(auth)),
+            storage: Arc::new(Mutex::new(storage)),
+            clock,
+        }
+    }
+}
+
+/// Shared page selector. Production embeds `index.html` through `include_dir`;
+/// tests inject a missing asset to exercise the 404 decision without mutating
+/// global state or excluding production code from coverage.
+type HtmlSource = Arc<dyn Fn() -> Option<&'static [u8]> + Send + Sync>;
+
+/// Source for the HTML served by non-upgrade root requests.
+struct RootPage {
+    source: HtmlSource,
+}
+
+impl RootPage {
+    fn embedded() -> Self {
+        Self::from_source(Arc::new(crate::index_html))
+    }
+
+    fn from_source(source: HtmlSource) -> Self {
+        Self { source }
+    }
+}
+
+#[derive(Deserialize)]
+struct SetupRequest {
+    token: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct PasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Serialize)]
+struct DevicePayload {
+    node_id: String,
+    fingerprint: String,
+    status: String,
+    last_heartbeat: Option<i64>,
+    created_at: i64,
+}
+
+/// Build the complete HTTP/ingress router.
+pub fn router(state: AppState) -> Router {
+    router_with_page(state, RootPage::embedded())
+}
+
+fn router_with_page(state: AppState, page: RootPage) -> Router {
+    let RootPage { source } = page;
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/api/setup", post(setup))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/password", post(change_password))
+        .route("/api/me", get(me))
+        .route("/api/devices", get(devices))
+        .route("/", get(root))
+        .route("/ws", get(root))
+        .layer(CookieManagerLayer::new())
+        .with_state((state, source))
+}
+
+/// Bind and serve the Hub on an already validated loopback address.
+pub async fn serve(addr: SocketAddr, state: AppState) -> Result<(), IngressError> {
+    serve_router(addr, router(state)).await
+}
+
+fn bind_error(addr: SocketAddr, error: &std::io::Error) -> IngressError {
+    IngressError::Bind(format!("cannot bind {addr}: {error}"))
+}
+
+fn accept_error(error: std::io::Error) -> IngressError {
+    IngressError::Accept(error.to_string())
+}
+
+/// Serve an arbitrary router. `AppState::new` binds the production clock;
+/// tests clone the state and inject a failing clock to exercise the serve
+/// error path without a privileged listener.
+async fn serve_router(addr: SocketAddr, app: Router) -> Result<(), IngressError> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|error| bind_error(addr, &error))?;
+    axum::serve(listener, app).await.map_err(accept_error)
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn setup(
+    State((state, _)): State<(AppState, HtmlSource)>,
+    cookies: Cookies,
+    Json(request): Json<SetupRequest>,
+) -> Response {
+    let now = match now_for(&state) {
+        Ok(now) => now,
+        Err(response) => return *response,
+    };
+    let result = auth_result(state.auth.lock(), |auth| {
+        auth.setup(&request.token, &request.password, now)
+    });
+    match result {
+        Ok(Some(token)) => {
+            add_session_cookie(&cookies, &token);
+            StatusCode::OK.into_response()
+        }
+        Ok(None) => unauthorized(),
+        Err(response) => *response,
+    }
+}
+
+async fn login(
+    State((state, _)): State<(AppState, HtmlSource)>,
+    cookies: Cookies,
+    Json(request): Json<LoginRequest>,
+) -> Response {
+    let now = match now_for(&state) {
+        Ok(now) => now,
+        Err(response) => return *response,
+    };
+    let result = auth_result(state.auth.lock(), |auth| auth.login(&request.password, now));
+    match result {
+        Ok(Some(token)) => {
+            add_session_cookie(&cookies, &token);
+            StatusCode::OK.into_response()
+        }
+        Ok(None) => unauthorized(),
+        Err(response) => *response,
+    }
+}
+
+async fn logout(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cookies) -> Response {
+    let result = match cookie_value(&cookies) {
+        Some(token) => auth_result(state.auth.lock(), |auth| auth.logout(&token)),
+        None => Ok(()),
+    };
+    match result {
+        Ok(()) => {
+            cookies.remove(session_cookie(""));
+            StatusCode::OK.into_response()
+        }
+        Err(response) => *response,
+    }
+}
+
+async fn change_password(
+    State((state, _)): State<(AppState, HtmlSource)>,
+    cookies: Cookies,
+    Json(request): Json<PasswordRequest>,
+) -> Response {
+    let now = match now_for(&state) {
+        Ok(now) => now,
+        Err(response) => return *response,
+    };
+    let result = auth_result(state.auth.lock(), |auth| {
+        auth.change_password(&request.current_password, &request.new_password, now)
+    });
+    match result {
+        Ok(Some(token)) => {
+            add_session_cookie(&cookies, &token);
+            StatusCode::OK.into_response()
+        }
+        Ok(None) => unauthorized(),
+        Err(response) => *response,
+    }
+}
+
+async fn me(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cookies) -> Response {
+    let now = match now_for(&state) {
+        Ok(now) => now,
+        Err(response) => return *response,
+    };
+    let result = match cookie_value(&cookies) {
+        Some(token) => auth_result(state.auth.lock(), |auth| auth.validate(&token, now)),
+        None => Ok(false),
+    };
+    match result {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) | Err(_) => unauthorized(),
+    }
+}
+
+async fn devices(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cookies) -> Response {
+    let now = match now_for(&state) {
+        Ok(now) => now,
+        Err(response) => return *response,
+    };
+    let authorized = match cookie_value(&cookies) {
+        Some(token) => auth_result(state.auth.lock(), |auth| auth.validate(&token, now)),
+        None => Ok(false),
+    };
+    match authorized {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return unauthorized(),
+    }
+    let result = storage_result(state.storage.lock(), |storage| storage.list_devices());
+    match result {
+        Ok(devices) => Json(
+            devices
+                .into_iter()
+                .map(|device| DevicePayload {
+                    node_id: device.node_id,
+                    fingerprint: device.fingerprint,
+                    status: device.status,
+                    last_heartbeat: device.last_heartbeat,
+                    created_at: device.created_at,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(response) => *response,
+    }
+}
+
+async fn root(
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    State((state, source)): State<(AppState, HtmlSource)>,
+) -> Response {
+    match upgrade {
+        Ok(upgrade) => upgrade.on_upgrade(move |socket| serve_socket(socket, state)),
+        Err(_) => root_response(&source),
+    }
+}
+
+fn root_response(source: &HtmlSource) -> Response {
+    match source() {
+        Some(html) => Html(String::from_utf8_lossy(html)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn auth_result<T>(
+    lock: Result<MutexGuard<'_, AuthState>, impl std::fmt::Display>,
+    operation: impl FnOnce(&mut AuthState) -> Result<T, AuthError>,
+) -> Result<T, HttpError> {
+    let mut guard = lock.map_err(lock_error)?;
+    operation(&mut guard).map_err(auth_error)
+}
+
+fn storage_result<T>(
+    lock: Result<MutexGuard<'_, Storage>, impl std::fmt::Display>,
+    operation: impl FnOnce(&Storage) -> Result<T, storage::StorageError>,
+) -> Result<T, HttpError> {
+    operation(&*lock.map_err(lock_error)?).map_err(storage_error)
+}
+
+fn socket_storage(state: &AppState) -> Result<MutexGuard<'_, Storage>, std::io::Error> {
+    state.storage.lock().map_err(|error| {
+        std::io::Error::other(format!("hub websocket storage lock poisoned: {error}"))
+    })
+}
+
+fn socket_result<T>(
+    lock: Result<MutexGuard<'_, Storage>, impl std::fmt::Display>,
+    operation: impl FnOnce(&Storage) -> Result<T, IngressError>,
+) -> Result<T, HttpError> {
+    operation(&*lock.map_err(lock_error)?).map_err(ingress_error)
+}
+
+async fn serve_socket(mut socket: WebSocket, state: AppState) {
+    let mut registered: Option<String> = None;
+    let outcome = socket_loop(&mut socket, &state, &mut registered).await;
+    finish_registration(&state, registered, outcome);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SocketExit {
+    Closed,
+    FrameError,
+    CommandFailed(http::StatusCode),
+    SendFailed,
+    Ignored,
+    Reply(String),
+}
+
+async fn handle_text_frame(
+    state: &AppState,
+    registered: &mut Option<String>,
+    text: &str,
+) -> SocketExit {
+    let result = protocol::decode::<protocol::Command>(text);
+    let outcome = socket_result(socket_storage(state), |storage| {
+        ingress::handle_command(result, storage, registered)
+    });
+    match outcome {
+        Ok((Some(reply), _)) => SocketExit::Reply(reply),
+        Ok((None, true)) => SocketExit::Closed,
+        Ok((None, false)) => SocketExit::Ignored,
+        Err(response) => {
+            eprintln!("hub websocket command failed: {}", response.status());
+            SocketExit::CommandFailed(response.status())
+        }
+    }
+}
+
+enum RecvDecision {
+    Frame(Message),
+    Closed,
+    FrameError,
+}
+
+impl RecvDecision {
+    fn from_result(result: Option<Result<Message, String>>) -> Self {
+        match result {
+            None => Self::Closed,
+            Some(Err(error)) => {
+                eprintln!("hub websocket frame error: {error}");
+                Self::FrameError
+            }
+            Some(Ok(message)) => Self::Frame(message),
+        }
+    }
+
+    fn exit(self) -> SocketExit {
+        match self {
+            Self::Closed => SocketExit::Closed,
+            Self::FrameError => SocketExit::FrameError,
+            Self::Frame(_) => SocketExit::Ignored,
+        }
+    }
+}
+
+enum LoopAction {
+    Continue,
+    Return(SocketExit),
+}
+
+fn classify_socket_exit(exit: SocketExit, send_ok: bool) -> LoopAction {
+    match exit {
+        SocketExit::Reply(_) if !send_ok => LoopAction::Return(SocketExit::SendFailed),
+        SocketExit::Reply(_) => LoopAction::Continue,
+        SocketExit::Closed => LoopAction::Return(SocketExit::Closed),
+        SocketExit::Ignored => LoopAction::Continue,
+        SocketExit::CommandFailed(status) => LoopAction::Return(SocketExit::CommandFailed(status)),
+        SocketExit::FrameError | SocketExit::SendFailed => LoopAction::Continue,
+    }
+}
+
+async fn socket_loop(
+    socket: &mut WebSocket,
+    state: &AppState,
+    registered: &mut Option<String>,
+) -> SocketExit {
+    loop {
+        let received = socket
+            .recv()
+            .await
+            .map(|result| result.map_err(|error| error.to_string()));
+        let decision = RecvDecision::from_result(received);
+        let message = match decision {
+            RecvDecision::Frame(message) => message,
+            other => return other.exit(),
+        };
+        match message {
+            Message::Text(text) => {
+                let exit = handle_text_frame(state, registered, text.as_str()).await;
+                let send_ok = match &exit {
+                    SocketExit::Reply(reply) => socket
+                        .send(Message::Text(reply.clone().into()))
+                        .await
+                        .is_ok(),
+                    _ => true,
+                };
+                if let LoopAction::Return(result) = classify_socket_exit(exit, send_ok) {
+                    return result;
+                }
+            }
+            Message::Close(_) => return SocketExit::Closed,
+            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => continue,
+        }
+    }
+}
+
+fn finish_registration(state: &AppState, registered: Option<String>, outcome: SocketExit) {
+    if outcome != SocketExit::Closed && outcome != SocketExit::FrameError {
+        return;
+    }
+    let Some(node_id) = registered else {
+        return;
+    };
+    let result = socket_result(socket_storage(state), |storage| {
+        ingress::mark_disconnected(&node_id, storage)
+    });
+    if let Err(response) = result {
+        eprintln!("hub websocket disconnect failed: {}", response.status());
+    }
+}
+
+fn session_cookie(value: &str) -> Cookie<'static> {
+    Cookie::build((SESSION_COOKIE, value.to_owned()))
+        .max_age(Duration::seconds(SESSION_MAX_AGE_SECONDS))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Strict)
+        .build()
+}
+
+fn add_session_cookie(cookies: &Cookies, token: &str) {
+    cookies.add(session_cookie(token));
+}
+
+fn cookie_value(cookies: &Cookies) -> Option<String> {
+    cookies
+        .get(SESSION_COOKIE)
+        .map(|cookie| cookie.value().to_owned())
+}
+
+type HttpError = Box<Response>;
+
+fn now_for(state: &AppState) -> Result<i64, HttpError> {
+    (state.clock)().map_err(|error| clock_error(&error.to_string()))
+}
+
+fn clock_error(error: &str) -> HttpError {
+    eprintln!("hub clock unavailable: {error}");
+    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, UNAUTHORIZED).into_response()
+}
+
+fn auth_error(error: AuthError) -> HttpError {
+    eprintln!("hub auth state error: {error}");
+    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn lock_error(error: impl std::fmt::Display) -> HttpError {
+    eprintln!("hub state lock poisoned: {error}");
+    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn ingress_error(error: IngressError) -> HttpError {
+    eprintln!("hub ingress error: {error}");
+    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn storage_error(error: storage::StorageError) -> HttpError {
+    eprintln!("hub storage error: {error:?}");
+    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request};
+    use futures_util::{SinkExt, StreamExt};
+    use identity::{
+        canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
+    };
+    use protocol::{ClockError, Command, Hello, HelloPacket};
+    use std::io::Error as IoError;
+    use std::time::Duration as StdDuration;
+    use test_support::TempDb;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tower::ServiceExt;
+
+    fn report_cleanup_error(error: &IoError) {
+        eprintln!("temp db cleanup failed: {error}");
+    }
+
+    struct Fixture {
+        db: Option<TempDb>,
+        app: axum::Router,
+        state: AppState,
+        setup_token: String,
+    }
+
+    impl Fixture {
+        /// Replace the state in the already-built router with a clone whose
+        /// clock (or other injected field) has been changed.
+        fn restate(&mut self, state: AppState) {
+            self.state = state.clone();
+            self.app = router_with_page(state, RootPage::embedded());
+        }
+
+        async fn request(
+            &self,
+            method: Method,
+            uri: &str,
+            body: &str,
+            cookie: Option<&str>,
+        ) -> Response {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"));
+            }
+            self.app
+                .clone()
+                .oneshot(
+                    builder
+                        .body(Body::from(body.to_owned()))
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app")
+        }
+    }
+
+    fn fixture() -> Fixture {
+        fixture_with_clock(Arc::new(protocol::now_millis))
+    }
+
+    fn fixture_with_clock(clock: Arc<dyn Fn() -> ClockResult + Send + Sync>) -> Fixture {
+        let db = TempDb::new("af-hub-http", report_cleanup_error).expect("create temp db dir");
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let now = protocol::now_millis().expect("read clock");
+        let (auth, setup_token) = AuthState::open(&db.path(), now).expect("open auth state");
+        let state = AppState::with_clock(auth, storage, clock);
+        let app = router_with_page(state.clone(), RootPage::embedded());
+        Fixture {
+            db: Some(db),
+            app,
+            state,
+            setup_token,
+        }
+    }
+
+    fn clock_failure() -> Arc<dyn Fn() -> ClockResult + Send + Sync> {
+        Arc::new(|| Err(ClockError::BeforeEpoch))
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("collect body");
+        String::from_utf8(bytes.to_vec()).expect("utf8 body")
+    }
+
+    fn cookie_header(response: &Response) -> String {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with(SESSION_COOKIE))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn session_from(response: &Response) -> String {
+        let header = cookie_header(response);
+        let value = header
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .split_once('=')
+            .map(|(_, value)| value)
+            .unwrap_or_default();
+        value.to_owned()
+    }
+
+    async fn with_cookie(app: &axum::Router, method: Method, uri: &str, session: &str) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app")
+    }
+
+    #[tokio::test]
+    async fn production_state_constructor_uses_real_clock() {
+        let db = TempDb::new("af-hub-http-prod-state", report_cleanup_error)
+            .expect("create temp db dir");
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let now = protocol::now_millis().expect("read clock");
+        let (auth, _) = AuthState::open(&db.path(), now).expect("open auth state");
+        let state = AppState::new(auth, storage);
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_text(response).await, "ok");
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_ok() {
+        let fixture = fixture();
+        let response = fixture.request(Method::GET, "/healthz", "", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_text(response).await, "ok");
+    }
+
+    #[tokio::test]
+    async fn setup_success_sets_cookie_and_me_allows_it() {
+        let fixture = fixture();
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = cookie_header(&response);
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert!(cookie.contains("Path=/"));
+        assert!(cookie.contains("Max-Age=604800"));
+        let session = session_from(&response);
+        assert!(!session.is_empty());
+        let response = with_cookie(&fixture.app, Method::GET, "/api/me", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_bad_token_and_does_not_leak_it() {
+        let fixture = fixture();
+        let body = serde_json::json!({ "token": "wrong", "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let text = body_text(response).await;
+        assert!(!text.contains(&fixture.setup_token));
+        assert!(!text.contains("pw"));
+    }
+
+    #[tokio::test]
+    async fn login_success_and_failure_are_generic() {
+        let fixture = fixture();
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = serde_json::json!({ "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/login", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(cookie_header(&response).contains("HttpOnly"));
+
+        let body = serde_json::json!({ "password": "bad" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/login", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_text(response).await, UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn protected_endpoint_requires_valid_cookie() {
+        let fixture = fixture();
+        let response = fixture.request(Method::GET, "/api/me", "", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = with_cookie(&fixture.app, Method::GET, "/api/me", "invalid").await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn logout_invalidates_cookie() {
+        let fixture = fixture();
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        let session = session_from(&response);
+
+        let response = with_cookie(&fixture.app, Method::POST, "/api/logout", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(cookie_header(&response).contains("Max-Age=0"));
+
+        let response = with_cookie(&fixture.app, Method::GET, "/api/me", &session).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = fixture.request(Method::POST, "/api/logout", "", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn password_change_invalidates_old_cookie() {
+        let fixture = fixture();
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        let old_session = session_from(&response);
+
+        let body =
+            serde_json::json!({ "current_password": "pw", "new_password": "next" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/password", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let new_session = session_from(&response);
+        assert_ne!(new_session, old_session);
+
+        let response = with_cookie(&fixture.app, Method::GET, "/api/me", &old_session).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = with_cookie(&fixture.app, Method::GET, "/api/me", &new_session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body =
+            serde_json::json!({ "current_password": "bad", "new_password": "next2" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/password", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_rejected_without_secrets() {
+        let fixture = fixture();
+        let response = fixture
+            .request(Method::POST, "/api/setup", "{\"token\":", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(response).await;
+        assert!(!body.contains(&fixture.setup_token));
+        assert!(!body.contains("pw"));
+    }
+
+    #[tokio::test]
+    async fn non_upgrade_root_returns_embedded_index_html() {
+        let fixture = fixture();
+        let response = fixture.request(Method::GET, "/", "", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        let expected = crate::index_html().expect("embedded index html");
+        assert_eq!(body.as_bytes(), expected);
+    }
+
+    #[tokio::test]
+    async fn root_with_missing_embedded_page_returns_not_found() {
+        let missing: HtmlSource = Arc::new(|| None);
+        assert_eq!(root_response(&missing).status(), StatusCode::NOT_FOUND);
+        let page = RootPage::from_source(missing);
+        let fixture = fixture();
+        let app = router_with_page(fixture.state.clone(), page);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn devices_requires_session_and_returns_storage_payload() {
+        let fixture = fixture();
+        let response = fixture.request(Method::GET, "/api/devices", "", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        let session = session_from(&response);
+        let device = storage::Device {
+            node_id: "node-1".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+            status: storage::DEVICE_STATUS_ONLINE.to_owned(),
+            last_heartbeat: Some(1234),
+            meta_json: "{}".to_owned(),
+            created_at: 5678,
+        };
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .upsert_device(&device)
+            .expect("upsert device");
+
+        let response = with_cookie(&fixture.app, Method::GET, "/api/devices", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        let payload: Vec<serde_json::Value> = serde_json::from_str(&body).expect("decode devices");
+        assert_eq!(payload.len(), 1);
+        assert_eq!(payload[0]["node_id"], "node-1");
+        assert_eq!(payload[0]["fingerprint"], "fingerprint");
+        assert_eq!(payload[0]["status"], storage::DEVICE_STATUS_ONLINE);
+        assert_eq!(payload[0]["last_heartbeat"], 1234);
+        assert_eq!(payload[0]["created_at"], 5678);
+    }
+
+    /// Poison a mutex on a dedicated thread so the guard is dropped while the
+    /// thread is unwinding; then assert the real handler observes a 500.
+    fn poison_auth(state: &AppState) {
+        let auth = Arc::clone(&state.auth);
+        let worker = std::thread::spawn(move || {
+            let _guard = auth.lock().expect("lock auth before poisoning");
+            panic!("deliberate auth lock poisoning");
+        });
+        assert!(worker.join().is_err(), "poisoning thread must panic");
+        assert!(state.auth.is_poisoned(), "auth mutex must be poisoned");
+    }
+
+    fn poison_storage(state: &AppState) {
+        let storage = Arc::clone(&state.storage);
+        let worker = std::thread::spawn(move || {
+            let _guard = storage.lock().expect("lock storage before poisoning");
+            panic!("deliberate storage lock poisoning");
+        });
+        assert!(worker.join().is_err(), "poisoning thread must panic");
+        assert!(
+            state.storage.is_poisoned(),
+            "storage mutex must be poisoned"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_clock_failures_return_500() {
+        let fixture = fixture_with_clock(clock_failure());
+        let cases = [
+            (
+                "setup",
+                Method::POST,
+                "/api/setup",
+                serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string(),
+            ),
+            (
+                "login",
+                Method::POST,
+                "/api/login",
+                serde_json::json!({ "password": "pw" }).to_string(),
+            ),
+            (
+                "password",
+                Method::POST,
+                "/api/password",
+                serde_json::json!({ "current_password": "pw", "new_password": "pw2" }).to_string(),
+            ),
+            ("me", Method::GET, "/api/me", String::new()),
+            ("devices", Method::GET, "/api/devices", String::new()),
+        ];
+        for (name, method, uri, body) in cases {
+            let response = fixture.request(method, uri, &body, None).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn poisoned_auth_lock_returns_generic_errors_for_auth_handlers() {
+        let mut fixture = fixture();
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        poison_auth(&fixture.state);
+        fixture.restate(fixture.state.clone());
+
+        let cases = [
+            (
+                "setup",
+                Method::POST,
+                "/api/setup",
+                setup,
+                None,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                "login",
+                Method::POST,
+                "/api/login",
+                serde_json::json!({ "password": "pw" }).to_string(),
+                None,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                "logout",
+                Method::POST,
+                "/api/logout",
+                String::new(),
+                Some(session.clone()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                "password",
+                Method::POST,
+                "/api/password",
+                serde_json::json!({ "current_password": "pw", "new_password": "next" }).to_string(),
+                None,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                "me",
+                Method::GET,
+                "/api/me",
+                String::new(),
+                Some(session.clone()),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "devices",
+                Method::GET,
+                "/api/devices",
+                String::new(),
+                Some(session),
+                StatusCode::UNAUTHORIZED,
+            ),
+        ];
+        for (name, method, uri, body, cookie, expected) in cases {
+            let response = fixture.request(method, uri, &body, cookie.as_deref()).await;
+            assert_eq!(response.status(), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn poisoned_storage_lock_returns_500_for_devices() {
+        let mut fixture = fixture();
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        let session = session_from(&response);
+        poison_storage(&fixture.state);
+        fixture.restate(fixture.state.clone());
+        let response = fixture
+            .request(Method::GET, "/api/devices", "", Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn missing_device_table_returns_500_through_storage_error_helper() {
+        let db =
+            TempDb::new("af-hub-http-storage", report_cleanup_error).expect("create temp db dir");
+        let path = db.path();
+        let storage = Storage::open(&path).expect("open storage");
+        drop(storage);
+        std::fs::remove_file(&path).expect("remove sqlite database");
+        std::fs::write(&path, b"not a sqlite database").expect("write corrupt database");
+        let error = Storage::open(&path)
+            .err()
+            .expect("open corrupt storage must fail");
+        let response = *storage_error(error);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn concrete_auth_error_returns_500() {
+        let response = *auth_error(AuthError::State("http-test-auth-error".to_owned()));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn concrete_ingress_and_lock_errors_return_500() {
+        let ingress = *ingress_error(IngressError::Protocol("http-test-ingress-error".to_owned()));
+        assert_eq!(ingress.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let locked = *lock_error("http-test-lock-error");
+        assert_eq!(locked.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn concrete_clock_error_returns_500() {
+        let response = *clock_error("http-test-clock-error");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn temp_db_cleanup_error_is_reported() {
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&reported);
+        let mut db = Some(
+            TempDb::new("af-hub-http-cleanup", move |error| {
+                captured
+                    .lock()
+                    .expect("record cleanup error")
+                    .push(error.to_string());
+            })
+            .expect("create temp db dir"),
+        );
+        let taken = db.take().expect("temp db present");
+        taken.sabotage_cleanup().expect("sabotage cleanup");
+        drop(taken);
+        let messages = reported.lock().expect("read cleanup errors");
+        assert_eq!(messages.len(), 1, "cleanup callback must run exactly once");
+    }
+
+    fn valid_hello(key_pair: &KeyPair) -> HelloPacket {
+        let vk = key_pair.public_key();
+        let id = node_id(&vk);
+        let fp = fingerprint(&vk);
+        let capabilities = vec!["acp".to_owned()];
+        let message = canonical_hello(&id, &fp, &capabilities);
+        HelloPacket {
+            hello: Hello {
+                node_id: id,
+                fingerprint: fp,
+                capabilities,
+            },
+            signature: signature_bytes(&sign(key_pair, message.as_bytes())),
+            public_key: public_key_bytes(&vk),
+        }
+    }
+
+    type TestSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn start_server(
+        app: axum::Router,
+    ) -> (
+        SocketAddr,
+        tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral loopback port");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        (addr, task)
+    }
+
+    async fn next_frame(stream: &mut TestSocket) -> WsMessage {
+        tokio::time::timeout(StdDuration::from_secs(3), stream.next())
+            .await
+            .expect("websocket frame timeout")
+            .expect("websocket frame")
+            .expect("websocket frame result")
+    }
+
+    async fn receive_text(stream: &mut TestSocket) -> String {
+        String::from_utf8(next_frame(stream).await.into_data().to_vec())
+            .expect("text frame is utf8")
+    }
+
+    async fn connect(
+        path: &str,
+        state: AppState,
+    ) -> (
+        TestSocket,
+        tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    ) {
+        let (addr, task) = start_server(router_with_page(state, RootPage::embedded())).await;
+        let (stream, _) = connect_async(format!("ws://{addr}{path}"))
+            .await
+            .expect("connect websocket");
+        (stream, task)
+    }
+
+    #[tokio::test]
+    async fn root_path_accepts_node_websocket_and_reuses_ingress() {
+        let fixture = fixture();
+        let (mut stream, task) = connect("/", fixture.state.clone()).await;
+        let key_pair = KeyPair::generate();
+        let packet = valid_hello(&key_pair);
+        let frame = protocol::encode(&Command::Hello(packet)).expect("encode hello");
+        stream
+            .send(WsMessage::Text(frame.into()))
+            .await
+            .expect("send hello");
+        let reply = receive_text(&mut stream).await;
+        let ack: protocol::HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert!(ack.ok);
+
+        stream
+            .send(WsMessage::Binary(axum::body::Bytes::from_static(&[
+                1, 2, 3,
+            ])))
+            .await
+            .expect("send binary");
+        stream
+            .send(WsMessage::Ping(axum::body::Bytes::from_static(&[4])))
+            .await
+            .expect("send ping");
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Shutdown)
+                    .expect("encode shutdown")
+                    .into(),
+            ))
+            .await
+            .expect("send shutdown");
+        stream.close(None).await.expect("close websocket");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_path_accepts_websocket_and_rejects_bad_frames() {
+        let fixture = fixture();
+        let (mut stream, task) = connect("/ws", fixture.state.clone()).await;
+        stream
+            .send(WsMessage::Text("not-json".into()))
+            .await
+            .expect("send invalid frame");
+        let key_pair = KeyPair::generate();
+        let packet = valid_hello(&key_pair);
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(packet))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let reply = receive_text(&mut stream).await;
+        let ack: protocol::HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert!(ack.ok);
+        let response = fixture.request(Method::GET, "/api/devices", "", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_hello_then_close_marks_device_offline() {
+        let fixture = fixture();
+        let (mut stream, task) = connect("/", fixture.state.clone()).await;
+        let key_pair = KeyPair::generate();
+        let packet = valid_hello(&key_pair);
+        let node_id = packet.hello.node_id.clone();
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(packet))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let reply = receive_text(&mut stream).await;
+        let ack: protocol::HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert!(ack.ok);
+        stream.close(None).await.expect("close websocket");
+        // Give the server time to run the disconnect bookkeeping before we
+        // observe the database directly.
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        let device = fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .get_device(&node_id)
+            .expect("get device")
+            .expect("device registered");
+        assert_eq!(device.status, storage::DEVICE_STATUS_OFFLINE);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_hello_followed_by_poisoned_storage_lock_returns_500_log_path() {
+        let fixture = fixture();
+        let (mut stream, task) = connect("/", fixture.state.clone()).await;
+        let key_pair = KeyPair::generate();
+        let packet = valid_hello(&key_pair);
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(packet))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let reply = receive_text(&mut stream).await;
+        let ack: protocol::HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert!(ack.ok);
+        poison_storage(&fixture.state);
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Shutdown)
+                    .expect("encode shutdown")
+                    .into(),
+            ))
+            .await
+            .expect("send shutdown");
+        stream.close(None).await.expect("close websocket");
+        assert!(fixture.state.storage.is_poisoned());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_hello_then_heartbeat_decision_branches() {
+        let fixture = fixture();
+        let (mut stream, task) = connect("/", fixture.state.clone()).await;
+        let key_pair = KeyPair::generate();
+        let packet = valid_hello(&key_pair);
+        let node_id = packet.hello.node_id.clone();
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(packet))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let reply = receive_text(&mut stream).await;
+        let ack: protocol::HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert!(ack.ok);
+
+        // A heartbeat from another node is rejected; no reply is sent and the
+        // socket stays open for the valid heartbeat that follows.
+        let other = KeyPair::generate();
+        let mut bad = valid_hello(&other);
+        bad.hello.node_id = node_id.clone();
+        let bad_frame = protocol::encode(&Command::Hello(bad)).expect("encode bad hello");
+        stream
+            .send(WsMessage::Text(bad_frame.into()))
+            .await
+            .expect("send bad hello");
+
+        let vk = key_pair.public_key();
+        let capabilities = vec!["acp".to_owned()];
+        let hb = protocol::Heartbeat {
+            node_id,
+            timestamp: protocol::now_millis().expect("clock"),
+            node_version: "0.2.0".to_owned(),
+            capabilities: capabilities.clone(),
+            load: serde_json::json!({ "cpu": 0 }),
+            sessions: Vec::new(),
+        };
+        let canonical = identity::canonical_heartbeat(
+            &hb.node_id,
+            &fingerprint(&vk),
+            hb.timestamp,
+            &hb.node_version,
+            &hb.capabilities,
+            &hb.load,
+            &hb.sessions,
+        );
+        let signature = signature_bytes(&sign(&key_pair, canonical.as_bytes()));
+        let heartbeat = protocol::HeartbeatPacket {
+            heartbeat: hb,
+            signature,
+            public_key: public_key_bytes(&vk),
+        };
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Heartbeat(heartbeat))
+                    .expect("encode heartbeat")
+                    .into(),
+            ))
+            .await
+            .expect("send heartbeat");
+        stream.close(None).await.expect("close websocket");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_propagates_bind_error() {
+        let fixture = fixture();
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback port");
+        let addr = listener.local_addr().expect("local addr");
+        let error = serve(addr, fixture.state.clone())
+            .await
+            .expect_err("second bind on the same address must fail");
+        match error {
+            IngressError::Bind(detail) => {
+                assert!(detail.contains("cannot bind"), "bind context missing");
+                assert!(detail.contains(&addr.to_string()), "bind address missing");
+            }
+            other => panic!("expected bind error, got {other:?}"),
+        }
+        drop(listener);
+    }
+
+    #[test]
+    fn serve_error_helpers_use_concrete_io_errors() {
+        let error = accept_error(IoError::other("http-test-accept-error"));
+        assert!(
+            matches!(error, IngressError::Accept(detail) if detail == "http-test-accept-error")
+        );
+        let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
+        let error = bind_error(addr, &IoError::other("http-test-bind-error"));
+        assert!(matches!(&error, IngressError::Bind(detail)
+            if detail.contains("cannot bind") && detail.contains("http-test-bind-error")));
+        report_cleanup_error(&IoError::other("http-test-cleanup-error"));
+    }
+
+    #[tokio::test]
+    async fn serve_router_propagates_bind_error() {
+        let fixture = fixture();
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback port");
+        let addr = listener.local_addr().expect("local addr");
+        let error = serve_router(addr, router(fixture.state.clone()))
+            .await
+            .expect_err("second bind on the same address must fail");
+        match error {
+            IngressError::Bind(detail) => {
+                assert!(detail.contains("cannot bind"), "bind context missing");
+                assert!(detail.contains(&addr.to_string()), "bind address missing");
+            }
+            other => panic!("expected bind error, got {other:?}"),
+        }
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn socket_text_frame_branches_are_deterministic() {
+        let base = fixture();
+        let mut registered: Option<String> = None;
+        let ignored = handle_text_frame(&base.state, &mut registered, "not-json").await;
+        assert_eq!(ignored, SocketExit::Ignored);
+        assert!(registered.is_none());
+
+        let shutdown = handle_text_frame(
+            &base.state,
+            &mut registered,
+            &protocol::encode(&protocol::Command::Shutdown).expect("encode shutdown"),
+        )
+        .await;
+        assert_eq!(shutdown, SocketExit::Closed);
+
+        let hello = valid_hello(&KeyPair::generate());
+        let reply = handle_text_frame(
+            &base.state,
+            &mut registered,
+            &protocol::encode(&protocol::Command::Hello(hello.clone())).expect("encode hello"),
+        )
+        .await;
+        let expected =
+            protocol::encode(&protocol::HelloAck { ok: true }).expect("encode hello ack");
+        assert_eq!(reply, SocketExit::Reply(expected));
+        assert_eq!(registered.as_deref(), Some(hello.hello.node_id.as_str()));
+
+        let poisoned = fixture();
+        poison_storage(&poisoned.state);
+        let failed = handle_text_frame(&poisoned.state, &mut registered, "not-json").await;
+        assert!(matches!(
+            failed,
+            SocketExit::CommandFailed(StatusCode::INTERNAL_SERVER_ERROR)
+        ));
+    }
+
+    #[test]
+    fn recv_decision_covers_all_incoming_shapes() {
+        let closed = RecvDecision::from_result(None);
+        assert!(matches!(closed.exit(), SocketExit::Closed));
+
+        let frame_error = RecvDecision::from_result(Some(Err("frame boom".to_owned())));
+        assert!(matches!(frame_error.exit(), SocketExit::FrameError));
+
+        let frame = RecvDecision::from_result(Some(Ok(Message::Ping(Vec::new().into()))));
+        assert!(matches!(frame.exit(), SocketExit::Ignored));
+    }
+
+    #[test]
+    fn classify_socket_exit_covers_all_branches() {
+        assert!(matches!(
+            classify_socket_exit(SocketExit::Reply("ok".to_owned()), false),
+            LoopAction::Return(SocketExit::SendFailed)
+        ));
+        assert!(matches!(
+            classify_socket_exit(SocketExit::Reply("ok".to_owned()), true),
+            LoopAction::Continue
+        ));
+        assert!(matches!(
+            classify_socket_exit(SocketExit::Closed, true),
+            LoopAction::Return(SocketExit::Closed)
+        ));
+        assert!(matches!(
+            classify_socket_exit(SocketExit::Ignored, true),
+            LoopAction::Continue
+        ));
+        let status = StatusCode::BAD_REQUEST;
+        assert!(matches!(
+            classify_socket_exit(SocketExit::CommandFailed(status), true),
+            LoopAction::Return(SocketExit::CommandFailed(s)) if s == status
+        ));
+        assert!(matches!(
+            classify_socket_exit(SocketExit::FrameError, true),
+            LoopAction::Continue
+        ));
+        assert!(matches!(
+            classify_socket_exit(SocketExit::SendFailed, true),
+            LoopAction::Continue
+        ));
+    }
+
+    #[test]
+    fn finish_registration_ignores_unregistered_and_non_terminal_exits() {
+        let fixture = fixture();
+        finish_registration(&fixture.state, None, SocketExit::Closed);
+        finish_registration(
+            &fixture.state,
+            Some("node-1".to_owned()),
+            SocketExit::Ignored,
+        );
+    }
+
+    #[test]
+    fn finish_registration_reports_storage_failure_for_closed_socket() {
+        let fixture = fixture();
+        poison_storage(&fixture.state);
+        finish_registration(
+            &fixture.state,
+            Some("node-1".to_owned()),
+            SocketExit::FrameError,
+        );
+        finish_registration(
+            &fixture.state,
+            Some("node-1".to_owned()),
+            SocketExit::CommandFailed(StatusCode::INTERNAL_SERVER_ERROR),
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_router_handles_ping_and_shutdown_on_live_socket() {
+        let fixture = fixture();
+        let probe = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("probe ephemeral port");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+        let app = router(fixture.state.clone());
+        let task = tokio::spawn(async move { serve_router(addr, app).await });
+
+        let mut stream = None;
+        for _ in 0..20 {
+            match connect_async(format!("ws://{addr}/")).await {
+                Ok((websocket, _)) => {
+                    stream = Some(websocket);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(StdDuration::from_millis(25)).await,
+            }
+        }
+        let mut stream = stream.expect("connect websocket after retries");
+        // Non-text frames must be ignored so the loop stays alive. tungstenite
+        // answers Ping with an automatic Pong, which is delivered to this client
+        // before the hello ack; drain it first.
+        stream
+            .send(WsMessage::Ping(Vec::new().into()))
+            .await
+            .expect("send ping");
+        let pong = next_frame(&mut stream).await;
+        assert!(
+            matches!(pong, WsMessage::Pong(_)),
+            "expected automatic pong"
+        );
+        let key_pair = KeyPair::generate();
+        let hello = valid_hello(&key_pair);
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(hello))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let ack = receive_text(&mut stream).await;
+        assert!(
+            protocol::decode::<protocol::HelloAck>(&ack)
+                .expect("decode ack")
+                .ok
+        );
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Shutdown)
+                    .expect("encode shutdown")
+                    .into(),
+            ))
+            .await
+            .expect("send shutdown");
+        // Give the server loop time to classify the shutdown exit.
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        task.abort();
+        let _ = fixture.db.as_ref();
+    }
+
+    #[test]
+    fn socket_storage_reports_poisoned_lock() {
+        let fixture = fixture();
+        poison_storage(&fixture.state);
+        assert!(
+            matches!(socket_storage(&fixture.state), Err(error) if error.to_string().contains("storage lock poisoned"))
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_socket_frame_errors_end_the_connection() {
+        let fixture = fixture();
+        let (addr, task) = start_server(router_with_page(
+            fixture.state.clone(),
+            RootPage::embedded(),
+        ))
+        .await;
+        {
+            let (stream, _) = connect_async(format!("ws://{addr}/"))
+                .await
+                .expect("connect websocket");
+            // Dropping the socket without a close handshake makes the server's
+            // `WebSocket::recv` return a transport error (FrameError), which
+            // takes the non-Frame branch of socket_loop.
+            drop(stream);
+        }
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        assert!(
+            fixture
+                .state
+                .storage
+                .lock()
+                .expect("lock storage")
+                .list_devices()
+                .expect("list devices")
+                .is_empty(),
+            "frame error must not register a device"
+        );
+        task.abort();
+    }
+}

@@ -2,6 +2,13 @@
 fn main() -> std::process::ExitCode {
     let bind =
         std::env::var("AFHUB_BIND").unwrap_or_else(|_| protocol::DEFAULT_HUB_BIND.to_owned());
+    let addr = match hub::ingress::bind_addr(&bind) {
+        Ok(addr) => addr,
+        Err(error) => {
+            eprintln!("hub: cannot start HTTP service: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let db_path = std::env::var_os("AFHUB_DB")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -28,9 +35,26 @@ fn main() -> std::process::ExitCode {
                 return Err(());
             }
         };
-        hub::ingress::serve(&bind, storage, hub::ingress::ServeShutdown::default())
+        let now = match protocol::now_millis() {
+            Ok(now) => now,
+            Err(error) => {
+                eprintln!("hub: cannot read clock: {error}");
+                return Err(());
+            }
+        };
+        let (auth, setup_token) = match hub::auth::AuthState::open(&db_path, now) {
+            Ok(opened) => opened,
+            Err(error) => {
+                eprintln!("hub: cannot open auth state: {error}");
+                return Err(());
+            }
+        };
+        if !setup_token.is_empty() {
+            eprintln!("hub: initial setup token: {setup_token}");
+        }
+        hub::http::serve(addr, hub::http::AppState::new(auth, storage))
             .await
-            .map_err(|error| eprintln!("hub: ingress stopped: {error}"))
+            .map_err(|error| eprintln!("hub: HTTP service stopped: {error}"))
     });
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

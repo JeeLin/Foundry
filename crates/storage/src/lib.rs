@@ -119,6 +119,24 @@ impl Storage {
         }
     }
 
+    pub fn list_devices(&self) -> Result<Vec<Device>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, fingerprint, status, last_heartbeat, meta_json, created_at FROM device ORDER BY node_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Device {
+                node_id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                status: row.get(2)?,
+                last_heartbeat: row.get(3)?,
+                meta_json: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
     pub fn mark_offline(&self, node_id: &str) -> Result<(), StorageError> {
         self.conn.execute(
             "UPDATE device SET status = ?2 WHERE node_id = ?1",
@@ -263,6 +281,38 @@ mod tests {
         let error = storage
             .mark_offline("node-1")
             .expect_err("mark_offline must fail");
+        assert!(matches!(error, StorageError::Query(_)));
+    }
+
+    #[test]
+    fn list_devices_returns_all_devices_sorted_by_node_id() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        assert!(storage.list_devices().expect("list empty").is_empty());
+
+        storage
+            .upsert_device(&sample_device("node-2"))
+            .expect("insert node-2");
+        storage
+            .upsert_device(&sample_device("node-1"))
+            .expect("insert node-1");
+        let devices = storage.list_devices().expect("list devices");
+        let ids: Vec<&str> = devices
+            .iter()
+            .map(|device| device.node_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["node-1", "node-2"]);
+    }
+
+    #[test]
+    fn list_devices_propagates_query_error() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .conn
+            .execute_batch("DROP TABLE device")
+            .expect("drop device table");
+        let error = storage.list_devices().expect_err("list_devices must fail");
         assert!(matches!(error, StorageError::Query(_)));
     }
 }

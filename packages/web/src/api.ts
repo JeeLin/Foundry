@@ -1,0 +1,46 @@
+import type { DeviceView } from './components/DeviceTable.vue'
+
+export interface DevicePayload {
+  node_id: string
+  fingerprint: string
+  status: string
+  last_heartbeat: number | null
+  created_at: number
+}
+
+export function formatDeviceTime(millis: number | null): string {
+  if (millis === null) {
+    return '—'
+  }
+  return new Date(millis).toISOString()
+}
+
+export async function login(password: string): Promise<void> {
+  const response = await fetch('/api/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  if (!response.ok) {
+    throw new Error(response.status === 401 ? '密码错误' : `登录失败：HTTP ${response.status}`)
+  }
+}
+
+export async function fetchDevices(): Promise<DeviceView[]> {
+  const response = await fetch('/api/devices', { credentials: 'same-origin' })
+  if (response.status === 401) {
+    throw new Error('未登录或会话已过期')
+  }
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`)
+  }
+  const payload: { devices: DevicePayload[] } = await response.json()
+  return payload.devices.map((device) => ({
+    node_id: device.node_id,
+    fingerprint: device.fingerprint,
+    status: device.status === 'online' ? 'online' : 'offline',
+    last_heartbeat: formatDeviceTime(device.last_heartbeat),
+    created_at: formatDeviceTime(device.created_at),
+  }))
+}
