@@ -1,0 +1,9 @@
+[package]
+name = "identity"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+sha2.workspace = true
+rand_core.workspace = true

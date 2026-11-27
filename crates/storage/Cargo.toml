@@ -1,0 +1,7 @@
+[package]
+name = "storage"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+rusqlite.workspace = true

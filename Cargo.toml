@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hub"]
+members = ["crates/hub", "crates/storage", "crates/protocol", "crates/identity", "crates/node"]
 
 [workspace.package]
 edition = "2021"
@@ -8,3 +8,15 @@ version = "0.1.0"
 
 [workspace.dependencies]
 include_dir = "0.7.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ed25519-dalek = "2"
+sha2 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+storage = { path = "crates/storage" }
+protocol = { path = "crates/protocol" }
+identity = { path = "crates/identity" }
