@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-27
+
+### Added
+
+- 设备接入后端闭环：node 用 ed25519 设备密钥对主动外联 Hub，hello 握手验签登记、心跳保活、断线置 offline，SQLite 四表落库（WAL + busy_timeout）。
+- 线上协议与身份：`HelloPacket`/`HeartbeatPacket` 携带公钥与签名，Hub 从公钥重派生 node_id/fingerprint，拒绝伪造/篡改/未登记 heartbeat；canonical 字符串用 `len|value` 消除数组边界歧义。
+- 可靠握手：私钥 0600 持久化、flush/sync；HelloAck 类型解码 + 5 秒超时等待；Hub 仅允许回环 bind，默认端点 `protocol::DEFAULT_HUB_BIND` 单一真相源。
+- 质量门禁：`scripts/cov-gate.sh` 改用 text 行级报告（绕开 cargo-llvm-cov summary counter 与自身行级数据不一致），clean fail-closed；新增 `crates/test-support` 共享 TempDb。
+
+### Fixed
+
+- 覆盖并修复首轮审查的 4 个🔴（私钥持久化、heartbeat 验签、指纹保留、ack 超时）及后续多轮审查发现，共 39 条 Bugs 全部验证通过。
+- heartbeat 的 `last_heartbeat` 写入 Hub 接收时间而非客户端签名时间，防止历史心跳重放刷新在线状态。
+
 ## [0.1.0] - 2026-11-27
 
 ### Added
