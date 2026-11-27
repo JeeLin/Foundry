@@ -14,6 +14,40 @@ use serde::{Deserialize, Serialize};
 /// One source of truth so the bind side and the connect side cannot drift.
 pub const DEFAULT_HUB_BIND: &str = "127.0.0.1:8080";
 
+/// Errors from converting the system clock to a Unix-millisecond timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClockError {
+    BeforeEpoch,
+    OutOfRange,
+}
+
+impl fmt::Display for ClockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeEpoch => f.write_str("system clock before Unix epoch"),
+            Self::OutOfRange => f.write_str("timestamp out of i64 range"),
+        }
+    }
+}
+
+impl Error for ClockError {}
+
+/// Convert a point in time to Unix milliseconds, with a typed error on clock
+/// failure. Taking the time as a parameter keeps both error branches testable.
+pub fn millis_since_epoch(time: std::time::SystemTime) -> Result<i64, ClockError> {
+    let duration = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ClockError::BeforeEpoch)?;
+    i64::try_from(duration.as_millis()).map_err(|_| ClockError::OutOfRange)
+}
+
+/// Current Unix time in milliseconds, with a typed error on clock failure.
+/// Shared by the Hub (hello timestamps) and afcli (heartbeat timestamps) so the
+/// conversion has one implementation.
+pub fn now_millis() -> Result<i64, ClockError> {
+    millis_since_epoch(std::time::SystemTime::now())
+}
+
 /// Message types carried by a command frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -269,5 +303,32 @@ mod tests {
         let error = encode(&AlwaysFails).expect_err("serialize must fail");
         assert!(error.to_string().contains("protocol encode failed"));
         assert!(Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn millis_since_epoch_covers_success_and_clock_errors() {
+        let epoch = std::time::UNIX_EPOCH;
+        assert_eq!(super::millis_since_epoch(epoch).expect("epoch"), 0);
+        let later = epoch + std::time::Duration::from_millis(1500);
+        assert_eq!(super::millis_since_epoch(later).expect("later"), 1500);
+
+        let before = epoch - std::time::Duration::from_secs(1);
+        assert_eq!(
+            super::millis_since_epoch(before).expect_err("before epoch"),
+            ClockError::BeforeEpoch
+        );
+        let too_large = epoch + std::time::Duration::from_millis(u64::MAX);
+        assert_eq!(
+            super::millis_since_epoch(too_large).expect_err("out of range"),
+            ClockError::OutOfRange
+        );
+        assert_eq!(
+            ClockError::BeforeEpoch.to_string(),
+            "system clock before Unix epoch"
+        );
+        assert_eq!(
+            ClockError::OutOfRange.to_string(),
+            "timestamp out of i64 range"
+        );
     }
 }

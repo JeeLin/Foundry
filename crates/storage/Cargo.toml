@@ -5,3 +5,6 @@ version.workspace = true
 
 [dependencies]
 rusqlite.workspace = true
+
+[dev-dependencies]
+test-support.workspace = true

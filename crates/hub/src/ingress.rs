@@ -9,7 +9,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use protocol::{Command, HeartbeatPacket, HelloAck, HelloPacket};
@@ -25,8 +25,6 @@ pub enum IngressError {
     Bind(String),
     /// Accepting a TCP connection failed.
     Accept(String),
-    /// WebSocket handshake or frame I/O failed.
-    Handshake(String),
     /// Hello identity fields could not be verified.
     InvalidHello(String),
     /// Device identity or signature was rejected.
@@ -42,7 +40,6 @@ impl fmt::Display for IngressError {
         match self {
             Self::Bind(msg)
             | Self::Accept(msg)
-            | Self::Handshake(msg)
             | Self::InvalidHello(msg)
             | Self::Unauthorized(msg)
             | Self::Storage(msg)
@@ -108,20 +105,23 @@ pub fn handle_hello(
         meta_json: serde_json::json!({ "capabilities": packet.hello.capabilities }).to_string(),
         created_at: now,
     })?;
-    Ok(HelloAck { ok: true })
+    Ok(ACCEPTED_HELLO_ACK)
 }
+
+/// The single accepted-hello response. `handle_hello` returns an `Err` for
+/// every rejection, so a successful hello always answers `ok: true`; keeping
+/// the value here prevents the sync and actor paths from drifting apart.
+const ACCEPTED_HELLO_ACK: HelloAck = HelloAck { ok: true };
 
 /// Record a signed heartbeat, refreshing the device's online status and
 /// metadata. The claimed node_id/fingerprint are re-derived from the packet's
 /// public key; an unregistered or spoofed device is rejected.
 pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(), IngressError> {
     let hb = &packet.heartbeat;
-    let claimed_fingerprint = fingerprint_from_public_key(&packet.public_key)?;
     let valid = identity::verify_heartbeat_claim(&identity::HeartbeatClaim {
         public_key_bytes: &packet.public_key,
         signature_bytes: &packet.signature,
         claimed_node_id: &hb.node_id,
-        claimed_fingerprint: &claimed_fingerprint,
         timestamp: hb.timestamp,
         node_version: &hb.node_version,
         capabilities: &hb.capabilities,
@@ -165,11 +165,6 @@ pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(
     Ok(())
 }
 
-fn fingerprint_from_public_key(public_key: &[u8]) -> Result<String, IngressError> {
-    let vk = identity::verifying_key_from_bytes(public_key)?;
-    Ok(identity::fingerprint(&vk))
-}
-
 /// Mark a device offline after its connection ends.
 pub fn mark_disconnected(node_id: &str, storage: &Storage) -> Result<(), IngressError> {
     storage.mark_offline(node_id)?;
@@ -191,11 +186,7 @@ pub fn bind_addr(raw: &str) -> Result<SocketAddr, IngressError> {
 
 /// Current Unix time in milliseconds, with a readable error on clock failure.
 fn now_millis() -> Result<i64, IngressError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| IngressError::Bind(format!("system clock before epoch: {error}")))?;
-    i64::try_from(duration.as_millis())
-        .map_err(|error| IngressError::Bind(format!("timestamp out of range: {error}")))
+    protocol::now_millis().map_err(|error| IngressError::Bind(error.to_string()))
 }
 
 /// The single source of command semantics: both the synchronous test entry
@@ -281,7 +272,7 @@ impl StorageActor {
                 let node_id = packet.hello.node_id.clone();
                 self.apply(move |storage| handle_hello(&packet, storage, timestamp).map(|_| ()))
                     .await?;
-                let text = protocol::encode(&HelloAck { ok: true })?;
+                let text = protocol::encode(&ACCEPTED_HELLO_ACK)?;
                 *registered = Some(node_id);
                 Ok((Some(text), false))
             }
@@ -434,46 +425,17 @@ mod tests {
         canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
     };
     use protocol::Heartbeat;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use test_support::TempDb;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::time::{sleep, timeout, Duration};
     use tokio_tungstenite::connect_async;
 
-    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDb {
-        dir: PathBuf,
-    }
-
-    impl TempDb {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "af-ingress-{}-{}",
-                std::process::id(),
-                NEXT_DB.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).expect("create temp db dir");
-            Self { dir }
-        }
-
-        fn path(&self) -> PathBuf {
-            self.dir.join("db.sqlite")
-        }
-
-        /// Make `Drop`'s directory removal fail by removing the directory first.
-        fn sabotage_cleanup(&self) {
-            std::fs::remove_dir_all(&self.dir).expect("remove temp dir before Drop");
-        }
-    }
-
-    impl Drop for TempDb {
-        fn drop(&mut self) {
-            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
-                eprintln!("temp db cleanup failed: {error}");
-            }
-        }
+    fn ingress_temp_db() -> TempDb {
+        TempDb::new("af-ingress", |error| {
+            eprintln!("temp db cleanup failed: {error}")
+        })
+        .expect("create temp db dir")
     }
 
     fn valid_packet(key_pair: &KeyPair) -> HelloPacket {
@@ -528,7 +490,7 @@ mod tests {
     }
 
     fn sample_storage() -> (TempDb, Storage) {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         (db, storage)
     }
@@ -541,7 +503,7 @@ mod tests {
 
     #[test]
     fn valid_hello_registers_online_device() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let key_pair = KeyPair::generate();
         let packet = valid_packet(&key_pair);
@@ -565,7 +527,7 @@ mod tests {
 
     #[test]
     fn tampered_signature_is_rejected_and_not_stored() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let key_pair = KeyPair::generate();
         let mut packet = valid_packet(&key_pair);
@@ -585,7 +547,7 @@ mod tests {
 
     #[test]
     fn mismatched_fingerprint_is_rejected() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let key_pair = KeyPair::generate();
         let mut packet = valid_packet(&key_pair);
@@ -680,7 +642,7 @@ mod tests {
 
     #[test]
     fn invalid_public_key_and_signature_bytes_rejected() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let mut packet = valid_packet(&KeyPair::generate());
         packet.public_key = vec![0; 5];
@@ -695,7 +657,7 @@ mod tests {
 
     #[test]
     fn heartbeat_updates_last_heartbeat_and_status() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let key_pair = KeyPair::generate();
         let packet = valid_packet(&key_pair);
@@ -735,7 +697,7 @@ mod tests {
 
     #[test]
     fn mark_disconnected_sets_offline() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let key_pair = KeyPair::generate();
         let packet = valid_packet(&key_pair);
@@ -789,7 +751,7 @@ mod tests {
         assert!(converted.to_string().contains("protocol decode failed"));
         assert!(std::error::Error::source(&converted).is_none());
 
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let impossible = db.path().join("missing-parent").join("db.sqlite");
         let storage_error = Storage::open(&impossible)
             .err()
@@ -803,7 +765,6 @@ mod tests {
         for error in [
             IngressError::Bind("bind".into()),
             IngressError::Accept("accept".into()),
-            IngressError::Handshake("handshake".into()),
             IngressError::InvalidHello("invalid".into()),
             IngressError::Unauthorized("unauthorized".into()),
             IngressError::Protocol("protocol".into()),
@@ -815,7 +776,7 @@ mod tests {
 
     #[test]
     fn handle_command_decodes_hello_heartbeat_shutdown_and_ignores_bad_frames() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let key_pair = KeyPair::generate();
         let packet = valid_packet(&key_pair);
@@ -879,7 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_actor_dispatches_commands_and_tracks_registration() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let (actor, task) = start_actor(Storage::open(&db.path()).expect("open storage"));
         let key_pair = KeyPair::generate();
         let packet = valid_packet(&key_pair);
@@ -951,7 +912,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_actor_reports_stopped_and_dropped_receiver() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let (actor, task) = start_actor(Storage::open(&db.path()).expect("open storage"));
         task.abort();
         sleep(Duration::from_millis(20)).await;
@@ -961,7 +922,7 @@ mod tests {
             .expect_err("actor stopped");
         assert_eq!(error.to_string(), "storage actor stopped");
 
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let (sender, requests) = mpsc::channel(1);
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1285,10 +1246,10 @@ mod tests {
 
     #[test]
     fn temp_db_reports_cleanup_failure() {
-        let db = TempDb::new();
+        let db = ingress_temp_db();
         // A missing directory makes `remove_dir_all` fail inside `Drop`;
         // `catch_unwind` keeps that expected test-helper failure contained.
-        db.sabotage_cleanup();
+        db.sabotage_cleanup().expect("remove temp dir before Drop");
         drop(db);
     }
 

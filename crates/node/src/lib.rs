@@ -202,11 +202,7 @@ pub async fn send_heartbeat_loop(
 
 /// Current Unix time in milliseconds, with a readable error on clock failure.
 fn now_millis() -> Result<i64, NodeError> {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| NodeError::Transport(format!("system clock before epoch: {error}")))?;
-    i64::try_from(elapsed.as_millis())
-        .map_err(|error| NodeError::Transport(format!("timestamp out of range: {error}")))
+    protocol::now_millis().map_err(|error| NodeError::Transport(error.to_string()))
 }
 
 #[cfg(test)]
@@ -317,7 +313,6 @@ mod tests {
             public_key_bytes: &packet.public_key,
             signature_bytes: &packet.signature,
             claimed_node_id: &packet.heartbeat.node_id,
-            claimed_fingerprint: &identity::fingerprint(&key_pair.public_key()),
             timestamp: packet.heartbeat.timestamp,
             node_version: &packet.heartbeat.node_version,
             capabilities: &packet.heartbeat.capabilities,

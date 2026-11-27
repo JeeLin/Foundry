@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hub", "crates/storage", "crates/protocol", "crates/identity", "crates/node"]
+members = ["crates/hub", "crates/storage", "crates/protocol", "crates/identity", "crates/node", "crates/test-support"]
 
 [workspace.package]
 edition = "2021"
@@ -21,3 +21,4 @@ hex = "0.4"
 storage = { path = "crates/storage" }
 protocol = { path = "crates/protocol" }
 identity = { path = "crates/identity" }
+test-support = { path = "crates/test-support" }

@@ -13,3 +13,6 @@ serde_json.workspace = true
 storage.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+test-support.workspace = true

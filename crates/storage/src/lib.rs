@@ -137,35 +137,10 @@ impl From<rusqlite::Error> for StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use test_support::TempDb;
 
-    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDb {
-        dir: PathBuf,
-    }
-
-    impl TempDb {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "af-storage-{}-{}",
-                std::process::id(),
-                NEXT_DB.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).expect("create temp db dir");
-            Self { dir }
-        }
-
-        fn path(&self) -> PathBuf {
-            self.dir.join("db.sqlite")
-        }
-    }
-
-    impl Drop for TempDb {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
+    fn storage_temp_db() -> TempDb {
+        TempDb::new("af-storage", |_| {}).expect("create temp db dir")
     }
 
     fn sample_device(node_id: &str) -> Device {
@@ -181,7 +156,7 @@ mod tests {
 
     #[test]
     fn open_sets_wal_busy_timeout_and_creates_four_tables() {
-        let db = TempDb::new();
+        let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let journal_mode: String = storage
             .conn
@@ -212,14 +187,14 @@ mod tests {
 
     #[test]
     fn open_returns_err_for_unwritable_path() {
-        let db = TempDb::new();
+        let db = storage_temp_db();
         let impossible = db.path().join("missing-parent").join("db.sqlite");
         assert!(Storage::open(&impossible).is_err());
     }
 
     #[test]
     fn upsert_get_and_mark_offline_round_trip() {
-        let db = TempDb::new();
+        let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         let device = sample_device("node-1");
         storage.upsert_device(&device).expect("insert device");
@@ -251,7 +226,7 @@ mod tests {
 
     #[test]
     fn query_error_propagates_as_storage_error() {
-        let db = TempDb::new();
+        let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         storage
             .conn
@@ -263,7 +238,7 @@ mod tests {
 
     #[test]
     fn upsert_device_propagates_query_error() {
-        let db = TempDb::new();
+        let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         storage
             .conn
@@ -278,7 +253,7 @@ mod tests {
 
     #[test]
     fn mark_offline_propagates_query_error() {
-        let db = TempDb::new();
+        let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         storage
             .conn

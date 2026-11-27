@@ -128,15 +128,7 @@ impl KeyPair {
 pub fn fingerprint(public_key: &VerifyingKey) -> String {
     let digest = Sha256::digest(public_key.as_bytes());
     let prefix: Vec<u8> = digest.iter().take(16).copied().collect();
-    hex_encode(&prefix)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    hex::encode(&prefix)
 }
 
 /// Stable node identifier, derived from the same source as [`fingerprint`].
@@ -208,7 +200,6 @@ pub struct HeartbeatClaim<'a> {
     pub public_key_bytes: &'a [u8],
     pub signature_bytes: &'a [u8],
     pub claimed_node_id: &'a str,
-    pub claimed_fingerprint: &'a str,
     pub timestamp: i64,
     pub node_version: &'a str,
     pub capabilities: &'a [String],
@@ -220,13 +211,16 @@ pub fn verify_heartbeat_claim(claim: &HeartbeatClaim<'_>) -> Result<bool, Identi
     let public_key = verifying_key_from_bytes(claim.public_key_bytes)?;
     let signature = signature_from_bytes(claim.signature_bytes)?;
     let expected_id = node_id(&public_key);
-    let expected_fp = fingerprint(&public_key);
-    if expected_id != claim.claimed_node_id || expected_fp != claim.claimed_fingerprint {
+    if expected_id != claim.claimed_node_id {
         return Ok(false);
     }
+    // The fingerprint travels inside the signature (via canonical_heartbeat),
+    // not as an independent wire field. Derive it here from the public key;
+    // there is no claimed value to compare against.
+    let fp = fingerprint(&public_key);
     let msg = canonical_heartbeat(
         claim.claimed_node_id,
-        claim.claimed_fingerprint,
+        &fp,
         claim.timestamp,
         claim.node_version,
         claim.capabilities,
@@ -445,7 +439,6 @@ mod tests {
             public_key_bytes: &pub_bytes,
             signature_bytes: &signature,
             claimed_node_id: &id,
-            claimed_fingerprint: &fp,
             timestamp: 123,
             node_version: "v1",
             capabilities: &caps,
@@ -457,7 +450,6 @@ mod tests {
             public_key_bytes: &pub_bytes,
             signature_bytes: &signature,
             claimed_node_id: "victim",
-            claimed_fingerprint: &fp,
             timestamp: 123,
             node_version: "v1",
             capabilities: &caps,
@@ -470,7 +462,6 @@ mod tests {
             public_key_bytes: &pub_bytes,
             signature_bytes: &signature,
             claimed_node_id: &id,
-            claimed_fingerprint: &fp,
             timestamp: 123,
             node_version: "v1",
             capabilities: &caps,
