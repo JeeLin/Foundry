@@ -30,8 +30,9 @@ impl Storage {
     }
 
     fn migrate(&self) -> Result<(), StorageError> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS device (
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS device (
                 node_id TEXT PRIMARY KEY,
                 fingerprint TEXT NOT NULL,
                 status TEXT NOT NULL,
@@ -70,8 +71,8 @@ impl Storage {
                 af_started_at INTEGER,
                 af_finished_at INTEGER
              );",
-        )?;
-        Ok(())
+            )
+            .map_err(StorageError::Query)
     }
 
     pub fn upsert_device(&self, device: &Device) -> Result<(), StorageError> {
@@ -159,9 +160,7 @@ mod tests {
 
     impl Drop for TempDb {
         fn drop(&mut self) {
-            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
-                eprintln!("temp db cleanup failed: {error}");
-            }
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
@@ -255,6 +254,36 @@ mod tests {
             .execute_batch("DROP TABLE device")
             .expect("drop device table");
         let error = storage.get_device("node-1").expect_err("query must fail");
+        assert!(matches!(error, StorageError::Query(_)));
+    }
+
+    #[test]
+    fn upsert_device_propagates_query_error() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .conn
+            .execute_batch("DROP TABLE device")
+            .expect("drop device table");
+
+        let error = storage
+            .upsert_device(&sample_device("node-1"))
+            .expect_err("upsert must fail");
+        assert!(matches!(error, StorageError::Query(_)));
+    }
+
+    #[test]
+    fn mark_offline_propagates_query_error() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .conn
+            .execute_batch("DROP TABLE device")
+            .expect("drop device table");
+
+        let error = storage
+            .mark_offline("node-1")
+            .expect_err("mark_offline must fail");
         assert!(matches!(error, StorageError::Query(_)));
     }
 }

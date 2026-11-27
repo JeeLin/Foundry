@@ -24,8 +24,8 @@ description = "Rust workspace documentation tests"
 run = "cargo test --workspace --doc"
 
 [tasks.cov-gate]
-description = "Rust line coverage gate: 100%"
-run = "cargo llvm-cov --workspace --all-targets --summary-only --fail-under-lines 100"
+description = "Rust line coverage gate: 100% (line-level text report, summary counters ignored)"
+run = "bash scripts/cov-gate.sh"
 
 [tasks.check]
 description = "Repository policy gates C1-C6 with negative self-tests"

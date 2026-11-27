@@ -160,6 +160,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core 0.6.4",
  "serde",
  "sha2",
  "subtle",
@@ -327,7 +328,15 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 name = "hub"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
+ "identity",
  "include_dir",
+ "protocol",
+ "serde",
+ "serde_json",
+ "storage",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

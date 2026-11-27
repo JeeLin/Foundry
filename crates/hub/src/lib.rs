@@ -1,5 +1,7 @@
 use include_dir::{include_dir, Dir};
 
+pub mod ingress;
+
 static WEB_DIST: Dir<'_> = include_dir!("$AF_WEB_DIST");
 
 /// Returns the bytes of the embedded `index.html`, when present.

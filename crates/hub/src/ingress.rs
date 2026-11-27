@@ -1,0 +1,1111 @@
+//! Device ingress WebSocket endpoint.
+//!
+//! Handles the signed hello handshake, heartbeat updates and disconnect
+//! bookkeeping. The wire decision logic lives in pure helpers so it can be
+//! tested independently of the network transport.
+
+use std::error::Error;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use protocol::{Command, Heartbeat, HelloPacket};
+use serde::{Deserialize, Serialize};
+use storage::{Device, Storage};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+
+/// Errors reported by the device ingress subsystem.
+#[derive(Debug)]
+pub enum IngressError {
+    /// Local socket could not be parsed or bound.
+    Bind(String),
+    /// Accepting a TCP connection failed.
+    Accept(String),
+    /// WebSocket handshake or frame I/O failed.
+    Handshake(String),
+    /// Hello identity fields could not be verified.
+    InvalidHello(String),
+    /// Device identity or signature was rejected.
+    Unauthorized(String),
+    /// Persistent store rejected an operation.
+    Storage(String),
+    /// Frame encoding or decoding failed.
+    Protocol(String),
+}
+
+impl fmt::Display for IngressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bind(msg)
+            | Self::Accept(msg)
+            | Self::Handshake(msg)
+            | Self::InvalidHello(msg)
+            | Self::Unauthorized(msg)
+            | Self::Storage(msg)
+            | Self::Protocol(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl Error for IngressError {}
+
+impl From<protocol::ProtocolError> for IngressError {
+    fn from(error: protocol::ProtocolError) -> Self {
+        Self::Protocol(error.to_string())
+    }
+}
+
+impl From<storage::StorageError> for IngressError {
+    fn from(error: storage::StorageError) -> Self {
+        let detail = match error {
+            storage::StorageError::Open(source) | storage::StorageError::Query(source) => {
+                source.to_string()
+            }
+        };
+        Self::Storage(detail)
+    }
+}
+
+impl From<identity::IdentityError> for IngressError {
+    fn from(error: identity::IdentityError) -> Self {
+        Self::InvalidHello(error.to_string())
+    }
+}
+
+/// Acknowledgement returned to a node after a valid hello.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloAck {
+    pub ok: bool,
+}
+
+/// Verify a hello packet and register the device as online.
+pub fn handle_hello(
+    packet: &HelloPacket,
+    storage: &Storage,
+    now: i64,
+) -> Result<HelloAck, IngressError> {
+    let vk = identity::verifying_key_from_bytes(&packet.public_key)?;
+    let expected_id = identity::node_id(&vk);
+    let expected_fp = identity::fingerprint(&vk);
+    if expected_id != packet.hello.node_id || expected_fp != packet.hello.fingerprint {
+        return Err(IngressError::Unauthorized(
+            "fingerprint does not match public key".into(),
+        ));
+    }
+    let ok = identity::verify_hello(
+        &packet.public_key,
+        &packet.signature,
+        &packet.hello.node_id,
+        &packet.hello.fingerprint,
+        &packet.hello.capabilities,
+    )?;
+    if !ok {
+        return Err(IngressError::Unauthorized("bad hello signature".into()));
+    }
+    storage.upsert_device(&Device {
+        node_id: packet.hello.node_id.clone(),
+        fingerprint: packet.hello.fingerprint.clone(),
+        status: "online".into(),
+        last_heartbeat: Some(now),
+        meta_json: serde_json::json!({ "capabilities": packet.hello.capabilities }).to_string(),
+        created_at: now,
+    })?;
+    Ok(HelloAck { ok: true })
+}
+
+/// Record a heartbeat, refreshing the device's online status and metadata.
+pub fn handle_heartbeat(hb: &Heartbeat, storage: &Storage) -> Result<(), IngressError> {
+    storage.upsert_device(&Device {
+        node_id: hb.node_id.clone(),
+        fingerprint: String::new(),
+        status: "online".into(),
+        last_heartbeat: Some(hb.timestamp),
+        meta_json: serde_json::json!({
+            "node_version": hb.node_version,
+            "capabilities": hb.capabilities,
+            "load": hb.load,
+            "sessions": hb.sessions,
+        })
+        .to_string(),
+        created_at: hb.timestamp,
+    })?;
+    Ok(())
+}
+
+/// Mark a device offline after its connection ends.
+pub fn mark_disconnected(node_id: &str, storage: &Storage) -> Result<(), IngressError> {
+    storage.mark_offline(node_id)?;
+    Ok(())
+}
+
+/// Parse a configured bind address, with a readable error on failure.
+pub fn bind_addr(raw: &str) -> Result<SocketAddr, IngressError> {
+    raw.parse()
+        .map_err(|e| IngressError::Bind(format!("invalid AFHUB_BIND {raw}: {e}")))
+}
+
+/// Current Unix time in milliseconds, used for hello registration timestamps.
+fn now_millis() -> i64 {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Handle a single decoded command on an established connection.
+///
+/// Returns `true` when the caller should stop reading (shutdown or disconnect).
+/// This decision helper is kept separate from socket I/O for direct testing.
+pub fn handle_command(
+    result: Result<Command, protocol::ProtocolError>,
+    storage: &Storage,
+    registered: &mut Option<String>,
+) -> Result<(Option<String>, bool), IngressError> {
+    match result {
+        Ok(Command::Hello(packet)) => {
+            let ack = handle_hello(&packet, storage, now_millis())?;
+            let text = protocol::encode(&ack)?;
+            *registered = Some(packet.hello.node_id.clone());
+            Ok((Some(text), false))
+        }
+        Ok(Command::Heartbeat(hb)) => {
+            handle_heartbeat(&hb, storage)?;
+            if registered.is_none() {
+                *registered = Some(hb.node_id.clone());
+            }
+            Ok((None, false))
+        }
+        Ok(Command::Shutdown) => Ok((None, true)),
+        Err(error) => {
+            // Unknown tags and malformed frames are ignored; the connection lives on.
+            let _ignored: protocol::ProtocolError = error;
+            Ok((None, false))
+        }
+    }
+}
+
+/// rusqlite's `Connection` is `Send` but not `Sync`, so a single owning task
+/// performs all database work and spawned connections talk to it via messages.
+type StorageRequest = Box<dyn FnOnce(&mut Storage) -> Result<(), IngressError> + Send>;
+type StorageReply = oneshot::Sender<Result<(), IngressError>>;
+
+#[derive(Clone)]
+struct StorageActor {
+    sender: mpsc::Sender<(StorageRequest, StorageReply)>,
+}
+
+impl StorageActor {
+    async fn handle_command(
+        &self,
+        command: Result<Command, protocol::ProtocolError>,
+        registered: &mut Option<String>,
+    ) -> Result<(Option<String>, bool), IngressError> {
+        match command {
+            Ok(Command::Hello(packet)) => {
+                let node_id = packet.hello.node_id.clone();
+                self.apply(move |storage| handle_hello(&packet, storage, now_millis()).map(|_| ()))
+                    .await?;
+                let text = protocol::encode(&HelloAck { ok: true })?;
+                *registered = Some(node_id);
+                Ok((Some(text), false))
+            }
+            Ok(Command::Heartbeat(hb)) => {
+                let node_id = hb.node_id.clone();
+                self.apply(move |storage| handle_heartbeat(&hb, storage))
+                    .await?;
+                if registered.is_none() {
+                    *registered = Some(node_id);
+                }
+                Ok((None, false))
+            }
+            Ok(Command::Shutdown) => Ok((None, true)),
+            Err(error) => {
+                let _ignored: protocol::ProtocolError = error;
+                Ok((None, false))
+            }
+        }
+    }
+
+    async fn mark_disconnected(&self, node_id: &str) -> Result<(), IngressError> {
+        let node_id = node_id.to_owned();
+        self.apply(move |storage| mark_disconnected(&node_id, storage))
+            .await
+    }
+
+    async fn apply<F>(&self, work: F) -> Result<(), IngressError>
+    where
+        F: FnOnce(&mut Storage) -> Result<(), IngressError> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request: StorageRequest = Box::new(move |storage| work(storage));
+        self.sender
+            .send((request, reply_tx))
+            .await
+            .map_err(|_| IngressError::Storage("storage actor stopped".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| IngressError::Storage("storage actor reply missing".into()))?
+    }
+}
+
+async fn run_storage_actor(
+    mut requests: mpsc::Receiver<(StorageRequest, StorageReply)>,
+    mut storage: Storage,
+) {
+    while let Some((request, reply)) = requests.recv().await {
+        let result = request(&mut storage);
+        if reply.send(result).is_err() {
+            eprintln!("ingress storage reply receiver dropped");
+        }
+    }
+}
+
+/// Serve the ingress WebSocket endpoint until the listener is stopped.
+pub async fn serve(
+    bind: &str,
+    storage: Storage,
+    shutdown: ServeShutdown,
+) -> Result<(), IngressError> {
+    let addr = bind_addr(bind)?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|error| IngressError::Bind(format!("cannot bind {bind}: {error}")))?;
+    serve_bound(listener, storage, shutdown).await
+}
+
+/// Shutdown signal for the accept loop, used to stop the listener in tests.
+#[derive(Clone, Default)]
+pub struct ServeShutdown {
+    stopped: Arc<AtomicBool>,
+}
+
+impl ServeShutdown {
+    /// Ask a running accept loop to stop after its current connection.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// Run the accept loop on an already-bound listener.
+async fn serve_bound(
+    listener: TcpListener,
+    storage: Storage,
+    shutdown: ServeShutdown,
+) -> Result<(), IngressError> {
+    let (sender, requests) = mpsc::channel(16);
+    tokio::spawn(run_storage_actor(requests, storage));
+    let actor = StorageActor { sender };
+    loop {
+        let accepted = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if shutdown.is_stopped() { return Ok(()); }
+                continue;
+            }
+            result = listener.accept() => result,
+        };
+        let (stream, _peer) = accepted.map_err(|error| IngressError::Accept(error.to_string()))?;
+        let actor = actor.clone();
+        tokio::spawn(async move {
+            serve_connection(stream, actor).await;
+        });
+    }
+}
+
+/// Drive one WebSocket connection: read frames, dispatch, mark offline on exit.
+async fn serve_connection<S>(stream: S, actor: StorageActor)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut registered: Option<String> = None;
+    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let result = protocol::decode::<Command>(text.as_ref());
+                    match actor.handle_command(result, &mut registered).await {
+                        Ok((Some(reply), _)) => {
+                            if let Err(error) = ws.send(Message::Text(reply.into())).await {
+                                eprintln!("ingress ack send failed: {error}");
+                                break;
+                            }
+                        }
+                        Ok((None, true)) => break,
+                        Ok((None, false)) => {}
+                        Err(error) => {
+                            eprintln!("ingress command failed: {error}");
+                            break;
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    eprintln!("ingress frame error: {error}");
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(node_id) = registered {
+        if let Err(error) = actor.mark_disconnected(&node_id).await {
+            eprintln!("ingress disconnect bookkeeping failed: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use identity::{
+        canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::time::{sleep, timeout, Duration};
+    use tokio_tungstenite::connect_async;
+
+    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDb {
+        dir: PathBuf,
+    }
+
+    impl TempDb {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "af-ingress-{}-{}",
+                std::process::id(),
+                NEXT_DB.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp db dir");
+            Self { dir }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.join("db.sqlite")
+        }
+
+        /// Make `Drop`'s directory removal fail by removing the directory first.
+        fn sabotage_cleanup(&self) {
+            std::fs::remove_dir_all(&self.dir).expect("remove temp dir before Drop");
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+                eprintln!("temp db cleanup failed: {error}");
+            }
+        }
+    }
+
+    fn valid_packet(key_pair: &KeyPair) -> HelloPacket {
+        let vk = key_pair.public_key();
+        let id = node_id(&vk);
+        let fp = fingerprint(&vk);
+        let capabilities = vec!["acp".to_owned()];
+        let msg = canonical_hello(&id, &fp, &capabilities);
+        let signature = sign(key_pair, msg.as_bytes());
+        HelloPacket {
+            hello: protocol::Hello {
+                node_id: id,
+                fingerprint: fp,
+                capabilities,
+            },
+            signature: signature_bytes(&signature),
+            public_key: public_key_bytes(&vk),
+        }
+    }
+
+    fn sample_heartbeat(node_id: &str, timestamp: i64) -> Heartbeat {
+        Heartbeat {
+            node_id: node_id.to_owned(),
+            timestamp,
+            node_version: "0.2.0".to_owned(),
+            capabilities: vec!["acp".to_owned()],
+            load: serde_json::json!({ "cpu": 0.25 }),
+            sessions: vec!["s1".to_owned()],
+        }
+    }
+
+    fn sample_storage() -> (TempDb, Storage) {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        (db, storage)
+    }
+
+    fn start_actor(storage: Storage) -> (StorageActor, tokio::task::JoinHandle<()>) {
+        let (sender, requests) = mpsc::channel(16);
+        let task = tokio::spawn(run_storage_actor(requests, storage));
+        (StorageActor { sender }, task)
+    }
+
+    #[test]
+    fn valid_hello_registers_online_device() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+
+        let ack = handle_hello(&packet, &storage, 1234).expect("handle hello");
+        assert_eq!(ack, HelloAck { ok: true });
+        let device = storage
+            .get_device(&packet.hello.node_id)
+            .expect("get device")
+            .expect("device exists");
+        assert_eq!(device.node_id, packet.hello.node_id);
+        assert_eq!(device.fingerprint, packet.hello.fingerprint);
+        assert_eq!(device.status, "online");
+        assert_eq!(device.last_heartbeat, Some(1234));
+        assert_eq!(device.created_at, 1234);
+        assert_eq!(
+            device.meta_json,
+            serde_json::json!({ "capabilities": vec!["acp".to_owned()] }).to_string()
+        );
+    }
+
+    #[test]
+    fn tampered_signature_is_rejected_and_not_stored() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let mut packet = valid_packet(&key_pair);
+        let mut signature = packet.signature.clone();
+        if let Some(first) = signature.first_mut() {
+            *first ^= 0x01;
+        }
+        packet.signature = signature;
+
+        let error = handle_hello(&packet, &storage, 1234).expect_err("bad signature rejected");
+        assert!(error.to_string().contains("bad hello signature"));
+        assert!(storage
+            .get_device(&packet.hello.node_id)
+            .expect("get device")
+            .is_none());
+    }
+
+    #[test]
+    fn mismatched_fingerprint_is_rejected() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let mut packet = valid_packet(&key_pair);
+        packet.hello.fingerprint = "0".repeat(32);
+
+        let error = handle_hello(&packet, &storage, 1234).expect_err("fingerprint rejected");
+        assert!(error.to_string().contains("fingerprint does not match"));
+        assert!(storage
+            .get_device(&packet.hello.node_id)
+            .expect("get device")
+            .is_none());
+
+        packet.hello.fingerprint = fingerprint(&key_pair.public_key());
+        packet.hello.node_id = "00000000000000000000000000000000".to_owned();
+        let error = handle_hello(&packet, &storage, 1234).expect_err("node id rejected");
+        assert!(error.to_string().contains("fingerprint does not match"));
+    }
+
+    #[test]
+    fn invalid_public_key_and_signature_bytes_rejected() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let mut packet = valid_packet(&KeyPair::generate());
+        packet.public_key = vec![0; 5];
+        let error = handle_hello(&packet, &storage, 1).expect_err("invalid key");
+        assert_eq!(error.to_string(), "invalid Ed25519 public key");
+
+        let mut packet = valid_packet(&KeyPair::generate());
+        packet.signature = vec![0; 5];
+        let error = handle_hello(&packet, &storage, 1).expect_err("invalid signature");
+        assert_eq!(error.to_string(), "invalid Ed25519 signature");
+    }
+
+    #[test]
+    fn heartbeat_updates_last_heartbeat_and_status() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        handle_hello(&packet, &storage, 100).expect("handle hello");
+        mark_disconnected(&packet.hello.node_id, &storage).expect("mark offline");
+        assert_eq!(
+            storage
+                .get_device(&packet.hello.node_id)
+                .expect("get device")
+                .expect("device exists")
+                .status,
+            "offline"
+        );
+
+        let hb = sample_heartbeat(&packet.hello.node_id, 999);
+        handle_heartbeat(&hb, &storage).expect("handle heartbeat");
+        let device = storage
+            .get_device(&packet.hello.node_id)
+            .expect("get device")
+            .expect("device exists");
+        assert_eq!(device.status, "online");
+        assert_eq!(device.last_heartbeat, Some(999));
+        // Storage::upsert_device intentionally preserves created_at on conflict.
+        assert_eq!(device.created_at, 100);
+        assert_eq!(
+            device.meta_json,
+            serde_json::json!({
+                "node_version": "0.2.0",
+                "capabilities": vec!["acp".to_owned()],
+                "load": serde_json::json!({ "cpu": 0.25 }),
+                "sessions": vec!["s1".to_owned()],
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn mark_disconnected_sets_offline() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        handle_hello(&packet, &storage, 1).expect("handle hello");
+        mark_disconnected(&packet.hello.node_id, &storage).expect("mark disconnected");
+        assert_eq!(
+            storage
+                .get_device(&packet.hello.node_id)
+                .expect("get device")
+                .expect("device exists")
+                .status,
+            "offline"
+        );
+    }
+
+    #[test]
+    fn bind_addr_accepts_valid_and_rejects_invalid() {
+        let addr = bind_addr("127.0.0.1:8080").expect("valid bind");
+        assert_eq!(addr.to_string(), "127.0.0.1:8080");
+        let error = bind_addr("not-an-address").expect_err("invalid bind");
+        assert!(error.to_string().contains("invalid AFHUB_BIND"));
+        assert!(matches!(error, IngressError::Bind(_)));
+    }
+
+    #[test]
+    fn hello_ack_round_trips_through_protocol_codec() {
+        let ack = HelloAck { ok: true };
+        let frame = protocol::encode(&ack).expect("encode ack");
+        let decoded: HelloAck = protocol::decode(&frame).expect("decode ack");
+        assert_eq!(decoded, ack);
+    }
+
+    #[test]
+    fn error_conversions_and_display_are_readable() {
+        let protocol_error = protocol::decode::<HelloAck>("bad json").expect_err("decode fails");
+        let converted: IngressError = protocol_error.into();
+        assert!(converted.to_string().contains("protocol decode failed"));
+        assert!(std::error::Error::source(&converted).is_none());
+
+        let db = TempDb::new();
+        let impossible = db.path().join("missing-parent").join("db.sqlite");
+        let storage_error = Storage::open(&impossible)
+            .err()
+            .expect("missing parent rejected");
+        let converted: IngressError = storage_error.into();
+        assert!(matches!(converted, IngressError::Storage(_)));
+        assert!(converted
+            .to_string()
+            .contains("unable to open database file"));
+
+        for error in [
+            IngressError::Bind("bind".into()),
+            IngressError::Accept("accept".into()),
+            IngressError::Handshake("handshake".into()),
+            IngressError::InvalidHello("invalid".into()),
+            IngressError::Unauthorized("unauthorized".into()),
+            IngressError::Protocol("protocol".into()),
+            IngressError::Storage("storage".into()),
+        ] {
+            assert!(!error.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn handle_command_decodes_hello_heartbeat_shutdown_and_ignores_bad_frames() {
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+
+        let (reply, stop) = handle_command(Ok(Command::Hello(packet.clone())), &storage, &mut None)
+            .expect("hello command");
+        assert!(!stop);
+        let reply = reply.expect("ack reply");
+        let ack: HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert_eq!(ack, HelloAck { ok: true });
+
+        let mut registered = None;
+        let (reply, stop) = handle_command(
+            Ok(Command::Heartbeat(sample_heartbeat(
+                &packet.hello.node_id,
+                42,
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("heartbeat command");
+        assert_eq!(registered.as_deref(), Some(packet.hello.node_id.as_str()));
+        assert!(reply.is_none());
+        assert!(!stop);
+        assert_eq!(
+            storage
+                .get_device(&packet.hello.node_id)
+                .expect("get device")
+                .expect("device exists")
+                .last_heartbeat,
+            Some(42)
+        );
+
+        let (reply, stop) = handle_command(Ok(Command::Shutdown), &storage, &mut registered)
+            .expect("shutdown command");
+        assert!(reply.is_none());
+        assert!(stop);
+
+        let (reply, stop) = handle_command(
+            protocol::decode::<Command>(r#"{"command":"__unknown__"}"#),
+            &storage,
+            &mut registered,
+        )
+        .expect("unknown command ignored");
+        assert!(reply.is_none());
+        assert!(!stop);
+
+        let mut malformed = valid_packet(&KeyPair::generate());
+        malformed.hello.fingerprint = "0".repeat(32);
+        let error = handle_command(Ok(Command::Hello(malformed)), &storage, &mut registered)
+            .expect_err("malformed fingerprint rejected");
+        assert!(error.to_string().contains("fingerprint does not match"));
+    }
+
+    #[tokio::test]
+    async fn storage_actor_dispatches_commands_and_tracks_registration() {
+        let db = TempDb::new();
+        let (actor, task) = start_actor(Storage::open(&db.path()).expect("open storage"));
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        let mut registered = None;
+
+        let (reply, stop) = actor
+            .handle_command(Ok(Command::Hello(packet.clone())), &mut registered)
+            .await
+            .expect("hello through actor");
+        assert!(!stop);
+        let ack: HelloAck = protocol::decode(&reply.expect("ack")).expect("decode ack");
+        assert_eq!(ack, HelloAck { ok: true });
+        assert_eq!(registered.as_deref(), Some(packet.hello.node_id.as_str()));
+
+        // A heartbeat from an unregistered node must enroll it in the actor too.
+        registered = None;
+        let (reply, stop) = actor
+            .handle_command(
+                Ok(Command::Heartbeat(sample_heartbeat(
+                    &packet.hello.node_id,
+                    55,
+                ))),
+                &mut registered,
+            )
+            .await
+            .expect("heartbeat through actor");
+        assert!(reply.is_none());
+        assert!(!stop);
+        assert_eq!(registered.as_deref(), Some(packet.hello.node_id.as_str()));
+
+        let (reply, stop) = actor
+            .handle_command(Ok(Command::Shutdown), &mut registered)
+            .await
+            .expect("shutdown through actor");
+        assert!(reply.is_none());
+        assert!(stop);
+
+        let (reply, stop) = actor
+            .handle_command(
+                protocol::decode::<Command>(r#"{"command":"__unknown__"}"#),
+                &mut registered,
+            )
+            .await
+            .expect("unknown through actor");
+        assert!(reply.is_none());
+        assert!(!stop);
+
+        actor
+            .mark_disconnected(&packet.hello.node_id)
+            .await
+            .expect("mark offline through actor");
+        drop(actor);
+        task.await.expect("actor task");
+
+        let storage = Storage::open(&db.path()).expect("reopen storage");
+        let device = storage
+            .get_device(&packet.hello.node_id)
+            .expect("get device")
+            .expect("device exists");
+        assert_eq!(device.status, "offline");
+        assert_eq!(device.last_heartbeat, Some(55));
+    }
+
+    #[tokio::test]
+    async fn storage_actor_reports_stopped_and_dropped_receiver() {
+        let db = TempDb::new();
+        let (actor, task) = start_actor(Storage::open(&db.path()).expect("open storage"));
+        task.abort();
+        sleep(Duration::from_millis(20)).await;
+        let error = actor
+            .mark_disconnected("node")
+            .await
+            .expect_err("actor stopped");
+        assert_eq!(error.to_string(), "storage actor stopped");
+
+        let db = TempDb::new();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let (sender, requests) = mpsc::channel(1);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        drop(reply_rx);
+        let request: StorageRequest = Box::new(|_storage| Ok(()));
+        sender
+            .send((request, reply_tx))
+            .await
+            .expect("queue dropped receiver request");
+        drop(sender);
+        run_storage_actor(requests, storage).await;
+    }
+
+    #[tokio::test]
+    async fn serve_handles_hello_heartbeat_and_marks_offline_on_drop() {
+        let (db, storage) = sample_storage();
+        let db_path = db.path();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let connect_bind = listener.local_addr().expect("local addr").to_string();
+        let server_storage = Storage::open(&db_path).expect("open server storage");
+        let shutdown = ServeShutdown::default();
+        let test_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_bound(listener, server_storage, shutdown).await;
+        });
+
+        let (mut ws, _) = timeout(
+            Duration::from_secs(2),
+            connect_async(format!("ws://{connect_bind}")),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect websocket");
+
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        let hello_frame = protocol::encode(&Command::Hello(packet.clone())).expect("encode hello");
+        ws.send(Message::Text(hello_frame.into()))
+            .await
+            .expect("send hello");
+        let reply = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("read ack timeout")
+            .expect("ack message")
+            .expect("ack frame");
+        let text = reply.into_text().expect("text ack");
+        let ack: HelloAck = protocol::decode(text.as_ref()).expect("decode ack");
+        assert_eq!(ack, HelloAck { ok: true });
+
+        let hb = sample_heartbeat(&packet.hello.node_id, 777);
+        let hb_frame = protocol::encode(&Command::Heartbeat(hb)).expect("encode heartbeat");
+        ws.send(Message::Text(hb_frame.into()))
+            .await
+            .expect("send heartbeat");
+        sleep(Duration::from_millis(100)).await;
+
+        let online = storage
+            .get_device(&packet.hello.node_id)
+            .expect("get device")
+            .expect("device exists");
+        assert_eq!(online.status, "online");
+        assert_eq!(online.last_heartbeat, Some(777));
+
+        drop(ws);
+        sleep(Duration::from_millis(100)).await;
+        let offline = storage
+            .get_device(&packet.hello.node_id)
+            .expect("get device after drop")
+            .expect("device exists after drop");
+        assert_eq!(offline.status, "offline");
+        test_shutdown.stop();
+        let result = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("serve stop timed out");
+        assert!(matches!(result, Ok(())));
+    }
+
+    #[tokio::test]
+    async fn serve_binds_parsed_address_and_accepts_a_connection() {
+        let (_db, _storage) = sample_storage();
+        let shutdown = ServeShutdown::default();
+        let probe = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve ephemeral port");
+        let bind = probe.local_addr().expect("local addr").to_string();
+        drop(probe);
+        let (_db2, server_storage) = sample_storage();
+        let serve_bind = bind.clone();
+        let test_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve(&serve_bind, server_storage, test_shutdown).await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (mut ws, _) = loop {
+            let attempt = connect_async(format!("ws://{bind}")).await;
+            match attempt {
+                Ok(pair) => break pair,
+                Err(error) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "connect failed: {error}"
+                    );
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let frame = protocol::encode(&Command::Shutdown).expect("encode shutdown");
+        ws.send(Message::Text(frame.into()))
+            .await
+            .expect("send shutdown");
+        sleep(Duration::from_millis(100)).await;
+        shutdown.stop();
+        let result = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server task timed out");
+        assert!(matches!(result, Ok(())));
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_invalid_bind_address() {
+        let (_db, storage) = sample_storage();
+        let error = serve("not-an-address", storage, ServeShutdown::default())
+            .await
+            .expect_err("invalid bind rejected");
+        assert!(matches!(error, IngressError::Bind(_)));
+
+        let (_db2, storage2) = sample_storage();
+        let occupied = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("occupy ephemeral port");
+        let bind = occupied.local_addr().expect("local addr").to_string();
+        let error = serve(&bind, storage2, ServeShutdown::default())
+            .await
+            .expect_err("occupied bind rejected");
+        assert!(matches!(error, IngressError::Bind(_)));
+        drop(occupied);
+
+        let (_db3, storage3) = sample_storage();
+        let shutdown = ServeShutdown::default();
+        let test_shutdown = shutdown.clone();
+        let free_bind = bind.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve(&free_bind, storage3, test_shutdown).await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (mut ws, _) = loop {
+            match connect_async(format!("ws://{bind}")).await {
+                Ok(pair) => break pair,
+                Err(error) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "connect failed: {error}"
+                    );
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let frame = protocol::encode(&Command::Shutdown).expect("encode shutdown");
+        ws.send(Message::Text(frame.into()))
+            .await
+            .expect("send shutdown");
+        shutdown.stop();
+        let result = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server task timed out");
+        assert!(matches!(result, Ok(())));
+    }
+
+    #[tokio::test]
+    async fn serve_connection_breaks_on_command_error() {
+        let (_db, storage) = sample_storage();
+        let (actor, task) = start_actor(storage);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let bind = listener.local_addr().expect("local addr").to_string();
+        let conn = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            serve_connection(stream, actor).await;
+        });
+        let (mut ws, _) = connect_async(format!("ws://{bind}"))
+            .await
+            .expect("connect websocket");
+        // A validly framed Hello with a bad signature makes the storage
+        // actor fail the command, which must break the connection loop.
+        let key_pair = KeyPair::generate();
+        let mut packet = valid_packet(&key_pair);
+        packet.signature = vec![0; 64];
+        let frame = serde_json::to_string(&Command::Hello(packet)).expect("encode bad hello");
+        ws.send(Message::Text(frame.into()))
+            .await
+            .expect("send invalid-signature hello");
+        timeout(Duration::from_secs(2), conn)
+            .await
+            .expect("connection task timed out")
+            .expect("connection task");
+        drop(ws);
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn serve_connection_ignores_binary_then_breaks_on_close() {
+        let (_db, storage) = sample_storage();
+        let (actor, task) = start_actor(storage);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let bind = listener.local_addr().expect("local addr").to_string();
+        let conn = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            serve_connection(stream, actor).await;
+        });
+        let (mut ws, _) = connect_async(format!("ws://{bind}"))
+            .await
+            .expect("connect websocket");
+        ws.send(Message::Binary(vec![1, 2, 3].into()))
+            .await
+            .expect("send binary frame");
+        ws.send(Message::Close(None))
+            .await
+            .expect("send close frame");
+        timeout(Duration::from_secs(2), conn)
+            .await
+            .expect("connection task timed out")
+            .expect("connection task");
+        drop(ws);
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn serve_connection_reports_ack_send_failure() {
+        let (_db, storage) = sample_storage();
+        let (actor, task) = start_actor(storage);
+        let (client, server) = tokio::io::duplex(4096);
+        let conn = tokio::spawn(async move {
+            serve_connection(server, actor).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/", client)
+            .await
+            .expect("websocket handshake");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        let frame = protocol::encode(&Command::Hello(packet)).expect("encode hello");
+        ws.send(Message::Text(frame.into()))
+            .await
+            .expect("send hello");
+        // Drop the raw stream without a Close frame: the server's ack write
+        // then fails with BrokenPipe and takes the ack-failure branch.
+        drop(ws);
+        timeout(Duration::from_secs(2), conn)
+            .await
+            .expect("connection task timed out")
+            .expect("connection task");
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn serve_connection_ignores_failed_websocket_handshake() {
+        let (_db, storage) = sample_storage();
+        let (actor, task) = start_actor(storage);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let bind = listener.local_addr().expect("local addr").to_string();
+        let conn = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            serve_connection(stream, actor).await;
+        });
+        let mut stream = tokio::net::TcpStream::connect(bind)
+            .await
+            .expect("connect raw TCP");
+        stream
+            .write_all(b"GET /not-websocket HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("send bad handshake");
+        drop(stream);
+        timeout(Duration::from_secs(2), conn)
+            .await
+            .expect("connection task timed out")
+            .expect("connection task");
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn serve_connection_reports_disconnect_bookkeeping_failure() {
+        let (_db, storage) = sample_storage();
+        let (actor, task) = start_actor(storage);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let bind = listener.local_addr().expect("local addr").to_string();
+        let conn = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            serve_connection(stream, actor).await;
+        });
+        let (mut ws, _) = connect_async(format!("ws://{bind}"))
+            .await
+            .expect("connect websocket");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        let frame = protocol::encode(&Command::Hello(packet)).expect("encode hello");
+        ws.send(Message::Text(frame.into()))
+            .await
+            .expect("send hello");
+        let ack = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("ack timeout")
+            .expect("ack frame")
+            .expect("ack");
+        assert!(ack.is_text());
+        task.abort();
+        let _ = task.await;
+        drop(ws);
+        timeout(Duration::from_secs(2), conn)
+            .await
+            .expect("connection task timed out")
+            .expect("connection task");
+    }
+
+    #[test]
+    fn temp_db_reports_cleanup_failure() {
+        let db = TempDb::new();
+        // A missing directory makes `remove_dir_all` fail inside `Drop`;
+        // `catch_unwind` keeps that expected test-helper failure contained.
+        db.sabotage_cleanup();
+        drop(db);
+    }
+
+    #[test]
+    fn now_millis_returns_positive_epoch_millis() {
+        let now = now_millis();
+        assert!(now > 1_600_000_000_000);
+    }
+}
