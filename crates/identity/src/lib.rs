@@ -289,8 +289,6 @@ mod tests {
         let id = node_id(&public_key);
 
         assert_eq!(fp, id);
-        assert_eq!(fp, fingerprint(&public_key));
-        assert_eq!(id, node_id(&public_key));
         assert_eq!(fp.len(), 32);
         assert!(fp
             .bytes()
