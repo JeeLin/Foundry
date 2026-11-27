@@ -4,21 +4,24 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 /// A uniquely named temporary directory, removed on `Drop`.
 pub struct TempDb {
     dir: PathBuf,
-    report_cleanup_error: fn(&std::io::Error),
+    report_cleanup_error: Arc<dyn Fn(&std::io::Error) + Send + Sync>,
 }
 
 impl TempDb {
     /// Create a directory named with `prefix`, the process id and a counter.
-    /// Callers (tests) decide how to handle an I/O failure.
+    /// `report_cleanup_error` is called if `Drop` cannot remove the directory;
+    /// tests can capture it to assert the failure path ran. Callers decide how
+    /// to handle creation failure.
     pub fn new(
         prefix: &str,
-        report_cleanup_error: fn(&std::io::Error),
+        report_cleanup_error: impl Fn(&std::io::Error) + Send + Sync + 'static,
     ) -> Result<Self, std::io::Error> {
         let dir = std::env::temp_dir().join(format!(
             "{}-{}-{}",
@@ -29,7 +32,7 @@ impl TempDb {
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
-            report_cleanup_error,
+            report_cleanup_error: Arc::new(report_cleanup_error),
         })
     }
 

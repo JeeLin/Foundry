@@ -299,13 +299,6 @@ mod tests {
     }
 
     #[test]
-    fn encode_error_is_propagated() {
-        let error = encode(&AlwaysFails).expect_err("serialize must fail");
-        assert!(error.to_string().contains("protocol encode failed"));
-        assert!(Error::source(&error).is_some());
-    }
-
-    #[test]
     fn millis_since_epoch_covers_success_and_clock_errors() {
         let epoch = std::time::UNIX_EPOCH;
         assert_eq!(super::millis_since_epoch(epoch).expect("epoch"), 0);

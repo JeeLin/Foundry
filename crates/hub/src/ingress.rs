@@ -33,6 +33,8 @@ pub enum IngressError {
     Storage(String),
     /// Frame encoding or decoding failed.
     Protocol(String),
+    /// System clock is unusable for recording receive time.
+    Clock(String),
 }
 
 impl fmt::Display for IngressError {
@@ -43,7 +45,8 @@ impl fmt::Display for IngressError {
             | Self::InvalidHello(msg)
             | Self::Unauthorized(msg)
             | Self::Storage(msg)
-            | Self::Protocol(msg) => write!(f, "{msg}"),
+            | Self::Protocol(msg)
+            | Self::Clock(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -139,20 +142,22 @@ pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(
             "heartbeat from unregistered device".into(),
         ));
     }
-    let fingerprint = existing
-        .and_then(|device| {
-            if device.fingerprint.is_empty() {
-                None
-            } else {
-                Some(device.fingerprint)
-            }
-        })
+    let existing = existing
         .ok_or_else(|| IngressError::Unauthorized("registered device has no fingerprint".into()))?;
+    if existing.fingerprint.is_empty() {
+        return Err(IngressError::Unauthorized(
+            "registered device has no fingerprint".into(),
+        ));
+    }
+    // `last_heartbeat` is the Hub receive time, not the client-signed timestamp.
+    // A signed timestamp can be replayed; the receive time cannot be forged by
+    // the node and is what "is this device still alive?" must be based on.
+    let received_at = now_millis()?;
     storage.upsert_device(&Device {
         node_id: hb.node_id.clone(),
-        fingerprint,
+        fingerprint: existing.fingerprint,
         status: DEVICE_STATUS_ONLINE.into(),
-        last_heartbeat: Some(hb.timestamp),
+        last_heartbeat: Some(received_at),
         meta_json: serde_json::json!({
             "node_version": hb.node_version,
             "capabilities": hb.capabilities,
@@ -160,7 +165,7 @@ pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(
             "sessions": hb.sessions,
         })
         .to_string(),
-        created_at: hb.timestamp,
+        created_at: existing.created_at,
     })?;
     Ok(())
 }
@@ -186,7 +191,7 @@ pub fn bind_addr(raw: &str) -> Result<SocketAddr, IngressError> {
 
 /// Current Unix time in milliseconds, with a readable error on clock failure.
 fn now_millis() -> Result<i64, IngressError> {
-    protocol::now_millis().map_err(|error| IngressError::Bind(error.to_string()))
+    protocol::now_millis().map_err(|error| IngressError::Clock(error.to_string()))
 }
 
 /// The single source of command semantics: both the synchronous test entry
@@ -425,17 +430,22 @@ mod tests {
         canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
     };
     use protocol::Heartbeat;
+    use std::sync::atomic::AtomicUsize;
     use test_support::TempDb;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::time::{sleep, timeout, Duration};
     use tokio_tungstenite::connect_async;
 
+    static CLEANUP_ERRORS: AtomicUsize = AtomicUsize::new(0);
+
+    fn report_cleanup_error(error: &std::io::Error) {
+        CLEANUP_ERRORS.fetch_add(1, Ordering::SeqCst);
+        eprintln!("temp db cleanup failed: {error}")
+    }
+
     fn ingress_temp_db() -> TempDb {
-        TempDb::new("af-ingress", |error| {
-            eprintln!("temp db cleanup failed: {error}")
-        })
-        .expect("create temp db dir")
+        TempDb::new("af-ingress", report_cleanup_error).expect("create temp db dir")
     }
 
     fn valid_packet(key_pair: &KeyPair) -> HelloPacket {
@@ -672,14 +682,27 @@ mod tests {
             "offline"
         );
 
-        let hb = valid_heartbeat_packet(&key_pair, 999);
+        // Use a heartbeat timestamp far in the past to prove `last_heartbeat`
+        // records Hub receive time rather than echoing the client value.
+        let stale_client_time = 1;
+        let hb = valid_heartbeat_packet(&key_pair, stale_client_time);
+        let before = now_millis().expect("clock before");
         handle_heartbeat(&hb, &storage).expect("handle heartbeat");
+        let after = now_millis().expect("clock after");
         let device = storage
             .get_device(&packet.hello.node_id)
             .expect("get device")
             .expect("device exists");
         assert_eq!(device.status, "online");
-        assert_eq!(device.last_heartbeat, Some(999));
+        let recorded = device.last_heartbeat.expect("last_heartbeat set");
+        assert!(
+            recorded >= before && recorded <= after,
+            "last_heartbeat {recorded} must be Hub receive time in [{before}, {after}], not client time {stale_client_time}"
+        );
+        assert_ne!(
+            recorded, stale_client_time,
+            "must not echo client timestamp"
+        );
         assert_eq!(device.fingerprint, packet.hello.fingerprint);
         // Storage::upsert_device intentionally preserves created_at on conflict.
         assert_eq!(device.created_at, 100);
@@ -799,22 +822,26 @@ mod tests {
         .to_string()
         .contains("prior hello"));
         assert!(unregistered.is_none());
+        let hb_before = now_millis().expect("clock before heartbeat command");
         let (reply, stop) = handle_command(
             Ok(Command::Heartbeat(valid_heartbeat_packet(&key_pair, 42))),
             &storage,
             &mut registered,
         )
         .expect("heartbeat command");
+        let hb_after = now_millis().expect("clock after heartbeat command");
         assert_eq!(registered.as_deref(), Some(packet.hello.node_id.as_str()));
         assert!(reply.is_none());
         assert!(!stop);
-        assert_eq!(
-            storage
-                .get_device(&packet.hello.node_id)
-                .expect("get device")
-                .expect("device exists")
-                .last_heartbeat,
-            Some(42)
+        let recorded = storage
+            .get_device(&packet.hello.node_id)
+            .expect("get device")
+            .expect("device exists")
+            .last_heartbeat
+            .expect("last_heartbeat set");
+        assert!(
+            recorded >= hb_before && recorded <= hb_after,
+            "last_heartbeat {recorded} must be Hub receive time in [{hb_before}, {hb_after}]"
         );
 
         let (reply, stop) = handle_command(Ok(Command::Shutdown), &storage, &mut registered)
@@ -907,7 +934,10 @@ mod tests {
             .expect("get device")
             .expect("device exists");
         assert_eq!(device.status, "offline");
-        assert_eq!(device.last_heartbeat, Some(55));
+        assert!(
+            device.last_heartbeat.expect("last_heartbeat set") >= 55,
+            "actor heartbeat must record Hub receive time, not client time 55"
+        );
     }
 
     #[tokio::test]
@@ -986,7 +1016,10 @@ mod tests {
             .expect("get device")
             .expect("device exists");
         assert_eq!(online.status, "online");
-        assert_eq!(online.last_heartbeat, Some(777));
+        assert!(
+            online.last_heartbeat.expect("last_heartbeat set") >= 777,
+            "integration heartbeat must record Hub receive time, not client time 777"
+        );
 
         drop(ws);
         sleep(Duration::from_millis(100)).await;
@@ -1246,11 +1279,16 @@ mod tests {
 
     #[test]
     fn temp_db_reports_cleanup_failure() {
+        let before = CLEANUP_ERRORS.load(Ordering::SeqCst);
         let db = ingress_temp_db();
-        // A missing directory makes `remove_dir_all` fail inside `Drop`;
-        // `catch_unwind` keeps that expected test-helper failure contained.
+        // Removing the directory first makes `Drop`'s `remove_dir_all` fail,
+        // which must flow through the shared reporting callback.
         db.sabotage_cleanup().expect("remove temp dir before Drop");
         drop(db);
+        assert!(
+            CLEANUP_ERRORS.load(Ordering::SeqCst) > before,
+            "Drop must report the cleanup failure through the shared callback"
+        );
     }
 
     #[test]

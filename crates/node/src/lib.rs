@@ -106,7 +106,6 @@ pub async fn connect(
     Ok(stream)
 }
 
-/// Build the signed heartbeat frame sent at each interval tick.
 /// Decode and validate a hello acknowledgement frame.
 ///
 /// Keeping this small parser in the library gives tests a stable entry point
@@ -146,6 +145,7 @@ where
     }
 }
 
+/// Build the signed heartbeat frame sent at each interval tick.
 pub fn heartbeat_frame(
     key_pair: &KeyPair,
     capabilities: &[String],

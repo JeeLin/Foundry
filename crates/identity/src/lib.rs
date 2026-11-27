@@ -193,9 +193,9 @@ pub fn canonical_heartbeat(
     )
 }
 
-/// Fully verify a signed heartbeat from byte-level inputs, re-deriving the
-/// claimed node_id and fingerprint from the public key instead of trusting the
-/// heartbeat body.
+/// Byte-level view of a signed heartbeat. The node_id is claimed on the wire;
+/// the fingerprint is derived from the public key and bound into the signature,
+/// so it is deliberately absent from this struct.
 pub struct HeartbeatClaim<'a> {
     pub public_key_bytes: &'a [u8],
     pub signature_bytes: &'a [u8],
@@ -386,17 +386,8 @@ mod tests {
 
     #[test]
     fn load_or_generate_reuses_key_and_rejects_loose_permissions() {
-        let dir = std::env::temp_dir().join(format!(
-            "af-identity-key-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("device.key");
+        let dir = test_support::TempDb::new("af-identity-key", |_| {}).expect("create temp dir");
+        let path = dir.path();
 
         let first = KeyPair::load_or_generate(&path).expect("generate");
         let second = KeyPair::load_or_generate(&path).expect("reuse");
@@ -418,8 +409,6 @@ mod tests {
                 Err(IdentityError::KeyStore(ref msg)) if msg.contains("insecure permissions 644")
             ));
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

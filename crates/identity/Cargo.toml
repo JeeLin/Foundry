@@ -9,3 +9,6 @@ sha2.workspace = true
 rand_core.workspace = true
 hex.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+test-support.workspace = true
