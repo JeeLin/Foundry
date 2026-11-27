@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { fetchDevices, login } from './api'
+import { fetchDevices, login, setup } from './api'
 import DeviceTable, { type DeviceView } from './components/DeviceTable.vue'
 import LoginPanel from './components/LoginPanel.vue'
 
@@ -10,13 +10,17 @@ const devices = ref<DeviceView[]>([])
 const loading = ref(false)
 const deviceError = ref<string | undefined>(undefined)
 
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 async function loadDevices() {
   loading.value = true
   deviceError.value = undefined
   try {
     devices.value = await fetchDevices()
   } catch (error) {
-    deviceError.value = error instanceof Error ? error.message : String(error)
+    deviceError.value = message(error)
   } finally {
     loading.value = false
   }
@@ -33,7 +37,22 @@ async function onLogin(password: string) {
     authenticated.value = true
     await loadDevices()
   } catch (error) {
-    loginError.value = error instanceof Error ? error.message : String(error)
+    loginError.value = message(error)
+  }
+}
+
+async function onSetup(token: string, password: string) {
+  if (token === '' || password === '') {
+    loginError.value = '设置令牌和密码不能为空'
+    return
+  }
+  loginError.value = undefined
+  try {
+    await setup(token, password)
+    authenticated.value = true
+    await loadDevices()
+  } catch (error) {
+    loginError.value = message(error)
   }
 }
 </script>
@@ -51,6 +70,7 @@ async function onLogin(password: string) {
       v-if="!authenticated"
       :error="loginError"
       @submit="onLogin"
+      @setup="onSetup"
     />
     <template v-else>
       <DeviceTable

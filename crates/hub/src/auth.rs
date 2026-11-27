@@ -8,12 +8,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use pbkdf2::pbkdf2_hmac_array;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const AUTH_FILE: &str = "auth.json";
-const SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const PASSWORD_KDF_ITERATIONS: u32 = 100_000;
 
 /// Failures raised while loading or updating the web auth state.
 #[derive(Debug)]
@@ -108,7 +109,7 @@ impl AuthState {
             }
         };
         let setup_token = match state.setup_token_hash.as_deref() {
-            Some(_) => read_or_regen_setup_token(&path, &mut state, now)?,
+            Some(_) => regen_setup_token(&path, &mut state, now)?,
             None => String::new(),
         };
         Ok((Self { path, state }, setup_token))
@@ -128,15 +129,16 @@ impl AuthState {
         if password.is_empty() {
             return Ok(None);
         }
-        let salt = random_hex(32)?;
-        let password_hash = hash_password(&salt, password);
-        self.state.setup_token_hash = None;
-        self.state.password_salt = Some(salt);
-        self.state.password_hash = Some(password_hash);
-        self.state.sessions.clear();
-        let token = new_session(&mut self.state, now)?;
-        write_state(&self.path, &self.state)?;
-        Ok(Some(token))
+        if password_hash_if_configured(
+            &self.state.password_salt,
+            &self.state.password_hash,
+            password,
+        )
+        .is_some()
+        {
+            return Ok(None);
+        }
+        self.install_password_and_issue(password, now).map(Some)
     }
 
     /// Verify a password and issue a new session token. `Ok(None)` means the
@@ -148,7 +150,7 @@ impl AuthState {
         ) else {
             return Ok(None);
         };
-        if !constant_eq(&hash_password(salt, password), expected) {
+        if !password_matches(salt, expected, password) {
             return Ok(None);
         }
         let token = new_session(&mut self.state, now)?;
@@ -196,24 +198,29 @@ impl AuthState {
         ) else {
             return Ok(None);
         };
-        if !constant_eq(&hash_password(salt, current_password), expected) {
+        if !password_matches(salt, expected, current_password) {
             return Ok(None);
         }
-        let new_salt = random_hex(32)?;
-        self.state.password_salt = Some(new_salt.clone());
-        self.state.password_hash = Some(hash_password(&new_salt, new_password));
+        self.install_password_and_issue(new_password, now).map(Some)
+    }
+
+    fn install_password_and_issue(
+        &mut self,
+        password: &str,
+        now: i64,
+    ) -> Result<String, AuthError> {
+        let salt = random_hex(32)?;
+        self.state.setup_token_hash = None;
+        self.state.password_salt = Some(salt.clone());
+        self.state.password_hash = Some(hash_password(&salt, password));
         self.state.sessions.clear();
         let token = new_session(&mut self.state, now)?;
         write_state(&self.path, &self.state)?;
-        Ok(Some(token))
+        Ok(token)
     }
 }
 
-fn read_or_regen_setup_token(
-    path: &Path,
-    state: &mut StoredState,
-    now: i64,
-) -> Result<String, AuthError> {
+fn regen_setup_token(path: &Path, state: &mut StoredState, now: i64) -> Result<String, AuthError> {
     let raw_token = random_hex(32)?;
     state.setup_token_hash = Some(hash_token(&raw_token));
     state.sessions.retain(|session| session.expires_at > now);
@@ -225,7 +232,7 @@ fn new_session(state: &mut StoredState, now: i64) -> Result<String, AuthError> {
     let raw_token = random_hex(32)?;
     state.sessions.push(StoredSession {
         token_hash: hash_token(&raw_token),
-        expires_at: now.saturating_add(SESSION_TTL_MS),
+        expires_at: now.saturating_add(crate::SESSION_TTL_MS),
     });
     Ok(raw_token)
 }
@@ -263,10 +270,27 @@ fn hash_token(token: &str) -> String {
 }
 
 fn hash_password(salt: &str, password: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(salt.as_bytes());
-    hasher.update(password.as_bytes());
-    hex::encode(hasher.finalize())
+    let output = pbkdf2_hmac_array::<Sha256, 32>(
+        password.as_bytes(),
+        salt.as_bytes(),
+        PASSWORD_KDF_ITERATIONS,
+    );
+    hex::encode(output)
+}
+
+fn password_matches(salt: &str, expected: &str, password: &str) -> bool {
+    constant_eq(&hash_password(salt, password), expected)
+}
+
+fn password_hash_if_configured(
+    salt: &Option<String>,
+    hash: &Option<String>,
+    password: &str,
+) -> Option<String> {
+    match (salt, hash) {
+        (Some(salt), Some(_)) => Some(hash_password(salt, password)),
+        _ => None,
+    }
 }
 
 fn constant_eq(left: &str, right: &str) -> bool {
@@ -343,6 +367,45 @@ mod tests {
     }
 
     #[test]
+    fn setup_rejects_different_password_after_password_is_installed() {
+        let db = temp_db();
+        let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        let session = state
+            .setup(&token, "pw", 1000)
+            .expect("setup")
+            .expect("session token");
+        let replay = state
+            .setup(&token, "another-password", 1001)
+            .expect("replay with different password");
+        assert!(replay.is_none());
+        assert!(state
+            .validate(&session, 1002)
+            .expect("original session stays valid"));
+        assert!(state
+            .login("another-password", 1002)
+            .expect("wrong login")
+            .is_none());
+    }
+
+    #[test]
+    fn setup_rejects_existing_password_when_setup_token_still_present() {
+        let db = temp_db();
+        let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        let installed = state
+            .install_password_and_issue("pw", 1000)
+            .expect("install password");
+        state.state.setup_token_hash = Some(hash_token(&token));
+
+        let replay = state
+            .setup(&token, "another-password", 1001)
+            .expect("setup must reject an already installed password");
+
+        assert!(replay.is_none());
+        assert!(state.validate(&installed, 1002).expect("validate"));
+        assert!(state.login("pw", 1003).expect("login").is_some());
+    }
+
+    #[test]
     fn login_accepts_correct_password_and_rejects_wrong() {
         let db = temp_db();
         let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
@@ -385,10 +448,10 @@ mod tests {
             .expect("setup")
             .expect("session token");
         assert!(state
-            .validate(&session, 999 + SESSION_TTL_MS)
+            .validate(&session, 999 + crate::SESSION_TTL_MS)
             .expect("validate"));
         assert!(!state
-            .validate(&session, 1001 + SESSION_TTL_MS)
+            .validate(&session, 1001 + crate::SESSION_TTL_MS)
             .expect("validate"));
     }
 
@@ -451,10 +514,42 @@ mod tests {
     }
 
     #[test]
+    fn password_hash_uses_pbkdf2_and_salted_output_differs() {
+        let hash_a = hash_password("salt-a", "correct horse battery staple");
+        let hash_b = hash_password("salt-b", "correct horse battery staple");
+        assert_ne!(hash_a, hash_b);
+        assert_eq!(
+            hash_a,
+            hash_password("salt-a", "correct horse battery staple")
+        );
+        assert_ne!(hash_a, hash_password("salt-a", "wrong password"));
+        assert_eq!(hash_a.len(), 64);
+    }
+
+    #[test]
+    fn password_hash_if_configured_handles_every_credential_shape() {
+        assert_eq!(
+            password_hash_if_configured(&Some("salt".to_owned()), &Some("hash".to_owned()), "pw")
+                .as_deref(),
+            Some(hash_password("salt", "pw").as_str())
+        );
+        assert!(password_hash_if_configured(&None, &Some("hash".to_owned()), "pw").is_none());
+        assert!(password_hash_if_configured(&Some("salt".to_owned()), &None, "pw").is_none());
+    }
+
+    #[test]
     fn constant_eq_covers_all_branches() {
         assert!(constant_eq("abc", "abc"));
         assert!(!constant_eq("ab", "abc"));
         assert!(!constant_eq("abd", "abc"));
+    }
+
+    #[test]
+    fn password_matches_rejects_wrong_password_and_hash() {
+        let hash = hash_password("salt", "pw");
+        assert!(password_matches("salt", &hash, "pw"));
+        assert!(!password_matches("salt", &hash, "bad"));
+        assert!(!password_matches("salt", "short", "pw"));
     }
 
     #[test]

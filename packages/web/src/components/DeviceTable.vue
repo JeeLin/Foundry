@@ -7,6 +7,11 @@ export interface DeviceView {
   created_at: string
 }
 
+const STATUS_PRESENTATION = {
+  online: { label: '在线', className: 'af-status--online' },
+  offline: { label: '离线', className: 'af-status--offline' },
+} as const
+
 defineProps<{
   devices: DeviceView[]
   loading: boolean
@@ -83,13 +88,13 @@ defineProps<{
             <td>
               <span
                 class="af-status"
-                :class="device.status === 'online' ? 'af-status--online' : 'af-status--offline'"
+                :class="STATUS_PRESENTATION[device.status].className"
               >
                 <span
                   class="af-status-dot"
                   aria-hidden="true"
                 />
-                <span>{{ device.status === 'online' ? '在线' : '离线' }}</span>
+                <span>{{ STATUS_PRESENTATION[device.status].label }}</span>
               </span>
             </td>
             <td class="af-table__time">

@@ -1,18 +1,39 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
-defineProps<{
+type Mode = 'login' | 'setup'
+
+const props = defineProps<{
   error?: string
 }>()
 
 const emit = defineEmits<{
   submit: [password: string]
+  setup: [token: string, password: string]
 }>()
 
+const mode = ref<Mode>('login')
 const password = ref('')
+const setupToken = ref('')
+const setupPassword = ref('')
+
+const title = computed(() => (mode.value === 'setup' ? '首次设置 AgentFleet' : '登录 AgentFleet'))
+const isSetup = computed(() => mode.value === 'setup')
+const notice = computed(() => (props.error ? undefined : isSetup.value ? '输入 Hub 启动时输出的 setup token 并设置新密码' : undefined))
+
+function switchMode(next: Mode) {
+  mode.value = next
+  password.value = ''
+  setupToken.value = ''
+  setupPassword.value = ''
+}
 
 function onSubmit() {
   emit('submit', password.value)
+}
+
+function onSetupSubmit() {
+  emit('setup', setupToken.value, setupPassword.value)
 }
 </script>
 
@@ -25,9 +46,87 @@ function onSubmit() {
       id="af-login-title"
       class="af-card__title"
     >
-      登录 AgentFleet
+      {{ title }}
     </h2>
-    <form @submit.prevent="onSubmit">
+    <div
+      class="af-tabs"
+      role="tablist"
+      aria-label="认证方式"
+    >
+      <button
+        id="af-login-tab"
+        class="af-tab"
+        type="button"
+        role="tab"
+        :aria-selected="!isSetup"
+        @click="switchMode('login')"
+      >
+        登录
+      </button>
+      <button
+        id="af-setup-tab"
+        class="af-tab"
+        type="button"
+        role="tab"
+        :aria-selected="isSetup"
+        @click="switchMode('setup')"
+      >
+        首次设置
+      </button>
+    </div>
+
+    <p
+      v-if="notice"
+      class="af-hint"
+    >
+      {{ notice }}
+    </p>
+
+    <form
+      v-if="isSetup"
+      @submit.prevent="onSetupSubmit"
+    >
+      <div class="af-field">
+        <label
+          class="af-label"
+          for="af-setup-token"
+        >Setup token</label>
+        <input
+          id="af-setup-token"
+          v-model="setupToken"
+          class="af-input"
+          type="text"
+          name="token"
+          autocomplete="off"
+          required
+        >
+      </div>
+      <div class="af-field">
+        <label
+          class="af-label"
+          for="af-setup-password"
+        >新密码</label>
+        <input
+          id="af-setup-password"
+          v-model="setupPassword"
+          class="af-input"
+          type="password"
+          name="new-password"
+          autocomplete="new-password"
+          required
+        >
+      </div>
+      <button
+        class="af-button"
+        type="submit"
+      >
+        首次设置
+      </button>
+    </form>
+    <form
+      v-else
+      @submit.prevent="onSubmit"
+    >
       <div class="af-field">
         <label
           class="af-label"

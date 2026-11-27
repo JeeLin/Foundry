@@ -1,6 +1,6 @@
 import type { DeviceView } from './components/DeviceTable.vue'
 
-export interface DevicePayload {
+interface DevicePayload {
   node_id: string
   fingerprint: string
   status: string
@@ -15,16 +15,24 @@ export function formatDeviceTime(millis: number | null): string {
   return new Date(millis).toISOString()
 }
 
-export async function login(password: string): Promise<void> {
-  const response = await fetch('/api/login', {
+async function postSession(path: '/api/login' | '/api/setup', body: object): Promise<void> {
+  const response = await fetch(path, {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify(body),
   })
   if (!response.ok) {
     throw new Error(response.status === 401 ? '密码错误' : `登录失败：HTTP ${response.status}`)
   }
+}
+
+export async function login(password: string): Promise<void> {
+  await postSession('/api/login', { password })
+}
+
+export async function setup(token: string, password: string): Promise<void> {
+  await postSession('/api/setup', { token, password })
 }
 
 export async function fetchDevices(): Promise<DeviceView[]> {

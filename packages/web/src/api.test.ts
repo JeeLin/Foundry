@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fetchDevices, formatDeviceTime, login } from './api'
+import { fetchDevices, formatDeviceTime, login, setup } from './api'
 
 describe('formatDeviceTime', () => {
   it('shows a dash for null and ISO time for a millisecond value', () => {
@@ -32,6 +32,33 @@ describe('login', () => {
 
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })))
     await expect(login('bad')).rejects.toThrow('登录失败：HTTP 503')
+  })
+})
+
+describe('setup', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('posts the setup token and password and resolves on success', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(setup('printed-token', 'initial-secret')).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledWith('/api/setup', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'printed-token', password: 'initial-secret' }),
+    })
+  })
+
+  it('throws readable errors for 401 and server failures', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 401 })))
+    await expect(setup('wrong-token', 'pw')).rejects.toThrow('密码错误')
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })))
+    await expect(setup('token', 'pw')).rejects.toThrow('登录失败：HTTP 500')
   })
 })
 

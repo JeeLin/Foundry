@@ -9,6 +9,7 @@ futures-util.workspace = true
 identity.workspace = true
 hex.workspace = true
 include_dir.workspace = true
+pbkdf2.workspace = true
 protocol.workspace = true
 rand_core.workspace = true
 serde.workspace = true

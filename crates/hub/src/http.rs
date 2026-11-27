@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use axum::extract::ws::{
     rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
 };
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{self, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,8 +25,12 @@ use crate::auth::{AuthError, AuthState};
 use crate::ingress::{self, IngressError};
 
 const SESSION_COOKIE: &str = "af_session";
-const SESSION_MAX_AGE_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// Node `afcli` hard-codes `ws://127.0.0.1:8080`, so the root WebSocket route
+/// stays authoritative. `/ws` remains an explicit alias for the Vite dev
+/// proxy; both paths are declared together here.
+const WS_PATHS: [&str; 2] = ["/", "/ws"];
 const UNAUTHORIZED: &str = "unauthorized";
+const DEVICE_ONLINE_THRESHOLD_MS: i64 = 15_000;
 
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
@@ -98,6 +102,11 @@ struct PasswordRequest {
 }
 
 #[derive(Serialize)]
+struct DeviceListPayload {
+    devices: Vec<DevicePayload>,
+}
+
+#[derive(Serialize)]
 struct DevicePayload {
     node_id: String,
     fingerprint: String,
@@ -113,16 +122,21 @@ pub fn router(state: AppState) -> Router {
 
 fn router_with_page(state: AppState, page: RootPage) -> Router {
     let RootPage { source } = page;
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/setup", post(setup))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/password", post(change_password))
         .route("/api/me", get(me))
-        .route("/api/devices", get(devices))
-        .route("/", get(root))
-        .route("/ws", get(root))
+        .route("/api/devices", get(devices));
+    for path in WS_PATHS {
+        router = router.route(path, get(root));
+    }
+    router
+        .route("/assets/{*path}", get(asset))
+        .fallback(get(fallback))
+        .layer(DefaultBodyLimit::disable())
         .layer(CookieManagerLayer::new())
         .with_state((state, source))
 }
@@ -166,14 +180,7 @@ async fn setup(
     let result = auth_result(state.auth.lock(), |auth| {
         auth.setup(&request.token, &request.password, now)
     });
-    match result {
-        Ok(Some(token)) => {
-            add_session_cookie(&cookies, &token);
-            StatusCode::OK.into_response()
-        }
-        Ok(None) => unauthorized(),
-        Err(response) => *response,
-    }
+    finish_auth(result, &cookies)
 }
 
 async fn login(
@@ -186,14 +193,7 @@ async fn login(
         Err(response) => return *response,
     };
     let result = auth_result(state.auth.lock(), |auth| auth.login(&request.password, now));
-    match result {
-        Ok(Some(token)) => {
-            add_session_cookie(&cookies, &token);
-            StatusCode::OK.into_response()
-        }
-        Ok(None) => unauthorized(),
-        Err(response) => *response,
-    }
+    finish_auth(result, &cookies)
 }
 
 async fn logout(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cookies) -> Response {
@@ -222,9 +222,13 @@ async fn change_password(
     let result = auth_result(state.auth.lock(), |auth| {
         auth.change_password(&request.current_password, &request.new_password, now)
     });
+    finish_auth(result, &cookies)
+}
+
+fn finish_auth(result: Result<Option<String>, HttpError>, cookies: &Cookies) -> Response {
     match result {
         Ok(Some(token)) => {
-            add_session_cookie(&cookies, &token);
+            add_session_cookie(cookies, &token);
             StatusCode::OK.into_response()
         }
         Ok(None) => unauthorized(),
@@ -262,24 +266,76 @@ async fn devices(State((state, _)): State<(AppState, HtmlSource)>, cookies: Cook
     }
     let result = storage_result(state.storage.lock(), |storage| storage.list_devices());
     match result {
-        Ok(devices) => Json(
-            devices
+        Ok(devices) => Json(DeviceListPayload {
+            devices: devices
                 .into_iter()
                 .map(|device| DevicePayload {
                     node_id: device.node_id,
                     fingerprint: device.fingerprint,
-                    status: device.status,
+                    status: device_status(device.last_heartbeat, now).to_string(),
                     last_heartbeat: device.last_heartbeat,
                     created_at: device.created_at,
                 })
                 .collect::<Vec<_>>(),
-        )
+        })
         .into_response(),
         Err(response) => *response,
     }
 }
 
+fn device_status(last_heartbeat: Option<i64>, now: i64) -> &'static str {
+    match last_heartbeat {
+        Some(heartbeat) if heartbeat <= now && now - heartbeat < DEVICE_ONLINE_THRESHOLD_MS => {
+            storage::DEVICE_STATUS_ONLINE
+        }
+        _ => storage::DEVICE_STATUS_OFFLINE,
+    }
+}
+
 async fn root(
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    State((state, source)): State<(AppState, HtmlSource)>,
+) -> Response {
+    match upgrade {
+        Ok(upgrade) => upgrade.on_upgrade(move |socket| serve_socket(socket, state)),
+        Err(_) => root_response(&source),
+    }
+}
+
+async fn asset(request: http::request::Parts) -> Response {
+    let requested = request.uri.path().trim_start_matches("/assets/");
+    let embedded_path = format!("assets/{requested}");
+    match crate::asset(&embedded_path) {
+        Some(bytes) => asset_response(requested, bytes),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn content_type_for(path: &str) -> &'static str {
+    if path.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn asset_response(path: &str, bytes: &'static [u8]) -> Response {
+    (
+        [(http::header::CONTENT_TYPE, content_type_for(path))],
+        bytes.to_vec(),
+    )
+        .into_response()
+}
+
+async fn fallback(
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     State((state, source)): State<(AppState, HtmlSource)>,
 ) -> Response {
@@ -455,7 +511,7 @@ fn finish_registration(state: &AppState, registered: Option<String>, outcome: So
 
 fn session_cookie(value: &str) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE, value.to_owned()))
-        .max_age(Duration::seconds(SESSION_MAX_AGE_SECONDS))
+        .max_age(Duration::seconds(crate::SESSION_TTL_MS / 1000))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
@@ -479,8 +535,7 @@ fn now_for(state: &AppState) -> Result<i64, HttpError> {
 }
 
 fn clock_error(error: &str) -> HttpError {
-    eprintln!("hub clock unavailable: {error}");
-    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    server_error("clock unavailable", error)
 }
 
 fn unauthorized() -> Response {
@@ -488,22 +543,23 @@ fn unauthorized() -> Response {
 }
 
 fn auth_error(error: AuthError) -> HttpError {
-    eprintln!("hub auth state error: {error}");
-    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    server_error("auth state error", error)
 }
 
 fn lock_error(error: impl std::fmt::Display) -> HttpError {
-    eprintln!("hub state lock poisoned: {error}");
-    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    server_error("state lock poisoned", error)
 }
 
 fn ingress_error(error: IngressError) -> HttpError {
-    eprintln!("hub ingress error: {error}");
-    Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    server_error("ingress error", error)
 }
 
 fn storage_error(error: storage::StorageError) -> HttpError {
-    eprintln!("hub storage error: {error:?}");
+    server_error("storage error", format!("{error:?}"))
+}
+
+fn server_error(prefix: &str, detail: impl std::fmt::Display) -> HttpError {
+    eprintln!("hub {prefix}: {detail}");
     Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -829,6 +885,120 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    async fn authenticated_devices(now: i64, last_heartbeat: Option<i64>) -> serde_json::Value {
+        let clock = Arc::new(move || Ok(now));
+        let fixture = fixture_with_clock(clock);
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        let session = session_from(&response);
+        let device = storage::Device {
+            node_id: "node-1".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+            status: storage::DEVICE_STATUS_ONLINE.to_owned(),
+            last_heartbeat,
+            meta_json: "{}".to_owned(),
+            created_at: 1000,
+        };
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .upsert_device(&device)
+            .expect("upsert device");
+        let response = with_cookie(&fixture.app, Method::GET, "/api/devices", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        let payload: serde_json::Value = serde_json::from_str(&body).expect("decode devices");
+        payload
+            .as_object()
+            .expect("device payload object")
+            .get("devices")
+            .expect("devices field")
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn devices_report_online_only_for_recent_heartbeats() {
+        let now = 60_000;
+        let online = authenticated_devices(now, Some(now - DEVICE_ONLINE_THRESHOLD_MS + 1)).await;
+        let stale = authenticated_devices(now, Some(now - DEVICE_ONLINE_THRESHOLD_MS)).await;
+        let future = authenticated_devices(now, Some(now + 1)).await;
+        let missing = authenticated_devices(now, None).await;
+        assert_eq!(online[0]["status"], storage::DEVICE_STATUS_ONLINE);
+        assert_eq!(stale[0]["status"], storage::DEVICE_STATUS_OFFLINE);
+        assert_eq!(future[0]["status"], storage::DEVICE_STATUS_OFFLINE);
+        assert_eq!(missing[0]["status"], storage::DEVICE_STATUS_OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn assets_served_from_embedded_dist_with_content_types() {
+        let fixture = fixture();
+        for (path, content_type, expected) in [
+            (
+                "/assets/index-CYsgJ7S7.js",
+                "text/javascript; charset=utf-8",
+                crate::asset("assets/index-CYsgJ7S7.js").expect("embedded js"),
+            ),
+            (
+                "/assets/index-D2uUCVSC.css",
+                "text/css; charset=utf-8",
+                crate::asset("assets/index-D2uUCVSC.css").expect("embedded css"),
+            ),
+        ] {
+            let response = fixture.request(Method::GET, path, "", None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .expect("content type")
+                    .to_str()
+                    .expect("content type string"),
+                content_type
+            );
+            assert_eq!(body_text(response).await.as_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn content_type_for_covers_known_and_unknown_extensions() {
+        assert_eq!(content_type_for("a.js"), "text/javascript; charset=utf-8");
+        assert_eq!(content_type_for("a.css"), "text/css; charset=utf-8");
+        assert_eq!(
+            content_type_for("a.json"),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(content_type_for("a.svg"), "image/svg+xml");
+        assert_eq!(content_type_for("a.html"), "text/html; charset=utf-8");
+        assert_eq!(content_type_for("a.bin"), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn missing_asset_returns_not_found() {
+        let fixture = fixture();
+        let response = fixture
+            .request(Method::GET, "/assets/missing.js", "", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn unknown_non_api_get_falls_back_to_embedded_index() {
+        let fixture = fixture();
+        let response = fixture
+            .request(Method::GET, "/some/client/route", "", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_text(response).await.as_bytes(),
+            crate::index_html().expect("embedded index html")
+        );
+    }
+
     #[tokio::test]
     async fn devices_requires_session_and_returns_storage_payload() {
         let fixture = fixture();
@@ -860,13 +1030,20 @@ mod tests {
         let response = with_cookie(&fixture.app, Method::GET, "/api/devices", &session).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_text(response).await;
-        let payload: Vec<serde_json::Value> = serde_json::from_str(&body).expect("decode devices");
-        assert_eq!(payload.len(), 1);
-        assert_eq!(payload[0]["node_id"], "node-1");
-        assert_eq!(payload[0]["fingerprint"], "fingerprint");
-        assert_eq!(payload[0]["status"], storage::DEVICE_STATUS_ONLINE);
-        assert_eq!(payload[0]["last_heartbeat"], 1234);
-        assert_eq!(payload[0]["created_at"], 5678);
+        let payload: serde_json::Value = serde_json::from_str(&body).expect("decode devices");
+        let devices = payload
+            .as_object()
+            .expect("device payload object")
+            .get("devices")
+            .expect("devices field")
+            .as_array()
+            .expect("devices array");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0]["node_id"], "node-1");
+        assert_eq!(devices[0]["fingerprint"], "fingerprint");
+        assert_eq!(devices[0]["status"], storage::DEVICE_STATUS_OFFLINE);
+        assert_eq!(devices[0]["last_heartbeat"], 1234);
+        assert_eq!(devices[0]["created_at"], 5678);
     }
 
     /// Poison a mutex on a dedicated thread so the guard is dropped while the
@@ -1171,6 +1348,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fallback_path_accepts_node_websocket() {
+        let fixture = fixture();
+        let (mut stream, task) = connect("/some-spa-route", fixture.state.clone()).await;
+        let key_pair = KeyPair::generate();
+        let packet = valid_hello(&key_pair);
+        let frame = protocol::encode(&Command::Hello(packet)).expect("encode hello");
+        stream
+            .send(WsMessage::Text(frame.into()))
+            .await
+            .expect("send hello");
+        let reply = receive_text(&mut stream).await;
+        let ack: protocol::HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert!(ack.ok);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn ws_path_accepts_websocket_and_rejects_bad_frames() {
         let fixture = fixture();
         let (mut stream, task) = connect("/ws", fixture.state.clone()).await;
@@ -1466,12 +1660,40 @@ mod tests {
     #[test]
     fn finish_registration_ignores_unregistered_and_non_terminal_exits() {
         let fixture = fixture();
+        let device = storage::Device {
+            node_id: "node-1".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+            status: storage::DEVICE_STATUS_ONLINE.to_owned(),
+            last_heartbeat: None,
+            meta_json: "{}".to_owned(),
+            created_at: 1000,
+        };
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .upsert_device(&device)
+            .expect("upsert device");
+
         finish_registration(&fixture.state, None, SocketExit::Closed);
         finish_registration(
             &fixture.state,
-            Some("node-1".to_owned()),
+            Some("node-2".to_owned()),
             SocketExit::Ignored,
         );
+
+        let devices = fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .list_devices()
+            .expect("list devices");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].node_id, device.node_id);
+        assert_eq!(devices[0].status, storage::DEVICE_STATUS_ONLINE);
+        assert_eq!(devices[0].last_heartbeat, None);
     }
 
     #[test]
@@ -1488,6 +1710,14 @@ mod tests {
             Some("node-1".to_owned()),
             SocketExit::CommandFailed(StatusCode::INTERNAL_SERVER_ERROR),
         );
+        assert!(fixture.state.storage.is_poisoned());
+        let error = fixture
+            .state
+            .storage
+            .lock()
+            .err()
+            .expect("poisoned storage");
+        assert!(format!("{error}").contains("poisoned lock"));
     }
 
     #[tokio::test]
@@ -1551,7 +1781,13 @@ mod tests {
         // Give the server loop time to classify the shutdown exit.
         tokio::time::sleep(StdDuration::from_millis(100)).await;
         task.abort();
-        let _ = fixture.db.as_ref();
+        assert!(fixture
+            .db
+            .as_ref()
+            .expect("fixture database")
+            .path()
+            .parent()
+            .is_some());
     }
 
     #[test]

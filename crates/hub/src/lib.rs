@@ -1,5 +1,10 @@
 use include_dir::{include_dir, Dir};
 
+/// Web session lifetime shared by server-side expiry and browser cookie age.
+/// Stored as milliseconds because expiry uses Unix millis; HTTP converts it to
+/// whole seconds for `Max-Age`.
+pub const SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 pub mod auth;
 pub mod http;
 pub mod ingress;
@@ -18,7 +23,7 @@ pub fn asset(path: &str) -> Option<&'static [u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asset, index_html};
+    use super::{asset, index_html, SESSION_TTL_MS};
 
     #[test]
     fn index_html_is_present_and_non_empty() {
@@ -35,5 +40,10 @@ mod tests {
     #[test]
     fn asset_returns_none_for_missing_file() {
         assert!(asset("definitely-missing-file").is_none());
+    }
+
+    #[test]
+    fn session_ttl_is_seven_days_in_milliseconds() {
+        assert_eq!(SESSION_TTL_MS, 7 * 24 * 60 * 60 * 1000);
     }
 }

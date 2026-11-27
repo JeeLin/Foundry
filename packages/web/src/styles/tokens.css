@@ -10,7 +10,6 @@
   --af-accent-soft: rgba(100, 216, 203, 0.12);
   --af-danger: #ff8a80;
   --af-success: #7ee0a8;
-  --af-warning: #e8c07d;
 
   /* typography */
   --af-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
@@ -26,7 +25,6 @@
   --af-line-xl: 28px;
 
   /* spacing: 4px rhythm */
-  --af-space-1: 4px;
   --af-space-2: 8px;
   --af-space-3: 12px;
   --af-space-4: 16px;

@@ -1,8 +1,23 @@
 use std::path::Path;
 
+use rusqlite::Row;
+
 /// Canonical device status values shared by all producers.
 pub const DEVICE_STATUS_ONLINE: &str = "online";
 pub const DEVICE_STATUS_OFFLINE: &str = "offline";
+
+const DEVICE_COLUMNS: &str = "node_id, fingerprint, status, last_heartbeat, meta_json, created_at";
+
+fn map_device(row: &Row<'_>) -> Result<Device, rusqlite::Error> {
+    Ok(Device {
+        node_id: row.get(0)?,
+        fingerprint: row.get(1)?,
+        status: row.get(2)?,
+        last_heartbeat: row.get(3)?,
+        meta_json: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -101,38 +116,20 @@ impl Storage {
     }
 
     pub fn get_device(&self, node_id: &str) -> Result<Option<Device>, StorageError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT node_id, fingerprint, status, last_heartbeat, meta_json, created_at FROM device WHERE node_id = ?1")?;
+        let sql = format!("SELECT {DEVICE_COLUMNS} FROM device WHERE node_id = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params![node_id])?;
         let row = rows.next()?;
         match row {
-            Some(row) => Ok(Some(Device {
-                node_id: row.get(0)?,
-                fingerprint: row.get(1)?,
-                status: row.get(2)?,
-                last_heartbeat: row.get(3)?,
-                meta_json: row.get(4)?,
-                created_at: row.get(5)?,
-            })),
+            Some(row) => map_device(row).map(Some).map_err(StorageError::Query),
             None => Ok(None),
         }
     }
 
     pub fn list_devices(&self) -> Result<Vec<Device>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT node_id, fingerprint, status, last_heartbeat, meta_json, created_at FROM device ORDER BY node_id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Device {
-                node_id: row.get(0)?,
-                fingerprint: row.get(1)?,
-                status: row.get(2)?,
-                last_heartbeat: row.get(3)?,
-                meta_json: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })?;
+        let sql = format!("SELECT {DEVICE_COLUMNS} FROM device ORDER BY node_id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_device)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::Query)
     }

@@ -7,11 +7,13 @@ import type { DeviceView } from './components/DeviceTable.vue'
 
 vi.mock('./api', () => ({
   login: vi.fn(),
+  setup: vi.fn(),
   fetchDevices: vi.fn(),
 }))
 
 const api = await import('./api')
 const mockedLogin = vi.mocked(api.login)
+const mockedSetup = vi.mocked(api.setup)
 const mockedFetch = vi.mocked(api.fetchDevices)
 
 async function login() {
@@ -24,11 +26,27 @@ async function login() {
   return wrapper
 }
 
+async function setup() {
+  const wrapper = mount(App, { attachTo: document.body })
+  await wrapper.get('#af-setup-tab').trigger('click')
+  const token = wrapper.get('#af-setup-token')
+  ;(token.element as HTMLInputElement).value = 'printed-token'
+  await token.trigger('input')
+  const password = wrapper.get('#af-setup-password')
+  ;(password.element as HTMLInputElement).value = 'initial-secret'
+  await password.trigger('input')
+  await wrapper.get('form').trigger('submit')
+  await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).exists()).toBe(true))
+  return wrapper
+}
+
 describe('App', () => {
   beforeEach(() => {
     mockedLogin.mockReset()
+    mockedSetup.mockReset()
     mockedFetch.mockReset()
     mockedLogin.mockResolvedValue(undefined)
+    mockedSetup.mockResolvedValue(undefined)
     mockedFetch.mockResolvedValue([])
   })
 
@@ -116,6 +134,55 @@ describe('App', () => {
     await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('plain login failure'))
   })
 
+  it('sets the initial password from a setup token and fetches devices', async () => {
+    const wrapper = await setup()
+    expect(mockedSetup).toHaveBeenCalledWith('printed-token', 'initial-secret')
+    expect(mockedFetch).toHaveBeenCalledTimes(1)
+    expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
+  })
+
+  it('shows setup validation errors without calling the API', async () => {
+    const wrapper = mount(App, { attachTo: document.body })
+    await wrapper.get('#af-setup-tab').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.get('[role="alert"]').text()).toBe('设置令牌和密码不能为空')
+    expect(mockedSetup).not.toHaveBeenCalled()
+    expect(mockedFetch).not.toHaveBeenCalled()
+    expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
+  })
+
+  it('shows a setup API error and stays on the setup panel', async () => {
+    mockedSetup.mockRejectedValue(new Error('密码错误'))
+    const wrapper = mount(App, { attachTo: document.body })
+    await wrapper.get('#af-setup-tab').trigger('click')
+    const token = wrapper.get('#af-setup-token')
+    ;(token.element as HTMLInputElement).value = 'wrong-token'
+    await token.trigger('input')
+    const password = wrapper.get('#af-setup-password')
+    ;(password.element as HTMLInputElement).value = 'pw'
+    await password.trigger('input')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('密码错误'))
+    expect(mockedSetup).toHaveBeenCalledWith('wrong-token', 'pw')
+    expect(mockedFetch).not.toHaveBeenCalled()
+    expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
+  })
+
+  it('shows a non-Error setup failure as a string', async () => {
+    mockedSetup.mockRejectedValue('plain setup failure')
+    const wrapper = mount(App, { attachTo: document.body })
+    await wrapper.get('#af-setup-tab').trigger('click')
+    const token = wrapper.get('#af-setup-token')
+    ;(token.element as HTMLInputElement).value = 'token'
+    await token.trigger('input')
+    const password = wrapper.get('#af-setup-password')
+    ;(password.element as HTMLInputElement).value = 'pw'
+    await password.trigger('input')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('plain setup failure'))
+  })
+
   it('shows a non-Error device failure as a string', async () => {
     mockedFetch.mockRejectedValue('plain device failure')
     const wrapper = await login()
@@ -126,8 +193,16 @@ describe('App', () => {
   it('re-fetches devices when the refresh button is clicked', async () => {
     const wrapper = await login()
     expect(mockedFetch).toHaveBeenCalledTimes(1)
-    await wrapper.get('button.af-button--quiet').trigger('click')
+    const refresh = wrapper.get('button.af-button--quiet')
+    expect((refresh.element as HTMLButtonElement).disabled).toBe(false)
+    expect(refresh.attributes('disabled')).toBeUndefined()
+    await refresh.trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
+  })
+
+  it('does not render the refresh button before authentication', () => {
+    const wrapper = mount(App, { attachTo: document.body })
+    expect(wrapper.find('button.af-button--quiet').exists()).toBe(false)
   })
 
   it('focus order is password input then login button', async () => {
@@ -201,13 +276,47 @@ describe('DeviceTable', () => {
 })
 
 describe('LoginPanel', () => {
-  it('emits the submitted password', async () => {
+  it('emits the submitted password and defaults to login mode', async () => {
     const wrapper = mount(LoginPanel)
+    expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
+    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('false')
+    expect(wrapper.find('.af-hint').exists()).toBe(false)
     const input = wrapper.get('#af-password')
     ;(input.element as HTMLInputElement).value = 'typed-secret'
     await input.trigger('input')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.emitted('submit')).toEqual([['typed-secret']])
+  })
+
+  it('emits setup credentials and explains first-run setup after switching tabs', async () => {
+    const wrapper = mount(LoginPanel)
+    await wrapper.get('#af-setup-tab').trigger('click')
+    expect(wrapper.get('h2').text()).toBe('首次设置 AgentFleet')
+    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('false')
+    expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('.af-hint').text()).toBe('输入 Hub 启动时输出的 setup token 并设置新密码')
+    const token = wrapper.get('#af-setup-token')
+    ;(token.element as HTMLInputElement).value = 'printed-token'
+    await token.trigger('input')
+    const password = wrapper.get('#af-setup-password')
+    ;(password.element as HTMLInputElement).value = 'new-secret'
+    await password.trigger('input')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('setup')).toEqual([['printed-token', 'new-secret']])
+  })
+
+  it('clears values when switching tabs and hides the hint when an error is shown', async () => {
+    const wrapper = mount(LoginPanel, { props: { error: '密码错误' } })
+    expect(wrapper.find('.af-hint').exists()).toBe(false)
+    await wrapper.get('#af-setup-tab').trigger('click')
+    const token = wrapper.get('#af-setup-token')
+    ;(token.element as HTMLInputElement).value = 'printed-token'
+    await token.trigger('input')
+    await wrapper.get('#af-login-tab').trigger('click')
+    await wrapper.get('#af-setup-tab').trigger('click')
+    expect((wrapper.get('#af-setup-token').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.get('[role="alert"]').text()).toBe('密码错误')
   })
 
   it('renders the supplied error text', () => {
