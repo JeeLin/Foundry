@@ -163,8 +163,8 @@ impl AuthState {
             return Ok(None);
         }
         // An already installed password must not be replaced through setup, even
-        // when a setup token is present. Checking configuration runs no PBKDF2;
-        // the old helper hashed once only to throw the hash away.
+        // when a setup token is present. Checking configuration runs no PBKDF2:
+        // presence of the stored salt/hash is enough to reject a repeat setup.
         if self.password_is_configured() {
             return Ok(None);
         }
