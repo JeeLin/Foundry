@@ -44,6 +44,9 @@ mod tests {
 
     #[test]
     fn session_ttl_is_seven_days_in_milliseconds() {
-        assert_eq!(SESSION_TTL_MS, 7 * 24 * 60 * 60 * 1000);
+        // Independent golden value: deliberately NOT derived from the
+        // definition of SESSION_TTL_MS. Changing the constant must require a
+        // conscious update here instead of silently passing the same formula.
+        assert_eq!(SESSION_TTL_MS, 604_800_000);
     }
 }

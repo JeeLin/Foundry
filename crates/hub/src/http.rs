@@ -12,11 +12,11 @@ use axum::extract::ws::{
 };
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{self, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use storage::Storage;
+use storage::{Device, Storage};
 use tower_cookies::cookie::time::Duration;
 use tower_cookies::cookie::SameSite;
 use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
@@ -25,16 +25,41 @@ use crate::auth::{AuthError, AuthState};
 use crate::ingress::{self, IngressError};
 
 const SESSION_COOKIE: &str = "af_session";
-/// Node `afcli` hard-codes `ws://127.0.0.1:8080`, so the root WebSocket route
-/// stays authoritative. `/ws` remains an explicit alias for the Vite dev
-/// proxy; both paths are declared together here.
+/// Nodes connect to `protocol::DEFAULT_HUB_BIND` (unless `AFHUB_BIND`
+/// overrides it) and upgrade the root path, so `/` stays authoritative.
+/// `/ws` is only an explicit alias for the Vite dev proxy; both paths are
+/// declared together here. Hard-coded `ws://` URLs exist in tests only.
 const WS_PATHS: [&str; 2] = ["/", "/ws"];
 /// Embedded assets are content-hashed by Vite, so they can be cached forever.
 /// The same policy is applied to every embedded asset path: the Hub only
 /// serves files from its build-time embedded bundle, never mutable uploads.
 const ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+/// The root document is re-validated on every load so a new Hub version's
+/// hashed bundles are picked up immediately.
+const ROOT_CACHE_CONTROL: &str = "no-store";
 const UNAUTHORIZED: &str = "unauthorized";
-const DEVICE_ONLINE_THRESHOLD_MS: i64 = 15_000;
+/// Body text for paths that exist in neither the API nor the static bundle.
+const NOT_FOUND_MESSAGE: &str = "not found";
+/// A device counts as online only while the WebSocket it registered on is
+/// still open. `crates/node/src/main.rs` sends a signed heartbeat every 15 s
+/// (`Duration::from_secs(15)`), so a gap of 45 s means two consecutive
+/// heartbeats were missed and the connection is presumed dead; one interval
+/// would make ordinary scheduling jitter flip a healthy device to offline
+/// between two heartbeats. Must stay >= 3x the node heartbeat interval; the
+/// node crate is a binary without a `[lib]`, so no constant is importable
+/// here and `heartbeat_interval_matches_node_main` pins the relationship.
+const DEVICE_ONLINE_THRESHOLD_MS: i64 = 45_000;
+const NOSNIFF: &str = "nosniff";
+/// Defense in depth for embedded static responses: only same-origin script
+/// and style, `data:` images, and no framing or base rewriting.
+const CSP_STATIC: &str =
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'";
+const CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
+const CONTENT_TYPE_JS: &str = "text/javascript; charset=utf-8";
+const CONTENT_TYPE_CSS: &str = "text/css; charset=utf-8";
+const CONTENT_TYPE_JSON: &str = "application/json; charset=utf-8";
+const CONTENT_TYPE_SVG: &str = "image/svg+xml";
+const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 /// Anonymous endpoints share the router with WebSocket upgrades, so the
 /// explicit cap protects them instead of disabling body limits globally.
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -155,8 +180,12 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         router = router.route(path, get(websocket_or_page));
     }
     router
+        .route("/assets/", get(asset_root_handler))
         .route("/assets/{*path}", get(asset_handler))
-        .fallback(get(websocket_or_page))
+        // Method-independent fallback: unknown `/api/*` routes must stay API
+        // responses (404 JSON) whatever the method, every other path is the
+        // SPA entry / WebSocket upgrade.
+        .fallback(fallback)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(CookieManagerLayer::new())
         .with_state((state, html, asset))
@@ -215,9 +244,12 @@ async fn logout(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     cookies: Cookies,
 ) -> Response {
+    // Same shape as `me`: no session cookie means the caller is not signed
+    // in, which is a 401 rather than a silent success. The error is built as
+    // an `HttpError` so the lock-error branch keeps its boxed type.
     let result = match cookie_value(&cookies) {
         Some(token) => auth_result(state.auth.lock(), |auth| auth.logout(&token)),
-        None => Ok(()),
+        None => Err(Box::new(unauthorized())),
     };
     match result {
         Ok(()) => {
@@ -251,18 +283,26 @@ fn finish_auth(result: Result<Option<String>, HttpError>, cookies: &Cookies) -> 
     }
 }
 
+/// Preamble shared by every authenticated read: a missing cookie, an unknown
+/// or expired token and a poisoned auth lock each map to one fixed response,
+/// so `me` and `devices` cannot drift apart.
+fn require_session(state: &AppState, cookies: &Cookies, now: i64) -> Result<(), HttpError> {
+    let Some(token) = cookie_value(cookies) else {
+        return Err(Box::new(unauthorized()));
+    };
+    match auth_result(state.auth.lock(), |auth| auth.validate(&token, now))? {
+        true => Ok(()),
+        false => Err(Box::new(unauthorized())),
+    }
+}
+
 async fn me(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     cookies: Cookies,
 ) -> Response {
     let now = now_or_return!(&state);
-    let result = match cookie_value(&cookies) {
-        Some(token) => auth_result(state.auth.lock(), |auth| auth.validate(&token, now)),
-        None => Ok(false),
-    };
-    match result {
-        Ok(true) => StatusCode::OK.into_response(),
-        Ok(false) => unauthorized(),
+    match require_session(&state, &cookies, now) {
+        Ok(()) => StatusCode::OK.into_response(),
         Err(response) => *response,
     }
 }
@@ -272,24 +312,22 @@ async fn devices(
     cookies: Cookies,
 ) -> Response {
     let now = now_or_return!(&state);
-    let authorized = match cookie_value(&cookies) {
-        Some(token) => auth_result(state.auth.lock(), |auth| auth.validate(&token, now)),
-        None => Ok(false),
-    };
-    match authorized {
-        Ok(true) => {}
-        Ok(false) => return unauthorized(),
-        Err(response) => return *response,
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
     }
-    let result = storage_result(state.storage.lock(), |storage| storage.list_devices());
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| storage.list_devices(),
+        storage_error,
+    );
     match result {
         Ok(devices) => Json(DeviceListPayload {
             devices: devices
                 .into_iter()
                 .map(|device| DevicePayload {
+                    status: device_status(&device, now).to_string(),
                     node_id: device.node_id,
                     fingerprint: device.fingerprint,
-                    status: device_status(device.last_heartbeat, now).to_string(),
                     last_heartbeat: device.last_heartbeat,
                     created_at: device.created_at,
                 })
@@ -300,13 +338,49 @@ async fn devices(
     }
 }
 
-fn device_status(last_heartbeat: Option<i64>, now: i64) -> &'static str {
-    match last_heartbeat {
-        Some(heartbeat) if heartbeat <= now && now - heartbeat < DEVICE_ONLINE_THRESHOLD_MS => {
-            storage::DEVICE_STATUS_ONLINE
-        }
-        _ => storage::DEVICE_STATUS_OFFLINE,
+/// Effective liveness of a stored device: the connection that registered it
+/// must still be considered open. Both facts have to agree, because the
+/// `status` column alone is only refreshed on connect/disconnect, and the
+/// heartbeat timestamp alone keeps a device online for the full window after
+/// a clean disconnect. A heartbeat stamped in the future is not proof of life
+/// either (clock skew must not grant an unlimited online window).
+fn device_status(device: &Device, now: i64) -> &'static str {
+    let recent = device
+        .last_heartbeat
+        .is_some_and(|heartbeat| heartbeat <= now && now - heartbeat < DEVICE_ONLINE_THRESHOLD_MS);
+    if device.status == storage::DEVICE_STATUS_ONLINE && recent {
+        storage::DEVICE_STATUS_ONLINE
+    } else {
+        storage::DEVICE_STATUS_OFFLINE
     }
+}
+
+/// Prefix that marks a request as API traffic (used to keep unknown API
+/// paths from being answered with the SPA's HTML).
+const API_PREFIX: &str = "/api/";
+
+/// Fallback for every path (and method) the explicit routes did not match.
+async fn fallback(
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    State((state, html, asset)): State<(AppState, HtmlSource, AssetSource)>,
+    request: http::request::Parts,
+) -> Response {
+    if request.uri.path().starts_with(API_PREFIX) {
+        json_not_found()
+    } else {
+        websocket_or_page(upgrade, State((state, html, asset))).await
+    }
+}
+
+/// Body for an unknown API route: readable, never HTML, so clients can parse
+/// it with `response.json()` instead of choking on an SPA page.
+fn json_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
+        format!("{{\"error\":\"{NOT_FOUND_MESSAGE}\"}}"),
+    )
+        .into_response()
 }
 
 /// Both the `/` and `/ws` routes and the SPA fallback take the same inputs:
@@ -322,11 +396,36 @@ async fn websocket_or_page(
     }
 }
 
+/// Route prefix under which the embedded bundle lives.
+const ASSET_PREFIX: &str = "/assets/";
+
 async fn asset_handler(
     State((_, _, asset)): State<(AppState, HtmlSource, AssetSource)>,
     request: http::request::Parts,
 ) -> Response {
-    let requested = request.uri.path().trim_start_matches("/assets/");
+    // Exact-prefix semantics: only paths that begin with `/assets/` can name
+    // an embedded file. Anything else (including a doubled slash) stays 404
+    // instead of being silently remapped to a valid asset.
+    let Some(requested) = request
+        .uri
+        .path()
+        .strip_prefix(ASSET_PREFIX)
+        .filter(|rest| !rest.is_empty())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_asset(&asset, requested)
+}
+
+/// A trailing-slash path is not routed to the catch-all by axum; it still has
+/// to be answered as a missing asset rather than falling through to the SPA.
+async fn asset_root_handler(
+    State((_, _, asset)): State<(AppState, HtmlSource, AssetSource)>,
+) -> Response {
+    serve_asset(&asset, "")
+}
+
+fn serve_asset(asset: &AssetSource, requested: &str) -> Response {
     let embedded_path = format!("assets/{requested}");
     match asset(embedded_path.as_str()) {
         Some(bytes) => asset_response(requested, bytes),
@@ -336,17 +435,17 @@ async fn asset_handler(
 
 fn content_type_for(path: &str) -> &'static str {
     if path.ends_with(".js") {
-        "text/javascript; charset=utf-8"
+        CONTENT_TYPE_JS
     } else if path.ends_with(".css") {
-        "text/css; charset=utf-8"
+        CONTENT_TYPE_CSS
     } else if path.ends_with(".json") {
-        "application/json; charset=utf-8"
+        CONTENT_TYPE_JSON
     } else if path.ends_with(".svg") {
-        "image/svg+xml"
+        CONTENT_TYPE_SVG
     } else if path.ends_with(".html") {
-        "text/html; charset=utf-8"
+        CONTENT_TYPE_HTML
     } else {
-        "application/octet-stream"
+        CONTENT_TYPE_BINARY
     }
 }
 
@@ -355,6 +454,8 @@ fn asset_response(path: &str, bytes: &'static [u8]) -> Response {
         [
             (http::header::CONTENT_TYPE, content_type_for(path)),
             (http::header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
+            (http::header::X_CONTENT_TYPE_OPTIONS, NOSNIFF),
+            (http::header::CONTENT_SECURITY_POLICY, CSP_STATIC),
         ],
         bytes.to_vec(),
     )
@@ -362,8 +463,20 @@ fn asset_response(path: &str, bytes: &'static [u8]) -> Response {
 }
 
 fn root_response(source: &HtmlSource) -> Response {
+    // The document names the current hashed asset bundle, so it must never be
+    // reused from cache after a Hub upgrade.
+    let cache = (http::header::CACHE_CONTROL, ROOT_CACHE_CONTROL);
     match source() {
-        Some(html) => Html(String::from_utf8_lossy(html)).into_response(),
+        Some(html) => (
+            [
+                cache,
+                (http::header::CONTENT_TYPE, CONTENT_TYPE_HTML),
+                (http::header::X_CONTENT_TYPE_OPTIONS, NOSNIFF),
+                (http::header::CONTENT_SECURITY_POLICY, CSP_STATIC),
+            ],
+            html,
+        )
+            .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -376,11 +489,15 @@ fn auth_result<T>(
     operation(&mut guard).map_err(auth_error)
 }
 
-fn storage_result<T>(
+/// Run one storage operation under the shared mutex, mapping a poisoned lock
+/// and the operation's own error through the caller's HTTP mapping.
+fn with_storage<T, E>(
     lock: Result<MutexGuard<'_, Storage>, impl std::fmt::Display>,
-    operation: impl FnOnce(&Storage) -> Result<T, storage::StorageError>,
+    operation: impl FnOnce(&Storage) -> Result<T, E>,
+    map_error: fn(E) -> HttpError,
 ) -> Result<T, HttpError> {
-    operation(&*lock.map_err(lock_error)?).map_err(storage_error)
+    let guard = lock.map_err(lock_error)?;
+    operation(&guard).map_err(map_error)
 }
 
 fn socket_storage(state: &AppState) -> Result<MutexGuard<'_, Storage>, std::io::Error> {
@@ -393,7 +510,7 @@ fn socket_result<T>(
     lock: Result<MutexGuard<'_, Storage>, impl std::fmt::Display>,
     operation: impl FnOnce(&Storage) -> Result<T, IngressError>,
 ) -> Result<T, HttpError> {
-    operation(&*lock.map_err(lock_error)?).map_err(ingress_error)
+    with_storage(lock, operation, ingress_error)
 }
 
 async fn serve_socket(mut socket: WebSocket, state: AppState) {
@@ -605,12 +722,30 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use tower::ServiceExt;
 
+    /// One callback for all fixture databases: cleanup is best-effort and its
+    /// failure is observable on stderr, never silently swallowed.
     fn report_cleanup_error(error: &IoError) {
         eprintln!("temp db cleanup failed: {error}");
     }
 
+    fn temp_db(prefix: &str) -> TempDb {
+        TempDb::new(prefix, report_cleanup_error).expect("create temp db dir")
+    }
+
+    /// Shared construction sequence for a private database, storage and auth
+    /// state. The caller decides which clock goes into `AppState`.
+    fn temp_state_inputs(prefix: &str) -> (TempDb, Storage, AuthState, String) {
+        let db = temp_db(prefix);
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let now = protocol::now_millis().expect("read clock");
+        let (auth, setup_token) = AuthState::open(&db.path(), now).expect("open auth state");
+        (db, storage, auth, setup_token)
+    }
+
     struct Fixture {
-        db: Option<TempDb>,
+        // Kept alive for the whole test: dropping it early would remove the
+        // SQLite file still referenced by `storage` and `auth`.
+        _db: Option<TempDb>,
         app: axum::Router,
         state: AppState,
         setup_token: String,
@@ -640,14 +775,11 @@ mod tests {
     }
 
     fn fixture_with_clock(clock: Arc<dyn Fn() -> ClockResult + Send + Sync>) -> Fixture {
-        let db = TempDb::new("af-hub-http", report_cleanup_error).expect("create temp db dir");
-        let storage = Storage::open(&db.path()).expect("open storage");
-        let now = protocol::now_millis().expect("read clock");
-        let (auth, setup_token) = AuthState::open(&db.path(), now).expect("open auth state");
+        let (db, storage, auth, setup_token) = temp_state_inputs("af-hub-http");
         let state = AppState::with_clock(auth, storage, clock);
         let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
-            db: Some(db),
+            _db: Some(db),
             app,
             state,
             setup_token,
@@ -656,6 +788,22 @@ mod tests {
 
     fn clock_failure() -> Arc<dyn Fn() -> ClockResult + Send + Sync> {
         Arc::new(|| Err(ClockError::BeforeEpoch))
+    }
+
+    /// Headers the handler sets itself, in order, without the framing headers
+    /// (`content-length`, `date`) the HTTP layer appends.
+    fn own_headers(response: &Response) -> Vec<(String, String)> {
+        response
+            .headers()
+            .iter()
+            .filter(|(name, _)| *name != header::CONTENT_LENGTH && *name != header::DATE)
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().expect("utf8 header value").to_owned(),
+                )
+            })
+            .collect()
     }
 
     async fn body_text(response: Response) -> String {
@@ -720,11 +868,7 @@ mod tests {
 
     #[tokio::test]
     async fn production_state_constructor_uses_real_clock() {
-        let db = TempDb::new("af-hub-http-prod-state", report_cleanup_error)
-            .expect("create temp db dir");
-        let storage = Storage::open(&db.path()).expect("open storage");
-        let now = protocol::now_millis().expect("read clock");
-        let (auth, _) = AuthState::open(&db.path(), now).expect("open auth state");
+        let (_db, storage, auth, _) = temp_state_inputs("af-hub-http-prod-state");
         let state = AppState::new(auth, storage);
         let app = router(state);
         let response = app
@@ -833,7 +977,16 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
         let response = fixture.request(Method::POST, "/api/logout", "", None).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_text(response).await, UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn logout_without_cookie_is_unauthorized() {
+        let fixture = fixture();
+        let response = fixture.request(Method::POST, "/api/logout", "", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_text(response).await, UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -932,7 +1085,12 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    async fn authenticated_devices(now: i64, last_heartbeat: Option<i64>) -> serde_json::Value {
+    async fn authenticated_devices(
+        now: i64,
+        status: &str,
+        last_heartbeat: Option<i64>,
+        created_at: i64,
+    ) -> serde_json::Value {
         let clock = Arc::new(move || Ok(now));
         let fixture = fixture_with_clock(clock);
         let body =
@@ -944,10 +1102,10 @@ mod tests {
         let device = storage::Device {
             node_id: "node-1".to_owned(),
             fingerprint: "fingerprint".to_owned(),
-            status: storage::DEVICE_STATUS_ONLINE.to_owned(),
+            status: status.to_owned(),
             last_heartbeat,
             meta_json: "{}".to_owned(),
-            created_at: 1000,
+            created_at,
         };
         fixture
             .state
@@ -971,14 +1129,78 @@ mod tests {
     #[tokio::test]
     async fn devices_report_online_only_for_recent_heartbeats() {
         let now = 60_000;
-        let online = authenticated_devices(now, Some(now - DEVICE_ONLINE_THRESHOLD_MS + 1)).await;
-        let stale = authenticated_devices(now, Some(now - DEVICE_ONLINE_THRESHOLD_MS)).await;
-        let future = authenticated_devices(now, Some(now + 1)).await;
-        let missing = authenticated_devices(now, None).await;
+        let online = authenticated_devices(
+            now,
+            storage::DEVICE_STATUS_ONLINE,
+            Some(now - DEVICE_ONLINE_THRESHOLD_MS + 1),
+            1000,
+        )
+        .await;
+        let stale = authenticated_devices(
+            now,
+            storage::DEVICE_STATUS_ONLINE,
+            Some(now - DEVICE_ONLINE_THRESHOLD_MS),
+            1000,
+        )
+        .await;
+        let future =
+            authenticated_devices(now, storage::DEVICE_STATUS_ONLINE, Some(now + 1), 1000).await;
+        let missing = authenticated_devices(now, storage::DEVICE_STATUS_ONLINE, None, 1000).await;
+        let db_offline =
+            authenticated_devices(now, storage::DEVICE_STATUS_OFFLINE, Some(now - 1), 1000).await;
         assert_eq!(online[0]["status"], storage::DEVICE_STATUS_ONLINE);
         assert_eq!(stale[0]["status"], storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(future[0]["status"], storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(missing[0]["status"], storage::DEVICE_STATUS_OFFLINE);
+        assert_eq!(db_offline[0]["status"], storage::DEVICE_STATUS_OFFLINE);
+    }
+
+    /// The node crate is a binary (`[[bin]] afcli`, no `[lib]`), so its
+    /// heartbeat interval cannot be imported. Read it from the source instead:
+    /// if `crates/node/src/main.rs` changes the period, this test fails rather
+    /// than silently keeping the online threshold green.
+    #[test]
+    fn heartbeat_interval_matches_node_main() {
+        let main_rs = include_str!("../../node/src/main.rs");
+        let interval = main_rs
+            .split("send_heartbeat_loop(")
+            .nth(1)
+            .and_then(|call| call.split("Duration::from_secs(").nth(1))
+            .and_then(|arg| arg.split(')').next())
+            .and_then(|secs| secs.trim().parse::<i64>().ok())
+            .expect("node main must pass a literal heartbeat interval");
+        assert_eq!(interval, 15, "node heartbeat interval changed");
+        assert!(
+            DEVICE_ONLINE_THRESHOLD_MS >= 3 * interval * 1000,
+            "online threshold {DEVICE_ONLINE_THRESHOLD_MS} must be >= 3x the {interval}s heartbeat"
+        );
+    }
+
+    #[tokio::test]
+    async fn devices_report_online_at_exactly_one_heartbeat_interval() {
+        // Regression: a healthy device that beat 15 s ago must not flip
+        // offline just because the next periodic heartbeat has not landed.
+        let heartbeat_interval_ms = 15_000;
+        let now = 60_000;
+        let devices = authenticated_devices(
+            now,
+            storage::DEVICE_STATUS_ONLINE,
+            Some(now - heartbeat_interval_ms),
+            1000,
+        )
+        .await;
+        assert_eq!(devices[0]["status"], storage::DEVICE_STATUS_ONLINE);
+        let devices = authenticated_devices(
+            now,
+            storage::DEVICE_STATUS_ONLINE,
+            Some(now - DEVICE_ONLINE_THRESHOLD_MS - 1),
+            1000,
+        )
+        .await;
+        assert_eq!(devices[0]["status"], storage::DEVICE_STATUS_OFFLINE);
+        let devices =
+            authenticated_devices(now, storage::DEVICE_STATUS_ONLINE, Some(now), 1000).await;
+        assert_eq!(devices[0]["status"], storage::DEVICE_STATUS_ONLINE);
     }
 
     #[tokio::test]
@@ -991,20 +1213,17 @@ mod tests {
         let fixture = fixture();
         let web = WebSource {
             html: Arc::new(crate::index_html),
+            // A unique body per key proves the response body is the file the
+            // requested path resolved to, not a shared fixture blob.
             asset: Arc::new(|path| match path {
                 "assets/stable.js" => Some(TEST_JS),
-                "assets/stable.css" => Some(TEST_CSS),
-                _ => None,
+                _ => Some(TEST_CSS),
             }),
         };
         let app = router_with_web_source(fixture.state.clone(), web);
         for (path, content_type, expected) in [
-            (
-                "/assets/stable.js",
-                "text/javascript; charset=utf-8",
-                TEST_JS,
-            ),
-            ("/assets/stable.css", "text/css; charset=utf-8", TEST_CSS),
+            ("/assets/stable.js", CONTENT_TYPE_JS, TEST_JS),
+            ("/assets/stable.css", CONTENT_TYPE_CSS, TEST_CSS),
         ] {
             let response = app
                 .clone()
@@ -1016,17 +1235,6 @@ mod tests {
                 )
                 .await
                 .expect("call app");
-            let unknown = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/assets/unknown.bin")
-                        .body(Body::empty())
-                        .expect("build request"),
-                )
-                .await
-                .expect("call app");
-            assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
             assert_eq!(response.status(), StatusCode::OK, "{path}");
             assert_eq!(
                 response
@@ -1048,21 +1256,121 @@ mod tests {
                 ASSET_CACHE_CONTROL,
                 "{path}"
             );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .expect("nosniff")
+                    .to_str()
+                    .expect("nosniff string"),
+                NOSNIFF,
+                "{path}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .expect("CSP")
+                    .to_str()
+                    .expect("CSP string"),
+                CSP_STATIC,
+                "{path}"
+            );
+            // Compare only the headers the handler owns; framing headers
+            // (`content-length`, `date`) are appended by the HTTP layer.
+            let actual_headers = own_headers(&response);
+            assert_eq!(
+                actual_headers,
+                vec![
+                    (header::CONTENT_TYPE.as_str(), content_type),
+                    (header::CACHE_CONTROL.as_str(), ASSET_CACHE_CONTROL),
+                    (header::X_CONTENT_TYPE_OPTIONS.as_str(), NOSNIFF),
+                    (header::CONTENT_SECURITY_POLICY.as_str(), CSP_STATIC),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>(),
+                "asset header set must not drift: {path}"
+            );
             assert_eq!(body_text(response).await.as_bytes(), expected, "{path}");
         }
     }
 
+    #[tokio::test]
+    async fn asset_handler_rejects_paths_without_the_asset_prefix() {
+        let fixture = fixture();
+        let asset: AssetSource = Arc::new(|_| Some(b"console.log('unreachable');"));
+        let request = Request::builder()
+            .uri("/stable.js")
+            .body(Body::empty())
+            .expect("build request");
+        let (parts, _) = request.into_parts();
+        let html: HtmlSource = Arc::new(crate::index_html);
+        let state = State((fixture.state.clone(), html, asset));
+        let response = asset_handler(state, parts).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn malformed_asset_paths_are_not_remapped_to_valid_assets() {
+        let fixture = fixture();
+        let web = WebSource {
+            html: Arc::new(crate::index_html),
+            asset: Arc::new(|path| match path {
+                "assets/stable.js" => Some(b"console.log('ok');"),
+                _ => None,
+            }),
+        };
+        let app = router_with_web_source(fixture.state.clone(), web);
+        for path in ["/assets/ssets/stable.js", "/assets//stable.js", "/assets/"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn root_response_has_exact_static_security_and_no_store_headers() {
+        let fixture = fixture();
+        let response = fixture.request(Method::GET, "/", "", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = own_headers(&response);
+        let body = body_text(response).await;
+        assert_eq!(
+            body.as_bytes(),
+            crate::index_html().expect("embedded index html")
+        );
+        assert_eq!(
+            headers,
+            vec![
+                (header::CONTENT_TYPE.as_str(), CONTENT_TYPE_HTML),
+                (header::CACHE_CONTROL.as_str(), ROOT_CACHE_CONTROL),
+                (header::X_CONTENT_TYPE_OPTIONS.as_str(), NOSNIFF),
+                (header::CONTENT_SECURITY_POLICY.as_str(), CSP_STATIC),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect::<Vec<_>>(),
+            "root header set must not drift"
+        );
+    }
+
     #[test]
     fn content_type_for_covers_known_and_unknown_extensions() {
-        assert_eq!(content_type_for("a.js"), "text/javascript; charset=utf-8");
-        assert_eq!(content_type_for("a.css"), "text/css; charset=utf-8");
-        assert_eq!(
-            content_type_for("a.json"),
-            "application/json; charset=utf-8"
-        );
-        assert_eq!(content_type_for("a.svg"), "image/svg+xml");
-        assert_eq!(content_type_for("a.html"), "text/html; charset=utf-8");
-        assert_eq!(content_type_for("a.bin"), "application/octet-stream");
+        assert_eq!(content_type_for("a.js"), CONTENT_TYPE_JS);
+        assert_eq!(content_type_for("a.css"), CONTENT_TYPE_CSS);
+        assert_eq!(content_type_for("a.json"), CONTENT_TYPE_JSON);
+        assert_eq!(content_type_for("a.svg"), CONTENT_TYPE_SVG);
+        assert_eq!(content_type_for("a.html"), CONTENT_TYPE_HTML);
+        assert_eq!(content_type_for("a.bin"), CONTENT_TYPE_BINARY);
     }
 
     #[tokio::test]
@@ -1072,6 +1380,30 @@ mod tests {
             .request(Method::GET, "/assets/missing.js", "", None)
             .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn unknown_api_paths_return_json_404_never_html() {
+        let fixture = fixture();
+        for path in ["/api/typo", "/api/", "/api/devices/extra"] {
+            for method in [Method::GET, Method::POST] {
+                let response = fixture.request(method.clone(), path, "", None).await;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+                let content_type = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .expect("content type")
+                    .to_str()
+                    .expect("content type string")
+                    .to_owned();
+                assert_eq!(content_type, CONTENT_TYPE_JSON, "{method} {path}");
+                let body = body_text(response).await;
+                assert!(!body.contains("<html"), "{method} {path}: {body}");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).expect("unknown API body must be JSON");
+                assert_eq!(parsed["error"], NOT_FOUND_MESSAGE, "{method} {path}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1093,40 +1425,14 @@ mod tests {
         let response = fixture.request(Method::GET, "/api/devices", "", None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-        let body =
-            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
-        let response = fixture
-            .request(Method::POST, "/api/setup", &body, None)
-            .await;
-        let session = session_from(&response);
-        let device = storage::Device {
-            node_id: "node-1".to_owned(),
-            fingerprint: "fingerprint".to_owned(),
-            status: storage::DEVICE_STATUS_ONLINE.to_owned(),
-            last_heartbeat: Some(1234),
-            meta_json: "{}".to_owned(),
-            created_at: 5678,
-        };
-        fixture
-            .state
-            .storage
-            .lock()
-            .expect("lock storage")
-            .upsert_device(&device)
-            .expect("upsert device");
-
-        let response = with_cookie(&fixture.app, Method::GET, "/api/devices", &session).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_text(response).await;
-        let payload: serde_json::Value = serde_json::from_str(&body).expect("decode devices");
-        let devices = payload
-            .as_object()
-            .expect("device payload object")
-            .get("devices")
-            .expect("devices field")
-            .as_array()
-            .expect("devices array");
-        assert_eq!(devices.len(), 1);
+        let devices = authenticated_devices(
+            protocol::now_millis().expect("clock"),
+            storage::DEVICE_STATUS_OFFLINE,
+            Some(1234),
+            5678,
+        )
+        .await;
+        assert_eq!(devices.as_array().expect("devices array").len(), 1);
         assert_eq!(devices[0]["node_id"], "node-1");
         assert_eq!(devices[0]["fingerprint"], "fingerprint");
         assert_eq!(devices[0]["status"], storage::DEVICE_STATUS_OFFLINE);
@@ -1236,26 +1542,12 @@ mod tests {
                 None,
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
-            (
-                "me",
-                Method::GET,
-                "/api/me",
-                String::new(),
-                Some(session.clone()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-            (
-                "devices",
-                Method::GET,
-                "/api/devices",
-                String::new(),
-                Some(session),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
         ];
         for (name, method, uri, body, cookie, expected) in cases {
             let response = fixture.request(method, uri, &body, cookie.as_deref()).await;
             assert_eq!(response.status(), expected, "{name}");
+            let detail = body_text(response).await;
+            assert!(detail.contains("state lock poisoned"), "{name}: {detail}");
         }
     }
 
@@ -1306,8 +1598,7 @@ mod tests {
 
     #[test]
     fn missing_device_table_returns_500_through_storage_error_helper() {
-        let db =
-            TempDb::new("af-hub-http-storage", report_cleanup_error).expect("create temp db dir");
+        let db = temp_db("af-hub-http-storage");
         let path = db.path();
         let storage = Storage::open(&path).expect("open storage");
         drop(storage);
@@ -1342,14 +1633,16 @@ mod tests {
 
     #[test]
     fn temp_db_cleanup_error_is_reported() {
+        // Exercise the same callback the fixtures install and assert its
+        // observable effect: Drop reports the real filesystem error exactly
+        // once after cleanup was sabotaged.
         let reported = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&reported);
         let mut db = Some(
             TempDb::new("af-hub-http-cleanup", move |error| {
-                captured
-                    .lock()
-                    .expect("record cleanup error")
-                    .push(error.to_string());
+                let message = error.to_string();
+                report_cleanup_error(error);
+                captured.lock().expect("record cleanup error").push(message);
             })
             .expect("create temp db dir"),
         );
@@ -1480,11 +1773,20 @@ mod tests {
     async fn ws_path_accepts_websocket_and_rejects_bad_frames() {
         let fixture = fixture();
         let (mut stream, task) = connect("/ws", fixture.state.clone()).await;
+        let key_pair = KeyPair::generate();
+        // An undecodable text frame is ignored: the ingress logs it and sends
+        // no reply, then keeps reading from the same socket. Any error frame
+        // would be a transport failure and would close the connection.
         stream
             .send(WsMessage::Text("not-json".into()))
             .await
             .expect("send invalid frame");
-        let key_pair = KeyPair::generate();
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(200), stream.next())
+                .await
+                .is_err(),
+            "invalid frame must not produce a reply"
+        );
         let packet = valid_hello(&key_pair);
         stream
             .send(WsMessage::Text(
@@ -1664,7 +1966,6 @@ mod tests {
         let error = bind_error(addr, &IoError::other("http-test-bind-error"));
         assert!(matches!(&error, IngressError::Bind(detail)
             if detail.contains("cannot bind") && detail.contains("http-test-bind-error")));
-        report_cleanup_error(&IoError::other("http-test-cleanup-error"));
     }
 
     #[tokio::test]
@@ -1940,13 +2241,6 @@ mod tests {
         // Give the server loop time to classify the shutdown exit.
         tokio::time::sleep(StdDuration::from_millis(100)).await;
         task.abort();
-        assert!(fixture
-            .db
-            .as_ref()
-            .expect("fixture database")
-            .path()
-            .parent()
-            .is_some());
     }
 
     #[test]

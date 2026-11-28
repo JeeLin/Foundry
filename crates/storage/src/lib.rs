@@ -19,6 +19,36 @@ fn map_device(row: &Row<'_>) -> Result<Device, rusqlite::Error> {
     })
 }
 
+/// Columns parsed out of [`DEVICE_COLUMNS`]. Every statement that touches the
+/// device table derives its column list from the same constant, so adding a
+/// column is a one-line change instead of a silent divergent second literal.
+fn device_column_names() -> Vec<&'static str> {
+    DEVICE_COLUMNS.split(',').map(str::trim).collect()
+}
+
+/// `?1, ?2, …` placeholders in [`DEVICE_COLUMNS`] order.
+fn device_placeholders() -> Vec<String> {
+    (1..=device_column_names().len())
+        .map(|index| format!("?{index}"))
+        .collect()
+}
+
+/// `INSERT … ON CONFLICT` for [`Storage::upsert_device`]. The insert list comes
+/// from [`DEVICE_COLUMNS`]; the conflict clause updates every column except the
+/// `node_id` key. Bind order is exactly [`DEVICE_COLUMNS`] order.
+fn upsert_device_sql() -> String {
+    let updates = device_column_names()
+        .into_iter()
+        .filter(|column| *column != "node_id")
+        .map(|column| format!("{column} = excluded.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "INSERT INTO device ({DEVICE_COLUMNS}) VALUES ({}) ON CONFLICT(node_id) DO UPDATE SET {updates}",
+        device_placeholders().join(", ")
+    )
+}
+
 #[derive(Debug)]
 pub enum StorageError {
     Open(rusqlite::Error),
@@ -96,13 +126,7 @@ impl Storage {
 
     pub fn upsert_device(&self, device: &Device) -> Result<(), StorageError> {
         self.conn.execute(
-            "INSERT INTO device (node_id, fingerprint, status, last_heartbeat, meta_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(node_id) DO UPDATE SET
-                fingerprint = excluded.fingerprint,
-                status = excluded.status,
-                last_heartbeat = excluded.last_heartbeat,
-                meta_json = excluded.meta_json",
+            &upsert_device_sql(),
             rusqlite::params![
                 device.node_id,
                 device.fingerprint,
@@ -237,6 +261,106 @@ mod tests {
         assert_eq!(marked.status, "offline");
         assert_eq!(marked.last_heartbeat, Some(200));
         assert_eq!(storage.get_device("missing").expect("get missing"), None);
+    }
+
+    #[test]
+    fn upsert_sql_is_derived_from_device_columns_in_both_directions() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+
+        // Ground truth is the shipped DDL, not `DEVICE_COLUMNS`: if the constant
+        // and the table diverge, `execute` fails with "table device has N
+        // columns but M values were supplied" — the original bug shape.
+        let mut stmt = storage
+            .conn
+            .prepare("PRAGMA table_info(device)")
+            .expect("prepare table_info");
+        let table_columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query table_info")
+            .collect::<Result<_, _>>()
+            .expect("collect table columns");
+        assert_eq!(
+            device_column_names(),
+            table_columns.iter().map(String::as_str).collect::<Vec<_>>(),
+            "DEVICE_COLUMNS and the device DDL must list the same columns in the same order"
+        );
+
+        // One placeholder per constant column, numbered 1..=N in constant order.
+        let expected_placeholders = (1..=table_columns.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>();
+        assert_eq!(device_placeholders(), expected_placeholders);
+
+        let sql = upsert_device_sql();
+        let (insert_clause, conflict_clause) = sql
+            .split_once(" ON CONFLICT(node_id) DO UPDATE SET ")
+            .expect("upsert SQL keeps its conflict clause");
+        assert_eq!(
+            insert_clause,
+            format!(
+                "INSERT INTO device ({DEVICE_COLUMNS}) VALUES ({})",
+                expected_placeholders.join(", ")
+            )
+        );
+        // Every non-key column is refreshed on conflict, and the key is not.
+        for column in table_columns
+            .iter()
+            .filter(|column| column.as_str() != "node_id")
+        {
+            assert!(
+                conflict_clause.contains(&format!("{column} = excluded.{column}")),
+                "conflict clause must update {column}"
+            );
+        }
+        assert!(!conflict_clause.contains("node_id = excluded.node_id"));
+        // The generated statement is valid SQLite against the shipped DDL.
+        assert!(storage.conn.prepare(&sql).is_ok());
+    }
+
+    #[test]
+    fn upsert_write_order_matches_device_columns() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        // Each binding lands in the constant's column position; swapping two
+        // binds in from_row/params would surface as a cross-column mismatch.
+        let device = Device {
+            node_id: "node-order".to_string(),
+            fingerprint: "fingerprint-order".to_string(),
+            status: DEVICE_STATUS_OFFLINE.to_string(),
+            last_heartbeat: Some(4242),
+            meta_json: "{\"order\":true}".to_string(),
+            created_at: 777,
+        };
+        storage.upsert_device(&device).expect("insert device");
+        let row: (String, String, String, Option<i64>, String, i64) = storage
+            .conn
+            .query_row(
+                &format!("SELECT {DEVICE_COLUMNS} FROM device WHERE node_id = ?1"),
+                rusqlite::params!["node-order"],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .expect("read back raw columns");
+        assert_eq!(
+            row,
+            (
+                device.node_id.clone(),
+                device.fingerprint.clone(),
+                device.status.clone(),
+                device.last_heartbeat,
+                device.meta_json.clone(),
+                device.created_at,
+            )
+        );
     }
 
     #[test]

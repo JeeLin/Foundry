@@ -1,8 +1,24 @@
 import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fetchDevices, formatDeviceTime, login, setup } from './api'
+import {
+  changePassword,
+  fetchDevices,
+  formatDeviceTime,
+  INITIALIZATION_MESSAGE,
+  login,
+  logout,
+  probeInitialized,
+  setup,
+  SETUP_TOKEN_HINT,
+} from './api'
 import DeviceTable from './components/DeviceTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
+
+const POST_JSON = {
+  method: 'POST',
+  credentials: 'same-origin',
+  headers: { 'Content-Type': 'application/json' },
+}
 
 describe('formatDeviceTime', () => {
   it('shows a dash for null and ISO time for a millisecond value', () => {
@@ -11,41 +27,47 @@ describe('formatDeviceTime', () => {
   })
 })
 
-describe('login', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
-  it('posts the password and resolves on success', async () => {
-    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(login('typed-secret')).resolves.toBeUndefined()
-    expect(fetchMock).toHaveBeenCalledWith('/api/login', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'typed-secret' }),
-    })
+describe('setup token hint', () => {
+  it('names Hub stderr as the token origin', () => {
+    expect(SETUP_TOKEN_HINT).toContain('首次使用请输入 Hub 启动时打印的 setup token')
+    expect(SETUP_TOKEN_HINT).toContain('stderr')
   })
 })
 
-describe('setup', () => {
+describe('session authentication', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
   })
 
-  it('posts the setup token and password and resolves on success', async () => {
+  it.each([
+    {
+      name: 'login',
+      call: () => login('typed-secret'),
+      path: '/api/login',
+      body: JSON.stringify({ password: 'typed-secret' }),
+    },
+    {
+      name: 'setup',
+      call: () => setup('printed-token', 'initial-secret'),
+      path: '/api/setup',
+      body: JSON.stringify({ token: 'printed-token', password: 'initial-secret' }),
+    },
+  ])('posts the $name credentials and resolves on success', async ({ call, path, body }) => {
     const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(setup('printed-token', 'initial-secret')).resolves.toBeUndefined()
-    expect(fetchMock).toHaveBeenCalledWith('/api/setup', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: 'printed-token', password: 'initial-secret' }),
+    await expect(call()).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledWith(path, {
+      ...POST_JSON,
+      body,
     })
+    // Each assertion stays individually falsifiable: wrong method, wrong
+    // credential content, missing cookie credentials or wrong body all fail.
+    const request = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit
+    expect(request.method).toBe('POST')
+    expect(request.body).toBe(body)
+    expect(request.credentials).toBe('same-origin')
+    expect(request.headers).toEqual({ 'Content-Type': 'application/json' })
   })
 })
 
@@ -57,19 +79,80 @@ describe('login/setup error responses', () => {
   it.each([
     { name: 'login 401', call: () => login('bad'), path: '/api/login', status: 401, message: '密码错误' },
     { name: 'login 5xx', call: () => login('bad'), path: '/api/login', status: 503, message: '登录失败：HTTP 503' },
-    { name: 'setup 401', call: () => setup('wrong-token', 'pw'), path: '/api/setup', status: 401, message: '密码错误' },
-    { name: 'setup 5xx', call: () => setup('token', 'pw'), path: '/api/setup', status: 500, message: '登录失败：HTTP 500' },
+    { name: 'setup 401', call: () => setup('wrong-token', 'pw'), path: '/api/setup', status: 401, message: 'setup token 不正确' },
+    { name: 'setup 5xx', call: () => setup('token', 'pw'), path: '/api/setup', status: 500, message: '设置失败：HTTP 500' },
   ])('throws readable errors for $name', async ({ call, path, status, message }) => {
     const fetchMock = vi.fn(async () => ({ ok: false, status }))
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(call()).rejects.toThrow(message)
     expect(fetchMock).toHaveBeenCalledWith(path, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
+      ...POST_JSON,
       body: expect.any(String),
     })
+  })
+})
+
+describe('probeInitialized', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it.each([
+    { status: 200, ok: true, expected: 'authenticated' },
+    { status: 401, ok: false, expected: 'unauthenticated' },
+  ])('maps a session probe to $expected', async ({ status, ok, expected }) => {
+    const fetchMock = vi.fn(async () => ({ ok, status }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(probeInitialized()).resolves.toBe(expected)
+    expect(fetchMock).toHaveBeenCalledWith('/api/me', { credentials: 'same-origin' })
+  })
+
+  it('reports an unreadable probe without guessing an initialization state', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })))
+    await expect(probeInitialized()).rejects.toThrow(INITIALIZATION_MESSAGE)
+  })
+})
+
+describe('logout', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('posts to /api/logout with session credentials', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(logout()).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledWith('/api/logout', POST_JSON)
+  })
+
+  it.each([401, 500])('reports a failed logout with HTTP %i', async (status) => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status })))
+    await expect(logout()).rejects.toThrow(`退出登录失败：HTTP ${status}`)
+  })
+})
+
+describe('changePassword', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('posts both fields required by PasswordRequest plus the session cookie', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(changePassword('old', 'new')).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledWith('/api/password', {
+      ...POST_JSON,
+      body: JSON.stringify({ current_password: 'old', new_password: 'new' }),
+    })
+  })
+
+  it.each([401, 500])('reports a failed password change with HTTP %i', async (status) => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status })))
+    await expect(changePassword('old', 'new')).rejects.toThrow(`修改密码失败：HTTP ${status}`)
   })
 })
 

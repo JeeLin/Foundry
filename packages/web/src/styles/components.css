@@ -204,7 +204,6 @@ body {
 }
 
 .af-table__id,
-.af-table__fingerprint,
 .af-table__time {
   font-variant-numeric: tabular-nums;
 }
@@ -249,4 +248,9 @@ body {
     transition: none;
     animation: none;
   }
+}
+
+.af-actions {
+  display: flex;
+  gap: var(--af-space-3);
 }

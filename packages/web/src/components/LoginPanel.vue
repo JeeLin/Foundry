@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { SETUP_TOKEN_HINT } from '../api'
 
 type Mode = 'login' | 'setup'
 
 const props = defineProps<{
+  /** Mode the panel opens in; `setup` makes the first-run entry visible on mount. */
+  initialMode?: Mode
   error?: string
 }>()
 
@@ -12,16 +15,24 @@ const emit = defineEmits<{
   setup: [token: string, password: string]
 }>()
 
-const mode = ref<Mode>('login')
+const mode = ref<Mode>(props.initialMode ?? 'login')
 const password = ref('')
 const setupToken = ref('')
 const setupPassword = ref('')
 
-const title = computed(() => (mode.value === 'setup' ? '首次设置 AgentFleet' : '登录 AgentFleet'))
 const isSetup = computed(() => mode.value === 'setup')
-const notice = computed(() => (props.error ? undefined : isSetup.value ? '输入 Hub 启动时输出的 setup token 并设置新密码' : undefined))
+const title = computed(() => (isSetup.value ? '首次设置 AgentFleet' : '登录 AgentFleet'))
+const notice = computed(() => {
+  if (props.error) {
+    return undefined
+  }
+  return isSetup.value ? SETUP_TOKEN_HINT : undefined
+})
 
 function switchMode(next: Mode) {
+  if (next === mode.value) {
+    return
+  }
   mode.value = next
   password.value = ''
   setupToken.value = ''

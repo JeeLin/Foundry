@@ -3,6 +3,7 @@ import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from '../device-status'
 
 export interface DeviceView {
   node_id: string
+  /** Same value as `node_id` on the Hub side; kept for payload fidelity, not rendered. */
   fingerprint: string
   status: typeof DEVICE_STATUS_ONLINE | typeof DEVICE_STATUS_OFFLINE
   last_heartbeat: string
@@ -60,10 +61,7 @@ defineProps<{
         <thead>
           <tr>
             <th scope="col">
-              节点 ID
-            </th>
-            <th scope="col">
-              指纹
+              设备 ID
             </th>
             <th scope="col">
               状态
@@ -83,9 +81,6 @@ defineProps<{
           >
             <td class="af-table__id">
               {{ device.node_id }}
-            </td>
-            <td class="af-table__fingerprint">
-              {{ device.fingerprint }}
             </td>
             <td>
               <span

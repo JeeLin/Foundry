@@ -108,9 +108,22 @@ impl AuthState {
                 )))
             }
         };
+        // Expired sessions are pruned on every open, not just when a setup token
+        // is re-issued: otherwise a store with `setup_token_hash == None` (the
+        // normal state after setup) grows its session list forever.
         let setup_token = match state.setup_token_hash.as_deref() {
-            Some(_) => regen_setup_token(&path, &mut state, now)?,
-            None => String::new(),
+            Some(_) => {
+                let raw_token = random_hex(32)?;
+                state.setup_token_hash = Some(hash_token(&raw_token));
+                prune_expired_sessions(&mut state, now);
+                write_state(&path, &state)?;
+                raw_token
+            }
+            None => {
+                prune_expired_sessions(&mut state, now);
+                write_state(&path, &state)?;
+                String::new()
+            }
         };
         Ok((Self { path, state }, setup_token))
     }
@@ -129,13 +142,10 @@ impl AuthState {
         if password.is_empty() {
             return Ok(None);
         }
-        if password_hash_if_configured(
-            &self.state.password_salt,
-            &self.state.password_hash,
-            password,
-        )
-        .is_some()
-        {
+        // An already installed password must not be replaced through setup, even
+        // when a setup token is present. Checking configuration runs no PBKDF2;
+        // the old helper hashed once only to throw the hash away.
+        if self.password_is_configured() {
             return Ok(None);
         }
         self.install_password_and_issue(password, now).map(Some)
@@ -192,42 +202,60 @@ impl AuthState {
         self.install_password_and_issue(new_password, now).map(Some)
     }
 
+    /// True only when a full salt + hash pair is installed and `password`
+    /// reproduces the stored hash. Half-installed credentials never match.
     fn password_configured_and_matches(&self, password: &str) -> bool {
+        match self.installed_password() {
+            Some((salt, expected)) => password_matches(salt, expected, password),
+            None => false,
+        }
+    }
+
+    /// True when a full salt + hash pair is installed. Runs no key derivation;
+    /// `setup` only needs this boolean, not a throwaway PBKDF2 result.
+    fn password_is_configured(&self) -> bool {
+        self.installed_password().is_some()
+    }
+
+    fn installed_password(&self) -> Option<(&str, &str)> {
         match (
             self.state.password_salt.as_deref(),
             self.state.password_hash.as_deref(),
         ) {
-            (Some(salt), Some(expected)) => password_matches(salt, expected, password),
-            _ => false,
+            (Some(salt), Some(expected)) => Some((salt, expected)),
+            _ => None,
         }
     }
 
+    /// Install `password` by copy-then-swap: build the new state off to the
+    /// side, persist it, and only then adopt it. If `write_state` fails the
+    /// in-memory state is untouched, so this process keeps authenticating with
+    /// exactly the password that is still on disk.
     fn install_password_and_issue(
         &mut self,
         password: &str,
         now: i64,
     ) -> Result<String, AuthError> {
         let salt = random_hex(32)?;
-        self.state.setup_token_hash = None;
-        self.state.password_salt = Some(salt.clone());
-        self.state.password_hash = Some(hash_password(&salt, password));
-        self.state.sessions.clear();
-        let token = new_session(&mut self.state, now)?;
-        write_state(&self.path, &self.state)?;
+        let mut next = self.state.clone();
+        next.setup_token_hash = None;
+        next.password_salt = Some(salt.clone());
+        next.password_hash = Some(hash_password(&salt, password));
+        next.sessions.clear();
+        let token = new_session(&mut next, now)?;
+        write_state(&self.path, &next)?;
+        self.state = next;
         Ok(token)
     }
 }
 
-fn regen_setup_token(path: &Path, state: &mut StoredState, now: i64) -> Result<String, AuthError> {
-    let raw_token = random_hex(32)?;
-    state.setup_token_hash = Some(hash_token(&raw_token));
+fn prune_expired_sessions(state: &mut StoredState, now: i64) {
     state.sessions.retain(|session| session.expires_at > now);
-    write_state(path, state)?;
-    Ok(raw_token)
 }
 
 fn new_session(state: &mut StoredState, now: i64) -> Result<String, AuthError> {
     let raw_token = random_hex(32)?;
+    prune_expired_sessions(state, now);
     state.sessions.push(StoredSession {
         token_hash: hash_token(&raw_token),
         expires_at: now.saturating_add(crate::SESSION_TTL_MS),
@@ -278,17 +306,6 @@ fn hash_password(salt: &str, password: &str) -> String {
 
 fn password_matches(salt: &str, expected: &str, password: &str) -> bool {
     constant_eq(&hash_password(salt, password), expected)
-}
-
-fn password_hash_if_configured(
-    salt: &Option<String>,
-    hash: &Option<String>,
-    password: &str,
-) -> Option<String> {
-    match (salt, hash) {
-        (Some(salt), Some(_)) => Some(hash_password(salt, password)),
-        _ => None,
-    }
 }
 
 fn constant_eq(left: &str, right: &str) -> bool {
@@ -438,6 +455,172 @@ mod tests {
     }
 
     #[test]
+    fn failed_persistence_leaves_memory_state_unchanged() {
+        let db = temp_db();
+        let db_path = db.path();
+        let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
+        let (mut state, setup_token) = AuthState::open(&db_path, 1001).expect("open");
+        state
+            .setup(&setup_token, "old-pw", 1001)
+            .expect("install old password")
+            .expect("session token");
+        // Re-arm a setup token in memory so the test can prove it survives a
+        // failed write. This is the state `regen_setup_token` leaves behind.
+        let armed = random_hex(32).expect("setup token");
+        state.state.setup_token_hash = Some(hash_token(&armed));
+        let disk_before = state.state.clone();
+        write_state(&auth_path, &disk_before).expect("persist armed state");
+
+        // Running as uid 0 bypasses chmod 0o500 on the auth directory: root can
+        // open the file for writing anyway, so that technique would NOT make
+        // `write_state` fail here. Replace auth.json with a directory instead;
+        // OpenOptions::open on a directory returns EISDIR for every user, which
+        // makes the persistence failure deterministic on every platform.
+        fs::remove_file(&auth_path).expect("remove auth state");
+        fs::create_dir(&auth_path).expect("create directory at auth path");
+
+        let error = state
+            .install_password_and_issue("new-pw", 2000)
+            .expect_err("write_state must fail");
+        assert!(matches!(error, AuthError::Io(_)));
+
+        // The old password is still the one in memory, exactly as on disk.
+        assert!(state.password_configured_and_matches("old-pw"));
+        assert!(!state.password_configured_and_matches("new-pw"));
+        // The original setup token is still present after the failed write.
+        assert_eq!(
+            state.state.setup_token_hash.as_deref(),
+            Some(hash_token(&armed).as_str())
+        );
+        assert!(fs::read(&auth_path).is_err());
+        // Restore a readable file so TempDb's recursive cleanup succeeds.
+        fs::remove_dir(&auth_path).expect("remove blocker directory");
+        fs::write(
+            &auth_path,
+            serde_json::to_vec(&disk_before).expect("encode auth state"),
+        )
+        .expect("restore auth state");
+    }
+
+    #[test]
+    fn failed_persistence_leaves_memory_state_unchanged_on_change_password() {
+        let db = temp_db();
+        let db_path = db.path();
+        let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
+        let (mut state, setup_token) = AuthState::open(&db_path, 1000).expect("open");
+        state.setup(&setup_token, "old-pw", 1000).expect("setup");
+        let disk_before = fs::read(&auth_path).expect("read auth state");
+
+        // Same deterministic EISDIR sabotage as the setup-path test: root can
+        // write through a read-only directory, but nobody can open a directory
+        // as a file for truncation.
+        fs::remove_file(&auth_path).expect("remove auth state");
+        fs::create_dir(&auth_path).expect("create directory at auth path");
+        assert!(state
+            .change_password("old-pw", "new-pw", 2000)
+            .expect_err("change_password must fail when persistence fails")
+            .to_string()
+            .contains("cannot open"));
+
+        assert!(state.password_configured_and_matches("old-pw"));
+        assert!(!state.password_configured_and_matches("new-pw"));
+        fs::remove_dir(&auth_path).expect("remove blocker directory");
+        fs::write(&auth_path, &disk_before).expect("restore auth state");
+    }
+
+    #[test]
+    fn expired_sessions_are_pruned_on_open() {
+        let db = temp_db();
+        let db_path = db.path();
+        let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
+        let (mut state, _) = AuthState::open(&db_path, 1000).expect("first open");
+        // Install the password directly so the setup token is consumed and
+        // `open` takes the `setup_token_hash == None` branch we want to test.
+        state
+            .install_password_and_issue("pw", 1000)
+            .expect("install password");
+        const COUNT: i64 = 3;
+        // Sessions are issued one second apart starting at 1000, so their
+        // expiries are base + 1..=COUNT + SESSION_TTL_MS. Re-open one
+        // millisecond past the LAST expiry: every session must be gone.
+        for step in 0..COUNT {
+            let now = 1000 + step;
+            assert!(state.login("pw", now).expect("login").is_some());
+        }
+        assert_eq!(
+            state.state.sessions.len(),
+            usize::try_from(COUNT + 1).expect("count")
+        );
+        let beyond = 1000 + COUNT + crate::SESSION_TTL_MS + 1;
+        drop(state);
+
+        // Every persisted session has expired. Re-open: `open` must prune in
+        // its `setup_token_hash == None` branch (the `Some` branch is covered
+        // by `prune_expired_sessions_on_open_with_setup_token_present`).
+        let (reopened, setup_token) =
+            AuthState::open(&db_path, beyond).expect("reopen after expiry");
+        assert!(setup_token.is_empty());
+        assert!(reopened.state.sessions.is_empty());
+
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&auth_path).expect("read auth state"))
+                .expect("parse auth state");
+        assert_eq!(
+            persisted
+                .get("sessions")
+                .and_then(serde_json::Value::as_array)
+                .expect("sessions array"),
+            &Vec::<serde_json::Value>::new()
+        );
+    }
+
+    #[test]
+    fn prune_expired_sessions_on_open_with_setup_token_present() {
+        let db = temp_db();
+        let db_path = db.path();
+        let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
+        let (state, _setup_token) = AuthState::open(&db_path, 1000).expect("first open");
+        // Prepare a stale session directly in the persisted JSON: pre-setup
+        // stores have no password to log in with. This exercises the `Some`
+        // branch of `open`, where a fresh setup token is minted on every open.
+        let persisted_path = auth_path.clone();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&persisted_path).expect("read auth state"))
+                .expect("parse auth state");
+        let stale = serde_json::json!({
+            "token_hash": "deadbeef",
+            "expires_at": 1000 + crate::SESSION_TTL_MS - 1,
+        });
+        stored
+            .get_mut("sessions")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("sessions array")
+            .push(stale);
+        fs::write(
+            &persisted_path,
+            serde_json::to_vec(&stored).expect("encode auth state"),
+        )
+        .expect("write auth state");
+        drop(state);
+
+        let beyond = 1000 + crate::SESSION_TTL_MS + 1;
+        let (reopened, fresh) =
+            AuthState::open(&db_path, beyond).expect("reopen with stale session");
+        assert!(!fresh.is_empty());
+        assert!(reopened.state.sessions.is_empty());
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&auth_path).expect("read auth state"))
+                .expect("parse auth state");
+        assert_eq!(
+            persisted
+                .get("sessions")
+                .and_then(serde_json::Value::as_array)
+                .expect("sessions array"),
+            &Vec::<serde_json::Value>::new()
+        );
+    }
+
+    #[test]
     fn expired_session_is_not_valid() {
         let db = temp_db();
         let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
@@ -525,14 +708,36 @@ mod tests {
     }
 
     #[test]
-    fn password_hash_if_configured_handles_every_credential_shape() {
-        assert_eq!(
-            password_hash_if_configured(&Some("salt".to_owned()), &Some("hash".to_owned()), "pw")
-                .as_deref(),
-            Some(hash_password("salt", "pw").as_str())
-        );
-        assert!(password_hash_if_configured(&None, &Some("hash".to_owned()), "pw").is_none());
-        assert!(password_hash_if_configured(&Some("salt".to_owned()), &None, "pw").is_none());
+    fn password_predicates_cover_every_credential_shape() {
+        let db = temp_db();
+        let (mut state, _) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        // Unconfigured: no hash, no salt; neither predicate burns PBKDF2.
+        assert!(state.installed_password().is_none());
+        assert!(!state.password_configured_and_matches("pw"));
+
+        // Salt only: half-written credentials never match.
+        state.state.password_salt = Some("salt".to_owned());
+        assert!(state.installed_password().is_none());
+        assert!(!state.password_configured_and_matches("pw"));
+
+        // Hash only: still half-written.
+        state.state.password_salt = None;
+        state.state.password_hash = Some(hash_password("salt", "pw"));
+        assert!(state.installed_password().is_none());
+        assert!(!state.password_configured_and_matches("pw"));
+
+        // Installed: the same predicate distinguishes match from mismatch, and
+        // both the setup guard and the login guard use it.
+        let (_, token) = AuthState::open(&db.path(), 1001).expect("reopen auth state");
+        assert!(!token.is_empty());
+        let (mut configured, token) = AuthState::open(&db.path(), 1002).expect("reopen for setup");
+        configured
+            .setup(&token, "pw", 1002)
+            .expect("setup password")
+            .expect("session token");
+        assert!(configured.installed_password().is_some());
+        assert!(configured.password_configured_and_matches("pw"));
+        assert!(!configured.password_configured_and_matches("bad"));
     }
 
     #[test]
@@ -548,30 +753,6 @@ mod tests {
         assert!(password_matches("salt", &hash, "pw"));
         assert!(!password_matches("salt", &hash, "bad"));
         assert!(!password_matches("salt", "short", "pw"));
-    }
-
-    #[test]
-    fn password_configured_and_matches_covers_missing_and_mismatched_credentials() {
-        let db = temp_db();
-        let (mut state, _) = AuthState::open(&db.path(), 1000).expect("open auth state");
-        assert!(!state.password_configured_and_matches("pw"));
-
-        state.state.password_salt = Some("salt".to_owned());
-        assert!(!state.password_configured_and_matches("pw"));
-
-        state.state.password_salt = None;
-        state.state.password_hash = Some(hash_password("salt", "pw"));
-        assert!(!state.password_configured_and_matches("pw"));
-
-        let (_, token) = AuthState::open(&db.path(), 1001).expect("reopen auth state");
-        assert!(!token.is_empty());
-        let (mut configured, token) = AuthState::open(&db.path(), 1002).expect("reopen for setup");
-        configured
-            .setup(&token, "pw", 1002)
-            .expect("setup password")
-            .expect("session token");
-        assert!(configured.password_configured_and_matches("pw"));
-        assert!(!configured.password_configured_and_matches("bad"));
     }
 
     #[test]
