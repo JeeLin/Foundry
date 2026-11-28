@@ -98,10 +98,10 @@ impl AuthState {
                 stored
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let raw_token = random_hex(32)?;
-                let stored = StoredState::new(hash_token(&raw_token));
-                write_state(&path, &stored, &AtomicU64::new(0))?;
-                stored
+                // Do not persist here: the common path below regenerates the setup
+                // token and writes once. Writing twice would do a full atomic
+                // rename + sync for a token hash that is overwritten immediately.
+                StoredState::new(hash_token(&random_hex(32)?))
             }
             Err(error) => {
                 return Err(AuthError::Io(format!(

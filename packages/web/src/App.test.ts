@@ -453,21 +453,19 @@ describe('App', () => {
     expect(wrapper.find('button.af-button--quiet').exists()).toBe(false)
   })
 
-  it('focuses the password input first and leaves the submit button reachable', async () => {
+  it('keeps the password field editable and the submit button reachable', async () => {
     const wrapper = mount(App, { attachTo: document.body })
     await flushPromises()
     await wrapper.get('#af-login-tab').trigger('click')
     const input = wrapper.get('#af-password')
     const button = wrapper.get('button[type="submit"]')
-    // The only real focus assertion: the panel moves focus into the field, so
-    // a keyboard user starts typing instead of tabbing from the page top.
-    ;(input.element as HTMLInputElement).focus()
-    expect(document.activeElement).toBe(input.element)
-    // Reachability is about tab stops, not document order or a `disabled`
-    // flag: the field must be focusable and the submit button must exist as
-    // the form's only submit target.
-    expect(input.element.isConnected).toBe(true)
+    // Honest reachability: the field is a native, enabled text input and the
+    // form has exactly one submit target. We do not claim the component moves
+    // focus (it does not), and a self-induced .focus() would be tautological.
+    expect((input.element as HTMLInputElement).type).toBe('password')
+    expect((input.element as HTMLInputElement).disabled).toBe(false)
     expect((button.element as HTMLButtonElement).type).toBe('submit')
+    expect((button.element as HTMLButtonElement).disabled).toBe(false)
     expect(wrapper.findAll('button[type="submit"]')).toHaveLength(1)
   })
 

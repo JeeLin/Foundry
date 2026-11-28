@@ -108,23 +108,18 @@ body {
   background: var(--af-surface-raised);
 }
 
-/* Static `is-focus` / `is-active` / `is-disabled` variants are reserved for a
-   future preview or forced-state surface; no component applies them today. */
-.af-input:focus-visible,
-.af-input.is-focus {
+.af-input:focus-visible {
   border-color: var(--af-accent);
   background: var(--af-accent-soft);
   outline: 2px solid var(--af-accent);
   outline-offset: 2px;
 }
 
-.af-input:active:not(:disabled),
-.af-input.is-active {
+.af-input:active:not(:disabled) {
   border-color: var(--af-accent);
 }
 
-.af-input:disabled,
-.af-input.is-disabled {
+.af-input:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -144,16 +139,12 @@ body {
   background: var(--af-accent-soft);
 }
 
-/* Static `is-focus` / `is-active` state variants are reserved for the same
-   future forced-state surface; they have no runtime consumers yet. */
-.af-button:focus-visible,
-.af-button.is-focus {
+.af-button:focus-visible {
   outline: 2px solid var(--af-accent);
   outline-offset: 2px;
 }
 
-.af-button:active,
-.af-button.is-active {
+.af-button:active {
   background: var(--af-accent);
   color: var(--af-bg);
   transform: translateY(1px);
