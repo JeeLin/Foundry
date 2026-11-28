@@ -617,8 +617,8 @@ describe('DeviceTable', () => {
   })
 
   it('contains literal distinct CSS backgrounds for online and offline dots in components.css', () => {
-    // Source text only proves the declarations exist. The computed-style test
-    // below verifies the cascade on real elements.
+    // Source text proves the distinct declarations exist; rendering and
+    // cascade are covered by the class assertions in DeviceTable tests.
     const css = readFileSync('src/styles/components.css', 'utf8')
     const online = css.match(/\.af-status--online \.af-status-dot\s*\{([^}]*)\}/)?.[1]
     const offline = css.match(/\.af-status--offline \.af-status-dot\s*\{([^}]*)\}/)?.[1]

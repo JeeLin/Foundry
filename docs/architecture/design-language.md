@@ -260,7 +260,7 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
 - **刷新 / 改密 / 登出三个按钮已经同处 `header.af-actions` 内**（`App.vue:156` 刷新、
   `:166` 改密、`:174` 登出），视觉上是一行右对齐的操作区，位于设备卡片**之上**；
   `App.vue:152` 的注释明确写了「Actions sit above the table so 表格 → 操作区 never interleaves」。
-  三者统一 `class="af-button af-button--quiet"`（`App.vue:158` / `:168` / `:176`），
+  三者统一 `class="af-button af-button--quiet"`（`App.vue:157` / `:167` / `:175`），
   样式见 `components.css:155`；`justify-content: flex-end` 在 `components.css:285`。
 - 设备读取失败时，错误块显示 `读取设备失败：{{ error }}`（`DeviceTable.vue:40`）并在同一行给出
   「重试」按钮（`DeviceTable.vue:42`，文案在 `:49`），点击 `emit('retry')`（`:47`），
@@ -283,8 +283,8 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
 5. **没有灰按钮**：能力缺失的控件直接不渲染。次要动作用 `.af-button--quiet`（与 `.af-button`
    叠加），`components.css:155` 定义 `background: transparent`、`border-color: var(--af-border)`、
    `color: var(--af-text-muted)`；hover / focus-visible / active 分别在 `:161` / `:166` /
-   `:170`（active 只提亮文字并下压 1px，不反色）。共五处使用：刷新（`App.vue:158`）、
-   改密（`App.vue:168`）、登出（`App.vue:176`）、取消（`PasswordForm.vue:70`）、
+   `:170`（active 只提亮文字并下压 1px，不反色）。共五处使用：刷新（`App.vue:157`）、
+   改密（`App.vue:167`）、登出（`App.vue:175`）、取消（`PasswordForm.vue:70`）、
    错误态「重试」（`DeviceTable.vue:42`）。
 6. **登出 / 改密入口已实现，不再是差异项**：设备页 `header.af-actions` 渲染 `#af-change-password`
    （`App.vue:166`）与 `#af-logout`（`App.vue:174`），分别调用 `packages/web/src/api.ts:129`

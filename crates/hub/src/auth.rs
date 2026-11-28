@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 const AUTH_FILE: &str = "auth.json";
 const PASSWORD_KDF_ITERATIONS: u32 = 100_000;
 const MAX_FAILED_ATTEMPTS: u32 = 5;
-const LOGIN_LOCKOUT_MS: i64 = 60_000;
+/// Shared with HTTP `Retry-After`; changing this must update that value too.
+pub const LOGIN_LOCKOUT_MS: i64 = 60_000;
 
 /// Failures raised while loading or updating the web auth state.
 #[derive(Debug)]

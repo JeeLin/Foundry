@@ -751,8 +751,11 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, UNAUTHORIZED).into_response()
 }
 
-/// Retry-After value for a rate-limited login, matching the auth cooldown.
-const RATE_LIMIT_RETRY_AFTER_SECS: &str = "60";
+/// Retry-After for a rate-limited login, derived from the single auth cooldown
+/// source so HTTP and auth cannot drift (4a round10).
+fn rate_limit_retry_after_secs() -> String {
+    (crate::auth::LOGIN_LOCKOUT_MS / 1000).to_string()
+}
 
 fn auth_error(error: AuthError) -> HttpError {
     if matches!(error, AuthError::RateLocked) {
@@ -763,7 +766,7 @@ fn auth_error(error: AuthError) -> HttpError {
         return Box::new(
             (
                 StatusCode::TOO_MANY_REQUESTS,
-                [(http::header::RETRY_AFTER, RATE_LIMIT_RETRY_AFTER_SECS)],
+                [(http::header::RETRY_AFTER, rate_limit_retry_after_secs())],
                 format!("{{\"error\":\"{error}\"}}"),
             )
                 .into_response(),
@@ -1111,7 +1114,9 @@ mod tests {
             .expect("Retry-After header")
             .to_str()
             .expect("utf8 Retry-After");
-        assert_eq!(retry_after, RATE_LIMIT_RETRY_AFTER_SECS);
+        // Golden value: ties the derived Retry-After to the auth cooldown's
+        // intended 60s. Changing LOGIN_LOCKOUT_MS must update this assertion.
+        assert_eq!(retry_after, "60");
         let body = body_text(response).await;
         assert!(
             !body.contains("definitely-wrong"),

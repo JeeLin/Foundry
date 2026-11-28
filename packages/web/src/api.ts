@@ -21,7 +21,7 @@ export const INITIALIZATION_MESSAGE = '无法确认 Hub 是否已完成首次设
 export const LOGIN_HINT = '该 Hub 已设置密码，请用密码登录'
 
 /** Where the setup token comes from; Hub prints it once on `stderr`. */
-export const SETUP_TOKEN_HINT = '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；重启 Hub 会重新打印一个）'
+export const SETUP_TOKEN_HINT = '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；该 token 只在首次创建时生成，重启不会更换）'
 
 export function formatDeviceTime(millis: number | null): string {
   if (millis === null) {

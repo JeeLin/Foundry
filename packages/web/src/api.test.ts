@@ -45,7 +45,7 @@ describe('formatDeviceTime', () => {
 describe('setup token hint', () => {
   it('names Hub stderr as the token origin', () => {
     expect(SETUP_TOKEN_HINT).toBe(
-      '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；重启 Hub 会重新打印一个）',
+      '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；该 token 只在首次创建时生成，重启不会更换）',
     )
   })
 
