@@ -9,16 +9,20 @@ import type { DeviceView } from './device-status'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 import { LOGIN_HINT, SETUP_TOKEN_HINT } from './api'
 
-vi.mock('./api', () => ({
-  login: vi.fn(),
-  setup: vi.fn(),
-  logout: vi.fn(),
-  changePassword: vi.fn(),
-  fetchDevices: vi.fn(),
-  probeInitialized: vi.fn(),
-  SETUP_TOKEN_HINT: '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr）',
-  LOGIN_HINT: '该 Hub 已设置密码，请用密码登录',
-}))
+// Keep the real hint constants so an assertion against them pins the real
+// `api.ts` text; only the network functions are replaced with spies.
+vi.mock('./api', async () => {
+  const actual = (await vi.importActual('./api')) as Record<string, unknown>
+  return {
+    ...actual,
+    login: vi.fn(),
+    setup: vi.fn(),
+    logout: vi.fn(),
+    changePassword: vi.fn(),
+    fetchDevices: vi.fn(),
+    probeInitialized: vi.fn(),
+  }
+})
 
 const api = await import('./api')
 const mockedLogin = vi.mocked(api.login)
@@ -630,16 +634,12 @@ describe('DeviceTable', () => {
     )
   })
 
-  it('computes distinct background and border styles for the status dot classes', () => {
-    const style = document.createElement('style')
-    style.textContent = `
-      .af-status-dot { border: 1px solid white; background: white; }
-      .af-status--online .af-status-dot { border-color: blue; background: green; }
-      .af-status--offline .af-status-dot { border-color: gray; background: black; }
-    `
-    document.head.append(style)
+  it('renders distinct status classes for online and offline devices', () => {
+    // Visual styling is pinned to the real components.css source by the test
+    // above; this test only proves the component applies the two class names
+    // that source expects. No local <style> is injected — injecting one would
+    // assert a stylesheet the test itself wrote rather than the product's.
     const wrapper = mount(DeviceTable, {
-      attachTo: document.body,
       props: {
         devices: [
           { ...devices[0]!, node_id: 'node-a' },
@@ -648,27 +648,8 @@ describe('DeviceTable', () => {
         loading: false,
       },
     })
-
-    const base = document.createElement('span')
-    base.className = 'af-status-dot'
-    document.body.append(base)
-    const online = wrapper.get('.af-status--online .af-status-dot').element
-    const offline = wrapper.get('.af-status--offline .af-status-dot').element
-    const baseStyle = getComputedStyle(base)
-    const onlineStyle = getComputedStyle(online)
-    const offlineStyle = getComputedStyle(offline)
-
-    expect(onlineStyle.backgroundColor).toBe('green')
-    expect(offlineStyle.backgroundColor).toBe('black')
-    expect(onlineStyle.borderColor).toBe('blue')
-    expect(offlineStyle.borderColor).toBe('gray')
-    expect(onlineStyle.backgroundColor).not.toBe(offlineStyle.backgroundColor)
-    expect(onlineStyle.borderColor).not.toBe(baseStyle.borderColor)
-    expect(offlineStyle.backgroundColor).not.toBe(baseStyle.backgroundColor)
-
-    style.remove()
-    base.remove()
-    wrapper.unmount()
+    expect(wrapper.find('.af-status--online .af-status-dot').exists()).toBe(true)
+    expect(wrapper.find('.af-status--offline .af-status-dot').exists()).toBe(true)
   })
 })
 

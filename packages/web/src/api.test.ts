@@ -43,8 +43,9 @@ describe('formatDeviceTime', () => {
 
 describe('setup token hint', () => {
   it('names Hub stderr as the token origin', () => {
-    expect(SETUP_TOKEN_HINT).toContain('首次使用请输入 Hub 启动时打印的 setup token')
-    expect(SETUP_TOKEN_HINT).toContain('stderr')
+    expect(SETUP_TOKEN_HINT).toBe(
+      '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；重启 Hub 会重新打印一个）',
+    )
   })
 
   it('points a configured hub at the login form instead', () => {

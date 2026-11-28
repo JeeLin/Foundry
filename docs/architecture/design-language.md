@@ -114,7 +114,7 @@
 - DOM 顺序即 Tab 顺序：登录页认证方式 tab 按钮（登录 tab `LoginPanel.vue:83`、首次设置 tab
   `:94`）→ 首次设置 token 输入（`:124`）与新密码输入（`:139`），或登录密码输入（`:166`）→
   提交按钮（首次设置 `:149` / 登录 `:176`）。认证方式 tab 由 `role="tablist"` 容器
-  （`LoginPanel.vue:80`）组织，按钮带显式 `id`、`aria-selected` 与 `tabindex`，键盘可聚焦。
+  （`LoginPanel.vue:80`）组织，按钮带显式 `id` 与 `aria-selected`；原生 `<button>` 本身可键盘聚焦，不依赖 `tabindex`。
 - 设备页（登录成功后 `App.vue:151` 的 `v-else` 块取代登录面板，Tab 只落在可聚焦控件上）：
   **刷新**（`#af-refresh`，`App.vue:156`）→ **改密**（`#af-change-password`，`App.vue:166`）→
   **登出**（`#af-logout`，`App.vue:174`）。三者在 DOM 中同处
@@ -142,8 +142,9 @@
   - 能力不存在 → 控件不渲染。例：未登录时不渲染刷新 / 改密 / 登出与改密表单
     （`App.vue:151` 的 `v-else` 块）；
     当前实现**没有**任何灰按钮或「暂不支持」占位。
-  - 刷新按钮是 `:disabled="loading"` 的**唯一**用例（`App.vue:159`），此时表格同时显示
-    `加载中…`（`DeviceTable.vue:56`），禁用态不是唯一反馈。
+  - `:disabled="loading"` 有两个用例：刷新按钮（`App.vue:159`）与错误态重试按钮
+    （`DeviceTable.vue:45`）。两处请求进行中表格同时显示 `加载中…`（`DeviceTable.vue:56`），
+    禁用态不是唯一反馈。
   - 临时不可用（请求进行中）→ 可以用 `disabled` 阻止重复提交，但必须同时有可见反馈，
     禁用态不能是唯一反馈。`components.css:122` 给 `.af-input:disabled`
     降透明度到 0.55 并设 `cursor: not-allowed`；
