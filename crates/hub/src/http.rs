@@ -35,9 +35,24 @@ const WS_PATHS: [&str; 2] = ["/", "/ws"];
 const ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const UNAUTHORIZED: &str = "unauthorized";
 const DEVICE_ONLINE_THRESHOLD_MS: i64 = 15_000;
+/// Anonymous endpoints share the router with WebSocket upgrades, so the
+/// explicit cap protects them instead of disabling body limits globally.
+const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
+
+/// Read the request timestamp or return the concrete 500 response. Every
+/// clock-dependent handler shares this preamble so failure behavior cannot
+/// drift between endpoints.
+macro_rules! now_or_return {
+    ($state:expr) => {
+        match now_for($state) {
+            Ok(now) => now,
+            Err(response) => return *response,
+        }
+    };
+}
 
 /// Shared application state for HTTP and WebSocket handlers.
 #[derive(Clone)]
@@ -142,7 +157,7 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
     router
         .route("/assets/{*path}", get(asset_handler))
         .fallback(get(websocket_or_page))
-        .layer(DefaultBodyLimit::disable())
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(CookieManagerLayer::new())
         .with_state((state, html, asset))
 }
@@ -179,10 +194,7 @@ async fn setup(
     cookies: Cookies,
     Json(request): Json<SetupRequest>,
 ) -> Response {
-    let now = match now_for(&state) {
-        Ok(now) => now,
-        Err(response) => return *response,
-    };
+    let now = now_or_return!(&state);
     let result = auth_result(state.auth.lock(), |auth| {
         auth.setup(&request.token, &request.password, now)
     });
@@ -194,10 +206,7 @@ async fn login(
     cookies: Cookies,
     Json(request): Json<LoginRequest>,
 ) -> Response {
-    let now = match now_for(&state) {
-        Ok(now) => now,
-        Err(response) => return *response,
-    };
+    let now = now_or_return!(&state);
     let result = auth_result(state.auth.lock(), |auth| auth.login(&request.password, now));
     finish_auth(result, &cookies)
 }
@@ -224,10 +233,7 @@ async fn change_password(
     cookies: Cookies,
     Json(request): Json<PasswordRequest>,
 ) -> Response {
-    let now = match now_for(&state) {
-        Ok(now) => now,
-        Err(response) => return *response,
-    };
+    let now = now_or_return!(&state);
     let result = auth_result(state.auth.lock(), |auth| {
         auth.change_password(&request.current_password, &request.new_password, now)
     });
@@ -249,10 +255,7 @@ async fn me(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     cookies: Cookies,
 ) -> Response {
-    let now = match now_for(&state) {
-        Ok(now) => now,
-        Err(response) => return *response,
-    };
+    let now = now_or_return!(&state);
     let result = match cookie_value(&cookies) {
         Some(token) => auth_result(state.auth.lock(), |auth| auth.validate(&token, now)),
         None => Ok(false),
@@ -268,10 +271,7 @@ async fn devices(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     cookies: Cookies,
 ) -> Response {
-    let now = match now_for(&state) {
-        Ok(now) => now,
-        Err(response) => return *response,
-    };
+    let now = now_or_return!(&state);
     let authorized = match cookie_value(&cookies) {
         Some(token) => auth_result(state.auth.lock(), |auth| auth.validate(&token, now)),
         None => Ok(false),
@@ -511,8 +511,12 @@ async fn socket_loop(
 }
 
 fn finish_registration(state: &AppState, registered: Option<String>, outcome: SocketExit) {
-    if outcome != SocketExit::Closed && outcome != SocketExit::FrameError {
-        return;
+    match outcome {
+        SocketExit::Reply(_) | SocketExit::Ignored => return,
+        SocketExit::Closed
+        | SocketExit::FrameError
+        | SocketExit::SendFailed
+        | SocketExit::CommandFailed(_) => {}
     }
     let Some(node_id) = registered else {
         return;
@@ -627,22 +631,7 @@ mod tests {
             body: &str,
             cookie: Option<&str>,
         ) -> Response {
-            let mut builder = Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(header::CONTENT_TYPE, "application/json");
-            if let Some(cookie) = cookie {
-                builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"));
-            }
-            self.app
-                .clone()
-                .oneshot(
-                    builder
-                        .body(Body::from(body.to_owned()))
-                        .expect("build request"),
-                )
-                .await
-                .expect("call app")
+            send_request(&self.app, method, uri, body, cookie).await
         }
     }
 
@@ -700,13 +689,29 @@ mod tests {
     }
 
     async fn with_cookie(app: &axum::Router, method: Method, uri: &str, session: &str) -> Response {
+        send_request(app, method, uri, "", Some(session)).await
+    }
+
+    /// Build and dispatch a test request through the router. Both request
+    /// builders share this path so cookie/body construction has one owner.
+    async fn send_request(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: &str,
+        cookie: Option<&str>,
+    ) -> Response {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"));
+        }
         app.clone()
             .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
-                    .body(Body::empty())
+                builder
+                    .body(Body::from(body.to_owned()))
                     .expect("build request"),
             )
             .await
@@ -861,6 +866,25 @@ mod tests {
             .request(Method::POST, "/api/password", &body, None)
             .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn oversized_login_body_is_rejected_with_413() {
+        let fixture = fixture();
+        let body = serde_json::json!({
+            "password": "x".repeat(MAX_REQUEST_BODY_BYTES),
+        })
+        .to_string();
+        assert!(body.len() > MAX_REQUEST_BODY_BYTES);
+        let response = fixture
+            .request(Method::POST, "/api/login", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let text = body_text(response).await;
+        assert!(
+            text.starts_with("Failed to buffer the request body"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1111,28 +1135,24 @@ mod tests {
     }
 
     /// Poison a mutex on a dedicated thread so the guard is dropped while the
-    /// thread is unwinding; then assert the real handler observes a 500.
-    fn poison_auth(state: &AppState) {
-        let auth = Arc::clone(&state.auth);
+    /// thread is unwinding; then assert the lock really is poisoned.
+    fn poison_lock<T: Send + 'static>(arc: &Arc<Mutex<T>>, label: &str) {
+        let target = Arc::clone(arc);
+        let reason = format!("deliberate {label} lock poisoning");
         let worker = std::thread::spawn(move || {
-            let _guard = auth.lock().expect("lock auth before poisoning");
-            panic!("deliberate auth lock poisoning");
+            let _guard = target.lock().expect("lock before poisoning");
+            panic!("{reason}");
         });
         assert!(worker.join().is_err(), "poisoning thread must panic");
-        assert!(state.auth.is_poisoned(), "auth mutex must be poisoned");
+        assert!(arc.is_poisoned(), "{label} mutex must be poisoned");
+    }
+
+    fn poison_auth(state: &AppState) {
+        poison_lock(&state.auth, "auth");
     }
 
     fn poison_storage(state: &AppState) {
-        let storage = Arc::clone(&state.storage);
-        let worker = std::thread::spawn(move || {
-            let _guard = storage.lock().expect("lock storage before poisoning");
-            panic!("deliberate storage lock poisoning");
-        });
-        assert!(worker.join().is_err(), "poisoning thread must panic");
-        assert!(
-            state.storage.is_poisoned(),
-            "storage mutex must be poisoned"
-        );
+        poison_lock(&state.storage, "storage");
     }
 
     #[tokio::test]
@@ -1750,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_registration_ignores_unregistered_and_non_terminal_exits() {
+    fn finish_registration_marks_terminal_exits_offline_and_ignores_non_terminal() {
         let fixture = fixture();
         let device = storage::Device {
             node_id: "node-1".to_owned(),
@@ -1768,12 +1788,59 @@ mod tests {
             .upsert_device(&device)
             .expect("upsert device");
 
+        let status_for = || {
+            fixture
+                .state
+                .storage
+                .lock()
+                .expect("lock storage")
+                .get_device(&device.node_id)
+                .expect("get device")
+                .expect("device registered")
+                .status
+        };
+
         finish_registration(&fixture.state, None, SocketExit::Closed);
         finish_registration(
             &fixture.state,
             Some("node-2".to_owned()),
             SocketExit::Ignored,
         );
+        finish_registration(
+            &fixture.state,
+            Some(device.node_id.clone()),
+            SocketExit::Ignored,
+        );
+        finish_registration(
+            &fixture.state,
+            Some(device.node_id.clone()),
+            SocketExit::Reply("ok".to_owned()),
+        );
+        assert_eq!(status_for(), storage::DEVICE_STATUS_ONLINE);
+
+        finish_registration(
+            &fixture.state,
+            Some(device.node_id.clone()),
+            SocketExit::CommandFailed(StatusCode::INTERNAL_SERVER_ERROR),
+        );
+        assert_eq!(status_for(), storage::DEVICE_STATUS_OFFLINE);
+
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .upsert_device(&storage::Device {
+                status: storage::DEVICE_STATUS_ONLINE.to_owned(),
+                ..device.clone()
+            })
+            .expect("restore online device");
+        finish_registration(
+            &fixture.state,
+            Some(device.node_id.clone()),
+            SocketExit::SendFailed,
+        );
+        assert_eq!(status_for(), storage::DEVICE_STATUS_OFFLINE);
 
         let devices = fixture
             .state
@@ -1784,7 +1851,7 @@ mod tests {
             .expect("list devices");
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].node_id, device.node_id);
-        assert_eq!(devices[0].status, storage::DEVICE_STATUS_ONLINE);
+        assert_eq!(devices[0].status, storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(devices[0].last_heartbeat, None);
     }
 

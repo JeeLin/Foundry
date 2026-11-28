@@ -144,13 +144,7 @@ impl AuthState {
     /// Verify a password and issue a new session token. `Ok(None)` means the
     /// credentials are invalid; callers must not disclose which part failed.
     pub fn login(&mut self, password: &str, now: i64) -> Result<Option<String>, AuthError> {
-        let (Some(salt), Some(expected)) = (
-            self.state.password_salt.as_deref(),
-            self.state.password_hash.as_deref(),
-        ) else {
-            return Ok(None);
-        };
-        if !password_matches(salt, expected, password) {
+        if !self.password_configured_and_matches(password) {
             return Ok(None);
         }
         let token = new_session(&mut self.state, now)?;
@@ -192,16 +186,20 @@ impl AuthState {
         if new_password.is_empty() {
             return Ok(None);
         }
-        let (Some(salt), Some(expected)) = (
-            self.state.password_salt.as_deref(),
-            self.state.password_hash.as_deref(),
-        ) else {
-            return Ok(None);
-        };
-        if !password_matches(salt, expected, current_password) {
+        if !self.password_configured_and_matches(current_password) {
             return Ok(None);
         }
         self.install_password_and_issue(new_password, now).map(Some)
+    }
+
+    fn password_configured_and_matches(&self, password: &str) -> bool {
+        match (
+            self.state.password_salt.as_deref(),
+            self.state.password_hash.as_deref(),
+        ) {
+            (Some(salt), Some(expected)) => password_matches(salt, expected, password),
+            _ => false,
+        }
     }
 
     fn install_password_and_issue(
@@ -550,6 +548,30 @@ mod tests {
         assert!(password_matches("salt", &hash, "pw"));
         assert!(!password_matches("salt", &hash, "bad"));
         assert!(!password_matches("salt", "short", "pw"));
+    }
+
+    #[test]
+    fn password_configured_and_matches_covers_missing_and_mismatched_credentials() {
+        let db = temp_db();
+        let (mut state, _) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        assert!(!state.password_configured_and_matches("pw"));
+
+        state.state.password_salt = Some("salt".to_owned());
+        assert!(!state.password_configured_and_matches("pw"));
+
+        state.state.password_salt = None;
+        state.state.password_hash = Some(hash_password("salt", "pw"));
+        assert!(!state.password_configured_and_matches("pw"));
+
+        let (_, token) = AuthState::open(&db.path(), 1001).expect("reopen auth state");
+        assert!(!token.is_empty());
+        let (mut configured, token) = AuthState::open(&db.path(), 1002).expect("reopen for setup");
+        configured
+            .setup(&token, "pw", 1002)
+            .expect("setup password")
+            .expect("session token");
+        assert!(configured.password_configured_and_matches("pw"));
+        assert!(!configured.password_configured_and_matches("bad"));
     }
 
     #[test]

@@ -28,14 +28,6 @@ describe('login', () => {
       body: JSON.stringify({ password: 'typed-secret' }),
     })
   })
-
-  it('throws readable errors for 401 and server failures', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 401 })))
-    await expect(login('bad')).rejects.toThrow('密码错误')
-
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })))
-    await expect(login('bad')).rejects.toThrow('登录失败：HTTP 503')
-  })
 })
 
 describe('setup', () => {
@@ -55,13 +47,29 @@ describe('setup', () => {
       body: JSON.stringify({ token: 'printed-token', password: 'initial-secret' }),
     })
   })
+})
 
-  it('throws readable errors for 401 and server failures', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 401 })))
-    await expect(setup('wrong-token', 'pw')).rejects.toThrow('密码错误')
+describe('login/setup error responses', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
 
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })))
-    await expect(setup('token', 'pw')).rejects.toThrow('登录失败：HTTP 500')
+  it.each([
+    { name: 'login 401', call: () => login('bad'), path: '/api/login', status: 401, message: '密码错误' },
+    { name: 'login 5xx', call: () => login('bad'), path: '/api/login', status: 503, message: '登录失败：HTTP 503' },
+    { name: 'setup 401', call: () => setup('wrong-token', 'pw'), path: '/api/setup', status: 401, message: '密码错误' },
+    { name: 'setup 5xx', call: () => setup('token', 'pw'), path: '/api/setup', status: 500, message: '登录失败：HTTP 500' },
+  ])('throws readable errors for $name', async ({ call, path, status, message }) => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(call()).rejects.toThrow(message)
+    expect(fetchMock).toHaveBeenCalledWith(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: expect.any(String),
+    })
   })
 })
 
