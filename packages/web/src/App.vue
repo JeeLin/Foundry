@@ -6,6 +6,7 @@ import {
   login,
   logout,
   probeInitialized,
+  SESSION_EXPIRED_MESSAGE,
   setup,
 } from './api'
 import DeviceTable from './components/DeviceTable.vue'
@@ -45,6 +46,20 @@ async function loadDevices(): Promise<void> {
     try {
       devices.value = await fetchDevices()
     } catch (error) {
+      // A 401 from /api/devices means the session expired mid-session. Do not
+      // leave the user staring at a "read failed" error on a logged-in shell:
+      // fall back to the login panel so re-authentication is possible.
+      if (message(error) === SESSION_EXPIRED_MESSAGE) {
+        authenticated.value = false
+        devices.value = []
+        deviceError.value = undefined
+        initialMode.value = 'login'
+        loginError.value = SESSION_EXPIRED_MESSAGE
+        authError.value = undefined
+        openPasswordForm.value = false
+        passwordError.value = undefined
+        return
+      }
       deviceError.value = message(error)
     } finally {
       loading.value = false

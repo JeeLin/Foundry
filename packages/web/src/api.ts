@@ -20,6 +20,9 @@ export const INITIALIZATION_MESSAGE = '无法确认 Hub 是否已完成首次设
 /** Why a configured Hub shows the login form instead of first-run setup. */
 export const LOGIN_HINT = '该 Hub 已设置密码，请用密码登录'
 
+/** `/api/devices` 401: the session expired, so the UI must return to login. */
+export const SESSION_EXPIRED_MESSAGE = '未登录或会话已过期'
+
 /** Where the setup token comes from; Hub prints it once on `stderr`. */
 export const SETUP_TOKEN_HINT = '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；该 token 只在首次创建时生成，重启不会更换）'
 
@@ -96,7 +99,7 @@ export async function probeInitialized(): Promise<SessionState> {
 export async function fetchDevices(): Promise<DeviceView[]> {
   const response = await fetch('/api/devices', { credentials: 'same-origin' })
   if (response.status === HTTP_UNAUTHORIZED) {
-    throw new Error('未登录或会话已过期')
+    throw new Error(SESSION_EXPIRED_MESSAGE)
   }
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`)

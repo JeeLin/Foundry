@@ -7,7 +7,7 @@ import LoginPanel from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 import type { DeviceView } from './device-status'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
-import { LOGIN_HINT, SETUP_TOKEN_HINT } from './api'
+import { LOGIN_HINT, SESSION_EXPIRED_MESSAGE, SETUP_TOKEN_HINT } from './api'
 
 // Keep the real hint constants so an assertion against them pins the real
 // `api.ts` text; only the network functions are replaced with spies.
@@ -244,6 +244,18 @@ describe('App', () => {
     mockedFetch.mockRejectedValue(new Error('HTTP 500'))
     const wrapper = await loginToDevices()
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：HTTP 500')
+  })
+
+  it('returns to the login panel when the session expires while reading devices', async () => {
+    mockedFetch.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
+    const wrapper = await login('secret', SESSION_EXPIRED_MESSAGE)
+    // The authenticated shell (refresh/logout/device table) is gone; the
+    // login panel is back with the expiry reason as its alert.
+    expect(wrapper.find('#af-refresh').exists()).toBe(false)
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
+    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE)
   })
 
   it('shows a non-Error login failure as a string', async () => {
