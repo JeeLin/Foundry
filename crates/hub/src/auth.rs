@@ -211,6 +211,14 @@ impl AuthState {
         }
     }
 
+    /// True once this Hub has finished first-time setup, i.e. a full salt +
+    /// hash pair is installed. Runs no key derivation. Callers use it to tell
+    /// "nothing configured yet" apart from "configured but not signed in",
+    /// which both surface as an unauthenticated request.
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.password_is_configured()
+    }
+
     /// True when a full salt + hash pair is installed. Runs no key derivation;
     /// `setup` only needs this boolean, not a throwaway PBKDF2 result.
     fn password_is_configured(&self) -> bool {
@@ -352,13 +360,32 @@ mod tests {
     fn setup_success_sets_password_and_returns_session() {
         let db = temp_db();
         let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        assert!(!state.is_initialized(), "fresh state is not initialized");
         let session = state
             .setup(&token, "pw", 1000)
             .expect("setup")
             .expect("session token");
+        assert!(state.is_initialized(), "setup installs the password");
         assert!(state.state.setup_token_hash.is_none());
         assert_eq!(state.state.sessions.len(), 1);
         assert!(state.validate(&session, 1001).expect("validate"));
+    }
+
+    #[test]
+    fn is_initialized_requires_a_full_salt_and_hash_pair() {
+        let db = temp_db();
+        let (mut state, _) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        // Each half alone is not configuration: a torn write must not make the
+        // hub advertise itself as initialized (or accept a login).
+        state.state.password_salt = Some("salt".to_owned());
+        assert!(!state.is_initialized());
+        state.state.password_salt = None;
+        state.state.password_hash = Some("hash".to_owned());
+        assert!(!state.is_initialized());
+        // Neither half is a hash of a known password here; the predicate must
+        // not depend on verification, only on completeness.
+        state.state.password_salt = Some("salt".to_owned());
+        assert!(state.is_initialized());
     }
 
     #[test]

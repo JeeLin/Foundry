@@ -20,6 +20,9 @@ defineProps<{
   loading: boolean
   error?: string
 }>()
+
+/** The owner re-runs its fetch; this component never fetches on its own. */
+const emit = defineEmits<{ retry: [] }>()
 </script>
 
 <template>
@@ -34,13 +37,24 @@ defineProps<{
       设备
     </h2>
 
-    <p
+    <div
       v-if="error"
-      class="af-error"
-      role="alert"
+      class="af-error-block"
     >
-      读取设备失败：{{ error }}
-    </p>
+      <p
+        class="af-error"
+        role="alert"
+      >
+        读取设备失败：{{ error }}
+      </p>
+      <button
+        class="af-button af-button--quiet"
+        type="button"
+        @click="emit('retry')"
+      >
+        重试
+      </button>
+    </div>
     <p
       v-else-if="loading"
       class="af-empty"

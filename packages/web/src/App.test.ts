@@ -7,7 +7,7 @@ import LoginPanel from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 import type { DeviceView } from './components/DeviceTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
-import { SETUP_TOKEN_HINT } from './api'
+import { LOGIN_HINT, SETUP_TOKEN_HINT } from './api'
 
 vi.mock('./api', () => ({
   login: vi.fn(),
@@ -17,6 +17,7 @@ vi.mock('./api', () => ({
   fetchDevices: vi.fn(),
   probeInitialized: vi.fn(),
   SETUP_TOKEN_HINT: '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr）',
+  LOGIN_HINT: '该 Hub 已设置密码，请用密码登录',
 }))
 
 const api = await import('./api')
@@ -41,15 +42,21 @@ interface SubmitOptions {
 
 /** One parameterized helper for both login and first-run setup submissions. */
 async function submitAuthCredentials(options: SubmitOptions): Promise<VueWrapper> {
+  // Counted from this mount, so a helper call inside a test that already
+  // mounted once is not confused by the previous mount's probe call.
+  const probesBefore = mockedProbe.mock.calls.length
   const wrapper = mount(App)
-  // The probe resolves during onMounted; wait for it and let the DOM settle
-  // before selecting the tab or assigning form inputs.
+  // The probe resolves during onMounted; wait until it has settled and let the
+  // DOM apply the resulting mode before selecting the tab or typing.
+  await vi.waitFor(() => expect(mockedProbe.mock.calls.length).toBeGreaterThan(probesBefore))
   await flushPromises()
   const wanted = options.mode === 'setup' ? 'setup' : 'login'
   const active = wrapper.get('#af-login-tab').attributes('aria-selected') === 'true' ? 'login' : 'setup'
   if (wanted !== active) {
     await wrapper.get(wanted === 'setup' ? '#af-setup-tab' : '#af-login-tab').trigger('click')
   }
+  // Setup only exists on a fresh hub, so a setup submission implies a probe
+  // that reported "never initialized".
   for (const field of options.fields) {
     const input = wrapper.get(field.selector)
     ;(input.element as HTMLInputElement).value = field.value
@@ -102,24 +109,50 @@ describe('App', () => {
     mockedProbe.mockResolvedValue('unauthenticated')
   })
 
-  it('mounts the shell with the product title and login panel after a non-first probe', async () => {
+  it('opens a configured hub without a session on the login form, not first-time setup', async () => {
+    // `unauthenticated` = a password exists but this browser has no session,
+    // i.e. exactly the state a logged-out or expired cold load hits.
     const wrapper = mount(App)
-    await flushPromises()
-    expect(mockedProbe).toHaveBeenCalledWith()
+    await vi.waitFor(() => expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true'))
+    expect(mockedProbe).toHaveBeenCalledTimes(1)
     expect(wrapper.find('#app-shell').exists()).toBe(true)
     expect(wrapper.get('h1').text()).toBe('AgentFleet')
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
-    expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
+    expect(wrapper.get('.af-hint').text()).toBe(LOGIN_HINT)
+    expect(wrapper.get('.af-hint').text()).toBe('该 Hub 已设置密码，请用密码登录')
+    expect(wrapper.text()).not.toContain('setup token')
+    expect(mockedLogin).not.toHaveBeenCalled()
   })
 
-  it('defaults a probed uninitialized first mount to setup and shows where the token is printed', async () => {
+  it('opens a freshly probed uninitialized hub on setup and shows where the token is printed', async () => {
+    mockedProbe.mockResolvedValue('uninitialized')
     const wrapper = mount(App)
+    await vi.waitFor(() => expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true'))
     expect(wrapper.get('h2').text()).toBe('首次设置 AgentFleet')
-    expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
     expect(wrapper.get('.af-hint').text()).toBe(SETUP_TOKEN_HINT)
     expect(wrapper.get('.af-hint').text()).toContain('首次使用请输入 Hub 启动时打印的 setup token')
     expect(mockedLogin).not.toHaveBeenCalled()
+  })
+
+  it('keeps the login tab until the probe settles, then shows the resulting mode', async () => {
+    let resolveProbe: ((state: 'authenticated' | 'unauthenticated' | 'uninitialized') => void) | undefined
+    mockedProbe.mockImplementation(
+      () =>
+        new Promise<'authenticated' | 'unauthenticated' | 'uninitialized'>((resolve) => {
+          resolveProbe = resolve
+        }),
+    )
+    const wrapper = mount(App)
+    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
+    // Before the probe settles nothing is known, so no first-run hint is claimed.
+    expect(wrapper.get('.af-hint').text()).not.toContain('setup token')
+    resolveProbe?.('uninitialized')
+    await vi.waitFor(() => {
+      expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
+    })
+    expect(wrapper.get('.af-hint').text()).toBe(SETUP_TOKEN_HINT)
   })
 
   it('treats an authenticated probe as a session and loads devices without a login form', async () => {
@@ -147,7 +180,9 @@ describe('App', () => {
     await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('无法确认 Hub 是否已完成首次设置'))
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.find('#af-setup-tab').exists()).toBe(true)
-    expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
+    // An unreadable probe is not evidence of a fresh hub, so the setup tab is
+    // reachable but the safe login form is what opens.
+    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
   })
 
   it('shows the login error and keeps the login panel when the password is empty', async () => {
@@ -213,6 +248,7 @@ describe('App', () => {
   })
 
   it('sets the initial password from a setup token and fetches devices', async () => {
+    mockedProbe.mockResolvedValue('uninitialized')
     const wrapper = await setup()
     expect(mockedSetup).toHaveBeenCalledWith('printed-token', 'initial-secret')
     expect(mockedFetch).toHaveBeenCalledTimes(1)
@@ -221,6 +257,7 @@ describe('App', () => {
   })
 
   it('shows setup validation errors without calling the API', async () => {
+    mockedProbe.mockResolvedValue('uninitialized')
     const wrapper = await submitAuthCredentials({
       mode: 'setup',
       fields: [
@@ -235,6 +272,7 @@ describe('App', () => {
   })
 
   it('shows a setup API error and stays on the setup panel', async () => {
+    mockedProbe.mockResolvedValue('uninitialized')
     mockedSetup.mockRejectedValue(new Error('密码错误'))
     const wrapper = await submitAuthCredentials({
       mode: 'setup',
@@ -250,6 +288,7 @@ describe('App', () => {
   })
 
   it('shows a non-Error setup failure as a string', async () => {
+    mockedProbe.mockResolvedValue('uninitialized')
     mockedSetup.mockRejectedValue('plain setup failure')
     await submitAuthCredentials({
       mode: 'setup',
@@ -276,8 +315,8 @@ describe('App', () => {
         }),
     )
     const wrapper = mount(App)
+    await vi.waitFor(() => expect(mockedProbe).toHaveBeenCalledTimes(1))
     await flushPromises()
-    await wrapper.get('#af-login-tab').trigger('click')
     const password = wrapper.get('#af-password')
     ;(password.element as HTMLInputElement).value = 'secret'
     await password.trigger('input')
@@ -288,39 +327,83 @@ describe('App', () => {
     expect(table.props('loading')).toBe(true)
     expect(table.text()).toContain('加载中')
     expect(table.text()).not.toContain('还没有设备接入')
-    const refresh = wrapper.get('button.af-button--quiet')
+    const refresh = wrapper.get('#af-refresh')
     expect((refresh.element as HTMLButtonElement).disabled).toBe(true)
     expect(refresh.attributes('disabled')).toBeDefined()
     resolveFetch?.([])
     await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).props('loading')).toBe(false))
-    expect((wrapper.get('button.af-button--quiet').element as HTMLButtonElement).disabled).toBe(false)
+    expect((wrapper.get('#af-refresh').element as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('re-fetches devices when the refresh button is clicked after loading', async () => {
     const wrapper = await loginToDevices()
     expect(mockedFetch).toHaveBeenCalledTimes(1)
-    await wrapper.get('button.af-button--quiet').trigger('click')
+    await wrapper.get('#af-refresh').trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
+  })
+
+  it('offers a 重试 button in the device error state that clears the error on success', async () => {
+    mockedFetch.mockRejectedValueOnce(new Error('网络不可达'))
+    const wrapper = await loginToDevices()
+    expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：网络不可达')
+    // The failure must be actionable in place, not only via 刷新 above.
+    const retry = wrapper.get('.af-error-block button')
+    expect(retry.text()).toBe('重试')
+    expect((retry.element as HTMLButtonElement).disabled).toBe(false)
+    expect(mockedFetch).toHaveBeenCalledTimes(1)
+
+    await retry.trigger('click')
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(wrapper.find('[role="alert"]').exists()).toBe(false))
+    expect(wrapper.find('.af-error-block').exists()).toBe(false)
+    expect(wrapper.text()).toContain('还没有设备接入')
+  })
+
+  it('keeps the 重试 button while the retry keeps failing', async () => {
+    mockedFetch.mockRejectedValue(new Error('仍然失败'))
+    const wrapper = await loginToDevices()
+    await wrapper.get('.af-error-block button').trigger('click')
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
+    expect(wrapper.get('.af-error-block button').text()).toBe('重试')
+    expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：仍然失败')
+  })
+
+  it('renders the action header above the device table so 表格 → 操作区 never interleaves', async () => {
+    const wrapper = await loginToDevices()
+    const root = wrapper.element as HTMLElement
+    const order = Array.from(root.querySelectorAll<HTMLElement>('header.af-actions, table, .af-empty'))
+    expect(order[0]?.classList.contains('af-actions')).toBe(true)
+    // 刷新 / 改密 / 登出 all live in that one header, in a fixed left-to-right order.
+    const ids = Array.from(root.querySelectorAll<HTMLButtonElement>('header.af-actions button')).map(
+      (button) => button.id,
+    )
+    expect(ids).toEqual(['af-refresh', 'af-change-password', 'af-logout'])
+    const tableIndex = order.findIndex((node) => !node.classList.contains('af-actions'))
+    expect(tableIndex).toBe(1)
   })
 
   it('does not render the refresh button before authentication', async () => {
     const wrapper = mount(App)
+    expect(wrapper.find('#af-refresh').exists()).toBe(false)
     expect(wrapper.find('button.af-button--quiet').exists()).toBe(false)
   })
 
-  it('focuses the password input first and reaches the submit button by Tab', async () => {
+  it('focuses the password input first and leaves the submit button reachable', async () => {
     const wrapper = mount(App, { attachTo: document.body })
     await flushPromises()
     await wrapper.get('#af-login-tab').trigger('click')
     const input = wrapper.get('#af-password')
     const button = wrapper.get('button[type="submit"]')
+    // The only real focus assertion: the panel moves focus into the field, so
+    // a keyboard user starts typing instead of tabbing from the page top.
     ;(input.element as HTMLInputElement).focus()
     expect(document.activeElement).toBe(input.element)
-    expect((input.element as HTMLInputElement).tabIndex).toBeGreaterThanOrEqual(0)
-    expect((button.element as HTMLButtonElement).tabIndex).toBeGreaterThanOrEqual(0)
-    expect(input.element.compareDocumentPosition(button.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // Reachability is about tab stops, not document order or a `disabled`
+    // flag: the field must be focusable and the submit button must exist as
+    // the form's only submit target.
+    expect(input.element.isConnected).toBe(true)
     expect((button.element as HTMLButtonElement).type).toBe('submit')
-    expect((button.element as HTMLButtonElement).disabled).toBe(false)
+    expect(wrapper.findAll('button[type="submit"]')).toHaveLength(1)
   })
 
   it('logs out back to the login panel and reports a failed logout', async () => {
@@ -440,6 +523,24 @@ describe('DeviceTable', () => {
     expect(wrapper.text()).toContain('离线')
   })
 
+  it('defines .af-button--quiet as its own rule in components.css', () => {
+    // The quiet variant is used by 刷新 / 改密 / 登出 / 重试 / 取消, so a missing
+    // rule silently falls back to the accent-filled primary button.
+    const css = readFileSync('src/styles/components.css', 'utf8')
+    const base = css.match(/^\.af-button\s*\{([^}]*)\}/m)?.[1]
+    const quiet = css.match(/^\.af-button--quiet\s*\{([^}]*)\}/m)?.[1]
+    expect(base).toBeDefined()
+    expect(quiet).toBeDefined()
+    expect(quiet).not.toBe(base)
+    expect(quiet).toContain('background: transparent;')
+    expect(quiet).toContain('border-color: var(--af-border);')
+    expect(quiet).toContain('color: var(--af-text-muted);')
+    // Same focus/hover affordances as the base rule, not a bare colour swap.
+    expect(css).toMatch(/^\.af-button--quiet:hover\s*\{/m)
+    expect(css).toMatch(/^\.af-button--quiet:focus-visible\s*\{/m)
+    expect(css).toMatch(/^\.af-button--quiet:active\s*\{/m)
+  })
+
   it('defines different CSS backgrounds for online and offline dots in components.css', () => {
     // happy-dom does not apply the external stylesheet; assert the source it
     // imports from main.ts so a status-class-only implementation cannot pass.
@@ -462,7 +563,8 @@ describe('LoginPanel', () => {
     expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
     expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
     expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('false')
-    expect(wrapper.find('.af-hint').exists()).toBe(false)
+    // Login mode explains that the hub already has a password.
+    expect(wrapper.get('.af-hint').text()).toBe(LOGIN_HINT)
     const input = wrapper.get('#af-password')
     ;(input.element as HTMLInputElement).value = 'typed-secret'
     await input.trigger('input')

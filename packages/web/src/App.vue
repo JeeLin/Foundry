@@ -9,7 +9,7 @@ import {
   setup,
 } from './api'
 import DeviceTable, { type DeviceView } from './components/DeviceTable.vue'
-import LoginPanel from './components/LoginPanel.vue'
+import LoginPanel, { type AuthMode } from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 
 const authenticated = ref(false)
@@ -17,8 +17,11 @@ const loginError = ref<string | undefined>(undefined)
 const devices = ref<DeviceView[]>([])
 const loading = ref(false)
 const deviceError = ref<string | undefined>(undefined)
-/** Hub cannot distinguish "never set up" from "logged out" in `/api/me`. */
-const firstMount = ref(true)
+/**
+ * Auth surface picked by the `/api/me` probe; until it settles the login panel
+ * opens on the login tab, which is the safe answer for both 401 causes.
+ */
+const initialMode = ref<AuthMode>('login')
 const openPasswordForm = ref(false)
 const passwordError = ref<string | undefined>(undefined)
 
@@ -44,7 +47,6 @@ async function authenticate(submit: () => Promise<void>) {
   try {
     await submit()
     authenticated.value = true
-    firstMount.value = false
     await loadDevices()
   } catch (error) {
     loginError.value = message(error)
@@ -101,9 +103,13 @@ onMounted(async () => {
     const state = await probeInitialized()
     if (state === 'authenticated') {
       authenticated.value = true
-      firstMount.value = false
       await loadDevices()
+      return
     }
+    // `authenticated` returned above, so only 'uninitialized' opens the
+    // first-run form; 'unauthenticated' means a configured hub without a
+    // session and must land on the login tab.
+    initialMode.value = state === 'uninitialized' ? 'setup' : 'login'
   } catch (error) {
     loginError.value = message(error)
   }
@@ -122,25 +128,23 @@ onMounted(async () => {
     <LoginPanel
       v-if="!authenticated"
       :error="loginError"
-      :initial-mode="firstMount ? 'setup' : 'login'"
+      :initial-mode="initialMode"
       @submit="onLogin"
       @setup="onSetup"
     />
     <template v-else>
-      <DeviceTable
-        :devices="devices"
-        :loading="loading"
-        :error="deviceError"
-      />
-      <button
-        class="af-button af-button--quiet"
-        type="button"
-        :disabled="loading"
-        @click="loadDevices"
-      >
-        刷新
-      </button>
+      <!-- Actions sit above the table so 表格 → 操作区 never interleaves;
+           the refresh button shares this header with 改密 / 登出. -->
       <header class="af-actions">
+        <button
+          id="af-refresh"
+          class="af-button af-button--quiet"
+          type="button"
+          :disabled="loading"
+          @click="loadDevices"
+        >
+          刷新
+        </button>
         <button
           id="af-change-password"
           class="af-button af-button--quiet"
@@ -158,6 +162,12 @@ onMounted(async () => {
           登出
         </button>
       </header>
+      <DeviceTable
+        :devices="devices"
+        :loading="loading"
+        :error="deviceError"
+        @retry="loadDevices"
+      />
       <PasswordForm
         v-if="openPasswordForm"
         :error="passwordError"

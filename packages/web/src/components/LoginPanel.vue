@@ -1,35 +1,51 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { SETUP_TOKEN_HINT } from '../api'
+import { computed, ref, watch } from 'vue'
+import { LOGIN_HINT, SETUP_TOKEN_HINT } from '../api'
 
-type Mode = 'login' | 'setup'
+/** Auth surface the panel can open on; `setup` is the first-run form only. */
+export type AuthMode = 'login' | 'setup'
 
-const props = defineProps<{
-  /** Mode the panel opens in; `setup` makes the first-run entry visible on mount. */
-  initialMode?: Mode
-  error?: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    /** Mode the panel opens in; `setup` makes the first-run entry visible on mount. */
+    initialMode?: AuthMode
+    error?: string
+  }>(),
+  { initialMode: 'login', error: undefined },
+)
 
 const emit = defineEmits<{
   submit: [password: string]
   setup: [token: string, password: string]
 }>()
 
-const mode = ref<Mode>(props.initialMode ?? 'login')
+/** Form ids the tabs point at with `aria-controls`; one form exists at a time. */
+const LOGIN_FORM_ID = 'af-login-form'
+const SETUP_FORM_ID = 'af-setup-form'
+
+/** Tab the panel shows; `initialMode` supplies the `login` default. */
+const mode = ref<AuthMode>(props.initialMode)
+// The Hub answers `/api/me` asynchronously, so a probe that settles after mount
+// must still pick the right form instead of freezing the pre-probe default.
+watch(() => props.initialMode, (next) => {
+  mode.value = next
+})
+
 const password = ref('')
 const setupToken = ref('')
 const setupPassword = ref('')
 
 const isSetup = computed(() => mode.value === 'setup')
 const title = computed(() => (isSetup.value ? '首次设置 AgentFleet' : '登录 AgentFleet'))
+/** First-run hint for a fresh hub, login hint for a configured one. */
 const notice = computed(() => {
   if (props.error) {
     return undefined
   }
-  return isSetup.value ? SETUP_TOKEN_HINT : undefined
+  return isSetup.value ? SETUP_TOKEN_HINT : LOGIN_HINT
 })
 
-function switchMode(next: Mode) {
+function switchMode(next: AuthMode) {
   if (next === mode.value) {
     return
   }
@@ -70,6 +86,7 @@ function onSetupSubmit() {
         type="button"
         role="tab"
         :aria-selected="!isSetup"
+        :aria-controls="LOGIN_FORM_ID"
         @click="switchMode('login')"
       >
         登录
@@ -80,6 +97,7 @@ function onSetupSubmit() {
         type="button"
         role="tab"
         :aria-selected="isSetup"
+        :aria-controls="SETUP_FORM_ID"
         @click="switchMode('setup')"
       >
         首次设置
@@ -95,6 +113,7 @@ function onSetupSubmit() {
 
     <form
       v-if="isSetup"
+      :id="SETUP_FORM_ID"
       @submit.prevent="onSetupSubmit"
     >
       <div class="af-field">
@@ -136,6 +155,7 @@ function onSetupSubmit() {
     </form>
     <form
       v-else
+      :id="LOGIN_FORM_ID"
       @submit.prevent="onSubmit"
     >
       <div class="af-field">

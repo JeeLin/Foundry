@@ -5,7 +5,9 @@ import {
   fetchDevices,
   formatDeviceTime,
   INITIALIZATION_MESSAGE,
+  INITIALIZED_HEADER,
   login,
+  LOGIN_HINT,
   logout,
   probeInitialized,
   setup,
@@ -32,6 +34,10 @@ describe('setup token hint', () => {
     expect(SETUP_TOKEN_HINT).toContain('首次使用请输入 Hub 启动时打印的 setup token')
     expect(SETUP_TOKEN_HINT).toContain('stderr')
   })
+
+  it('points a configured hub at the login form instead', () => {
+    expect(LOGIN_HINT).toBe('该 Hub 已设置密码，请用密码登录')
+  })
 })
 
 describe('session authentication', () => {
@@ -57,12 +63,9 @@ describe('session authentication', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(call()).resolves.toBeUndefined()
-    expect(fetchMock).toHaveBeenCalledWith(path, {
-      ...POST_JSON,
-      body,
-    })
-    // Each assertion stays individually falsifiable: wrong method, wrong
-    // credential content, missing cookie credentials or wrong body all fail.
+    // Fine-grained assertions only: the path plus the four request fields are
+    // each individually falsifiable without a duplicate whole-options match.
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe(path)
     const request = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit
     expect(request.method).toBe('POST')
     expect(request.body).toBe(body)
@@ -99,18 +102,28 @@ describe('probeInitialized', () => {
   })
 
   it.each([
-    { status: 200, ok: true, expected: 'authenticated' },
-    { status: 401, ok: false, expected: 'unauthenticated' },
-  ])('maps a session probe to $expected', async ({ status, ok, expected }) => {
-    const fetchMock = vi.fn(async () => ({ ok, status }))
+    { name: 'a live session', status: 200, ok: true, initialized: null, expected: 'authenticated' },
+    { name: 'a configured hub without a session', status: 401, ok: false, initialized: '1', expected: 'unauthenticated' },
+    { name: 'a fresh database', status: 401, ok: false, initialized: null, expected: 'uninitialized' },
+    { name: 'a configured hub whose flag is not `1`', status: 401, ok: false, initialized: '0', expected: 'uninitialized' },
+  ])('maps a session probe to $expected for $name', async ({ status, ok, initialized, expected }) => {
+    const headers = new Headers()
+    if (initialized !== null) {
+      headers.set(INITIALIZED_HEADER, initialized)
+    }
+    const fetchMock = vi.fn(async () => ({ ok, status, headers }))
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(probeInitialized()).resolves.toBe(expected)
     expect(fetchMock).toHaveBeenCalledWith('/api/me', { credentials: 'same-origin' })
   })
 
+  it('reads the exact header the hub writes on an initialized 401', () => {
+    expect(INITIALIZED_HEADER).toBe('x-agentfleet-initialized')
+  })
+
   it('reports an unreadable probe without guessing an initialization state', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })))
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, headers: new Headers() })))
     await expect(probeInitialized()).rejects.toThrow(INITIALIZATION_MESSAGE)
   })
 })

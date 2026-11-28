@@ -38,6 +38,11 @@ const ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// hashed bundles are picked up immediately.
 const ROOT_CACHE_CONTROL: &str = "no-store";
 const UNAUTHORIZED: &str = "unauthorized";
+/// Response header an unauthenticated `GET /api/me` carries when the hub has a
+/// password installed. A 401 without it means "first-time setup required";
+/// a 401 with it means "initialized, sign in". Status codes stay 200/401/500.
+const INITIALIZED_HEADER: &str = "x-agentfleet-initialized";
+const INITIALIZED_HEADER_VALUE: &str = "1";
 /// Body text for paths that exist in neither the API nor the static bundle.
 const NOT_FOUND_MESSAGE: &str = "not found";
 /// A device counts as online only while the WebSocket it registered on is
@@ -301,10 +306,33 @@ async fn me(
     cookies: Cookies,
 ) -> Response {
     let now = now_or_return!(&state);
+    // The lock is taken before the cookie is looked at, so a poisoned mutex
+    // is a 500 even for an anonymous caller. Checking the cookie first would
+    // let a lock error surface as a plain 401 without the initialization hint,
+    // which is exactly what a brand-new hub answers.
+    let initialized = match state.auth.lock() {
+        Ok(auth) => auth.is_initialized(),
+        Err(error) => return *lock_error(error),
+    };
     match require_session(&state, &cookies, now) {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(response) => *response,
+        Err(response) => anonymous_me(*response, initialized),
     }
+}
+
+/// Answer an unauthenticated `/api/me`. The 401 status is unchanged; a hub
+/// that already has a password additionally advertises that fact so a cold
+/// browser opens the login panel instead of first-time setup. `initialized`
+/// comes from the lock `me` already probed, so the hint can never be guessed
+/// from a cookie and a lock error is always a 500 that never reaches here.
+fn anonymous_me(mut response: Response, initialized: bool) -> Response {
+    if initialized {
+        response.headers_mut().insert(
+            http::HeaderName::from_static(INITIALIZED_HEADER),
+            http::HeaderValue::from_static(INITIALIZED_HEADER_VALUE),
+        );
+    }
+    response
 }
 
 async fn devices(
@@ -950,6 +978,23 @@ mod tests {
         assert_eq!(body_text(response).await, UNAUTHORIZED);
     }
 
+    /// Value of the initialization hint on an unauthenticated `/api/me`, or
+    /// `None` when the header is absent. Absence and presence are both real
+    /// assertions: the header must not be inferred from a missing status.
+    fn initialized_hint(response: &Response) -> Option<String> {
+        response
+            .headers()
+            .get(INITIALIZED_HEADER)
+            .map(|value| value.to_str().expect("utf8 initialized header").to_owned())
+    }
+
+    /// Unauthenticated `/api/me` must answer 401, never 200, every time.
+    async fn anonymous_me_response(fixture: &Fixture) -> Response {
+        let response = fixture.request(Method::GET, "/api/me", "", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        response
+    }
+
     #[tokio::test]
     async fn protected_endpoint_requires_valid_cookie() {
         let fixture = fixture();
@@ -957,6 +1002,50 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let response = with_cookie(&fixture.app, Method::GET, "/api/me", "invalid").await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn me_advertises_initialized_only_after_setup_and_logout_keeps_it() {
+        let fixture = fixture();
+        // Fresh database: nothing configured yet, so the hint is absent and the
+        // frontend is right to open first-time setup.
+        let response = anonymous_me_response(&fixture).await;
+        assert_eq!(initialized_hint(&response), None);
+
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+
+        // Configured but never signed in (a cold browser): 401 + hint.
+        let response = anonymous_me_response(&fixture).await;
+        assert_eq!(
+            initialized_hint(&response).as_deref(),
+            Some(INITIALIZED_HEADER_VALUE)
+        );
+
+        // Authenticated reads keep a 200 and gain no hint header.
+        let response = with_cookie(&fixture.app, Method::GET, "/api/me", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(initialized_hint(&response), None);
+
+        // After logout the session is gone but the hub stays configured.
+        let response = with_cookie(&fixture.app, Method::POST, "/api/logout", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = anonymous_me_response(&fixture).await;
+        assert_eq!(
+            initialized_hint(&response).as_deref(),
+            Some(INITIALIZED_HEADER_VALUE)
+        );
+        let response = with_cookie(&fixture.app, Method::GET, "/api/me", &session).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            initialized_hint(&response).as_deref(),
+            Some(INITIALIZED_HEADER_VALUE)
+        );
     }
 
     #[tokio::test]
@@ -1580,6 +1669,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poisoned_auth_lock_never_masquerades_as_a_fresh_hub() {
+        // The dangerous confusion for a cold browser is "poisoned lock" versus
+        // "nothing configured yet": both are non-200, and only the latter may
+        // tell the frontend to open first-time setup. A poisoned lock must be a
+        // 500 that carries no initialization hint, for a configured hub
+        // (setup already ran) and for a fresh one alike.
+        for configured in [true, false] {
+            let mut fixture = fixture();
+            if configured {
+                let setup = serde_json::json!({ "token": fixture.setup_token, "password": "pw" })
+                    .to_string();
+                let response = fixture
+                    .request(Method::POST, "/api/setup", &setup, None)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                // Precondition: this hub would advertise the hint on a 401.
+                let response = anonymous_me_response(&fixture).await;
+                assert_eq!(
+                    initialized_hint(&response).as_deref(),
+                    Some(INITIALIZED_HEADER_VALUE)
+                );
+            }
+            poison_auth(&fixture.state);
+            fixture.restate(fixture.state.clone());
+
+            // No cookie at all: the exact request a brand-new browser sends.
+            let response = fixture.request(Method::GET, "/api/me", "", None).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "configured={configured}"
+            );
+            assert_eq!(
+                initialized_hint(&response),
+                None,
+                "a lock error must not carry the hint (configured={configured})"
+            );
+            let body = body_text(response).await;
+            assert!(body.contains("state lock poisoned"), "{body}");
+            assert!(body.contains("server error"), "{body}");
+        }
+    }
+
+    #[tokio::test]
     async fn poisoned_storage_lock_returns_500_for_devices() {
         let mut fixture = fixture();
         let setup =
@@ -1946,12 +2079,22 @@ mod tests {
         let error = serve(addr, fixture.state.clone())
             .await
             .expect_err("second bind on the same address must fail");
+        // `serve` is a one-line delegation to `serve_router`, so this test owns
+        // the single bind-error assertion for both entry points. The success
+        // arm cannot be reached (the port is held); it fails the assertion
+        // through `expect`-style matching without a dead trailing panic.
         match error {
             IngressError::Bind(detail) => {
-                assert!(detail.contains("cannot bind"), "bind context missing");
-                assert!(detail.contains(&addr.to_string()), "bind address missing");
+                assert!(
+                    detail.contains("cannot bind"),
+                    "bind context missing: {detail}"
+                );
+                assert!(
+                    detail.contains(&addr.to_string()),
+                    "bind address missing: {detail}"
+                );
             }
-            other => panic!("expected bind error, got {other:?}"),
+            other => unreachable!("expected bind error, got {other:?}"),
         }
         drop(listener);
     }
@@ -1978,12 +2121,20 @@ mod tests {
         let error = serve_router(addr, router(fixture.state.clone()))
             .await
             .expect_err("second bind on the same address must fail");
+        // Same branch as `serve_propagates_bind_error`, reached without the
+        // delegation: a non-bind failure here is the failing variant.
         match error {
             IngressError::Bind(detail) => {
-                assert!(detail.contains("cannot bind"), "bind context missing");
-                assert!(detail.contains(&addr.to_string()), "bind address missing");
+                assert!(
+                    detail.contains("cannot bind"),
+                    "bind context missing: {detail}"
+                );
+                assert!(
+                    detail.contains(&addr.to_string()),
+                    "bind address missing: {detail}"
+                );
             }
-            other => panic!("expected bind error, got {other:?}"),
+            other => unreachable!("expected bind error, got {other:?}"),
         }
         drop(listener);
     }

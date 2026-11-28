@@ -14,6 +14,9 @@ export const HTTP_UNAUTHORIZED = 401
 
 export const INITIALIZATION_MESSAGE = '无法确认 Hub 是否已完成首次设置，请检查 Hub 服务是否可达'
 
+/** Why a configured Hub shows the login form instead of first-run setup. */
+export const LOGIN_HINT = '该 Hub 已设置密码，请用密码登录'
+
 /** Where the setup token comes from; Hub prints it once on `stderr`. */
 export const SETUP_TOKEN_HINT = '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；重启 Hub 会重新打印一个）'
 
@@ -57,12 +60,17 @@ export async function setup(token: string, password: string): Promise<void> {
 }
 
 /**
- * Session states the Hub can express today. `GET /api/me` answers 401 both for
- * "no password has been set yet" and "a password exists but this browser has no
- * session", and it does not expose an initialization flag, so the UI must keep
- * the first-run entry reachable instead of guessing from 401 alone.
+ * Header the Hub adds to the `401` from `GET /api/me` when a password is
+ * already configured (`crates/hub/src/http.rs` `INITIALIZED_HEADER`). Absent
+ * means a fresh database, so the two 401 causes stay distinguishable.
  */
-export type SessionState = 'authenticated' | 'unauthenticated'
+export const INITIALIZED_HEADER = 'x-agentfleet-initialized'
+
+/**
+ * Session states `GET /api/me` can express: an existing session, a configured
+ * Hub without one, and a Hub that has never been set up.
+ */
+export type SessionState = 'authenticated' | 'unauthenticated' | 'uninitialized'
 
 export async function probeInitialized(): Promise<SessionState> {
   const response = await fetch('/api/me', { credentials: 'same-origin' })
@@ -70,7 +78,7 @@ export async function probeInitialized(): Promise<SessionState> {
     return 'authenticated'
   }
   if (response.status === HTTP_UNAUTHORIZED) {
-    return 'unauthenticated'
+    return response.headers.get(INITIALIZED_HEADER) === '1' ? 'unauthenticated' : 'uninitialized'
   }
   throw new Error(INITIALIZATION_MESSAGE)
 }
