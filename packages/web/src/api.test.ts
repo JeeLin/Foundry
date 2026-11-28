@@ -1,5 +1,6 @@
 import { mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
   changePassword,
   fetchDevices,
@@ -284,5 +285,195 @@ describe('fetchDevices', () => {
   it('throws a readable error on server failure', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })))
     await expect(fetchDevices()).rejects.toThrow('HTTP 500')
+  })
+})
+
+/**
+ * The mocks above pin `api.ts` request shapes, but they cannot catch a real
+ * disagreement with the Hub. This suite starts a real HTTP server on an
+ * ephemeral loopback port, implements the Hub header/cookie/JSON shape, and
+ * stubs `fetch` with a wrapper that sends the relative API paths over that
+ * socket. No request leaves the loopback interface.
+ */
+describe('real Hub HTTP contract', () => {
+  const password = 'contract-secret'
+  const expectedCookie = 'af_session=contract-session'
+  const expectedSetCookie = `${expectedCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
+  let server: Server | undefined
+  let origin: string
+  let cookieJar: string | undefined
+  let lastSetCookie: string | null = null
+  let meRequests = 0
+  let meCookie: string | undefined
+  let loginBody: unknown
+  let deviceCookie: string | undefined
+
+  function readBody(request: IncomingMessage): Promise<string> {
+    return new Promise((resolve, reject) => {
+      let body = ''
+      request.setEncoding('utf8')
+      request.on('data', (chunk: string) => {
+        body += chunk
+      })
+      request.once('end', () => resolve(body))
+      request.once('error', reject)
+    })
+  }
+
+  /** A real HTTP GET/POST that returns a normal Response to `api.ts`. */
+  function httpFetch(path: string, init?: RequestInit): Promise<Response> {
+    return new Promise((resolve, reject) => {
+      const url = new URL(path, origin)
+      const headers: Record<string, string> = {}
+      new Headers(init?.headers).forEach((value, key) => {
+        headers[key] = value
+      })
+      if (cookieJar !== undefined && headers['cookie'] === undefined) {
+        headers['cookie'] = cookieJar
+      }
+      const request = httpRequest(
+        {
+          hostname: url.hostname,
+          port: url.port,
+          path: `${url.pathname}${url.search}`,
+          method: init?.method ?? 'GET',
+          headers,
+        },
+        (response) => {
+          const chunks: Buffer[] = []
+          response.on('data', (chunk: Buffer) => chunks.push(chunk))
+          response.once('error', reject)
+          response.once('end', () => {
+            const setCookieHeader = response.headers['set-cookie']
+            const setCookie = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader
+            if (setCookie !== undefined) {
+              lastSetCookie = setCookie
+              cookieJar = setCookie.split(';', 1)[0] ?? ''
+            }
+            const responseHeaders = new Headers()
+            for (const [key, value] of Object.entries(response.headers)) {
+              if (value === undefined) continue
+              if (Array.isArray(value)) {
+                for (const item of value) responseHeaders.append(key, item)
+              } else {
+                responseHeaders.set(key, value)
+              }
+            }
+            resolve(
+              new Response(Buffer.concat(chunks).toString('utf8'), {
+                status: response.statusCode ?? 500,
+                headers: responseHeaders,
+              }),
+            )
+          })
+        },
+      )
+      request.once('error', reject)
+      if (typeof init?.body === 'string') request.write(init.body)
+      request.end()
+    })
+  }
+
+  afterAll(() => {
+    vi.unstubAllGlobals()
+    server?.closeAllConnections()
+    server?.close()
+  })
+
+  it('probes, logs in, and reads devices against a real loopback Hub', async () => {
+    server = createServer((request, response) => {
+      void (async () => {
+        const path = request.url
+        if (path === '/api/me') {
+          meRequests += 1
+          meCookie = request.headers.cookie
+          if (meCookie === expectedCookie) {
+            response.writeHead(200)
+            response.end()
+            return
+          }
+          // The configured-hub 401 differs from a fresh-database 401 only by
+          // this exact header, which the frontend must distinguish.
+          const headers = meRequests === 2 ? { [INITIALIZED_HEADER]: '1' } : {}
+          response.writeHead(401, headers)
+          response.end()
+          return
+        }
+        if (path === '/api/login' && request.method === 'POST') {
+          loginBody = JSON.parse(await readBody(request)) as unknown
+          response.writeHead(200, { 'Set-Cookie': expectedSetCookie })
+          response.end()
+          return
+        }
+        if (path === '/api/devices' && request.method === 'GET') {
+          deviceCookie = request.headers.cookie
+          if (deviceCookie !== expectedCookie) {
+            response.writeHead(401)
+            response.end()
+            return
+          }
+          response.writeHead(200, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              devices: [
+                {
+                  node_id: 'node-contract',
+                  fingerprint: 'aa:bb',
+                  status: 'up',
+                  last_heartbeat: Date.UTC(2026, 10, 28, 1, 2, 3),
+                  created_at: Date.UTC(2026, 10, 27, 1, 2, 3),
+                },
+              ],
+            }),
+          )
+          return
+        }
+        response.writeHead(404)
+        response.end()
+      })()
+    })
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
+    const address = server!.address()
+    if (address === null || typeof address === 'string') {
+      throw new Error('ephemeral loopback server has no address')
+    }
+    origin = `http://127.0.0.1:${address.port}`
+    vi.stubGlobal(
+      'fetch',
+      (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        if (typeof input !== 'string' || !input.startsWith('/')) {
+          return Promise.reject(new Error(`unexpected fetch input: ${String(input)}`))
+        }
+        return httpFetch(input, init)
+      },
+    )
+
+    // A fresh hub and a configured hub both answer 401; only the real header
+    // makes the second one 'unauthenticated' rather than 'uninitialized'.
+    await expect(probeInitialized()).resolves.toBe('uninitialized')
+    await expect(probeInitialized()).resolves.toBe('unauthenticated')
+    expect(meRequests).toBe(2)
+    expect(meCookie).toBeUndefined()
+
+    // The server returns the real Hub cookie attributes; the wrapper stores
+    // the cookie and sends it on every following request.
+    await expect(login(password)).resolves.toBeUndefined()
+    expect(loginBody).toEqual({ password })
+    expect(lastSetCookie).toBe(expectedSetCookie)
+
+    await expect(probeInitialized()).resolves.toBe('authenticated')
+    expect(meCookie).toBe(expectedCookie)
+
+    const devices = await fetchDevices()
+    expect(deviceCookie).toBe(expectedCookie)
+    expect(devices).toEqual([
+      {
+        node_id: 'node-contract',
+        fingerprint: 'aa:bb',
+        status: DEVICE_STATUS_OFFLINE,
+        last_heartbeat: '2026-11-28T01:02:03.000Z',
+        created_at: '2026-11-27T01:02:03.000Z',
+      },
+    ])
   })
 })

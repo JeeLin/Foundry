@@ -66,6 +66,18 @@ const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 /// Anonymous endpoints share the router with WebSocket upgrades, so the
 /// explicit cap protects them instead of disabling body limits globally.
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// The Hub listens on loopback only, so a plain HTTP cookie cannot be
+/// intercepted on the wire and `Secure` would prevent the browser from ever
+/// sending the cookie back. A TLS-terminating reverse proxy in front of the
+/// Hub would change that: flip this to `true` at compile time in that
+/// deployment so the browser is required to use HTTPS for the session cookie.
+const SESSION_COOKIE_SECURE: bool = false;
+/// Maximum size of a single WebSocket text frame accepted from a node. Larger
+/// frames are a protocol violation and terminate the connection.
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+/// Production idle timeout for a node WebSocket: a connection that carries no
+/// frame for this long is considered dead and the device is marked offline.
+const WS_IDLE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(90);
 
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
@@ -90,6 +102,9 @@ pub struct AppState {
     /// Production always reads the real clock; tests inject a concrete error
     /// value so every handler's clock-failure response is exercised for real.
     clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
+    /// WebSocket idle timeout. Production uses [`WS_IDLE_TIMEOUT`]; tests inject
+    /// a short duration to exercise the idle-close path without waiting 90s.
+    ws_idle_timeout: tokio::time::Duration,
 }
 
 impl AppState {
@@ -103,10 +118,20 @@ impl AppState {
         storage: Storage,
         clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
     ) -> Self {
+        Self::with_clock_and_ws_timeout(auth, storage, clock, WS_IDLE_TIMEOUT)
+    }
+
+    fn with_clock_and_ws_timeout(
+        auth: AuthState,
+        storage: Storage,
+        clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
+        ws_idle_timeout: tokio::time::Duration,
+    ) -> Self {
         Self {
             auth: Arc::new(Mutex::new(auth)),
             storage: Arc::new(Mutex::new(storage)),
             clock,
+            ws_idle_timeout,
         }
     }
 }
@@ -624,10 +649,20 @@ async fn socket_loop(
     registered: &mut Option<String>,
 ) -> SocketExit {
     loop {
-        let received = socket
-            .recv()
-            .await
-            .map(|result| result.map_err(|error| error.to_string()));
+        // A node that sends no frame at all within the idle window is gone:
+        // no heartbeat can be arriving, so the registered device must go
+        // offline. The timeout is injected for tests instead of hard-coding
+        // the 90 s production value.
+        let received = match tokio::time::timeout(state.ws_idle_timeout, socket.recv()).await {
+            Ok(result) => result.map(|result| result.map_err(|error| error.to_string())),
+            Err(_elapsed) => {
+                eprintln!(
+                    "hub websocket idle timeout after {:?}",
+                    state.ws_idle_timeout
+                );
+                return SocketExit::Closed;
+            }
+        };
         let decision = RecvDecision::from_result(received);
         let message = match decision {
             RecvDecision::Frame(message) => message,
@@ -635,6 +670,13 @@ async fn socket_loop(
         };
         match message {
             Message::Text(text) => {
+                if text.len() > MAX_WS_FRAME_BYTES {
+                    eprintln!(
+                        "hub websocket frame too large: {} bytes (limit {MAX_WS_FRAME_BYTES})",
+                        text.len()
+                    );
+                    return SocketExit::FrameError;
+                }
                 let exit = handle_text_frame(state, registered, text.as_str()).await;
                 let send_ok = match &exit {
                     SocketExit::Reply(reply) => socket
@@ -647,8 +689,8 @@ async fn socket_loop(
                     return result;
                 }
             }
-            Message::Close(_) => return SocketExit::Closed,
             Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Close(_) => return SocketExit::Closed,
         }
     }
 }
@@ -678,6 +720,10 @@ fn session_cookie(value: &str) -> Cookie<'static> {
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
+        // `secure(false)` explicitly clears the flag under the loopback
+        // default; flipping `SESSION_COOKIE_SECURE` to `true` at compile time
+        // emits `Secure` in the Set-Cookie response with no branch to cover.
+        .secure(SESSION_COOKIE_SECURE)
         .build()
 }
 
@@ -705,7 +751,24 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, UNAUTHORIZED).into_response()
 }
 
+/// Retry-After value for a rate-limited login, matching the auth cooldown.
+const RATE_LIMIT_RETRY_AFTER_SECS: &str = "60";
+
 fn auth_error(error: AuthError) -> HttpError {
+    if matches!(error, AuthError::RateLocked) {
+        // Too many failed passwords: throttle with 429 and advertise the
+        // cooldown so clients know when to retry without guessing.
+        // This is a client-facing error (no secrets), unlike the anonymous
+        // 500s from the other error variants.
+        return Box::new(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(http::header::RETRY_AFTER, RATE_LIMIT_RETRY_AFTER_SECS)],
+                format!("{{\"error\":\"{error}\"}}"),
+            )
+                .into_response(),
+        );
+    }
     server_error("auth error", error)
 }
 
@@ -724,10 +787,11 @@ fn storage_error(error: storage::StorageError) -> HttpError {
 fn server_error(prefix: &str, detail: impl std::fmt::Display) -> HttpError {
     eprintln!("hub {prefix}: {detail}");
     // Keep the detailed reason on stderr only (never leak internals to
-    // clients); return a readable, generic 500 body so clients can tell an
-    // internal failure apart from a credential error.
-    let message = format!("{prefix}: server error");
-    Box::new((StatusCode::INTERNAL_SERVER_ERROR, message).into_response())
+    // clients); return a short JSON body that names the failing subsystem so
+    // clients (and tests) can tell an internal failure apart from a credential
+    // error without exposing any secret detail.
+    let body = format!("{{\"error\":\"{prefix}\"}}");
+    Box::new((StatusCode::INTERNAL_SERVER_ERROR, body).into_response())
 }
 
 #[cfg(test)]
@@ -803,6 +867,23 @@ mod tests {
     fn fixture_with_clock(clock: Arc<dyn Fn() -> ClockResult + Send + Sync>) -> Fixture {
         let (db, storage, auth, setup_token) = temp_state_inputs("af-hub-http");
         let state = AppState::with_clock(auth, storage, clock);
+        let app = router_with_web_source(state.clone(), WebSource::embedded());
+        Fixture {
+            _db: Some(db),
+            app,
+            state,
+            setup_token,
+        }
+    }
+
+    fn fixture_with_ws_timeout(timeout: tokio::time::Duration) -> Fixture {
+        let (db, storage, auth, setup_token) = temp_state_inputs("af-hub-http-ws");
+        let state = AppState::with_clock_and_ws_timeout(
+            auth,
+            storage,
+            Arc::new(protocol::now_millis),
+            timeout,
+        );
         let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
             _db: Some(db),
@@ -931,7 +1012,15 @@ mod tests {
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
         assert!(cookie.contains("Path=/"));
-        assert!(cookie.contains("Max-Age=604800"));
+        let expected_max_age = crate::SESSION_TTL_MS / 1000;
+        assert!(
+            cookie.contains(&format!("Max-Age={expected_max_age}")),
+            "cookie must carry Max-Age derived from SESSION_TTL_MS: {cookie}"
+        );
+        assert!(
+            !cookie.contains("Secure"),
+            "loopback deployment must not set Secure on the session cookie: {cookie}"
+        );
         let session = session_from(&response);
         assert!(!session.is_empty());
         let response = with_cookie(&fixture.app, Method::GET, "/api/me", &session).await;
@@ -974,6 +1063,67 @@ mod tests {
             .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(body_text(response).await, UNAUTHORIZED);
+    }
+
+    /// After too many wrong passwords the login endpoint must throttle with
+    /// 429 + Retry-After, and every wrong-credential response before the lock
+    /// must stay generic (no hint about which part was wrong).
+    #[tokio::test]
+    async fn repeated_failed_logins_return_429_with_retry_after() {
+        let fixture = fixture();
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let wrong = serde_json::json!({ "password": "definitely-wrong" }).to_string();
+        // Five failed attempts are accepted as plain 401s with a generic body.
+        for attempt in 1..=5 {
+            let response = fixture
+                .request(Method::POST, "/api/login", &wrong, None)
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt} must be a generic 401"
+            );
+            let text = body_text(response).await;
+            assert_eq!(
+                text, UNAUTHORIZED,
+                "attempt {attempt} leaked detail: {text}"
+            );
+            assert!(
+                !text.contains("definitely-wrong"),
+                "attempt {attempt} leaked password: {text}"
+            );
+        }
+
+        // The sixth attempt hits the lockout: 429 with a 60-second hint.
+        let response = fixture
+            .request(Method::POST, "/api/login", &wrong, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .expect("Retry-After header")
+            .to_str()
+            .expect("utf8 Retry-After");
+        assert_eq!(retry_after, RATE_LIMIT_RETRY_AFTER_SECS);
+        let body = body_text(response).await;
+        assert!(
+            !body.contains("definitely-wrong"),
+            "no password leak: {body}"
+        );
+
+        // A correct password during the cooldown is still rejected.
+        let correct = serde_json::json!({ "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/login", &correct, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     /// Value of the initialization hint on an unauthenticated `/api/me`, or
@@ -1661,7 +1811,10 @@ mod tests {
             );
             let body = body_text(response).await;
             assert!(body.contains("state lock poisoned"), "{uri}: {body}");
-            assert!(body.contains("server error"), "{uri}: {body}");
+            assert!(
+                body.starts_with("{\"error\":") && body.ends_with('}'),
+                "{uri}: body must be JSON with an error prefix: {body}"
+            );
         }
     }
 
@@ -1705,7 +1858,10 @@ mod tests {
             );
             let body = body_text(response).await;
             assert!(body.contains("state lock poisoned"), "{body}");
-            assert!(body.contains("server error"), "{body}");
+            assert!(
+                body.starts_with("{\"error\":") && body.ends_with('}'),
+                "body must be JSON with an error prefix: {body}"
+            );
         }
     }
 
@@ -1741,24 +1897,56 @@ mod tests {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    #[test]
-    fn concrete_auth_error_returns_500() {
-        let response = *auth_error(AuthError::State("http-test-auth-error".to_owned()));
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn concrete_ingress_and_lock_errors_return_500() {
-        let ingress = *ingress_error(IngressError::Protocol("http-test-ingress-error".to_owned()));
-        assert_eq!(ingress.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let locked = *lock_error("http-test-lock-error");
-        assert_eq!(locked.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn concrete_clock_error_returns_500() {
-        let response = *clock_error("http-test-clock-error");
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    /// Table-driven guard for every anonymous-500 helper: each helper must
+    /// produce a 500 whose JSON body names only the failing subsystem (no
+    /// secret detail), and the prefix must be distinct per source.
+    #[tokio::test]
+    async fn concrete_server_errors_return_500_with_source_prefix() {
+        let cases: Vec<(&str, Response, &str)> = vec![
+            (
+                "auth",
+                *auth_error(AuthError::State("http-test-auth-error".to_owned())),
+                "auth error",
+            ),
+            (
+                "ingress",
+                *ingress_error(IngressError::Protocol("http-test-ingress-error".to_owned())),
+                "ingress error",
+            ),
+            (
+                "lock",
+                *lock_error("http-test-lock-error"),
+                "state lock poisoned",
+            ),
+            (
+                "clock",
+                *clock_error("http-test-clock-error"),
+                "clock unavailable",
+            ),
+        ];
+        let mut prefixes = std::collections::HashSet::new();
+        for (name, response, expected_prefix) in cases {
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{name}"
+            );
+            let body = body_text(response).await;
+            let parsed: serde_json::Value = serde_json::from_str(&body)
+                .unwrap_or_else(|error| panic!("{name}: {error}: {body}"));
+            let error = parsed["error"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name}: missing error field: {body}"));
+            assert_eq!(error, expected_prefix, "{name}");
+            assert!(
+                !error.contains("http-test"),
+                "{name}: internal detail leaked: {error}"
+            );
+            assert!(
+                prefixes.insert(error.to_owned()),
+                "{name}: duplicate error prefix {error}"
+            );
+        }
     }
 
     #[test]
@@ -2429,6 +2617,102 @@ mod tests {
                 .is_empty(),
             "frame error must not register a device"
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_timeout_marks_registered_device_offline() {
+        // Production uses 90 s; tests inject 100 ms so the idle path runs in
+        // real time without making the suite slow.
+        let timeout = tokio::time::Duration::from_millis(100);
+        let fixture = fixture_with_ws_timeout(timeout);
+        let (mut stream, task) = connect("/", fixture.state.clone()).await;
+        let key_pair = KeyPair::generate();
+        let packet = valid_hello(&key_pair);
+        let node_id = packet.hello.node_id.clone();
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(packet))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let reply = receive_text(&mut stream).await;
+        let ack: protocol::HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert!(ack.ok);
+
+        // Precondition: hello registered the device as online.
+        let device = fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .get_device(&node_id)
+            .expect("get device")
+            .expect("device registered");
+        assert_eq!(device.status, storage::DEVICE_STATUS_ONLINE);
+
+        // Stay silent past the injected idle timeout; the server must close
+        // the socket and mark the device offline in SQLite.
+        tokio::time::sleep(StdDuration::from_millis(250)).await;
+        let device = fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .get_device(&node_id)
+            .expect("get device")
+            .expect("device registered");
+        assert_eq!(device.status, storage::DEVICE_STATUS_OFFLINE);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_oversized_frame_ends_connection_and_marks_device_offline() {
+        let fixture = fixture();
+        let (mut stream, task) = connect("/", fixture.state.clone()).await;
+        let key_pair = KeyPair::generate();
+        let packet = valid_hello(&key_pair);
+        let node_id = packet.hello.node_id.clone();
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(packet))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let reply = receive_text(&mut stream).await;
+        let ack: protocol::HelloAck = protocol::decode(&reply).expect("decode ack");
+        assert!(ack.ok);
+
+        // An oversized text frame is a terminal protocol violation: the
+        // server ends the connection and marks the device offline.
+        let oversized = "x".repeat(MAX_WS_FRAME_BYTES + 1);
+        stream
+            .send(WsMessage::Text(oversized.into()))
+            .await
+            .expect("send oversized frame");
+        // The server should close; assert the client observes the close frame
+        // (or a transport error) within a short window.
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(500), stream.next())
+                .await
+                .is_ok(),
+            "oversized frame must terminate the connection"
+        );
+
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        let device = fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .get_device(&node_id)
+            .expect("get device")
+            .expect("device registered");
+        assert_eq!(device.status, storage::DEVICE_STATUS_OFFLINE);
         task.abort();
     }
 }

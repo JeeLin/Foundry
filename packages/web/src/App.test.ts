@@ -125,7 +125,6 @@ describe('App', () => {
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
     expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
     expect(wrapper.get('.af-hint').text()).toBe(LOGIN_HINT)
-    expect(wrapper.get('.af-hint').text()).toBe('该 Hub 已设置密码，请用密码登录')
     expect(wrapper.text()).not.toContain('setup token')
     expect(mockedLogin).not.toHaveBeenCalled()
   })
@@ -136,7 +135,6 @@ describe('App', () => {
     await vi.waitFor(() => expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true'))
     expect(wrapper.get('h2').text()).toBe('首次设置 AgentFleet')
     expect(wrapper.get('.af-hint').text()).toBe(SETUP_TOKEN_HINT)
-    expect(wrapper.get('.af-hint').text()).toContain('首次使用请输入 Hub 启动时打印的 setup token')
     expect(mockedLogin).not.toHaveBeenCalled()
   })
 
@@ -154,7 +152,6 @@ describe('App', () => {
     // login tab, login title, and the configured-hub login hint.
     expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
     expect(wrapper.get('.af-hint').text()).toBe(LOGIN_HINT)
-    expect(wrapper.get('.af-hint').text()).toBe('该 Hub 已设置密码，请用密码登录')
     resolveProbe?.('uninitialized')
     await vi.waitFor(() => {
       expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')

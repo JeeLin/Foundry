@@ -2,6 +2,10 @@
 //!
 //! Web credentials are independent from node key pairs: this module never
 //! signs or verifies device messages, and node keys never unlock a session.
+//!
+//! A pending setup token is generated exactly once. Its hash is persisted and
+//! reopening leaves it untouched; the raw token cannot be recovered from the
+//! hash and is therefore never written to or regenerated from the state file.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -16,6 +20,8 @@ use sha2::{Digest, Sha256};
 
 const AUTH_FILE: &str = "auth.json";
 const PASSWORD_KDF_ITERATIONS: u32 = 100_000;
+const MAX_FAILED_ATTEMPTS: u32 = 5;
+const LOGIN_LOCKOUT_MS: i64 = 60_000;
 
 /// Failures raised while loading or updating the web auth state.
 #[derive(Debug)]
@@ -28,6 +34,8 @@ pub enum AuthError {
     State(String),
     /// System randomness was unavailable.
     Random(String),
+    /// Too many failed password attempts; retry after the cooldown.
+    RateLocked,
 }
 
 impl fmt::Display for AuthError {
@@ -36,32 +44,26 @@ impl fmt::Display for AuthError {
             Self::Path(msg) | Self::Io(msg) | Self::State(msg) | Self::Random(msg) => {
                 write!(f, "{msg}")
             }
+            Self::RateLocked => write!(f, "too many failed password attempts; retry later"),
         }
     }
 }
 
 impl std::error::Error for AuthError {}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredState {
     setup_token_hash: Option<String>,
     password_salt: Option<String>,
     password_hash: Option<String>,
     sessions: Vec<StoredSession>,
+    #[serde(default)]
+    failed_attempts: u32,
+    #[serde(default)]
+    locked_until: i64,
 }
 
-impl StoredState {
-    fn new(setup_token_hash: String) -> Self {
-        Self {
-            setup_token_hash: Some(setup_token_hash),
-            password_salt: None,
-            password_hash: None,
-            sessions: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredSession {
     token_hash: String,
     expires_at: i64,
@@ -98,10 +100,9 @@ impl AuthState {
                 stored
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Do not persist here: the common path below regenerates the setup
-                // token and writes once. Writing twice would do a full atomic
-                // rename + sync for a token hash that is overwritten immediately.
-                StoredState::new(hash_token(&random_hex(32)?))
+                // Fresh DB: leave the token hash empty here so the common path
+                // generates the raw token exactly once and persists it.
+                StoredState::default()
             }
             Err(error) => {
                 return Err(AuthError::Io(format!(
@@ -110,23 +111,32 @@ impl AuthState {
                 )))
             }
         };
-        // Expired sessions are pruned on every open, not just when a setup token
-        // is re-issued: otherwise a store with `setup_token_hash == None` (the
-        // normal state after setup) grows its session list forever.
-        let setup_token = match state.setup_token_hash.as_deref() {
-            Some(_) => {
-                let raw_token = random_hex(32)?;
-                state.setup_token_hash = Some(hash_token(&raw_token));
-                raw_token
-            }
-            None => String::new(),
+        // A pending setup token is never regenerated: the hash is the only
+        // persisted form, so the raw token cannot be recovered on reopen.
+        // Generate one only for a fresh DB or for a torn state where setup was
+        // cleared but the password install never completed.
+        let has_password = state.password_salt.is_some() && state.password_hash.is_some();
+        let needs_setup = state.setup_token_hash.is_none() && !has_password;
+        let before = state.clone();
+        let setup_token = if needs_setup {
+            let raw_token = random_hex(32)?;
+            state.setup_token_hash = Some(hash_token(&raw_token));
+            raw_token
+        } else {
+            String::new()
         };
         // Common side effects for both token states: expired sessions never
         // survive an open, and a half-installed credential pair is treated as
         // unconfigured and repaired on disk before any request is served.
         prune_expired_sessions(&mut state, now);
         clear_half_installed_password(&mut state);
-        write_state(&path, &state, &AtomicU64::new(0))?;
+        // Persist only when state actually changed. Reopening an uninitialized
+        // store with a pending setup token must leave the file byte-for-byte
+        // unchanged, both to preserve the stored hash and to avoid pointless
+        // atomic rewrites.
+        if needs_setup || state != before {
+            write_state(&path, &state, &AtomicU64::new(0))?;
+        }
         Ok((
             Self {
                 path,
@@ -163,9 +173,13 @@ impl AuthState {
     /// Verify a password and issue a new session token. `Ok(None)` means the
     /// credentials are invalid; callers must not disclose which part failed.
     pub fn login(&mut self, password: &str, now: i64) -> Result<Option<String>, AuthError> {
+        self.check_lockout(now)?;
         if !self.password_configured_and_matches(password) {
+            self.record_failure(now)?;
             return Ok(None);
         }
+        self.state.failed_attempts = 0;
+        self.state.locked_until = 0;
         let token = new_session(&mut self.state, now)?;
         write_state(&self.path, &self.state, &self.write_sequence)?;
         Ok(Some(token))
@@ -202,10 +216,12 @@ impl AuthState {
         new_password: &str,
         now: i64,
     ) -> Result<Option<String>, AuthError> {
+        self.check_lockout(now)?;
         if new_password.is_empty() {
             return Ok(None);
         }
         if !self.password_configured_and_matches(current_password) {
+            self.record_failure(now)?;
             return Ok(None);
         }
         self.install_password_and_issue(new_password, now).map(Some)
@@ -244,6 +260,25 @@ impl AuthState {
         }
     }
 
+    /// Reject authentication attempts while the cooldown is active, before
+    /// any PBKDF2 work.
+    fn check_lockout(&self, now: i64) -> Result<(), AuthError> {
+        if now < self.state.locked_until {
+            return Err(AuthError::RateLocked);
+        }
+        Ok(())
+    }
+
+    /// Increment the shared failure counter and persist it. Reaching the limit
+    /// arms a cooldown that blocks both login and change_password.
+    fn record_failure(&mut self, now: i64) -> Result<(), AuthError> {
+        self.state.failed_attempts = self.state.failed_attempts.saturating_add(1);
+        if self.state.failed_attempts >= MAX_FAILED_ATTEMPTS {
+            self.state.locked_until = now.saturating_add(LOGIN_LOCKOUT_MS);
+        }
+        write_state(&self.path, &self.state, &self.write_sequence)
+    }
+
     /// Install `password` by copy-then-swap: build the new state off to the
     /// side, persist it, and only then adopt it. If `write_state` fails the
     /// in-memory state is untouched, so this process keeps authenticating with
@@ -259,6 +294,8 @@ impl AuthState {
         next.password_salt = Some(salt.clone());
         next.password_hash = Some(hash_password(&salt, password));
         next.sessions.clear();
+        next.failed_attempts = 0;
+        next.locked_until = 0;
         let token = new_session(&mut next, now)?;
         write_state(&self.path, &next, &self.write_sequence)?;
         self.state = next;
@@ -419,7 +456,10 @@ mod tests {
     use test_support::TempDb;
 
     fn test_state() -> StoredState {
-        StoredState::new(hash_token("test"))
+        StoredState {
+            setup_token_hash: Some(hash_token("test")),
+            ..StoredState::default()
+        }
     }
 
     fn temp_db() -> TempDb {
@@ -437,11 +477,63 @@ mod tests {
     }
 
     #[test]
-    fn reopen_generates_a_fresh_setup_token() {
+    fn reopen_with_pending_setup_token_is_idempotent() {
         let db = temp_db();
-        let (_, first) = AuthState::open(&db.path(), 1000).expect("first open");
-        let (_, second) = AuthState::open(&db.path(), 1001).expect("second open");
-        assert_ne!(first, second);
+        let db_path = db.path();
+        let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
+        let preset_hash = hash_token("fixed-token");
+        let preset = serde_json::json!({
+            "setup_token_hash": preset_hash,
+            "password_salt": null,
+            "password_hash": null,
+            "sessions": [],
+        });
+        fs::write(
+            &auth_path,
+            serde_json::to_vec(&preset).expect("encode preset"),
+        )
+        .expect("write preset auth state");
+        let bytes_before = fs::read(&auth_path).expect("read preset auth state");
+
+        let (state, token) = AuthState::open(&db_path, 1001).expect("reopen");
+        assert!(
+            token.is_empty(),
+            "raw token cannot be recovered from a hash"
+        );
+        assert_eq!(
+            state.state.setup_token_hash.as_deref(),
+            Some(preset_hash.as_str())
+        );
+        assert_eq!(
+            fs::read(&auth_path).expect("read auth state after reopen"),
+            bytes_before
+        );
+    }
+
+    #[test]
+    fn torn_state_regenerates_setup_token() {
+        let db = temp_db();
+        let db_path = db.path();
+        let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
+        let torn = serde_json::json!({
+            "setup_token_hash": null,
+            "password_salt": "orphan-salt",
+            "password_hash": null,
+            "sessions": [],
+        });
+        fs::write(&auth_path, serde_json::to_vec(&torn).expect("encode torn"))
+            .expect("write torn auth state");
+
+        let (mut state, token) = AuthState::open(&db_path, 1001).expect("open torn state");
+        assert!(!token.is_empty());
+        assert_eq!(
+            state.state.setup_token_hash.as_deref(),
+            Some(hash_token(&token).as_str())
+        );
+        assert!(state.state.password_salt.is_none());
+        assert!(state.state.password_hash.is_none());
+        // Newly generated setup token is usable.
+        assert!(state.setup(&token, "pw", 1001).expect("setup").is_some());
     }
 
     #[test]
@@ -549,6 +641,95 @@ mod tests {
     }
 
     #[test]
+    fn five_wrong_logins_then_sixth_is_rate_limited() {
+        let db = temp_db();
+        let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        state.setup(&token, "pw", 1000).expect("setup");
+        for i in 0..MAX_FAILED_ATTEMPTS {
+            assert!(state
+                .login("bad", 2000 + i as i64)
+                .expect("wrong login")
+                .is_none());
+        }
+        assert_eq!(state.state.failed_attempts, MAX_FAILED_ATTEMPTS);
+        assert_eq!(state.state.locked_until, 2000 + 4 + LOGIN_LOCKOUT_MS);
+        // The sixth attempt is blocked before any password check.
+        assert!(matches!(
+            state.login("pw", 2004).expect_err("rate locked"),
+            AuthError::RateLocked
+        ));
+    }
+
+    #[test]
+    fn correct_password_during_lockout_still_fails_rate_limited() {
+        let db = temp_db();
+        let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        state.setup(&token, "pw", 1000).expect("setup");
+        for i in 0..MAX_FAILED_ATTEMPTS {
+            state.login("bad", 2000 + i as i64).expect("wrong login");
+        }
+        // Still inside the cooldown, even the correct password cannot pass.
+        assert!(matches!(
+            state
+                .login("pw", 2000 + 4 + LOGIN_LOCKOUT_MS - 1)
+                .expect_err("locked"),
+            AuthError::RateLocked
+        ));
+        // change_password shares the same counter/lockout.
+        assert!(matches!(
+            state
+                .change_password("pw", "next", 2000 + 4 + LOGIN_LOCKOUT_MS - 1)
+                .expect_err("locked"),
+            AuthError::RateLocked
+        ));
+    }
+
+    #[test]
+    fn after_lockout_expiry_correct_login_succeeds_and_counters_reset() {
+        let db = temp_db();
+        let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        state.setup(&token, "pw", 1000).expect("setup");
+        for i in 0..MAX_FAILED_ATTEMPTS {
+            state.login("bad", 2000 + i as i64).expect("wrong login");
+        }
+        let after = 2000 + 4 + LOGIN_LOCKOUT_MS;
+        // Exactly at expiry: lockout is over (strict `<` comparison).
+        let session = state
+            .login("pw", after)
+            .expect("login after expiry")
+            .expect("session");
+        assert!(state.validate(&session, after + 1).expect("validate"));
+        assert_eq!(state.state.failed_attempts, 0);
+        assert_eq!(state.state.locked_until, 0);
+        // Counters were persisted with the rest of the state.
+        let (reloaded, _) = AuthState::open(&db.path(), after + 2).expect("reload");
+        assert_eq!(reloaded.state.failed_attempts, 0);
+        assert_eq!(reloaded.state.locked_until, 0);
+    }
+
+    #[test]
+    fn failed_change_password_increments_the_same_counter() {
+        let db = temp_db();
+        let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        state.setup(&token, "pw", 1000).expect("setup");
+        assert!(state
+            .change_password("bad", "next", 2000)
+            .expect("bad current password")
+            .is_none());
+        assert_eq!(state.state.failed_attempts, 1);
+        // A bad login adds to the same counter.
+        assert!(state.login("bad", 2001).expect("bad login").is_none());
+        assert_eq!(state.state.failed_attempts, 2);
+        // A successful change_password clears the counter.
+        assert!(state
+            .change_password("pw", "next", 2002)
+            .expect("change")
+            .is_some());
+        assert_eq!(state.state.failed_attempts, 0);
+        assert_eq!(state.state.locked_until, 0);
+    }
+
+    #[test]
     fn login_without_setup_is_rejected() {
         let db = temp_db();
         let (mut state, _) = AuthState::open(&db.path(), 1000).expect("open auth state");
@@ -580,7 +761,7 @@ mod tests {
             .expect("install old password")
             .expect("session token");
         // Re-arm a setup token in memory so the test can prove it survives a
-        // failed write. This is the state `regen_setup_token` leaves behind.
+        // failed write, just as a pending setup token survives a reopen.
         let armed = random_hex(32).expect("setup token");
         state.state.setup_token_hash = Some(hash_token(&armed));
         let disk_before = state.state.clone();
@@ -702,8 +883,9 @@ mod tests {
         let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
         let (state, _setup_token) = AuthState::open(&db_path, 1000).expect("first open");
         // Prepare a stale session directly in the persisted JSON: pre-setup
-        // stores have no password to log in with. This exercises the `Some`
-        // branch of `open`, where a fresh setup token is minted on every open.
+        // stores have no password to log in with. This exercises the pending
+        // setup-token branch of `open`, where pruning must run even though the
+        // stored token hash is left untouched.
         let persisted_path = auth_path.clone();
         let mut stored: serde_json::Value =
             serde_json::from_slice(&fs::read(&persisted_path).expect("read auth state"))
@@ -727,7 +909,7 @@ mod tests {
         let beyond = 1000 + crate::SESSION_TTL_MS + 1;
         let (reopened, fresh) =
             AuthState::open(&db_path, beyond).expect("reopen with stale session");
-        assert!(!fresh.is_empty());
+        assert!(fresh.is_empty());
         assert!(reopened.state.sessions.is_empty());
         let persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(&auth_path).expect("read auth state"))
@@ -816,6 +998,9 @@ mod tests {
                     .expect("parse auth state");
             stored["password_salt"] = serde_json::json!(salt);
             stored["password_hash"] = serde_json::json!(hash);
+            // Clear the pending setup token too: a torn state where setup was
+            // consumed but the password install never completed regenerates.
+            stored["setup_token_hash"] = serde_json::Value::Null;
             fs::write(
                 &auth_path,
                 serde_json::to_vec(&stored).expect("encode half-installed state"),
@@ -868,7 +1053,8 @@ mod tests {
     #[test]
     fn password_predicates_cover_every_credential_shape() {
         let db = temp_db();
-        let (mut state, _) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        let (mut state, original_token) =
+            AuthState::open(&db.path(), 1000).expect("open auth state");
         // Unconfigured: no hash, no salt; neither predicate burns PBKDF2.
         assert!(state.installed_password().is_none());
         assert!(!state.password_configured_and_matches("pw"));
@@ -885,12 +1071,15 @@ mod tests {
         assert!(!state.password_configured_and_matches("pw"));
 
         // Installed: the same predicate distinguishes match from mismatch, and
-        // both the setup guard and the login guard use it.
-        let (_, token) = AuthState::open(&db.path(), 1001).expect("reopen auth state");
-        assert!(!token.is_empty());
-        let (mut configured, token) = AuthState::open(&db.path(), 1002).expect("reopen for setup");
+        // both the setup guard and the login guard use it. Setup must happen
+        // with the token minted on the first open; reopening a pending token is
+        // idempotent and returns no raw token. Restore a complete credential
+        // pair in memory using the first-open token, then install it properly.
+        let (mut configured, token) = AuthState::open(&db.path(), 1001).expect("reopen auth state");
+        assert!(token.is_empty(), "pending setup token is not recoverable");
+        configured.state.setup_token_hash = Some(hash_token(&original_token));
         configured
-            .setup(&token, "pw", 1002)
+            .setup(&original_token, "pw", 1002)
             .expect("setup password")
             .expect("session token");
         assert!(configured.installed_password().is_some());
@@ -900,9 +1089,13 @@ mod tests {
 
     #[test]
     fn constant_eq_covers_all_branches() {
-        assert!(constant_eq("abc", "abc"));
-        assert!(!constant_eq("ab", "abc"));
-        assert!(!constant_eq("abd", "abc"));
+        assert!(constant_eq("a1b2c3", "a1b2c3"));
+        assert!(constant_eq(
+            &hash_token("fixed"),
+            "992a93455c71fedd36ac9bbc439952c041cf61445958472af479269b8d873513"
+        ));
+        assert!(!constant_eq("a1b2", "a1b2c3")); // mismatched length
+        assert!(!constant_eq("a1b2c4", "a1b2c3")); // same length, different byte
     }
 
     #[test]
@@ -1024,6 +1217,10 @@ mod tests {
         assert_eq!(AuthError::Io("io".into()).to_string(), "io");
         assert_eq!(AuthError::State("state".into()).to_string(), "state");
         assert_eq!(AuthError::Random("random".into()).to_string(), "random");
+        assert_eq!(
+            AuthError::RateLocked.to_string(),
+            "too many failed password attempts; retry later"
+        );
     }
 
     #[test]

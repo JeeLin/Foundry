@@ -75,6 +75,7 @@ c2_offenders() {
       function brace_delta(line, a, i, ch, d) {
         a = line
         gsub(/"([^"\\]|\\.)*"/, "", a)
+        gsub(/[\047]([^\047\\]|\\.)[\047]/, "", a)
         sub(/#.*/, "", a)
         d = 0
         for (i = 1; i <= length(a); i++) {
