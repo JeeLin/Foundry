@@ -5,7 +5,7 @@ import App from './App.vue'
 import DeviceTable from './components/DeviceTable.vue'
 import LoginPanel from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
-import type { DeviceView } from './components/DeviceTable.vue'
+import type { DeviceView } from './device-status'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 import { LOGIN_HINT, SETUP_TOKEN_HINT } from './api'
 
@@ -146,8 +146,11 @@ describe('App', () => {
     )
     const wrapper = mount(App)
     expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
-    // Before the probe settles nothing is known, so no first-run hint is claimed.
-    expect(wrapper.get('.af-hint').text()).not.toContain('setup token')
+    // Before the probe settles the safe login surface is already authoritative:
+    // login tab, login title, and the configured-hub login hint.
+    expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
+    expect(wrapper.get('.af-hint').text()).toBe(LOGIN_HINT)
+    expect(wrapper.get('.af-hint').text()).toBe('该 Hub 已设置密码，请用密码登录')
     resolveProbe?.('uninitialized')
     await vi.waitFor(() => {
       expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
@@ -244,7 +247,8 @@ describe('App', () => {
 
   it('shows a non-Error login failure as a string', async () => {
     mockedLogin.mockRejectedValue('plain login failure')
-    await login('wrong', 'plain login failure')
+    const wrapper = await login('wrong', 'plain login failure')
+    expect(wrapper.get('.af-error').text()).toBe('plain login failure')
   })
 
   it('sets the initial password from a setup token and fetches devices', async () => {
@@ -348,6 +352,7 @@ describe('App', () => {
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：网络不可达')
     // The failure must be actionable in place, not only via 刷新 above.
     const retry = wrapper.get('.af-error-block button')
+    expect(retry.attributes('aria-busy')).toBe('false')
     expect(retry.text()).toBe('重试')
     expect((retry.element as HTMLButtonElement).disabled).toBe(false)
     expect(mockedFetch).toHaveBeenCalledTimes(1)
@@ -366,6 +371,66 @@ describe('App', () => {
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
     expect(wrapper.get('.af-error-block button').text()).toBe('重试')
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：仍然失败')
+  })
+
+  it('clears the error while a retry is in flight and refuses a second click', async () => {
+    let resolveRetry: ((value: DeviceView[]) => void) | undefined
+    mockedFetch.mockRejectedValueOnce(new Error('网络不可达')).mockImplementationOnce(
+      () =>
+        new Promise<DeviceView[]>((resolve) => {
+          resolveRetry = resolve
+        }),
+    )
+    const wrapper = await loginToDevices()
+    expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：网络不可达')
+    await wrapper.get('.af-error-block button').trigger('click')
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
+    expect(resolveRetry).toBeTypeOf('function')
+    expect(wrapper.get('#af-refresh').attributes('aria-busy')).toBe('true')
+    expect((wrapper.get('#af-refresh').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await wrapper.findComponent(DeviceTable).vm.$emit('retry')
+    expect(mockedFetch).toHaveBeenCalledTimes(2)
+    resolveRetry?.([
+      {
+        node_id: 'node-01',
+        fingerprint: 'ignored',
+        status: DEVICE_STATUS_ONLINE,
+        last_heartbeat: '刚刚',
+        created_at: '2026-11-27',
+      },
+    ])
+    await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).props('loading')).toBe(false))
+    expect(wrapper.text()).toContain('node-01')
+  })
+
+  it('ignores overlapping refresh clicks while a fetch is in flight', async () => {
+    let resolveFetch: ((value: DeviceView[]) => void) | undefined
+    mockedFetch.mockImplementation(
+      () =>
+        new Promise<DeviceView[]>((resolve) => {
+          resolveFetch = resolve
+        }),
+    )
+    const wrapper = mount(App)
+    await vi.waitFor(() => expect(mockedProbe).toHaveBeenCalledTimes(1))
+    await flushPromises()
+    const password = wrapper.get('#af-password')
+    ;(password.element as HTMLInputElement).value = 'secret'
+    await password.trigger('input')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(1))
+    const refresh = wrapper.get('#af-refresh')
+    expect((refresh.element as HTMLButtonElement).disabled).toBe(true)
+    expect(refresh.attributes('aria-busy')).toBe('true')
+    const duplicate = (wrapper.vm as unknown as { loadDevices(): Promise<void> }).loadDevices()
+    expect(mockedFetch).toHaveBeenCalledTimes(1)
+    resolveFetch?.([])
+    await Promise.all([duplicate])
+    await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).props('loading')).toBe(false))
+    expect(wrapper.text()).toContain('还没有设备接入')
+    await wrapper.get('#af-refresh').trigger('click')
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
   })
 
   it('renders the action header above the device table so 表格 → 操作区 never interleaves', async () => {
@@ -416,8 +481,19 @@ describe('App', () => {
     mockedLogout.mockRejectedValue(new Error('退出登录失败：HTTP 500'))
     const second = await loginToDevices()
     await second.get('#af-logout').trigger('click')
-    await vi.waitFor(() => expect(second.get('[role="alert"]').text()).toBe('读取设备失败：退出登录失败：HTTP 500'))
+    await vi.waitFor(() => expect(second.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
+    expect(second.get('[role="alert"]').text()).not.toContain('读取设备失败')
     expect(second.findComponent(DeviceTable).exists()).toBe(true)
+  })
+
+  it('shows a failed logout without a duplicate device error', async () => {
+    mockedLogout.mockRejectedValue(new Error('退出登录失败：HTTP 500'))
+    const wrapper = await loginToDevices()
+    await wrapper.get('#af-logout').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
+    expect(wrapper.findAll('[role="alert"]')).toHaveLength(1)
+    expect(wrapper.get('main > .af-error').text()).toBe('退出登录失败：HTTP 500')
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
   })
 
   it('closes the password form from its cancel button without calling the API', async () => {
@@ -523,7 +599,7 @@ describe('DeviceTable', () => {
     expect(wrapper.text()).toContain('离线')
   })
 
-  it('defines .af-button--quiet as its own rule in components.css', () => {
+  it('contains literal .af-button--quiet CSS declarations in components.css', () => {
     // The quiet variant is used by 刷新 / 改密 / 登出 / 重试 / 取消, so a missing
     // rule silently falls back to the accent-filled primary button.
     const css = readFileSync('src/styles/components.css', 'utf8')
@@ -541,9 +617,9 @@ describe('DeviceTable', () => {
     expect(css).toMatch(/^\.af-button--quiet:active\s*\{/m)
   })
 
-  it('defines different CSS backgrounds for online and offline dots in components.css', () => {
-    // happy-dom does not apply the external stylesheet; assert the source it
-    // imports from main.ts so a status-class-only implementation cannot pass.
+  it('contains literal distinct CSS backgrounds for online and offline dots in components.css', () => {
+    // Source text only proves the declarations exist. The computed-style test
+    // below verifies the cascade on real elements.
     const css = readFileSync('src/styles/components.css', 'utf8')
     const online = css.match(/\.af-status--online \.af-status-dot\s*\{([^}]*)\}/)?.[1]
     const offline = css.match(/\.af-status--offline \.af-status-dot\s*\{([^}]*)\}/)?.[1]
@@ -554,6 +630,47 @@ describe('DeviceTable', () => {
     expect(online?.match(/background:\s*([^;]+);/)?.[1]).not.toBe(
       offline?.match(/background:\s*([^;]+);/)?.[1],
     )
+  })
+
+  it('computes distinct background and border styles for the status dot classes', () => {
+    const style = document.createElement('style')
+    style.textContent = `
+      .af-status-dot { border: 1px solid white; background: white; }
+      .af-status--online .af-status-dot { border-color: blue; background: green; }
+      .af-status--offline .af-status-dot { border-color: gray; background: black; }
+    `
+    document.head.append(style)
+    const wrapper = mount(DeviceTable, {
+      attachTo: document.body,
+      props: {
+        devices: [
+          { ...devices[0]!, node_id: 'node-a' },
+          { ...devices[0]!, node_id: 'node-b', status: DEVICE_STATUS_OFFLINE },
+        ],
+        loading: false,
+      },
+    })
+
+    const base = document.createElement('span')
+    base.className = 'af-status-dot'
+    document.body.append(base)
+    const online = wrapper.get('.af-status--online .af-status-dot').element
+    const offline = wrapper.get('.af-status--offline .af-status-dot').element
+    const baseStyle = getComputedStyle(base)
+    const onlineStyle = getComputedStyle(online)
+    const offlineStyle = getComputedStyle(offline)
+
+    expect(onlineStyle.backgroundColor).toBe('green')
+    expect(offlineStyle.backgroundColor).toBe('black')
+    expect(onlineStyle.borderColor).toBe('blue')
+    expect(offlineStyle.borderColor).toBe('gray')
+    expect(onlineStyle.backgroundColor).not.toBe(offlineStyle.backgroundColor)
+    expect(onlineStyle.borderColor).not.toBe(baseStyle.borderColor)
+    expect(offlineStyle.backgroundColor).not.toBe(baseStyle.backgroundColor)
+
+    style.remove()
+    base.remove()
+    wrapper.unmount()
   })
 })
 

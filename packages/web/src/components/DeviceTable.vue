@@ -1,14 +1,5 @@
 <script setup lang="ts">
-import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from '../device-status'
-
-export interface DeviceView {
-  node_id: string
-  /** Same value as `node_id` on the Hub side; kept for payload fidelity, not rendered. */
-  fingerprint: string
-  status: typeof DEVICE_STATUS_ONLINE | typeof DEVICE_STATUS_OFFLINE
-  last_heartbeat: string
-  created_at: string
-}
+import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
 
 const STATUS_PRESENTATION = {
   [DEVICE_STATUS_ONLINE]: { label: '在线', className: 'af-status--online' },
@@ -40,6 +31,7 @@ const emit = defineEmits<{ retry: [] }>()
     <div
       v-if="error"
       class="af-error-block"
+      :aria-busy="loading"
     >
       <p
         class="af-error"
@@ -50,6 +42,8 @@ const emit = defineEmits<{ retry: [] }>()
       <button
         class="af-button af-button--quiet"
         type="button"
+        :disabled="loading"
+        :aria-busy="loading"
         @click="emit('retry')"
       >
         重试

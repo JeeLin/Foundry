@@ -49,7 +49,7 @@ fn main() -> std::process::ExitCode {
                 return Err(());
             }
         };
-        if !setup_token.is_empty() {
+        if !setup_token.is_empty() && !auth.is_initialized() {
             eprintln!("hub: initial setup token: {setup_token}");
         }
         hub::http::serve(addr, hub::http::AppState::new(auth, storage))

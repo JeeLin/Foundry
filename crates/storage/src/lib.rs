@@ -19,9 +19,9 @@ fn map_device(row: &Row<'_>) -> Result<Device, rusqlite::Error> {
     })
 }
 
-/// Columns parsed out of [`DEVICE_COLUMNS`]. Every statement that touches the
-/// device table derives its column list from the same constant, so adding a
-/// column is a one-line change instead of a silent divergent second literal.
+/// Columns parsed out of [`DEVICE_COLUMNS`]. The SELECT projection and INSERT
+/// column list derive from this constant; other statements keep their own
+/// explicit lists where their semantics differ.
 fn device_column_names() -> Vec<&'static str> {
     DEVICE_COLUMNS.split(',').map(str::trim).collect()
 }
@@ -34,12 +34,13 @@ fn device_placeholders() -> Vec<String> {
 }
 
 /// `INSERT … ON CONFLICT` for [`Storage::upsert_device`]. The insert list comes
-/// from [`DEVICE_COLUMNS`]; the conflict clause updates every column except the
-/// `node_id` key. Bind order is exactly [`DEVICE_COLUMNS`] order.
+/// from [`DEVICE_COLUMNS`]; the conflict clause updates mutable device columns
+/// except the `node_id` key and the immutable `created_at` timestamp. Bind order
+/// is exactly [`DEVICE_COLUMNS`] order.
 fn upsert_device_sql() -> String {
     let updates = device_column_names()
         .into_iter()
-        .filter(|column| *column != "node_id")
+        .filter(|column| *column != "node_id" && *column != "created_at")
         .map(|column| format!("{column} = excluded.{column}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -264,6 +265,34 @@ mod tests {
     }
 
     #[test]
+    fn upsert_preserves_created_at_on_conflict() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let original = sample_device("node-created-at");
+        storage.upsert_device(&original).expect("insert device");
+
+        let updated = Device {
+            fingerprint: "ffeeddccbbaa9988".to_string(),
+            status: DEVICE_STATUS_OFFLINE.to_string(),
+            last_heartbeat: Some(999),
+            meta_json: "{\"updated\":true}".to_string(),
+            created_at: original.created_at + 5_000,
+            ..original.clone()
+        };
+        storage.upsert_device(&updated).expect("update device");
+
+        let stored = storage
+            .get_device("node-created-at")
+            .expect("get updated device")
+            .expect("device exists");
+        assert_eq!(stored.created_at, original.created_at);
+        assert_eq!(stored.fingerprint, updated.fingerprint);
+        assert_eq!(stored.status, updated.status);
+        assert_eq!(stored.last_heartbeat, updated.last_heartbeat);
+        assert_eq!(stored.meta_json, updated.meta_json);
+    }
+
+    #[test]
     fn upsert_sql_is_derived_from_device_columns_in_both_directions() {
         let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
@@ -303,10 +332,11 @@ mod tests {
                 expected_placeholders.join(", ")
             )
         );
-        // Every non-key column is refreshed on conflict, and the key is not.
+        // Every mutable non-key column is refreshed on conflict; the key and
+        // the immutable creation timestamp are not.
         for column in table_columns
             .iter()
-            .filter(|column| column.as_str() != "node_id")
+            .filter(|column| column.as_str() != "node_id" && column.as_str() != "created_at")
         {
             assert!(
                 conflict_clause.contains(&format!("{column} = excluded.{column}")),
@@ -314,6 +344,7 @@ mod tests {
             );
         }
         assert!(!conflict_clause.contains("node_id = excluded.node_id"));
+        assert!(!conflict_clause.contains("created_at = excluded.created_at"));
         // The generated statement is valid SQLite against the shipped DDL.
         assert!(storage.conn.prepare(&sql).is_ok());
     }

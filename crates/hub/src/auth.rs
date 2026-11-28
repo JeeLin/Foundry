@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pbkdf2::pbkdf2_hmac_array;
 use rand_core::{OsRng, RngCore};
@@ -72,6 +73,7 @@ struct StoredSession {
 pub struct AuthState {
     path: PathBuf,
     state: StoredState,
+    write_sequence: AtomicU64,
 }
 
 impl AuthState {
@@ -98,7 +100,7 @@ impl AuthState {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let raw_token = random_hex(32)?;
                 let stored = StoredState::new(hash_token(&raw_token));
-                write_state(&path, &stored)?;
+                write_state(&path, &stored, &AtomicU64::new(0))?;
                 stored
             }
             Err(error) => {
@@ -115,17 +117,24 @@ impl AuthState {
             Some(_) => {
                 let raw_token = random_hex(32)?;
                 state.setup_token_hash = Some(hash_token(&raw_token));
-                prune_expired_sessions(&mut state, now);
-                write_state(&path, &state)?;
                 raw_token
             }
-            None => {
-                prune_expired_sessions(&mut state, now);
-                write_state(&path, &state)?;
-                String::new()
-            }
+            None => String::new(),
         };
-        Ok((Self { path, state }, setup_token))
+        // Common side effects for both token states: expired sessions never
+        // survive an open, and a half-installed credential pair is treated as
+        // unconfigured and repaired on disk before any request is served.
+        prune_expired_sessions(&mut state, now);
+        clear_half_installed_password(&mut state);
+        write_state(&path, &state, &AtomicU64::new(0))?;
+        Ok((
+            Self {
+                path,
+                state,
+                write_sequence: AtomicU64::new(0),
+            },
+            setup_token,
+        ))
     }
 
     /// Consume the setup token and set the single user's password.
@@ -158,7 +167,7 @@ impl AuthState {
             return Ok(None);
         }
         let token = new_session(&mut self.state, now)?;
-        write_state(&self.path, &self.state)?;
+        write_state(&self.path, &self.state, &self.write_sequence)?;
         Ok(Some(token))
     }
 
@@ -181,7 +190,7 @@ impl AuthState {
             .sessions
             .retain(|session| !constant_eq(&session.token_hash, &hash));
         if self.state.sessions.len() != before {
-            write_state(&self.path, &self.state)?;
+            write_state(&self.path, &self.state, &self.write_sequence)?;
         }
         Ok(())
     }
@@ -215,7 +224,7 @@ impl AuthState {
     /// hash pair is installed. Runs no key derivation. Callers use it to tell
     /// "nothing configured yet" apart from "configured but not signed in",
     /// which both surface as an unauthenticated request.
-    pub(crate) fn is_initialized(&self) -> bool {
+    pub fn is_initialized(&self) -> bool {
         self.password_is_configured()
     }
 
@@ -251,7 +260,7 @@ impl AuthState {
         next.password_hash = Some(hash_password(&salt, password));
         next.sessions.clear();
         let token = new_session(&mut next, now)?;
-        write_state(&self.path, &next)?;
+        write_state(&self.path, &next, &self.write_sequence)?;
         self.state = next;
         Ok(token)
     }
@@ -259,6 +268,16 @@ impl AuthState {
 
 fn prune_expired_sessions(state: &mut StoredState, now: i64) {
     state.sessions.retain(|session| session.expires_at > now);
+}
+
+/// A torn credential pair (salt without hash, or hash without salt) is not a
+/// configured password. Clear it on load and persist the repaired state so a
+/// later open never resurrects the half-installed pair.
+fn clear_half_installed_password(state: &mut StoredState) {
+    if state.password_salt.is_some() != state.password_hash.is_some() {
+        state.password_salt = None;
+        state.password_hash = None;
+    }
 }
 
 fn new_session(state: &mut StoredState, now: i64) -> Result<String, AuthError> {
@@ -271,24 +290,88 @@ fn new_session(state: &mut StoredState, now: i64) -> Result<String, AuthError> {
     Ok(raw_token)
 }
 
-fn write_state(path: &Path, state: &StoredState) -> Result<(), AuthError> {
+fn auth_parent(path: &Path) -> Result<&Path, AuthError> {
+    path.parent().ok_or_else(|| {
+        AuthError::Path(format!(
+            "auth state path has no parent directory: {}",
+            path.display()
+        ))
+    })
+}
+
+fn temp_state_path(parent: &Path, sequence: &AtomicU64) -> PathBuf {
+    let unique = sequence.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".{}.{}.{}.tmp",
+        AUTH_FILE,
+        std::process::id(),
+        unique
+    ))
+}
+
+fn clean_temp_state(temp: &Path, error: AuthError) -> AuthError {
+    match fs::remove_file(temp) {
+        Ok(()) => error,
+        Err(cleanup_error) => AuthError::Io(format!(
+            "{error}; cleanup of {} failed: {cleanup_error}",
+            temp.display()
+        )),
+    }
+}
+
+fn write_state(path: &Path, state: &StoredState, sequence: &AtomicU64) -> Result<(), AuthError> {
     let text = serde_json::to_vec(state)
         .map_err(|error| AuthError::State(format!("cannot encode auth state: {error}")))?;
+    let parent = auth_parent(path)?;
+    let temp = temp_state_path(parent, sequence);
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(path)
-        .map_err(|error| AuthError::Io(format!("cannot open {}: {error}", path.display())))?;
-    file.write_all(&text)
-        .map_err(|error| AuthError::Io(format!("cannot write {}: {error}", path.display())))?;
-    file.flush()
-        .map_err(|error| AuthError::Io(format!("cannot flush {}: {error}", path.display())))?;
-    Ok(())
+    let mut file = options.open(&temp).map_err(|error| {
+        AuthError::Io(format!("cannot open temporary {}: {error}", temp.display()))
+    })?;
+    let write_result = file
+        .write_all(&text)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    finalize_temp_state(path, parent, &temp, file, write_result)
+}
+
+fn finalize_temp_state(
+    path: &Path,
+    parent: &Path,
+    temp: &Path,
+    file: fs::File,
+    write_result: std::io::Result<()>,
+) -> Result<(), AuthError> {
+    if let Err(error) = write_result {
+        drop(file);
+        return Err(clean_temp_state(
+            temp,
+            AuthError::Io(format!(
+                "cannot write temporary {}: {error}",
+                temp.display()
+            )),
+        ));
+    }
+    drop(file);
+    fs::rename(temp, path).map_err(|error| {
+        clean_temp_state(
+            temp,
+            AuthError::Io(format!(
+                "cannot rename temporary {} to {}: {error}",
+                temp.display(),
+                path.display()
+            )),
+        )
+    })?;
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| AuthError::Io(format!("cannot sync {}: {error}", parent.display())))
 }
 
 fn random_hex(bytes: usize) -> Result<String, AuthError> {
@@ -332,7 +415,12 @@ fn constant_eq(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use test_support::TempDb;
+
+    fn test_state() -> StoredState {
+        StoredState::new(hash_token("test"))
+    }
 
     fn temp_db() -> TempDb {
         TempDb::new("af-hub-auth", |_error| {}).expect("create temp db dir")
@@ -496,15 +584,20 @@ mod tests {
         let armed = random_hex(32).expect("setup token");
         state.state.setup_token_hash = Some(hash_token(&armed));
         let disk_before = state.state.clone();
-        write_state(&auth_path, &disk_before).expect("persist armed state");
+        let write_sequence = AtomicU64::new(0);
+        write_state(&auth_path, &disk_before, &write_sequence).expect("persist armed state");
+        state.write_sequence = write_sequence;
 
-        // Running as uid 0 bypasses chmod 0o500 on the auth directory: root can
-        // open the file for writing anyway, so that technique would NOT make
-        // `write_state` fail here. Replace auth.json with a directory instead;
-        // OpenOptions::open on a directory returns EISDIR for every user, which
-        // makes the persistence failure deterministic on every platform.
-        fs::remove_file(&auth_path).expect("remove auth state");
-        fs::create_dir(&auth_path).expect("create directory at auth path");
+        // Writes use a temp file plus rename, so replacing auth.json with a
+        // directory does not block the temp file. A regular file named as the
+        // temp path blocks create_new for every user, including uid 0.
+        let blocker = db_path.parent().expect("parent").join(format!(
+            ".{}.{}.{}.tmp",
+            AUTH_FILE,
+            std::process::id(),
+            state.write_sequence.load(Ordering::Relaxed)
+        ));
+        fs::write(&blocker, b"blocker").expect("block temporary state file");
 
         let error = state
             .install_password_and_issue("new-pw", 2000)
@@ -519,14 +612,12 @@ mod tests {
             state.state.setup_token_hash.as_deref(),
             Some(hash_token(&armed).as_str())
         );
-        assert!(fs::read(&auth_path).is_err());
-        // Restore a readable file so TempDb's recursive cleanup succeeds.
-        fs::remove_dir(&auth_path).expect("remove blocker directory");
-        fs::write(
-            &auth_path,
-            serde_json::to_vec(&disk_before).expect("encode auth state"),
-        )
-        .expect("restore auth state");
+        assert_eq!(
+            fs::read(&auth_path).expect("prior auth state"),
+            serde_json::to_vec(&disk_before).expect("encode prior state")
+        );
+        // Remove the blocker so TempDb's recursive cleanup succeeds.
+        fs::remove_file(&blocker).expect("remove blocker file");
     }
 
     #[test]
@@ -538,11 +629,14 @@ mod tests {
         state.setup(&setup_token, "old-pw", 1000).expect("setup");
         let disk_before = fs::read(&auth_path).expect("read auth state");
 
-        // Same deterministic EISDIR sabotage as the setup-path test: root can
-        // write through a read-only directory, but nobody can open a directory
-        // as a file for truncation.
-        fs::remove_file(&auth_path).expect("remove auth state");
-        fs::create_dir(&auth_path).expect("create directory at auth path");
+        // Same deterministic temp-file sabotage as the setup-path test.
+        let blocker = db_path.parent().expect("parent").join(format!(
+            ".{}.{}.{}.tmp",
+            AUTH_FILE,
+            std::process::id(),
+            state.write_sequence.load(Ordering::Relaxed)
+        ));
+        fs::write(&blocker, b"blocker").expect("block temporary state file");
         assert!(state
             .change_password("old-pw", "new-pw", 2000)
             .expect_err("change_password must fail when persistence fails")
@@ -551,8 +645,8 @@ mod tests {
 
         assert!(state.password_configured_and_matches("old-pw"));
         assert!(!state.password_configured_and_matches("new-pw"));
-        fs::remove_dir(&auth_path).expect("remove blocker directory");
-        fs::write(&auth_path, &disk_before).expect("restore auth state");
+        assert_eq!(fs::read(&auth_path).expect("prior auth state"), disk_before);
+        fs::remove_file(&blocker).expect("remove blocker file");
     }
 
     #[test]
@@ -707,6 +801,43 @@ mod tests {
     }
 
     #[test]
+    fn half_installed_credentials_are_repaired_on_open() {
+        for (salt, hash) in [
+            (Some("orphan-salt".to_owned()), None),
+            (None, Some("orphan-hash".to_owned())),
+        ] {
+            let db = temp_db();
+            let db_path = db.path();
+            let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
+            AuthState::open(&db_path, 1000).expect("open auth state");
+
+            let mut stored: serde_json::Value =
+                serde_json::from_slice(&fs::read(&auth_path).expect("read auth state"))
+                    .expect("parse auth state");
+            stored["password_salt"] = serde_json::json!(salt);
+            stored["password_hash"] = serde_json::json!(hash);
+            fs::write(
+                &auth_path,
+                serde_json::to_vec(&stored).expect("encode half-installed state"),
+            )
+            .expect("write half-installed state");
+
+            let (mut state, fresh_token) =
+                AuthState::open(&db_path, 2000).expect("open repaired state");
+            assert!(!fresh_token.is_empty());
+            assert!(!state.is_initialized());
+            assert!(state.state.password_salt.is_none());
+            assert!(state.state.password_hash.is_none());
+            let session = state
+                .setup(&fresh_token, "pw", 1001)
+                .expect("setup after repair")
+                .expect("session token");
+            assert!(state.validate(&session, 1002).expect("validate"));
+            assert!(state.login("pw", 1003).expect("login").is_some());
+        }
+    }
+
+    #[test]
     fn persisted_state_can_be_reloaded() {
         let db = temp_db();
         let path = db.path();
@@ -780,6 +911,111 @@ mod tests {
         assert!(password_matches("salt", &hash, "pw"));
         assert!(!password_matches("salt", &hash, "bad"));
         assert!(!password_matches("salt", "short", "pw"));
+    }
+
+    #[test]
+    fn write_state_helper_covers_parent_and_rename_failures() {
+        assert!(matches!(
+            auth_parent(Path::new("/")),
+            Err(AuthError::Path(_))
+        ));
+
+        let db = temp_db();
+        let db_path = db.path();
+        let auth_path = db_path.parent().expect("parent").join(AUTH_FILE);
+        let state = test_state();
+        let temp = temp_state_path(db_path.parent().expect("parent"), &AtomicU64::new(0));
+        File::create(&temp).expect("create temp state file");
+        let cleanup = clean_temp_state(
+            &temp,
+            AuthError::Io("cannot rename temporary state".to_owned()),
+        );
+        assert!(
+            matches!(cleanup, AuthError::Io(message) if message.contains("cannot rename temporary state"))
+        );
+
+        fs::create_dir(&auth_path).expect("create directory at auth path");
+        let error = write_state(&auth_path, &state, &AtomicU64::new(1))
+            .expect_err("rename into a directory must fail");
+        assert!(
+            matches!(error, AuthError::Io(message) if message.contains("cannot rename temporary"))
+        );
+        fs::remove_dir(&auth_path).expect("remove blocker directory");
+    }
+
+    #[test]
+    fn write_state_reports_write_and_cleanup_failures() {
+        let db = temp_db();
+        let db_path = db.path();
+        let parent = db_path.parent().expect("parent");
+
+        let write_temp = temp_state_path(parent, &AtomicU64::new(99));
+        let write_file = File::create(&write_temp).expect("create write-failure temp file");
+        let write_error = finalize_temp_state(
+            &db_path,
+            parent,
+            &write_temp,
+            write_file,
+            Err(std::io::Error::other("injected write failure")),
+        )
+        .expect_err("injected write failure must be reported");
+        assert!(
+            matches!(&write_error, AuthError::Io(message) if message.contains("cannot write temporary") && message.contains("injected write failure")),
+            "unexpected error: {write_error:?}"
+        );
+        assert!(
+            !write_temp.exists(),
+            "write-failure temp file must be cleaned"
+        );
+
+        let state = test_state();
+        let temp = temp_state_path(parent, &AtomicU64::new(0));
+        fs::create_dir(&temp).expect("create directory at temporary path");
+        let cleanup = clean_temp_state(
+            &temp,
+            AuthError::Io("cannot write temporary state".to_owned()),
+        );
+        assert!(
+            matches!(cleanup, AuthError::Io(message) if message.contains("cleanup of") && message.contains("failed"))
+        );
+        fs::remove_dir(&temp).expect("remove blocker directory");
+
+        let rename_temp = temp_state_path(parent, &AtomicU64::new(1));
+        fs::create_dir(&rename_temp).expect("create directory at rename temp path");
+        let cleanup = clean_temp_state(
+            &rename_temp,
+            AuthError::Io("cannot rename temporary state".to_owned()),
+        );
+        assert!(
+            matches!(cleanup, AuthError::Io(message) if message.contains("cleanup of") && message.contains("failed"))
+        );
+        fs::remove_dir(&rename_temp).expect("remove blocker directory");
+
+        let blocked = parent.join(format!("blocked-{}", AUTH_FILE));
+        fs::create_dir(&blocked).expect("create blocked auth directory");
+        let error = write_state(&blocked, &state, &AtomicU64::new(2))
+            .expect_err("rename to a directory must fail");
+        assert!(
+            matches!(error, AuthError::Io(message) if message.contains("cannot rename temporary"))
+        );
+        fs::remove_dir(&blocked).expect("remove blocked auth directory");
+
+        let write_failure_dir = parent.join("write-failure");
+        fs::create_dir(&write_failure_dir).expect("create write failure directory");
+        let reserved =
+            write_failure_dir.join(format!(".{}.{}.{}.tmp", AUTH_FILE, std::process::id(), 6));
+        fs::write(&reserved, b"reserved").expect("reserve temp name");
+        let error = write_state(
+            &write_failure_dir.join("reserved"),
+            &state,
+            &AtomicU64::new(6),
+        )
+        .expect_err("reserved temporary file must fail");
+        assert!(
+            matches!(&error, AuthError::Io(message) if message.contains("cannot open temporary")),
+            "unexpected error: {error:?}"
+        );
+        fs::remove_dir_all(&write_failure_dir).expect("remove write failure directory");
     }
 
     #[test]

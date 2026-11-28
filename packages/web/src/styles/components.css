@@ -108,6 +108,8 @@ body {
   background: var(--af-surface-raised);
 }
 
+/* Static `is-focus` / `is-active` / `is-disabled` variants are reserved for a
+   future preview or forced-state surface; no component applies them today. */
 .af-input:focus-visible,
 .af-input.is-focus {
   border-color: var(--af-accent);
@@ -142,6 +144,8 @@ body {
   background: var(--af-accent-soft);
 }
 
+/* Static `is-focus` / `is-active` state variants are reserved for the same
+   future forced-state surface; they have no runtime consumers yet. */
 .af-button:focus-visible,
 .af-button.is-focus {
   outline: 2px solid var(--af-accent);

@@ -46,14 +46,12 @@ const INITIALIZED_HEADER_VALUE: &str = "1";
 /// Body text for paths that exist in neither the API nor the static bundle.
 const NOT_FOUND_MESSAGE: &str = "not found";
 /// A device counts as online only while the WebSocket it registered on is
-/// still open. `crates/node/src/main.rs` sends a signed heartbeat every 15 s
-/// (`Duration::from_secs(15)`), so a gap of 45 s means two consecutive
-/// heartbeats were missed and the connection is presumed dead; one interval
-/// would make ordinary scheduling jitter flip a healthy device to offline
-/// between two heartbeats. Must stay >= 3x the node heartbeat interval; the
-/// node crate is a binary without a `[lib]`, so no constant is importable
-/// here and `heartbeat_interval_matches_node_main` pins the relationship.
-const DEVICE_ONLINE_THRESHOLD_MS: i64 = 45_000;
+/// still open. The node sends a signed heartbeat every
+/// [`protocol::HEARTBEAT_INTERVAL_SECS`], so a gap of three intervals means two
+/// consecutive heartbeats were missed and the connection is presumed dead; one
+/// interval would make ordinary scheduling jitter flip a healthy device to
+/// offline between two heartbeats.
+const DEVICE_ONLINE_THRESHOLD_MS: i64 = (protocol::HEARTBEAT_INTERVAL_SECS * 3 * 1000) as i64;
 const NOSNIFF: &str = "nosniff";
 /// Defense in depth for embedded static responses: only same-origin script
 /// and style, `data:` images, and no framing or base rewriting.
@@ -1244,32 +1242,31 @@ mod tests {
         assert_eq!(db_offline[0]["status"], storage::DEVICE_STATUS_OFFLINE);
     }
 
-    /// The node crate is a binary (`[[bin]] afcli`, no `[lib]`), so its
-    /// heartbeat interval cannot be imported. Read it from the source instead:
-    /// if `crates/node/src/main.rs` changes the period, this test fails rather
-    /// than silently keeping the online threshold green.
+    /// The node and Hub both derive their timing from the protocol constant.
+    /// The source guard catches a regression to a literal heartbeat period,
+    /// while the numeric assertion pins the golden three-interval threshold.
     #[test]
     fn heartbeat_interval_matches_node_main() {
         let main_rs = include_str!("../../node/src/main.rs");
-        let interval = main_rs
-            .split("send_heartbeat_loop(")
-            .nth(1)
-            .and_then(|call| call.split("Duration::from_secs(").nth(1))
-            .and_then(|arg| arg.split(')').next())
-            .and_then(|secs| secs.trim().parse::<i64>().ok())
-            .expect("node main must pass a literal heartbeat interval");
-        assert_eq!(interval, 15, "node heartbeat interval changed");
         assert!(
-            DEVICE_ONLINE_THRESHOLD_MS >= 3 * interval * 1000,
-            "online threshold {DEVICE_ONLINE_THRESHOLD_MS} must be >= 3x the {interval}s heartbeat"
+            main_rs.contains("Duration::from_secs(protocol::HEARTBEAT_INTERVAL_SECS)"),
+            "node heartbeat must use the shared protocol constant"
         );
+        assert_eq!(protocol::HEARTBEAT_INTERVAL_SECS, 15);
+        assert_eq!(
+            DEVICE_ONLINE_THRESHOLD_MS,
+            (protocol::HEARTBEAT_INTERVAL_SECS * 3 * 1000) as i64
+        );
+        assert_eq!(DEVICE_ONLINE_THRESHOLD_MS, 45_000);
     }
 
     #[tokio::test]
     async fn devices_report_online_at_exactly_one_heartbeat_interval() {
         // Regression: a healthy device that beat 15 s ago must not flip
         // offline just because the next periodic heartbeat has not landed.
-        let heartbeat_interval_ms = 15_000;
+        let heartbeat_interval_ms = i64::try_from(protocol::HEARTBEAT_INTERVAL_SECS)
+            .expect("test heartbeat interval fits i64")
+            * 1000;
         let now = 60_000;
         let devices = authenticated_devices(
             now,

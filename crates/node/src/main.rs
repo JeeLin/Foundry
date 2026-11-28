@@ -49,7 +49,7 @@ fn main() -> std::process::ExitCode {
             &mut stream,
             &key_pair,
             &capabilities,
-            Duration::from_secs(15),
+            Duration::from_secs(protocol::HEARTBEAT_INTERVAL_SECS),
         )
         .await
     };

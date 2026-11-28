@@ -1,5 +1,8 @@
-import type { DeviceView } from './components/DeviceTable.vue'
-import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
+import {
+  DEVICE_STATUS_OFFLINE,
+  DEVICE_STATUS_ONLINE,
+  type DeviceView,
+} from './device-status'
 
 interface DevicePayload {
   node_id: string
@@ -73,7 +76,14 @@ export const INITIALIZED_HEADER = 'x-agentfleet-initialized'
 export type SessionState = 'authenticated' | 'unauthenticated' | 'uninitialized'
 
 export async function probeInitialized(): Promise<SessionState> {
-  const response = await fetch('/api/me', { credentials: 'same-origin' })
+  let response: Response
+  try {
+    response = await fetch('/api/me', { credentials: 'same-origin' })
+  } catch {
+    // A network-level rejection (normally TypeError: Failed to fetch) carries
+    // no state information; report the same readable initialization guidance.
+    throw new Error(INITIALIZATION_MESSAGE)
+  }
   if (response.ok) {
     return 'authenticated'
   }

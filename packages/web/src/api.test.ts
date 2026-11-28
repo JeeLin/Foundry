@@ -16,10 +16,22 @@ import {
 import DeviceTable from './components/DeviceTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 
-const POST_JSON = {
-  method: 'POST',
-  credentials: 'same-origin',
-  headers: { 'Content-Type': 'application/json' },
+/** Fine-grained request assertions: each field can fail on its own. */
+function expectPostRequest(
+  fetchMock: ReturnType<typeof vi.fn>,
+  path: string,
+  body?: string,
+): void {
+  expect(fetchMock.mock.calls.at(0)?.at(0)).toBe(path)
+  const request = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit
+  expect(request.method).toBe('POST')
+  expect(request.credentials).toBe('same-origin')
+  expect(request.headers).toEqual({ 'Content-Type': 'application/json' })
+  if (body === undefined) {
+    expect(request.body).toBeUndefined()
+  } else {
+    expect(request.body).toBe(body)
+  }
 }
 
 describe('formatDeviceTime', () => {
@@ -65,12 +77,7 @@ describe('session authentication', () => {
     await expect(call()).resolves.toBeUndefined()
     // Fine-grained assertions only: the path plus the four request fields are
     // each individually falsifiable without a duplicate whole-options match.
-    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe(path)
-    const request = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit
-    expect(request.method).toBe('POST')
-    expect(request.body).toBe(body)
-    expect(request.credentials).toBe('same-origin')
-    expect(request.headers).toEqual({ 'Content-Type': 'application/json' })
+    expectPostRequest(fetchMock, path, body)
   })
 })
 
@@ -89,10 +96,9 @@ describe('login/setup error responses', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(call()).rejects.toThrow(message)
-    expect(fetchMock).toHaveBeenCalledWith(path, {
-      ...POST_JSON,
-      body: expect.any(String),
-    })
+    const request = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit
+    expectPostRequest(fetchMock, path, typeof request.body === 'string' ? request.body : undefined)
+    expect(request.body).toBeTypeOf('string')
   })
 })
 
@@ -115,7 +121,10 @@ describe('probeInitialized', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(probeInitialized()).resolves.toBe(expected)
-    expect(fetchMock).toHaveBeenCalledWith('/api/me', { credentials: 'same-origin' })
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/me')
+    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
+      credentials: 'same-origin',
+    })
   })
 
   it('reads the exact header the hub writes on an initialized 401', () => {
@@ -125,6 +134,13 @@ describe('probeInitialized', () => {
   it('reports an unreadable probe without guessing an initialization state', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, headers: new Headers() })))
     await expect(probeInitialized()).rejects.toThrow(INITIALIZATION_MESSAGE)
+  })
+
+  it('turns a fetch rejection into readable initialization guidance', async () => {
+    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(probeInitialized()).rejects.toThrow(INITIALIZATION_MESSAGE)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -138,7 +154,7 @@ describe('logout', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(logout()).resolves.toBeUndefined()
-    expect(fetchMock).toHaveBeenCalledWith('/api/logout', POST_JSON)
+    expectPostRequest(fetchMock, '/api/logout')
   })
 
   it.each([401, 500])('reports a failed logout with HTTP %i', async (status) => {
@@ -157,10 +173,11 @@ describe('changePassword', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(changePassword('old', 'new')).resolves.toBeUndefined()
-    expect(fetchMock).toHaveBeenCalledWith('/api/password', {
-      ...POST_JSON,
-      body: JSON.stringify({ current_password: 'old', new_password: 'new' }),
-    })
+    expectPostRequest(
+      fetchMock,
+      '/api/password',
+      JSON.stringify({ current_password: 'old', new_password: 'new' }),
+    )
   })
 
   it.each([401, 500])('reports a failed password change with HTTP %i', async (status) => {
@@ -201,7 +218,10 @@ describe('fetchDevices', () => {
 
     const devices = await fetchDevices()
 
-    expect(fetchMock).toHaveBeenCalledWith('/api/devices', { credentials: 'same-origin' })
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/devices')
+    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
+      credentials: 'same-origin',
+    })
     expect(devices).toEqual([
       {
         node_id: 'node-a',

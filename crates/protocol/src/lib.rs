@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 /// One source of truth so the bind side and the connect side cannot drift.
 pub const DEFAULT_HUB_BIND: &str = "127.0.0.1:8080";
 
+/// Seconds between node heartbeats. Shared by the node sender and the Hub
+/// online-offline detector so the two cannot drift apart.
+pub const HEARTBEAT_INTERVAL_SECS: u64 = 15;
+
 /// Errors from converting the system clock to a Unix-millisecond timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClockError {

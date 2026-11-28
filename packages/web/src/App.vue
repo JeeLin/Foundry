@@ -8,12 +8,14 @@ import {
   probeInitialized,
   setup,
 } from './api'
-import DeviceTable, { type DeviceView } from './components/DeviceTable.vue'
+import DeviceTable from './components/DeviceTable.vue'
+import type { DeviceView } from './device-status'
 import LoginPanel, { type AuthMode } from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 
 const authenticated = ref(false)
 const loginError = ref<string | undefined>(undefined)
+const authError = ref<string | undefined>(undefined)
 const devices = ref<DeviceView[]>([])
 const loading = ref(false)
 const deviceError = ref<string | undefined>(undefined)
@@ -29,21 +31,34 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-async function loadDevices() {
+type DeviceLoad = Promise<void> | undefined
+let inFlightLoad: DeviceLoad
+
+async function loadDevices(): Promise<void> {
+  if (inFlightLoad) {
+    await inFlightLoad
+    return
+  }
   loading.value = true
   deviceError.value = undefined
-  try {
-    devices.value = await fetchDevices()
-  } catch (error) {
-    deviceError.value = message(error)
-  } finally {
-    loading.value = false
-  }
+  const pending = (async () => {
+    try {
+      devices.value = await fetchDevices()
+    } catch (error) {
+      deviceError.value = message(error)
+    } finally {
+      loading.value = false
+    }
+  })()
+  inFlightLoad = pending
+  await pending
+  inFlightLoad = undefined
 }
 
 /** Shared auth flow: clear previous error, submit, adopt the session, load devices. */
 async function authenticate(submit: () => Promise<void>) {
   loginError.value = undefined
+  authError.value = undefined
   try {
     await submit()
     authenticated.value = true
@@ -75,11 +90,12 @@ async function onLogout() {
     authenticated.value = false
     devices.value = []
     deviceError.value = undefined
+    authError.value = undefined
     openPasswordForm.value = false
     passwordError.value = undefined
     loginError.value = undefined
   } catch (error) {
-    deviceError.value = message(error)
+    authError.value = message(error)
   }
 }
 
@@ -127,7 +143,7 @@ onMounted(async () => {
     </h1>
     <LoginPanel
       v-if="!authenticated"
-      :error="loginError"
+      :error="loginError ?? authError"
       :initial-mode="initialMode"
       @submit="onLogin"
       @setup="onSetup"
@@ -141,6 +157,7 @@ onMounted(async () => {
           class="af-button af-button--quiet"
           type="button"
           :disabled="loading"
+          :aria-busy="loading"
           @click="loadDevices"
         >
           刷新
@@ -168,6 +185,13 @@ onMounted(async () => {
         :error="deviceError"
         @retry="loadDevices"
       />
+      <p
+        v-if="authError"
+        class="af-error"
+        role="alert"
+      >
+        {{ authError }}
+      </p>
       <PasswordForm
         v-if="openPasswordForm"
         :error="passwordError"
