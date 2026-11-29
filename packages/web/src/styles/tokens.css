@@ -1,36 +1,36 @@
 :root {
   /* colour semantics */
-  --af-bg: #11151b;
-  --af-surface: #171c24;
-  --af-surface-raised: #1d2530;
-  --af-border: #303b49;
-  --af-text: #e6edf3;
-  --af-text-muted: #9aa8b8;
-  --af-accent: #64d8cb;
-  --af-accent-soft: rgba(100, 216, 203, 0.12);
-  --af-danger: #ff8a80;
-  --af-success: #7ee0a8;
+  --fd-bg: #11151b;
+  --fd-surface: #171c24;
+  --fd-surface-raised: #1d2530;
+  --fd-border: #303b49;
+  --fd-text: #e6edf3;
+  --fd-text-muted: #9aa8b8;
+  --fd-accent: #64d8cb;
+  --fd-accent-soft: rgba(100, 216, 203, 0.12);
+  --fd-danger: #ff8a80;
+  --fd-success: #7ee0a8;
 
   /* typography */
-  --af-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
-  --af-font-xs: 11px;
-  --af-line-xs: 16px;
-  --af-font-sm: 12px;
-  --af-line-sm: 18px;
-  --af-font-md: 13px;
-  --af-line-md: 20px;
-  --af-font-lg: 15px;
-  --af-line-lg: 22px;
-  --af-font-xl: 20px;
-  --af-line-xl: 28px;
+  --fd-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  --fd-font-xs: 11px;
+  --fd-line-xs: 16px;
+  --fd-font-sm: 12px;
+  --fd-line-sm: 18px;
+  --fd-font-md: 13px;
+  --fd-line-md: 20px;
+  --fd-font-lg: 15px;
+  --fd-line-lg: 22px;
+  --fd-font-xl: 20px;
+  --fd-line-xl: 28px;
 
   /* spacing: 4px rhythm */
-  --af-space-2: 8px;
-  --af-space-3: 12px;
-  --af-space-4: 16px;
-  --af-space-5: 24px;
-  --af-space-6: 32px;
+  --fd-space-2: 8px;
+  --fd-space-3: 12px;
+  --fd-space-4: 16px;
+  --fd-space-5: 24px;
+  --fd-space-6: 32px;
 
-  --af-radius: 4px;
-  --af-border-width: 1px;
+  --fd-radius: 4px;
+  --fd-border-width: 1px;
 }

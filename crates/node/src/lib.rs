@@ -1,4 +1,4 @@
-//! `afcli` node process: device identity, hub connection and heartbeat loop.
+//! `fdcli` node process: device identity, hub connection and heartbeat loop.
 
 use std::time::Duration;
 
@@ -81,17 +81,17 @@ pub fn hub_url(bind: &str) -> Result<String, NodeError> {
     Ok(format!("ws://{bind}"))
 }
 
-/// Resolve the hub URL from a `AFHUB_BIND`-style lookup, falling back to the
+/// Resolve the hub URL from a `FDHUB_BIND`-style lookup, falling back to the
 /// loopback default. The lookup is injected so every branch is testable without
 /// mutating process-wide environment state.
 pub fn hub_url_from(
     get_bind: impl FnOnce(&str) -> Result<String, std::env::VarError>,
 ) -> Result<String, NodeError> {
-    match get_bind("AFHUB_BIND") {
+    match get_bind("FDHUB_BIND") {
         Ok(bind) => hub_url(&bind),
         Err(std::env::VarError::NotPresent) => hub_url(protocol::DEFAULT_HUB_BIND),
         Err(error) => Err(NodeError::Address(format!(
-            "invalid AFHUB_BIND environment value: {error}"
+            "invalid FDHUB_BIND environment value: {error}"
         ))),
     }
 }
@@ -289,7 +289,7 @@ mod tests {
             .expect_err("invalid env value");
         assert!(error
             .to_string()
-            .contains("invalid AFHUB_BIND environment value"));
+            .contains("invalid FDHUB_BIND environment value"));
     }
 
     #[test]

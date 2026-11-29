@@ -1,6 +1,6 @@
 # 设计语言与组件样式
 
-> AgentFleet Web 的设计语言最小集。本文是可执行规范：`packages/web/src/styles/tokens.css`
+> Foundry Web 的设计语言最小集。本文是可执行规范：`packages/web/src/styles/tokens.css`
 > 是颜色/间距/字体的唯一前端真相源，`packages/web/src/styles/components.css` 是本文定义的
 > 基础组件的唯一样式真相源。页面不得写死颜色、字号或间距数值。
 >
@@ -30,16 +30,16 @@
 
 | 语义 | token | 色值 | 用途 |
 |---|---|---|---|
-| 页面底色 | `--af-bg` | `#11151b` | 全局背景；也用作输入框底色 |
-| 卡片 / 表格底色 | `--af-surface` | `#171c24` | 面板、表格容器 |
-| 悬浮底色 | `--af-surface-raised` | `#1d2530` | 输入 hover 底色、表格行 hover 底色 |
-| 边框 | `--af-border` | `#303b49` | 面板、输入框、表格分隔线 |
-| 主文本 | `--af-text` | `#e6edf3` | 标题、正文、输入值 |
-| 次文本 | `--af-text-muted` | `#9aa8b8` | 表头、标签、辅助说明、空态、离线状态点 |
-| 焦点强调 | `--af-accent` | `#64d8cb` | focus outline、按钮主色 |
-| 焦点底色 | `--af-accent-soft` | `rgba(100, 216, 203, 0.12)` | 输入聚焦底色、按钮 hover 底色 |
-| 危险 / 错误 | `--af-danger` | `#ff8a80` | 错误文字 |
-| 成功 / 在线 | `--af-success` | `#7ee0a8` | 在线状态点 |
+| 页面底色 | `--fd-bg` | `#11151b` | 全局背景；也用作输入框底色 |
+| 卡片 / 表格底色 | `--fd-surface` | `#171c24` | 面板、表格容器 |
+| 悬浮底色 | `--fd-surface-raised` | `#1d2530` | 输入 hover 底色、表格行 hover 底色 |
+| 边框 | `--fd-border` | `#303b49` | 面板、输入框、表格分隔线 |
+| 主文本 | `--fd-text` | `#e6edf3` | 标题、正文、输入值 |
+| 次文本 | `--fd-text-muted` | `#9aa8b8` | 表头、标签、辅助说明、空态、离线状态点 |
+| 焦点强调 | `--fd-accent` | `#64d8cb` | focus outline、按钮主色 |
+| 焦点底色 | `--fd-accent-soft` | `rgba(100, 216, 203, 0.12)` | 输入聚焦底色、按钮 hover 底色 |
+| 危险 / 错误 | `--fd-danger` | `#ff8a80` | 错误文字 |
+| 成功 / 在线 | `--fd-success` | `#7ee0a8` | 在线状态点 |
 
 - 只有 `online` / `offline` 两种设备状态，因此没有任何 token 代表「警告 / 等待」。
   需要新语义色时先在 `tokens.css` 加 token，再回来改本表，不要在本表中预列。
@@ -47,38 +47,38 @@
 
 ## 3. 字体与字号
 
-- 字体族：`--af-font-mono`：系统 monospace 栈（ui-monospace, SFMono-Regular,
+- 字体族：`--fd-font-mono`：系统 monospace 栈（ui-monospace, SFMono-Regular,
   Menlo, Consolas, 'Liberation Mono', monospace）。中文回退到系统中文字体，不引入外部字体。
 - 字号与行高在 token 中**成对**给出：
 
 | 字号 token | 行高 token | 字号 / 行高 | 用途 |
 |---|---|---|---|
-| `--af-font-xs` | `--af-line-xs` | 11px / 16px | 表头 |
-| `--af-font-sm` | `--af-line-sm` | 12px / 18px | 标签、提示、错误、空态 |
-| `--af-font-md` | `--af-line-md` | 13px / 20px | 正文、输入、按钮、表格 |
-| `--af-font-lg` | `--af-line-lg` | 15px / 22px | 卡片标题 |
-| `--af-font-xl` | `--af-line-xl` | 20px / 28px | 页面标题 |
+| `--fd-font-xs` | `--fd-line-xs` | 11px / 16px | 表头 |
+| `--fd-font-sm` | `--fd-line-sm` | 12px / 18px | 标签、提示、错误、空态 |
+| `--fd-font-md` | `--fd-line-md` | 13px / 20px | 正文、输入、按钮、表格 |
+| `--fd-font-lg` | `--fd-line-lg` | 15px / 22px | 卡片标题 |
+| `--fd-font-xl` | `--fd-line-xl` | 20px / 28px | 页面标题 |
 
-- 字重只用到 `600`（`.af-card__title`、`.af-page-title`、`.af-button`、`.af-table th`）；
+- 字重只用到 `600`（`.fd-card__title`、`.fd-page-title`、`.fd-button`、`.fd-table th`）；
   其余文字沿用浏览器默认字重。不靠大写字母做层级。
 
 ## 4. 间距与布局
 
-- 基准单位 4px，但 `tokens.css` **没有** `--af-space-1`。实际定义从 `--af-space-2` 起：
-  `--af-space-2`=8、`--af-space-3`=12、`--af-space-4`=16、`--af-space-5`=24、
-  `--af-space-6`=32。最小间距是 8px，需要 4px 间隔时不要凭空引入新 token，
+- 基准单位 4px，但 `tokens.css` **没有** `--fd-space-1`。实际定义从 `--fd-space-2` 起：
+  `--fd-space-2`=8、`--fd-space-3`=12、`--fd-space-4`=16、`--fd-space-5`=24、
+  `--fd-space-6`=32。最小间距是 8px，需要 4px 间隔时不要凭空引入新 token，
   优先改用更大的间距。
-- 圆角 `--af-radius`=4px；边框宽度 `--af-border-width`=1px。
-- 页面外壳 `.af-shell`：`grid`、间距 `--af-space-5`、最大宽 `120ch`、
-  内边距 `--af-space-6` / `--af-space-4`。登录态追加 `.af-shell--login`：垂直居中、
+- 圆角 `--fd-radius`=4px；边框宽度 `--fd-border-width`=1px。
+- 页面外壳 `.fd-shell`：`grid`、间距 `--fd-space-5`、最大宽 `120ch`、
+  内边距 `--fd-space-6` / `--fd-space-4`。登录态追加 `.fd-shell--login`：垂直居中、
   撑满视口高度。
-- 登录面板 `.af-card--login`：单列、宽 `min(360px, 100%)`；
-  标签在输入上方（`.af-label`），提交按钮紧随输入下方（`.af-field` 下外边距
-  `--af-space-4`）。
-- 设备页：操作区 `<header class="af-actions">` 在图与表**之上**，随后是单张卡片（`.af-card`）
-  包裹的表格容器（`.af-table-wrap`，横向溢出时滚动），单元格 `white-space: nowrap`
+- 登录面板 `.fd-card--login`：单列、宽 `min(360px, 100%)`；
+  标签在输入上方（`.fd-label`），提交按钮紧随输入下方（`.fd-field` 下外边距
+  `--fd-space-4`）。
+- 设备页：操作区 `<header class="fd-actions">` 在图与表**之上**，随后是单张卡片（`.fd-card`）
+  包裹的表格容器（`.fd-table-wrap`，横向溢出时滚动），单元格 `white-space: nowrap`
   不压缩状态列。
-- 信息密度优先：单元格上下内边距 `--af-space-2`，无卡片阴影、无渐变。
+- 信息密度优先：单元格上下内边距 `--fd-space-2`，无卡片阴影、无渐变。
 
 ## 5. 状态与层级
 
@@ -86,24 +86,24 @@
 
 | 状态值 | 文案 | 状态点 | 实现位置 |
 |---|---|---|---|
-| `online` | 在线 | 实心圆 `●`，`--af-success` | `DeviceTable.vue` 的 `DEVICE_STATUS_ONLINE` 文案 + `.af-status--online .af-status-dot` |
-| `offline` | 离线 | 空心 circle `○`，`--af-text-muted` | `DeviceTable.vue` 的 `DEVICE_STATUS_OFFLINE` 文案 + `.af-status--offline .af-status-dot` |
+| `online` | 在线 | 实心圆 `●`，`--fd-success` | `DeviceTable.vue` 的 `DEVICE_STATUS_ONLINE` 文案 + `.fd-status--online .fd-status-dot` |
+| `offline` | 离线 | 空心 circle `○`，`--fd-text-muted` | `DeviceTable.vue` 的 `DEVICE_STATUS_OFFLINE` 文案 + `.fd-status--offline .fd-status-dot` |
 
-状态点由 `.af-status` 容器（`inline-flex` + `gap`）包住
-`.af-status-dot`（8px 圆点，`aria-hidden`）与相邻文字；状态类名是组合词
-`.af-status--online` / `.af-status--offline`，不是 `is-*` 类。
+状态点由 `.fd-status` 容器（`inline-flex` + `gap`）包住
+`.fd-status-dot`（8px 圆点，`aria-hidden`）与相邻文字；状态类名是组合词
+`.fd-status--online` / `.fd-status--offline`，不是 `is-*` 类。
 
 后续扩展的 agent 三态、会话五态沿用同一规则：每个状态有固定中文文案 + 固定形状，
 颜色仅作冗余提示。加载、空态、错误态也使用明确文案，不只用图标：
 
-- 加载中：`加载中…`（`DeviceTable.vue`，`.af-empty` 样式）
-- 空态：`还没有设备接入，运行 afcli 接入`（`DeviceTable.vue`）
-- 错误：`读取设备失败：{{ error }}`（`DeviceTable.vue` 的 `.af-error-block`；
-  文案用 `读取设备失败：` 前缀，`role="alert"`，`.af-error` 样式；
+- 加载中：`加载中…`（`DeviceTable.vue`，`.fd-empty` 样式）
+- 空态：`还没有设备接入，运行 fdcli 接入`（`DeviceTable.vue`）
+- 错误：`读取设备失败：{{ error }}`（`DeviceTable.vue` 的 `.fd-error-block`；
+  文案用 `读取设备失败：` 前缀，`role="alert"`，`.fd-error` 样式；
   原因来自服务端或网络错误，不自行编造）——**同一块内紧随「重试」按钮**
-  （`.af-button af-button--quiet`，文案「重试」），
+  （`.fd-button fd-button--quiet`，文案「重试」），
   点击只 `emit('retry')`，由 `App.vue` 的 `@retry="loadDevices"` 重新拉取，
-  组件自身从不发请求。错误文案与重试按钮同排布局见 `.af-error-block`
+  组件自身从不发请求。错误文案与重试按钮同排布局见 `.fd-error-block`
   （`flex` + `flex-wrap` + `align-items: center`）。
 
 四者互斥渲染（错误 → 加载中 → 空态 → 表格），同一时刻只显示一条。
@@ -115,33 +115,33 @@
   提交按钮。认证方式 tab 由 `role="tablist"` 容器组织，按钮带显式 `id` 与 `aria-selected`；
   原生 `<button>` 本身可键盘聚焦，不依赖 `tabindex`。
 - 设备页（登录成功后 `App.vue` 的 `v-else` 块取代登录面板，Tab 只落在可聚焦控件上）：
-  **刷新**（`#af-refresh`）→ **改密**（`#af-change-password`）→
-  **登出**（`#af-logout`）。三者在 DOM 中同处
-  `<header class="af-actions">` 内，顺序与视觉分组一致；Tab 顺序始终以 DOM 为准。
+  **刷新**（`#fd-refresh`）→ **改密**（`#fd-change-password`）→
+  **登出**（`#fd-logout`）。三者在 DOM 中同处
+  `<header class="fd-actions">` 内，顺序与视觉分组一致；Tab 顺序始终以 DOM 为准。
 - 改密表单 `PasswordForm` 展开后（`App.vue` 的 `v-if="openPasswordForm"`）追加在
-  `header` 与 `DeviceTable` 之后：**当前密码** `#af-current-password` →
-  **新密码** `#af-new-password` → **保存新密码**（`type="submit"`）→
+  `header` 与 `DeviceTable` 之后：**当前密码** `#fd-current-password` →
+  **新密码** `#fd-new-password` → **保存新密码**（`type="submit"`）→
   **取消**（不发请求，直接收起表单）→ **错误提示**（失败时 `role="alert"`）。
   收起后焦点序列回到上面的三段。
 - 焦点不自动跳转：改密按钮被点击后表单展开在新位置，焦点停在原按钮上，用户继续 Tab 前进。
   组件没有 `autofocus` 或运行时 `.focus()`；测试只断言字段可编辑、按钮可达，不自证焦点。
-- 焦点样式只用 `:focus-visible` 伪类：2px 实线 `--af-accent` outline + 2px offset。
-  输入额外把边框改成 `--af-accent`、底色改成 `--af-accent-soft`
-  （`components.css` 的 `.af-input:focus-visible`）；按钮只加 outline。禁止移除 outline 而无等价替代。
+- 焦点样式只用 `:focus-visible` 伪类：2px 实线 `--fd-accent` outline + 2px offset。
+  输入额外把边框改成 `--fd-accent`、底色改成 `--fd-accent-soft`
+  （`components.css` 的 `.fd-input:focus-visible`）；按钮只加 outline。禁止移除 outline 而无等价替代。
 - 按钮与输入使用原生 `<button type="submit">` / `<input>`，键盘 Enter / Space 走浏览器默认行为；
   组件不劫持快捷键。
 - hover 用 `:hover` 伪类表达，不用类：输入 `:hover:not(:disabled)` 换边框色与底色，
-  按钮 `:hover` 换 `--af-accent-soft` 底色，表格行 `tbody tr:hover` 换 `--af-surface-raised` 底色。
+  按钮 `:hover` 换 `--fd-accent-soft` 底色，表格行 `tbody tr:hover` 换 `--fd-surface-raised` 底色。
 - active 用 `:active` 伪类：输入 `:active:not(:disabled)` 把边框改成
   accent，按钮 `:active` 反色并 `translateY(1px)`。
 - **隐藏 vs 禁用（唯一规则，第 1 节与本节同一条）**：
   - 能力不存在 → 控件不渲染。例：未登录时不渲染刷新 / 改密 / 登出与改密表单
     （`App.vue` 的 `v-else` 块）；当前实现**没有**任何灰按钮或「暂不支持」占位。
-  - `:disabled="loading"` 有两个用例：刷新按钮（`#af-refresh`）与错误态重试按钮
+  - `:disabled="loading"` 有两个用例：刷新按钮（`#fd-refresh`）与错误态重试按钮
     （`DeviceTable.vue` 的「重试」）。两处请求进行中表格同时显示 `加载中…`，
     禁用态不是唯一反馈。
   - 临时不可用（请求进行中）→ 可以用 `disabled` 阻止重复提交，但必须同时有可见反馈，
-    禁用态不能是唯一反馈。`components.css` 给 `.af-input:disabled` 降透明度到 0.55 并设
+    禁用态不能是唯一反馈。`components.css` 给 `.fd-input:disabled` 降透明度到 0.55 并设
     `cursor: not-allowed`；**按钮没有定义任何 `:disabled` 样式**，因此按钮禁用时必须另有文字反馈
     （如把按钮文案换成「提交中…」或显示加载文案），不能指望按钮自己变灰。
 - `prefers-reduced-motion`：`components.css` 的 `@media (prefers-reduced-motion: reduce)`
@@ -152,42 +152,42 @@
 所有组件类名以 `af-` 前缀，样式定义在 `components.css`。**状态完全由原生伪类表达**：
 `components.css` 里**没有任何** `is-focus` / `is-active` / `is-disabled` / `is-hover`
 选择器，`.vue` 组件也不使用这些类；焦点 / hover / active / disabled 一律用
-`:focus-visible` / `:hover` / `:active` / `:disabled`。状态点用 `.af-status--online`
-/ `.af-status--offline` 这类语义组合词，见第 5 节。
+`:focus-visible` / `:hover` / `:active` / `:disabled`。状态点用 `.fd-status--online`
+/ `.fd-status--offline` 这类语义组合词，见第 5 节。
 
 组件结构（按选择器定位，不写行号）：
 
 | 组件 | 选择器 | 结构 | 交互状态 |
 |---|---|---|---|
-| 页面外壳 | `.af-shell`，`.af-shell--login` | `<main>` | 不交互 |
-| 卡片 | `.af-card`，`.af-card--login` | 单边框容器 | 不参与 Tab |
-| 卡片标题 | `.af-card__title` | `<h2>` | 不交互 |
-| 页面标题 | `.af-page-title` | `<h1>` | 不交互 |
-| 认证方式 tabs | `.af-tabs`，`.af-tab`，`.af-tab[aria-selected='true']` | 两个 `<button role="tab">` | accent 边框 + accent 文字表示选中；无单独 hover 规则 |
-| 标签 | `.af-label` | 小号次文本，位于输入上方 | 不单独交互 |
-| 输入 | `.af-input` | `<label>` + `<input>` | hover 换色、focus outline、active 边框、disabled 降透明 |
-| 字段容器 | `.af-field` | 包一组标签 + 输入 | 不交互 |
-| 提示 | `.af-hint` | 小号次文本 | 不交互 |
-| 按钮 | `.af-button` | `<button>` + 文字 | hover 底色、focus outline、active 下压；无 disabled 样式 |
-| 次要按钮 | `.af-button--quiet` | 与 `.af-button` 叠加使用：`background: transparent`、边框取 `--af-border`、文字取 `--af-text-muted`；改密 / 登出 / 取消 / 设备页刷新 / 错误态「重试」全部用它 | 共用 `.af-button` 的盒子与 outline；hover 换 `--af-text-muted` 边框 + `--af-surface-raised` 底；focus-visible 把 outline 改成 `--af-text-muted`；active 文字提亮到 `--af-text` 并 `translateY(1px)`，**不**做反色 |
-| 错误 | `.af-error` | `<p role="alert">`，`--af-danger` | 仅文字 |
-| 错误区块 | `.af-error-block` | `flex` + `flex-wrap` + `align-items: center`，包住错误文字与「重试」按钮 | 不交互，只是布局容器 |
-| 表格容器 | `.af-table-wrap` | 横向滚动 + 边框 | 不交互 |
-| 表格 | `.af-table`，单元格，表头 | `<table>` 语义，`<th scope="col">` | 行 hover 高亮，行不当按钮 |
-| 数字列 | `.af-table__id` / `.af-table__time` | `font-variant-numeric: tabular-nums`；只有这两个类，`fingerprint` **没有**自己的选择器 | 不交互 |
-| 空态 | `.af-empty` | 居中次文本 | 仅文字 |
-| 状态 | `.af-status`，`.af-status-dot`，`.af-status--online`，`.af-status--offline` | `aria-hidden` 圆点 + 相邻状态文字 | 随 `af-status--online/offline` 变化；不改变 Tab 顺序 |
-| 操作区 | `.af-actions` | `<header>`，`display: flex` + `flex-wrap: wrap` + `justify-content: flex-end` + `gap: var(--af-space-3)`，包住刷新 / 改密 / 登出 | 不交互，只是布局容器 |
+| 页面外壳 | `.fd-shell`，`.fd-shell--login` | `<main>` | 不交互 |
+| 卡片 | `.fd-card`，`.fd-card--login` | 单边框容器 | 不参与 Tab |
+| 卡片标题 | `.fd-card__title` | `<h2>` | 不交互 |
+| 页面标题 | `.fd-page-title` | `<h1>` | 不交互 |
+| 认证方式 tabs | `.fd-tabs`，`.fd-tab`，`.fd-tab[aria-selected='true']` | 两个 `<button role="tab">` | accent 边框 + accent 文字表示选中；无单独 hover 规则 |
+| 标签 | `.fd-label` | 小号次文本，位于输入上方 | 不单独交互 |
+| 输入 | `.fd-input` | `<label>` + `<input>` | hover 换色、focus outline、active 边框、disabled 降透明 |
+| 字段容器 | `.fd-field` | 包一组标签 + 输入 | 不交互 |
+| 提示 | `.fd-hint` | 小号次文本 | 不交互 |
+| 按钮 | `.fd-button` | `<button>` + 文字 | hover 底色、focus outline、active 下压；无 disabled 样式 |
+| 次要按钮 | `.fd-button--quiet` | 与 `.fd-button` 叠加使用：`background: transparent`、边框取 `--fd-border`、文字取 `--fd-text-muted`；改密 / 登出 / 取消 / 设备页刷新 / 错误态「重试」全部用它 | 共用 `.fd-button` 的盒子与 outline；hover 换 `--fd-text-muted` 边框 + `--fd-surface-raised` 底；focus-visible 把 outline 改成 `--fd-text-muted`；active 文字提亮到 `--fd-text` 并 `translateY(1px)`，**不**做反色 |
+| 错误 | `.fd-error` | `<p role="alert">`，`--fd-danger` | 仅文字 |
+| 错误区块 | `.fd-error-block` | `flex` + `flex-wrap` + `align-items: center`，包住错误文字与「重试」按钮 | 不交互，只是布局容器 |
+| 表格容器 | `.fd-table-wrap` | 横向滚动 + 边框 | 不交互 |
+| 表格 | `.fd-table`，单元格，表头 | `<table>` 语义，`<th scope="col">` | 行 hover 高亮，行不当按钮 |
+| 数字列 | `.fd-table__id` / `.fd-table__time` | `font-variant-numeric: tabular-nums`；只有这两个类，`fingerprint` **没有**自己的选择器 | 不交互 |
+| 空态 | `.fd-empty` | 居中次文本 | 仅文字 |
+| 状态 | `.fd-status`，`.fd-status-dot`，`.fd-status--online`，`.fd-status--offline` | `aria-hidden` 圆点 + 相邻状态文字 | 随 `fd-status--online/offline` 变化；不改变 Tab 顺序 |
+| 操作区 | `.fd-actions` | `<header>`，`display: flex` + `flex-wrap: wrap` + `justify-content: flex-end` + `gap: var(--fd-space-3)`，包住刷新 / 改密 / 登出 | 不交互，只是布局容器 |
 
-`LoginPanel`、`DeviceTable`、`PasswordForm` 与 `header.af-actions` 是上述最小集的组合，不引入额外视觉语言。
-`.af-table__fingerprint` **不存在**：设备表只有一个「设备 ID」列。
+`LoginPanel`、`DeviceTable`、`PasswordForm` 与 `header.fd-actions` 是上述最小集的组合，不引入额外视觉语言。
+`.fd-table__fingerprint` **不存在**：设备表只有一个「设备 ID」列。
 
 ## 8. 原型（结构示意）
 
 ```text
-AgentFleet                                          ← h1.af-page-title
+Foundry                                          ← h1.fd-page-title
 
-                             [刷新] [改密] [登出]    ← header.af-actions（右对齐）
+                             [刷新] [改密] [登出]    ← header.fd-actions（右对齐）
 ┌──────────────────────────────────────────────────────────┐
 │ 设备                                                     │
 │ 设备 ID                 状态    最近心跳    首次接入     │
@@ -210,10 +210,10 @@ AgentFleet                                          ← h1.af-page-title
 │ （失败时在本卡片内 role="alert" 显示原因）               │
 └──────────────────────────────────────────────────────────┘
 
-登录（未登录时替换上面的整块，`main.af-shell--login` 垂直居中；
+登录（未登录时替换上面的整块，`main.fd-shell--login` 垂直居中；
 tab 标签「登录」选中时显示下面这张的输入与按钮）：
 ┌──────────────────────┐
-│  登录 AgentFleet     │
+│  登录 Foundry     │
 │  [登录][首次设置]    │
 │  密码                │
 │  [••••••••••••]      │
@@ -223,7 +223,7 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
 
 首次设置 tab 选中时，同一个卡片换成（注意 token 标签是英文 `Setup token`）：
 ┌──────────────────────┐
-│ 首次设置 AgentFleet  │
+│ 首次设置 Foundry  │
 │  [登录][首次设置]    │
 │  Setup token         │
 │  [________________]  │
@@ -239,17 +239,17 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
   （`crates/hub/src/http.rs` 的 `DevicePayload` 含 `node_id` 与 `fingerprint`），
   但前端只渲染 `node_id`。
 - 登录卡片顶部是「登录 / 首次设置」两个 tab（`LoginPanel.vue` 的 `role="tablist"` 容器，
-  两个 `role="tab"` 按钮），标题为 `登录 AgentFleet` / `首次设置 AgentFleet`。
+  两个 `role="tab"` 按钮），标题为 `登录 Foundry` / `首次设置 Foundry`。
   首次设置分支的 token 字段标签是英文 `Setup token`，密码标签为 `新密码`；
   登录分支的标签为 `密码`。两个提交按钮都在各自表单末尾。
 - 时间列原样显示服务端毫秒时间戳转成的 ISO 字符串，空心跳显示 `—`（`packages/web/src/api.ts`）。
 - 设备页从 `App.vue` 的 `v-else` 块渲染，DOM 顺序为：
-  `<header class="af-actions">` → `DeviceTable` 卡片 → `role="alert"` 的顶部错误段落 →
+  `<header class="fd-actions">` → `DeviceTable` 卡片 → `role="alert"` 的顶部错误段落 →
   改密表单 `PasswordForm`。
-- **刷新 / 改密 / 登出三个按钮已经同处 `header.af-actions` 内**（`#af-refresh` /
-  `#af-change-password` / `#af-logout`），视觉上是一行右对齐的操作区，位于设备卡片**之上**；
+- **刷新 / 改密 / 登出三个按钮已经同处 `header.fd-actions` 内**（`#fd-refresh` /
+  `#fd-change-password` / `#fd-logout`），视觉上是一行右对齐的操作区，位于设备卡片**之上**；
   `App.vue` 的注释明确写了「Actions sit above the table so 表格 → 操作区 never interleaves」。
-  三者统一 `class="af-button af-button--quiet"`。
+  三者统一 `class="fd-button fd-button--quiet"`。
 - 设备读取失败时，错误块显示 `读取设备失败：{{ error }}` 并在同一行给出
   「重试」按钮，点击 `emit('retry')`，由 `App.vue` 的 `@retry="loadDevices"` 重新拉取——
   组件自身不发请求。
@@ -260,18 +260,18 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
 
 1. **没有独立的「指纹」列**：`node_id` 与 `fingerprint` 恒等（`crates/identity/src/lib.rs`），
    前端合并为单列「设备 ID」，`fingerprint` 字段保留在类型里但不渲染。接口
-   `DevicePayload` 仍同时返回两个字段。`components.css` 里**没有** `.af-table__fingerprint` 选择器。
-2. **没有「警告 / 等待」色**：`--af-warning` 已从 `tokens.css` 删除，全仓 `packages/` 零命中。
-3. **没有 `--af-space-1`（4px）**：间距 token 从 `--af-space-2`（8px）起。
+   `DevicePayload` 仍同时返回两个字段。`components.css` 里**没有** `.fd-table__fingerprint` 选择器。
+2. **没有「警告 / 等待」色**：`--fd-warning` 已从 `tokens.css` 删除，全仓 `packages/` 零命中。
+3. **没有 `--fd-space-1`（4px）**：间距 token 从 `--fd-space-2`（8px）起。
 4. **没有任何 `is-*` 状态类**：`is-hover` / `is-focus` / `is-active` / `is-disabled`
    均已在 `components.css` 中删除，`.vue` / `.ts` 零消费；hover/focus/active/disabled
    一律用原生伪类，见第 6、7 节。
-5. **没有灰按钮**：能力缺失的控件直接不渲染。次要动作用 `.af-button--quiet`（与 `.af-button`
-   叠加），`components.css` 定义 `background: transparent`、`border-color: var(--af-border)`、
-   `color: var(--af-text-muted)`；hover / focus-visible / active 用原生伪类，
+5. **没有灰按钮**：能力缺失的控件直接不渲染。次要动作用 `.fd-button--quiet`（与 `.fd-button`
+   叠加），`components.css` 定义 `background: transparent`、`border-color: var(--fd-border)`、
+   `color: var(--fd-text-muted)`；hover / focus-visible / active 用原生伪类，
    active 只提亮文字并下压 1px，不反色。共五处使用：刷新、改密、登出、取消、错误态「重试」。
-6. **登出 / 改密入口已实现，不再是差异项**：设备页 `header.af-actions` 渲染 `#af-change-password`
-   与 `#af-logout`，分别调用 `packages/web/src/api.ts` 的 `changePassword()` 与 `logout()`；
+6. **登出 / 改密入口已实现，不再是差异项**：设备页 `header.fd-actions` 渲染 `#fd-change-password`
+   与 `#fd-logout`，分别调用 `packages/web/src/api.ts` 的 `changePassword()` 与 `logout()`；
    改密由 `PasswordForm.vue` 就地展开，成功后收起，失败时在表单内 `role="alert"` 显示原因。
    后端端点为 `POST /api/logout`、`POST /api/password`。
    旧版本本文曾写「没有登出 / 改密入口」，**已作废**。
@@ -280,7 +280,7 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
    （`packages/web/src/api.ts`），没有「刚刚 / 5 分钟前」这类相对时间。
 9. **错误态「重试」按钮已实现，不再是差异项**：设备读取失败时错误块里同时有
    `读取设备失败：{{ error }}` 与「重试」按钮，按钮只 `emit('retry')`，
-   由 `App.vue` 的 `@retry="loadDevices"` 重新拉取。`.af-error-block`
+   由 `App.vue` 的 `@retry="loadDevices"` 重新拉取。`.fd-error-block`
    把两者排成一行并允许换行。
 
 ## 10. 状态

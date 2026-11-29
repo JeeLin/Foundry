@@ -150,11 +150,11 @@ onMounted(async () => {
 <template>
   <main
     id="app-shell"
-    class="af-shell"
-    :class="authenticated ? '' : 'af-shell--login'"
+    class="fd-shell"
+    :class="authenticated ? '' : 'fd-shell--login'"
   >
-    <h1 class="af-page-title">
-      AgentFleet
+    <h1 class="fd-page-title">
+      Foundry
     </h1>
     <LoginPanel
       v-if="!authenticated"
@@ -166,10 +166,10 @@ onMounted(async () => {
     <template v-else>
       <!-- Actions sit above the table so 表格 → 操作区 never interleaves;
            the refresh button shares this header with 改密 / 登出. -->
-      <header class="af-actions">
+      <header class="fd-actions">
         <button
-          id="af-refresh"
-          class="af-button af-button--quiet"
+          id="fd-refresh"
+          class="fd-button fd-button--quiet"
           type="button"
           :disabled="loading"
           :aria-busy="loading"
@@ -178,16 +178,16 @@ onMounted(async () => {
           刷新
         </button>
         <button
-          id="af-change-password"
-          class="af-button af-button--quiet"
+          id="fd-change-password"
+          class="fd-button fd-button--quiet"
           type="button"
           @click="openPasswordForm = true"
         >
           改密
         </button>
         <button
-          id="af-logout"
-          class="af-button af-button--quiet"
+          id="fd-logout"
+          class="fd-button fd-button--quiet"
           type="button"
           @click="onLogout"
         >
@@ -202,7 +202,7 @@ onMounted(async () => {
       />
       <p
         v-if="authError"
-        class="af-error"
+        class="fd-error"
         role="alert"
       >
         {{ authError }}

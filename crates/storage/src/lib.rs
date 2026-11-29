@@ -118,8 +118,8 @@ impl Storage {
                 node_id TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
-                af_started_at INTEGER,
-                af_finished_at INTEGER
+                fd_started_at INTEGER,
+                fd_finished_at INTEGER
              );",
             )
             .map_err(StorageError::Query)
@@ -180,7 +180,7 @@ mod tests {
     use test_support::TempDb;
 
     fn storage_temp_db() -> TempDb {
-        TempDb::new("af-storage", |_| {}).expect("create temp db dir")
+        TempDb::new("fd-storage", |_| {}).expect("create temp db dir")
     }
 
     fn sample_device(node_id: &str) -> Device {

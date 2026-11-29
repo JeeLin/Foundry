@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const STUB_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>AgentFleet</title></head><body><p>Web assets have not been built.</p></body></html>";
+const STUB_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Foundry</title></head><body><p>Web assets have not been built.</p></body></html>";
 
 fn emit_env(name: &str, value: &str) {
     println!("cargo:rustc-env={name}={value}");
@@ -15,7 +15,7 @@ fn absolute(path: &Path) -> String {
 fn stub_dir() -> PathBuf {
     match env::var("OUT_DIR") {
         Ok(out) => PathBuf::from(out).join("web-dist-stub"),
-        Err(_) => env::temp_dir().join("agentfleet-hub-web-dist-stub"),
+        Err(_) => env::temp_dir().join("foundry-hub-web-dist-stub"),
     }
 }
 
@@ -45,7 +45,7 @@ fn main() {
     if let Some(dist) = dist.as_ref() {
         println!("cargo:rerun-if-changed={}", dist.display());
         if dist.is_dir() {
-            emit_env("AF_WEB_DIST", &absolute(dist));
+            emit_env("FD_WEB_DIST", &absolute(dist));
             return;
         }
         println!(
@@ -59,5 +59,5 @@ fn main() {
 
     let fallback = stub_dir();
     prepare_stub(&fallback);
-    emit_env("AF_WEB_DIST", &absolute(&fallback));
+    emit_env("FD_WEB_DIST", &absolute(&fallback));
 }

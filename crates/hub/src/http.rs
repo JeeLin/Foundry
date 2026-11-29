@@ -1,6 +1,6 @@
 //! Hub HTTP surface: health, single-user auth and device WebSocket ingress.
 //!
-//! HTTP and device ingress share one loopback `AFHUB_BIND` listener. Node
+//! HTTP and device ingress share one loopback `FDHUB_BIND` listener. Node
 //! identity remains a separate key-pair handshake implemented in `ingress`;
 //! this module only transports its frames and never signs web credentials.
 
@@ -24,8 +24,8 @@ use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
 use crate::auth::{AuthError, AuthState};
 use crate::ingress::{self, IngressError};
 
-const SESSION_COOKIE: &str = "af_session";
-/// Nodes connect to `protocol::DEFAULT_HUB_BIND` (unless `AFHUB_BIND`
+const SESSION_COOKIE: &str = "fd_session";
+/// Nodes connect to `protocol::DEFAULT_HUB_BIND` (unless `FDHUB_BIND`
 /// overrides it) and upgrade the root path, so `/` stays authoritative.
 /// `/ws` is only an explicit alias for the Vite dev proxy; both paths are
 /// declared together here. Hard-coded `ws://` URLs exist in tests only.
@@ -41,7 +41,7 @@ const UNAUTHORIZED: &str = "unauthorized";
 /// Response header an unauthenticated `GET /api/me` carries when the hub has a
 /// password installed. A 401 without it means "first-time setup required";
 /// a 401 with it means "initialized, sign in". Status codes stay 200/401/500.
-const INITIALIZED_HEADER: &str = "x-agentfleet-initialized";
+const INITIALIZED_HEADER: &str = "x-foundry-initialized";
 const INITIALIZED_HEADER_VALUE: &str = "1";
 /// Body text for paths that exist in neither the API nor the static bundle.
 const NOT_FOUND_MESSAGE: &str = "not found";
@@ -868,7 +868,7 @@ mod tests {
     }
 
     fn fixture_with_clock(clock: Arc<dyn Fn() -> ClockResult + Send + Sync>) -> Fixture {
-        let (db, storage, auth, setup_token) = temp_state_inputs("af-hub-http");
+        let (db, storage, auth, setup_token) = temp_state_inputs("fd-hub-http");
         let state = AppState::with_clock(auth, storage, clock);
         let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
@@ -880,7 +880,7 @@ mod tests {
     }
 
     fn fixture_with_ws_timeout(timeout: tokio::time::Duration) -> Fixture {
-        let (db, storage, auth, setup_token) = temp_state_inputs("af-hub-http-ws");
+        let (db, storage, auth, setup_token) = temp_state_inputs("fd-hub-http-ws");
         let state = AppState::with_clock_and_ws_timeout(
             auth,
             storage,
@@ -978,7 +978,7 @@ mod tests {
 
     #[tokio::test]
     async fn production_state_constructor_uses_real_clock() {
-        let (_db, storage, auth, _) = temp_state_inputs("af-hub-http-prod-state");
+        let (_db, storage, auth, _) = temp_state_inputs("fd-hub-http-prod-state");
         let state = AppState::new(auth, storage);
         let app = router(state);
         let response = app
@@ -1449,8 +1449,8 @@ mod tests {
         // Stable in-memory assets: no Vite content hash, no dependency on a
         // gitignored packages/web/dist directory. Production uses the same
         // handler with `WebSource::embedded()` backed by `crate::asset`.
-        const TEST_JS: &[u8] = b"console.log('af-test-asset');";
-        const TEST_CSS: &[u8] = b".af-test { color: red; }";
+        const TEST_JS: &[u8] = b"console.log('fd-test-asset');";
+        const TEST_CSS: &[u8] = b".fd-test { color: red; }";
         let fixture = fixture();
         let web = WebSource {
             html: Arc::new(crate::index_html),
@@ -1889,7 +1889,7 @@ mod tests {
 
     #[test]
     fn missing_device_table_returns_500_through_storage_error_helper() {
-        let db = temp_db("af-hub-http-storage");
+        let db = temp_db("fd-hub-http-storage");
         let path = db.path();
         let storage = Storage::open(&path).expect("open storage");
         drop(storage);
@@ -1962,7 +1962,7 @@ mod tests {
         let reported = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&reported);
         let mut db = Some(
-            TempDb::new("af-hub-http-cleanup", move |error| {
+            TempDb::new("fd-hub-http-cleanup", move |error| {
                 let message = error.to_string();
                 report_cleanup_error(error);
                 captured.lock().expect("record cleanup error").push(message);

@@ -70,7 +70,7 @@ export async function setup(token: string, password: string): Promise<void> {
  * already configured (`crates/hub/src/http.rs` `INITIALIZED_HEADER`). Absent
  * means a fresh database, so the two 401 causes stay distinguishable.
  */
-export const INITIALIZED_HEADER = 'x-agentfleet-initialized'
+export const INITIALIZED_HEADER = 'x-foundry-initialized'
 
 /**
  * Session states `GET /api/me` can express: an existing session, a configured

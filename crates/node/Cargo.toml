@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [[bin]]
-name = "afcli"
+name = "fdcli"
 path = "src/main.rs"
 
 [dependencies]

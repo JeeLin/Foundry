@@ -8,8 +8,8 @@
 # have count > 0. Phantom summary gaps are reported, not treated as misses.
 set -u
 
-root="${AFHUB_COV_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
-cov_file="${TMPDIR:-/tmp}/agentfleet-cov-text-$$.txt"
+root="${FDHUB_COV_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
+cov_file="${TMPDIR:-/tmp}/foundry-cov-text-$$.txt"
 trap 'rm -f "$cov_file"' EXIT
 
 cd "$root" || exit 1

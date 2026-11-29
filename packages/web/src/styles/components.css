@@ -12,245 +12,245 @@ body,
 }
 
 body {
-  background: var(--af-bg);
-  color: var(--af-text);
-  font-family: var(--af-font-mono);
-  font-size: var(--af-font-md);
-  line-height: var(--af-line-md);
+  background: var(--fd-bg);
+  color: var(--fd-text);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
 }
 
-.af-shell {
+.fd-shell {
   display: grid;
-  gap: var(--af-space-5);
+  gap: var(--fd-space-5);
   max-width: 120ch;
   margin: 0 auto;
-  padding: var(--af-space-6) var(--af-space-4);
+  padding: var(--fd-space-6) var(--fd-space-4);
 }
 
-.af-shell--login {
+.fd-shell--login {
   place-content: center;
   min-height: 100vh;
 }
 
-.af-card {
-  border: var(--af-border-width) solid var(--af-border);
-  border-radius: var(--af-radius);
-  background: var(--af-surface);
-  padding: var(--af-space-5);
+.fd-card {
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface);
+  padding: var(--fd-space-5);
 }
 
-.af-card--login {
+.fd-card--login {
   width: min(360px, 100%);
 }
 
-.af-card__title {
-  margin: 0 0 var(--af-space-4);
-  font-size: var(--af-font-lg);
-  line-height: var(--af-line-lg);
+.fd-card__title {
+  margin: 0 0 var(--fd-space-4);
+  font-size: var(--fd-font-lg);
+  line-height: var(--fd-line-lg);
   font-weight: 600;
 }
 
-.af-tabs {
+.fd-tabs {
   display: flex;
-  gap: var(--af-space-2);
-  margin-bottom: var(--af-space-4);
+  gap: var(--fd-space-2);
+  margin-bottom: var(--fd-space-4);
 }
 
-.af-tab {
-  border: var(--af-border-width) solid transparent;
-  border-radius: var(--af-radius);
+.fd-tab {
+  border: var(--fd-border-width) solid transparent;
+  border-radius: var(--fd-radius);
   background: transparent;
-  color: var(--af-text-muted);
+  color: var(--fd-text-muted);
   font: inherit;
-  padding: var(--af-space-2) var(--af-space-3);
+  padding: var(--fd-space-2) var(--fd-space-3);
   cursor: pointer;
 }
 
-.af-tab[aria-selected='true'] {
-  border-color: var(--af-accent);
-  color: var(--af-accent);
+.fd-tab[aria-selected='true'] {
+  border-color: var(--fd-accent);
+  color: var(--fd-accent);
 }
 
-.af-hint {
-  margin: 0 0 var(--af-space-4);
-  color: var(--af-text-muted);
-  font-size: var(--af-font-sm);
-  line-height: var(--af-line-sm);
+.fd-hint {
+  margin: 0 0 var(--fd-space-4);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
 }
 
-.af-page-title {
+.fd-page-title {
   margin: 0;
-  font-size: var(--af-font-xl);
-  line-height: var(--af-line-xl);
+  font-size: var(--fd-font-xl);
+  line-height: var(--fd-line-xl);
   font-weight: 600;
 }
 
-.af-label {
+.fd-label {
   display: block;
-  margin-bottom: var(--af-space-2);
-  color: var(--af-text-muted);
-  font-size: var(--af-font-sm);
-  line-height: var(--af-line-sm);
+  margin-bottom: var(--fd-space-2);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
 }
 
-.af-input {
+.fd-input {
   width: 100%;
-  border: var(--af-border-width) solid var(--af-border);
-  border-radius: var(--af-radius);
-  background: var(--af-bg);
-  color: var(--af-text);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-bg);
+  color: var(--fd-text);
   font: inherit;
-  padding: var(--af-space-2) var(--af-space-3);
+  padding: var(--fd-space-2) var(--fd-space-3);
 }
 
-.af-input:hover:not(:disabled) {
-  border-color: var(--af-text-muted);
-  background: var(--af-surface-raised);
+.fd-input:hover:not(:disabled) {
+  border-color: var(--fd-text-muted);
+  background: var(--fd-surface-raised);
 }
 
-.af-input:focus-visible {
-  border-color: var(--af-accent);
-  background: var(--af-accent-soft);
-  outline: 2px solid var(--af-accent);
+.fd-input:focus-visible {
+  border-color: var(--fd-accent);
+  background: var(--fd-accent-soft);
+  outline: 2px solid var(--fd-accent);
   outline-offset: 2px;
 }
 
-.af-input:active:not(:disabled) {
-  border-color: var(--af-accent);
+.fd-input:active:not(:disabled) {
+  border-color: var(--fd-accent);
 }
 
-.af-input:disabled {
+.fd-input:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 
-.af-button {
-  border: var(--af-border-width) solid var(--af-accent);
-  border-radius: var(--af-radius);
+.fd-button {
+  border: var(--fd-border-width) solid var(--fd-accent);
+  border-radius: var(--fd-radius);
   background: transparent;
-  color: var(--af-accent);
+  color: var(--fd-accent);
   font: inherit;
   font-weight: 600;
-  padding: var(--af-space-2) var(--af-space-4);
+  padding: var(--fd-space-2) var(--fd-space-4);
   cursor: pointer;
 }
 
-.af-button:hover {
-  background: var(--af-accent-soft);
+.fd-button:hover {
+  background: var(--fd-accent-soft);
 }
 
-.af-button:focus-visible {
-  outline: 2px solid var(--af-accent);
+.fd-button:focus-visible {
+  outline: 2px solid var(--fd-accent);
   outline-offset: 2px;
 }
 
-.af-button:active {
-  background: var(--af-accent);
-  color: var(--af-bg);
+.fd-button:active {
+  background: var(--fd-accent);
+  color: var(--fd-bg);
   transform: translateY(1px);
 }
 
-/* Secondary button: same box and focus ring as `.af-button`, but a muted
+/* Secondary button: same box and focus ring as `.fd-button`, but a muted
    border/text pair instead of the accent so 改密 / 登出 / 刷新 / 重试 recede. */
-.af-button--quiet {
-  border-color: var(--af-border);
+.fd-button--quiet {
+  border-color: var(--fd-border);
   background: transparent;
-  color: var(--af-text-muted);
+  color: var(--fd-text-muted);
 }
 
-.af-button--quiet:hover {
-  border-color: var(--af-text-muted);
-  background: var(--af-surface-raised);
+.fd-button--quiet:hover {
+  border-color: var(--fd-text-muted);
+  background: var(--fd-surface-raised);
 }
 
-.af-button--quiet:focus-visible {
-  outline-color: var(--af-text-muted);
+.fd-button--quiet:focus-visible {
+  outline-color: var(--fd-text-muted);
 }
 
-.af-button--quiet:active {
-  border-color: var(--af-text-muted);
-  background: var(--af-surface-raised);
-  color: var(--af-text);
+.fd-button--quiet:active {
+  border-color: var(--fd-text-muted);
+  background: var(--fd-surface-raised);
+  color: var(--fd-text);
   transform: translateY(1px);
 }
 
-.af-field {
-  margin-bottom: var(--af-space-4);
+.fd-field {
+  margin-bottom: var(--fd-space-4);
 }
 
-.af-error {
-  margin: var(--af-space-3) 0 0;
-  color: var(--af-danger);
-  font-size: var(--af-font-sm);
-  line-height: var(--af-line-sm);
+.fd-error {
+  margin: var(--fd-space-3) 0 0;
+  color: var(--fd-danger);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
 }
 
 /* Error text and its 重试 button stay on one row so the failure is actionable. */
-.af-error-block {
+.fd-error-block {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--af-space-2) var(--af-space-3);
+  gap: var(--fd-space-2) var(--fd-space-3);
 }
 
-.af-table-wrap {
+.fd-table-wrap {
   overflow-x: auto;
-  border: var(--af-border-width) solid var(--af-border);
-  border-radius: var(--af-radius);
-  background: var(--af-surface);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface);
 }
 
-.af-table {
+.fd-table {
   width: 100%;
   border-collapse: collapse;
   text-align: left;
-  font-size: var(--af-font-md);
-  line-height: var(--af-line-md);
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
 }
 
-.af-table th,
-.af-table td {
-  padding: var(--af-space-2) var(--af-space-3);
-  border-bottom: var(--af-border-width) solid var(--af-border);
+.fd-table th,
+.fd-table td {
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border-bottom: var(--fd-border-width) solid var(--fd-border);
   white-space: nowrap;
 }
 
-.af-table th {
-  color: var(--af-text-muted);
-  font-size: var(--af-font-xs);
-  line-height: var(--af-line-xs);
+.fd-table th {
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
   font-weight: 600;
 }
 
-.af-table tbody tr:hover {
-  background: var(--af-surface-raised);
+.fd-table tbody tr:hover {
+  background: var(--fd-surface-raised);
 }
 
-.af-table tbody tr:last-child td {
+.fd-table tbody tr:last-child td {
   border-bottom: 0;
 }
 
-.af-table__id,
-.af-table__time {
+.fd-table__id,
+.fd-table__time {
   font-variant-numeric: tabular-nums;
 }
 
-.af-empty {
+.fd-empty {
   margin: 0;
-  padding: var(--af-space-5);
-  color: var(--af-text-muted);
-  font-size: var(--af-font-sm);
-  line-height: var(--af-line-sm);
+  padding: var(--fd-space-5);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
   text-align: center;
 }
 
-.af-status {
+.fd-status {
   display: inline-flex;
   align-items: center;
-  gap: var(--af-space-2);
+  gap: var(--fd-space-2);
 }
 
-.af-status-dot {
+.fd-status-dot {
   display: inline-block;
   width: 8px;
   height: 8px;
@@ -258,13 +258,13 @@ body {
   flex: 0 0 auto;
 }
 
-.af-status--online .af-status-dot {
-  border: var(--af-border-width) solid var(--af-success);
-  background: var(--af-success);
+.fd-status--online .fd-status-dot {
+  border: var(--fd-border-width) solid var(--fd-success);
+  background: var(--fd-success);
 }
 
-.af-status--offline .af-status-dot {
-  border: var(--af-border-width) solid var(--af-text-muted);
+.fd-status--offline .fd-status-dot {
+  border: var(--fd-border-width) solid var(--fd-text-muted);
   background: transparent;
 }
 
@@ -279,9 +279,9 @@ body {
 
 /* Page actions for the signed-in view: 刷新 / 改密 / 登出 share one header
    rendered above the device table (表格 → 操作区). */
-.af-actions {
+.fd-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: var(--af-space-3);
+  gap: var(--fd-space-3);
 }

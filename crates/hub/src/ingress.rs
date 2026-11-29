@@ -442,7 +442,7 @@ mod tests {
     }
 
     fn ingress_temp_db() -> TempDb {
-        TempDb::new("af-ingress", report_cleanup_error).expect("create temp db dir")
+        TempDb::new("fd-ingress", report_cleanup_error).expect("create temp db dir")
     }
 
     fn valid_packet(key_pair: &KeyPair) -> HelloPacket {

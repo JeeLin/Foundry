@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn load_or_generate_reuses_key_and_rejects_loose_permissions() {
-        let dir = test_support::TempDb::new("af-identity-key", |_| {}).expect("create temp dir");
+        let dir = test_support::TempDb::new("fd-identity-key", |_| {}).expect("create temp dir");
         let path = dir.path();
 
         let first = KeyPair::load_or_generate(&path).expect("generate");

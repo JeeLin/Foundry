@@ -20,40 +20,40 @@ function onSubmit() {
 
 <template>
   <section
-    class="af-card"
-    aria-labelledby="af-password-title"
+    class="fd-card"
+    aria-labelledby="fd-password-title"
   >
     <h2
-      id="af-password-title"
-      class="af-card__title"
+      id="fd-password-title"
+      class="fd-card__title"
     >
       修改密码
     </h2>
     <form @submit.prevent="onSubmit">
-      <div class="af-field">
+      <div class="fd-field">
         <label
-          class="af-label"
-          for="af-current-password"
+          class="fd-label"
+          for="fd-current-password"
         >当前密码</label>
         <input
-          id="af-current-password"
+          id="fd-current-password"
           v-model="currentPassword"
-          class="af-input"
+          class="fd-input"
           type="password"
           name="current-password"
           autocomplete="current-password"
           required
         >
       </div>
-      <div class="af-field">
+      <div class="fd-field">
         <label
-          class="af-label"
-          for="af-new-password"
+          class="fd-label"
+          for="fd-new-password"
         >新密码</label>
         <input
-          id="af-new-password"
+          id="fd-new-password"
           v-model="newPassword"
-          class="af-input"
+          class="fd-input"
           type="password"
           name="new-password"
           autocomplete="new-password"
@@ -61,13 +61,13 @@ function onSubmit() {
         >
       </div>
       <button
-        class="af-button"
+        class="fd-button"
         type="submit"
       >
         保存新密码
       </button>
       <button
-        class="af-button af-button--quiet"
+        class="fd-button fd-button--quiet"
         type="button"
         @click="emit('cancel')"
       >
@@ -75,7 +75,7 @@ function onSubmit() {
       </button>
       <p
         v-if="error"
-        class="af-error"
+        class="fd-error"
         role="alert"
       >
         {{ error }}

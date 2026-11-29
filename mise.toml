@@ -1,4 +1,4 @@
-# AgentFleet v0.1.0 toolchain and task registry.
+# Foundry v0.1.0 toolchain and task registry.
 # Gate tasks mirror .github/workflows/ci.yml one-to-one; no start/Dockerfile/non-loopback switch.
 
 [tools]
@@ -9,7 +9,7 @@ rust = "1.99.0"
 
 [env]
 # Runtime bind address for the Hub dev task; mirror of packages/web/dev-hub.config.json.
-AFHUB_BIND = "127.0.0.1:8080"
+FDHUB_BIND = "127.0.0.1:8080"
 
 [tasks.lint]
 description = "Rust workspace clippy with warnings denied"
@@ -51,9 +51,9 @@ run = "cd packages/web && bun run build"
 description = "Full gate suite; every gate is a dependency, recorded individually"
 depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]
 
-# Local development: Hub binds loopback 127.0.0.1:8080 (AFHUB_BIND).
+# Local development: Hub binds loopback 127.0.0.1:8080 (FDHUB_BIND).
 [tasks.dev-hub]
-description = "Rust hub watch; bind address comes from AFHUB_BIND"
+description = "Rust hub watch; bind address comes from FDHUB_BIND"
 run = "cargo watch -x 'run -p hub'"
 
 [tasks.dev-web]

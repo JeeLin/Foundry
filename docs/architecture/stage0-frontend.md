@@ -1,6 +1,6 @@
 # 阶段 0 前端设计（页面 + 数据契约）
 
-> 不是 DSH 插件页面。这是 AgentFleet 自己的 Web 前端。
+> 不是 DSH 插件页面。这是 Foundry 自己的 Web 前端。
 > 产品边界见 `docs/ROADMAP.md`，后端机制见 `docs/architecture/stage0.md`。
 >
 > **视觉效果不是本文重点。** 本文定义页面职责、信息结构、状态与数据契约。
@@ -28,7 +28,7 @@
 - 状态机（只前进，不回退）：
   `pending → in_progress → (completed | failed)`
 - 卡片展示五件事：**工具名 / 输入 / 输出 / 耗时 / 成败**。缺一不可。
-  ACP 原生没有耗时字段；`af_started_at` / `af_finished_at` 由我们加，前端不自己计时。
+  ACP 原生没有耗时字段；`fd_started_at` / `fd_finished_at` 由我们加，前端不自己计时。
 
 ### 1.3 前端数据形状
 
@@ -89,7 +89,7 @@
 
 分两组：
 
-1. **AgentFleet 发起的**：有标题（第一句前 N 字）+ 创建时间
+1. **Foundry 发起的**：有标题（第一句前 N 字）+ 创建时间
 2. **agent 原生的**：裸 UUID（无标题、无时间、无消息数）
 
 - 每条可「导入并继续」（需要 agent 上报 `sessionCapabilities.list && resume`）

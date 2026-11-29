@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- 可视化基础：深色等宽、高信息密度的设计语言最小集（`--af-*` token、按钮/输入/表格/卡片/状态点组件样式），键盘优先，能力缺失不渲染。
+- 可视化基础：深色等宽、高信息密度的设计语言最小集（`--fd-*` token、按钮/输入/表格/卡片/状态点组件样式），键盘优先，能力缺失不渲染。
 - 单用户登录：密码 + HttpOnly/Strict cookie，首次启动 setup token 一次性初始化、重启不重签，改密与登出，失败 5 次锁定 60 秒。
 - 设备列表页：登录态探测（全新库进 setup、已配置进 login）、真实 `/api/devices` 数据、在线状态（DB 状态 + 心跳新鲜度）、加载/空/错误态与重试、会话过期自动回登录面板。
 - Hub HTTP 服务：单回环端口同时承载 HTTP API、静态资源嵌入、SPA fallback 与节点 WebSocket，未知 `/api/*` 返回 404 JSON，body/帧长/超时限额。
@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Visualization foundation: a dark, monospace, high-density design-language minimum (`--af-*` tokens; button/input/table/card/status-dot styles), keyboard-first with missing capabilities hidden rather than disabled.
+- Visualization foundation: a dark, monospace, high-density design-language minimum (`--fd-*` tokens; button/input/table/card/status-dot styles), keyboard-first with missing capabilities hidden rather than disabled.
 - Single-user login: password plus an HttpOnly/Strict cookie, one-shot setup-token initialization that never rotates on restart, password change and logout, and a 60-second lockout after five failed attempts.
 - Device list page: initialization probe (fresh hub to setup, configured hub to login), real `/api/devices` data, online status from DB state plus heartbeat freshness, loading/empty/error states with retry, and automatic return to login on session expiry.
 - Hub HTTP service: one loopback port serves the HTTP API, embedded static assets, SPA fallback, and node WebSocket; unknown `/api/*` returns 404 JSON with body/frame/timeout limits.

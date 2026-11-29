@@ -9,7 +9,7 @@ pub mod auth;
 pub mod http;
 pub mod ingress;
 
-static WEB_DIST: Dir<'_> = include_dir!("$AF_WEB_DIST");
+static WEB_DIST: Dir<'_> = include_dir!("$FD_WEB_DIST");
 
 /// Returns the bytes of the embedded `index.html`, when present.
 pub fn index_html() -> Option<&'static [u8]> {

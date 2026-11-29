@@ -20,8 +20,8 @@ const emit = defineEmits<{
 }>()
 
 /** Form ids the tabs point at with `aria-controls`; one form exists at a time. */
-const LOGIN_FORM_ID = 'af-login-form'
-const SETUP_FORM_ID = 'af-setup-form'
+const LOGIN_FORM_ID = 'fd-login-form'
+const SETUP_FORM_ID = 'fd-setup-form'
 
 /** Tab the panel shows; `initialMode` supplies the `login` default. */
 const mode = ref<AuthMode>(props.initialMode)
@@ -36,7 +36,7 @@ const setupToken = ref('')
 const setupPassword = ref('')
 
 const isSetup = computed(() => mode.value === 'setup')
-const title = computed(() => (isSetup.value ? '首次设置 AgentFleet' : '登录 AgentFleet'))
+const title = computed(() => (isSetup.value ? '首次设置 Foundry' : '登录 Foundry'))
 /** First-run hint for a fresh hub, login hint for a configured one. */
 const notice = computed(() => {
   if (props.error) {
@@ -66,23 +66,23 @@ function onSetupSubmit() {
 
 <template>
   <section
-    class="af-card af-card--login"
-    aria-labelledby="af-login-title"
+    class="fd-card fd-card--login"
+    aria-labelledby="fd-login-title"
   >
     <h2
-      id="af-login-title"
-      class="af-card__title"
+      id="fd-login-title"
+      class="fd-card__title"
     >
       {{ title }}
     </h2>
     <div
-      class="af-tabs"
+      class="fd-tabs"
       role="tablist"
       aria-label="认证方式"
     >
       <button
-        id="af-login-tab"
-        class="af-tab"
+        id="fd-login-tab"
+        class="fd-tab"
         type="button"
         role="tab"
         :aria-selected="!isSetup"
@@ -92,8 +92,8 @@ function onSetupSubmit() {
         登录
       </button>
       <button
-        id="af-setup-tab"
-        class="af-tab"
+        id="fd-setup-tab"
+        class="fd-tab"
         type="button"
         role="tab"
         :aria-selected="isSetup"
@@ -106,7 +106,7 @@ function onSetupSubmit() {
 
     <p
       v-if="notice"
-      class="af-hint"
+      class="fd-hint"
     >
       {{ notice }}
     </p>
@@ -116,30 +116,30 @@ function onSetupSubmit() {
       :id="SETUP_FORM_ID"
       @submit.prevent="onSetupSubmit"
     >
-      <div class="af-field">
+      <div class="fd-field">
         <label
-          class="af-label"
-          for="af-setup-token"
+          class="fd-label"
+          for="fd-setup-token"
         >Setup token</label>
         <input
-          id="af-setup-token"
+          id="fd-setup-token"
           v-model="setupToken"
-          class="af-input"
+          class="fd-input"
           type="text"
           name="token"
           autocomplete="off"
           required
         >
       </div>
-      <div class="af-field">
+      <div class="fd-field">
         <label
-          class="af-label"
-          for="af-setup-password"
+          class="fd-label"
+          for="fd-setup-password"
         >新密码</label>
         <input
-          id="af-setup-password"
+          id="fd-setup-password"
           v-model="setupPassword"
-          class="af-input"
+          class="fd-input"
           type="password"
           name="new-password"
           autocomplete="new-password"
@@ -147,7 +147,7 @@ function onSetupSubmit() {
         >
       </div>
       <button
-        class="af-button"
+        class="fd-button"
         type="submit"
       >
         首次设置
@@ -158,15 +158,15 @@ function onSetupSubmit() {
       :id="LOGIN_FORM_ID"
       @submit.prevent="onSubmit"
     >
-      <div class="af-field">
+      <div class="fd-field">
         <label
-          class="af-label"
-          for="af-password"
+          class="fd-label"
+          for="fd-password"
         >密码</label>
         <input
-          id="af-password"
+          id="fd-password"
           v-model="password"
-          class="af-input"
+          class="fd-input"
           type="password"
           name="password"
           autocomplete="current-password"
@@ -174,7 +174,7 @@ function onSetupSubmit() {
         >
       </div>
       <button
-        class="af-button"
+        class="fd-button"
         type="submit"
       >
         登录
@@ -182,7 +182,7 @@ function onSetupSubmit() {
     </form>
     <p
       v-if="error"
-      class="af-error"
+      class="fd-error"
       role="alert"
     >
       {{ error }}

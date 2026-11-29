@@ -2,8 +2,8 @@
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
 
 const STATUS_PRESENTATION = {
-  [DEVICE_STATUS_ONLINE]: { label: '在线', className: 'af-status--online' },
-  [DEVICE_STATUS_OFFLINE]: { label: '离线', className: 'af-status--offline' },
+  [DEVICE_STATUS_ONLINE]: { label: '在线', className: 'fd-status--online' },
+  [DEVICE_STATUS_OFFLINE]: { label: '离线', className: 'fd-status--offline' },
 } as const
 
 defineProps<{
@@ -18,29 +18,29 @@ const emit = defineEmits<{ retry: [] }>()
 
 <template>
   <section
-    class="af-card"
-    aria-labelledby="af-device-title"
+    class="fd-card"
+    aria-labelledby="fd-device-title"
   >
     <h2
-      id="af-device-title"
-      class="af-card__title"
+      id="fd-device-title"
+      class="fd-card__title"
     >
       设备
     </h2>
 
     <div
       v-if="error"
-      class="af-error-block"
+      class="fd-error-block"
       :aria-busy="loading"
     >
       <p
-        class="af-error"
+        class="fd-error"
         role="alert"
       >
         读取设备失败：{{ error }}
       </p>
       <button
-        class="af-button af-button--quiet"
+        class="fd-button fd-button--quiet"
         type="button"
         :disabled="loading"
         :aria-busy="loading"
@@ -51,21 +51,21 @@ const emit = defineEmits<{ retry: [] }>()
     </div>
     <p
       v-else-if="loading"
-      class="af-empty"
+      class="fd-empty"
     >
       加载中…
     </p>
     <p
       v-else-if="devices.length === 0"
-      class="af-empty"
+      class="fd-empty"
     >
-      还没有设备接入，运行 afcli 接入
+      还没有设备接入，运行 fdcli 接入
     </p>
     <div
       v-else
-      class="af-table-wrap"
+      class="fd-table-wrap"
     >
-      <table class="af-table">
+      <table class="fd-table">
         <thead>
           <tr>
             <th scope="col">
@@ -87,25 +87,25 @@ const emit = defineEmits<{ retry: [] }>()
             v-for="device in devices"
             :key="device.node_id"
           >
-            <td class="af-table__id">
+            <td class="fd-table__id">
               {{ device.node_id }}
             </td>
             <td>
               <span
-                class="af-status"
+                class="fd-status"
                 :class="STATUS_PRESENTATION[device.status].className"
               >
                 <span
-                  class="af-status-dot"
+                  class="fd-status-dot"
                   aria-hidden="true"
                 />
                 <span>{{ STATUS_PRESENTATION[device.status].label }}</span>
               </span>
             </td>
-            <td class="af-table__time">
+            <td class="fd-table__time">
               {{ device.last_heartbeat }}
             </td>
-            <td class="af-table__time">
+            <td class="fd-table__time">
               {{ device.created_at }}
             </td>
           </tr>

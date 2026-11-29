@@ -1,4 +1,4 @@
-//! `afcli` node process entry point.
+//! `fdcli` node process entry point.
 
 #[cfg(not(test))]
 use futures_util::SinkExt;
@@ -19,18 +19,18 @@ use tokio_tungstenite::tungstenite::Message;
 /// this wiring is compiled and type-checked by `cargo check --all-targets`.
 #[cfg(not(test))]
 fn main() -> std::process::ExitCode {
-    let key_path = std::env::var_os("AFCLI_KEY")
+    let key_path = std::env::var_os("FDCLI_KEY")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             home.unwrap_or_else(std::env::temp_dir)
-                .join(".afcli")
+                .join(".fdcli")
                 .join("device.key")
         });
     let key_pair = match KeyPair::load_or_generate(&key_path) {
         Ok(key_pair) => key_pair,
         Err(error) => {
-            eprintln!("afcli: {error}");
+            eprintln!("fdcli: {error}");
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -58,12 +58,12 @@ fn main() -> std::process::ExitCode {
         Ok(runtime) => match runtime.block_on(result) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("afcli: {error}");
+                eprintln!("fdcli: {error}");
                 std::process::ExitCode::FAILURE
             }
         },
         Err(error) => {
-            eprintln!("afcli: cannot start runtime: {error}");
+            eprintln!("fdcli: cannot start runtime: {error}");
             std::process::ExitCode::FAILURE
         }
     }

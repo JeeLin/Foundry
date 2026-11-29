@@ -55,9 +55,9 @@ async function submitAuthCredentials(options: SubmitOptions): Promise<VueWrapper
   await vi.waitFor(() => expect(mockedProbe.mock.calls.length).toBeGreaterThan(probesBefore))
   await flushPromises()
   const wanted = options.mode === 'setup' ? 'setup' : 'login'
-  const active = wrapper.get('#af-login-tab').attributes('aria-selected') === 'true' ? 'login' : 'setup'
+  const active = wrapper.get('#fd-login-tab').attributes('aria-selected') === 'true' ? 'login' : 'setup'
   if (wanted !== active) {
-    await wrapper.get(wanted === 'setup' ? '#af-setup-tab' : '#af-login-tab').trigger('click')
+    await wrapper.get(wanted === 'setup' ? '#fd-setup-tab' : '#fd-login-tab').trigger('click')
   }
   // Setup only exists on a fresh hub, so a setup submission implies a probe
   // that reported "never initialized".
@@ -78,7 +78,7 @@ async function submitAuthCredentials(options: SubmitOptions): Promise<VueWrapper
 /** Password-only submission; back-compat wrapper around the parameterized helper. */
 const login = (password = 'secret', expectedAlert?: string) =>
   submitAuthCredentials({
-    fields: [{ selector: '#af-password', value: password }],
+    fields: [{ selector: '#fd-password', value: password }],
     expectedAlert,
   })
 
@@ -86,8 +86,8 @@ const setup = (expectedAlert?: string) =>
   submitAuthCredentials({
     mode: 'setup',
     fields: [
-      { selector: '#af-setup-token', value: 'printed-token' },
-      { selector: '#af-setup-password', value: 'initial-secret' },
+      { selector: '#fd-setup-token', value: 'printed-token' },
+      { selector: '#fd-setup-password', value: 'initial-secret' },
     ],
     expectedAlert,
   })
@@ -117,14 +117,14 @@ describe('App', () => {
     // `unauthenticated` = a password exists but this browser has no session,
     // i.e. exactly the state a logged-out or expired cold load hits.
     const wrapper = mount(App)
-    await vi.waitFor(() => expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true'))
+    await vi.waitFor(() => expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true'))
     expect(mockedProbe).toHaveBeenCalledTimes(1)
     expect(wrapper.find('#app-shell').exists()).toBe(true)
-    expect(wrapper.get('h1').text()).toBe('AgentFleet')
+    expect(wrapper.get('h1').text()).toBe('Foundry')
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
-    expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
-    expect(wrapper.get('.af-hint').text()).toBe(LOGIN_HINT)
+    expect(wrapper.get('h2').text()).toBe('登录 Foundry')
+    expect(wrapper.get('.fd-hint').text()).toBe(LOGIN_HINT)
     expect(wrapper.text()).not.toContain('setup token')
     expect(mockedLogin).not.toHaveBeenCalled()
   })
@@ -132,9 +132,9 @@ describe('App', () => {
   it('opens a freshly probed uninitialized hub on setup and shows where the token is printed', async () => {
     mockedProbe.mockResolvedValue('uninitialized')
     const wrapper = mount(App)
-    await vi.waitFor(() => expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true'))
-    expect(wrapper.get('h2').text()).toBe('首次设置 AgentFleet')
-    expect(wrapper.get('.af-hint').text()).toBe(SETUP_TOKEN_HINT)
+    await vi.waitFor(() => expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true'))
+    expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
+    expect(wrapper.get('.fd-hint').text()).toBe(SETUP_TOKEN_HINT)
     expect(mockedLogin).not.toHaveBeenCalled()
   })
 
@@ -147,16 +147,16 @@ describe('App', () => {
         }),
     )
     const wrapper = mount(App)
-    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true')
     // Before the probe settles the safe login surface is already authoritative:
     // login tab, login title, and the configured-hub login hint.
-    expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
-    expect(wrapper.get('.af-hint').text()).toBe(LOGIN_HINT)
+    expect(wrapper.get('h2').text()).toBe('登录 Foundry')
+    expect(wrapper.get('.fd-hint').text()).toBe(LOGIN_HINT)
     resolveProbe?.('uninitialized')
     await vi.waitFor(() => {
-      expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
+      expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true')
     })
-    expect(wrapper.get('.af-hint').text()).toBe(SETUP_TOKEN_HINT)
+    expect(wrapper.get('.fd-hint').text()).toBe(SETUP_TOKEN_HINT)
   })
 
   it('treats an authenticated probe as a session and loads devices without a login form', async () => {
@@ -175,7 +175,7 @@ describe('App', () => {
     expect(mockedFetch).toHaveBeenCalledTimes(1)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
-    expect(wrapper.get('tbody tr:first-child .af-table__id').text()).toBe('node-01')
+    expect(wrapper.get('tbody tr:first-child .fd-table__id').text()).toBe('node-01')
   })
 
   it('keeps setup reachable when the session probe fails', async () => {
@@ -183,10 +183,10 @@ describe('App', () => {
     const wrapper = mount(App)
     await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('无法确认 Hub 是否已完成首次设置'))
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
-    expect(wrapper.find('#af-setup-tab').exists()).toBe(true)
+    expect(wrapper.find('#fd-setup-tab').exists()).toBe(true)
     // An unreadable probe is not evidence of a fresh hub, so the setup tab is
     // reachable but the safe login form is what opens.
-    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true')
   })
 
   it('shows the login error and keeps the login panel when the password is empty', async () => {
@@ -210,7 +210,7 @@ describe('App', () => {
     expect(mockedFetch).toHaveBeenCalledTimes(1)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
-    expect(wrapper.get('h1').text()).toBe('AgentFleet')
+    expect(wrapper.get('h1').text()).toBe('Foundry')
   })
 
   it('renders real device rows after login in four columns', async () => {
@@ -234,10 +234,10 @@ describe('App', () => {
     const wrapper = await loginToDevices()
     const headers = wrapper.findAll('th').map((header) => header.text())
     expect(headers).toEqual(['设备 ID', '状态', '最近心跳', '首次接入'])
-    expect(wrapper.get('tbody tr:first-child .af-table__id').text()).toBe('node-01')
-    expect(wrapper.get('tbody tr:first-child .af-table__time').text()).toBe('2026-11-28T01:02:03.000Z')
-    expect(wrapper.findAll('.af-status--online').length).toBe(1)
-    expect(wrapper.findAll('.af-status--offline').length).toBe(1)
+    expect(wrapper.get('tbody tr:first-child .fd-table__id').text()).toBe('node-01')
+    expect(wrapper.get('tbody tr:first-child .fd-table__time').text()).toBe('2026-11-28T01:02:03.000Z')
+    expect(wrapper.findAll('.fd-status--online').length).toBe(1)
+    expect(wrapper.findAll('.fd-status--offline').length).toBe(1)
   })
 
   it('shows the device read error after a successful login', async () => {
@@ -251,17 +251,17 @@ describe('App', () => {
     const wrapper = await login('secret', SESSION_EXPIRED_MESSAGE)
     // The authenticated shell (refresh/logout/device table) is gone; the
     // login panel is back with the expiry reason as its alert.
-    expect(wrapper.find('#af-refresh').exists()).toBe(false)
+    expect(wrapper.find('#fd-refresh').exists()).toBe(false)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
-    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true')
     expect(wrapper.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE)
   })
 
   it('shows a non-Error login failure as a string', async () => {
     mockedLogin.mockRejectedValue('plain login failure')
     const wrapper = await login('wrong', 'plain login failure')
-    expect(wrapper.get('.af-error').text()).toBe('plain login failure')
+    expect(wrapper.get('.fd-error').text()).toBe('plain login failure')
   })
 
   it('sets the initial password from a setup token and fetches devices', async () => {
@@ -278,8 +278,8 @@ describe('App', () => {
     const wrapper = await submitAuthCredentials({
       mode: 'setup',
       fields: [
-        { selector: '#af-setup-token', value: '' },
-        { selector: '#af-setup-password', value: '' },
+        { selector: '#fd-setup-token', value: '' },
+        { selector: '#fd-setup-password', value: '' },
       ],
       expectedAlert: '设置令牌和密码不能为空',
     })
@@ -294,8 +294,8 @@ describe('App', () => {
     const wrapper = await submitAuthCredentials({
       mode: 'setup',
       fields: [
-        { selector: '#af-setup-token', value: 'wrong-token' },
-        { selector: '#af-setup-password', value: 'pw' },
+        { selector: '#fd-setup-token', value: 'wrong-token' },
+        { selector: '#fd-setup-password', value: 'pw' },
       ],
       expectedAlert: '密码错误',
     })
@@ -310,8 +310,8 @@ describe('App', () => {
     await submitAuthCredentials({
       mode: 'setup',
       fields: [
-        { selector: '#af-setup-token', value: 'token' },
-        { selector: '#af-setup-password', value: 'pw' },
+        { selector: '#fd-setup-token', value: 'token' },
+        { selector: '#fd-setup-password', value: 'pw' },
       ],
       expectedAlert: 'plain setup failure',
     })
@@ -334,7 +334,7 @@ describe('App', () => {
     const wrapper = mount(App)
     await vi.waitFor(() => expect(mockedProbe).toHaveBeenCalledTimes(1))
     await flushPromises()
-    const password = wrapper.get('#af-password')
+    const password = wrapper.get('#fd-password')
     ;(password.element as HTMLInputElement).value = 'secret'
     await password.trigger('input')
     await wrapper.get('form').trigger('submit')
@@ -344,18 +344,18 @@ describe('App', () => {
     expect(table.props('loading')).toBe(true)
     expect(table.text()).toContain('加载中')
     expect(table.text()).not.toContain('还没有设备接入')
-    const refresh = wrapper.get('#af-refresh')
+    const refresh = wrapper.get('#fd-refresh')
     expect((refresh.element as HTMLButtonElement).disabled).toBe(true)
     expect(refresh.attributes('disabled')).toBeDefined()
     resolveFetch?.([])
     await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).props('loading')).toBe(false))
-    expect((wrapper.get('#af-refresh').element as HTMLButtonElement).disabled).toBe(false)
+    expect((wrapper.get('#fd-refresh').element as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('re-fetches devices when the refresh button is clicked after loading', async () => {
     const wrapper = await loginToDevices()
     expect(mockedFetch).toHaveBeenCalledTimes(1)
-    await wrapper.get('#af-refresh').trigger('click')
+    await wrapper.get('#fd-refresh').trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
   })
 
@@ -364,7 +364,7 @@ describe('App', () => {
     const wrapper = await loginToDevices()
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：网络不可达')
     // The failure must be actionable in place, not only via 刷新 above.
-    const retry = wrapper.get('.af-error-block button')
+    const retry = wrapper.get('.fd-error-block button')
     expect(retry.attributes('aria-busy')).toBe('false')
     expect(retry.text()).toBe('重试')
     expect((retry.element as HTMLButtonElement).disabled).toBe(false)
@@ -373,16 +373,16 @@ describe('App', () => {
     await retry.trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
     await vi.waitFor(() => expect(wrapper.find('[role="alert"]').exists()).toBe(false))
-    expect(wrapper.find('.af-error-block').exists()).toBe(false)
+    expect(wrapper.find('.fd-error-block').exists()).toBe(false)
     expect(wrapper.text()).toContain('还没有设备接入')
   })
 
   it('keeps the 重试 button while the retry keeps failing', async () => {
     mockedFetch.mockRejectedValue(new Error('仍然失败'))
     const wrapper = await loginToDevices()
-    await wrapper.get('.af-error-block button').trigger('click')
+    await wrapper.get('.fd-error-block button').trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
-    expect(wrapper.get('.af-error-block button').text()).toBe('重试')
+    expect(wrapper.get('.fd-error-block button').text()).toBe('重试')
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：仍然失败')
   })
 
@@ -396,11 +396,11 @@ describe('App', () => {
     )
     const wrapper = await loginToDevices()
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：网络不可达')
-    await wrapper.get('.af-error-block button').trigger('click')
+    await wrapper.get('.fd-error-block button').trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
     expect(resolveRetry).toBeTypeOf('function')
-    expect(wrapper.get('#af-refresh').attributes('aria-busy')).toBe('true')
-    expect((wrapper.get('#af-refresh').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.get('#fd-refresh').attributes('aria-busy')).toBe('true')
+    expect((wrapper.get('#fd-refresh').element as HTMLButtonElement).disabled).toBe(true)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     await wrapper.findComponent(DeviceTable).vm.$emit('retry')
     expect(mockedFetch).toHaveBeenCalledTimes(2)
@@ -428,12 +428,12 @@ describe('App', () => {
     const wrapper = mount(App)
     await vi.waitFor(() => expect(mockedProbe).toHaveBeenCalledTimes(1))
     await flushPromises()
-    const password = wrapper.get('#af-password')
+    const password = wrapper.get('#fd-password')
     ;(password.element as HTMLInputElement).value = 'secret'
     await password.trigger('input')
     await wrapper.get('form').trigger('submit')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(1))
-    const refresh = wrapper.get('#af-refresh')
+    const refresh = wrapper.get('#fd-refresh')
     expect((refresh.element as HTMLButtonElement).disabled).toBe(true)
     expect(refresh.attributes('aria-busy')).toBe('true')
     const duplicate = (wrapper.vm as unknown as { loadDevices(): Promise<void> }).loadDevices()
@@ -442,35 +442,35 @@ describe('App', () => {
     await Promise.all([duplicate])
     await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).props('loading')).toBe(false))
     expect(wrapper.text()).toContain('还没有设备接入')
-    await wrapper.get('#af-refresh').trigger('click')
+    await wrapper.get('#fd-refresh').trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
   })
 
   it('renders the action header above the device table so 表格 → 操作区 never interleaves', async () => {
     const wrapper = await loginToDevices()
     const root = wrapper.element as HTMLElement
-    const order = Array.from(root.querySelectorAll<HTMLElement>('header.af-actions, table, .af-empty'))
-    expect(order[0]?.classList.contains('af-actions')).toBe(true)
+    const order = Array.from(root.querySelectorAll<HTMLElement>('header.fd-actions, table, .fd-empty'))
+    expect(order[0]?.classList.contains('fd-actions')).toBe(true)
     // 刷新 / 改密 / 登出 all live in that one header, in a fixed left-to-right order.
-    const ids = Array.from(root.querySelectorAll<HTMLButtonElement>('header.af-actions button')).map(
+    const ids = Array.from(root.querySelectorAll<HTMLButtonElement>('header.fd-actions button')).map(
       (button) => button.id,
     )
-    expect(ids).toEqual(['af-refresh', 'af-change-password', 'af-logout'])
-    const tableIndex = order.findIndex((node) => !node.classList.contains('af-actions'))
+    expect(ids).toEqual(['fd-refresh', 'fd-change-password', 'fd-logout'])
+    const tableIndex = order.findIndex((node) => !node.classList.contains('fd-actions'))
     expect(tableIndex).toBe(1)
   })
 
   it('does not render the refresh button before authentication', async () => {
     const wrapper = mount(App)
-    expect(wrapper.find('#af-refresh').exists()).toBe(false)
-    expect(wrapper.find('button.af-button--quiet').exists()).toBe(false)
+    expect(wrapper.find('#fd-refresh').exists()).toBe(false)
+    expect(wrapper.find('button.fd-button--quiet').exists()).toBe(false)
   })
 
   it('keeps the password field editable and the submit button reachable', async () => {
     const wrapper = mount(App, { attachTo: document.body })
     await flushPromises()
-    await wrapper.get('#af-login-tab').trigger('click')
-    const input = wrapper.get('#af-password')
+    await wrapper.get('#fd-login-tab').trigger('click')
+    const input = wrapper.get('#fd-password')
     const button = wrapper.get('button[type="submit"]')
     // Honest reachability: the field is a native, enabled text input and the
     // form has exactly one submit target. We do not claim the component moves
@@ -484,14 +484,14 @@ describe('App', () => {
 
   it('logs out back to the login panel and reports a failed logout', async () => {
     const wrapper = await loginToDevices()
-    await wrapper.get('#af-logout').trigger('click')
+    await wrapper.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(mockedLogout).toHaveBeenCalledTimes(1))
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
 
     mockedLogout.mockRejectedValue(new Error('退出登录失败：HTTP 500'))
     const second = await loginToDevices()
-    await second.get('#af-logout').trigger('click')
+    await second.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(second.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
     expect(second.get('[role="alert"]').text()).not.toContain('读取设备失败')
     expect(second.findComponent(DeviceTable).exists()).toBe(true)
@@ -500,18 +500,18 @@ describe('App', () => {
   it('shows a failed logout without a duplicate device error', async () => {
     mockedLogout.mockRejectedValue(new Error('退出登录失败：HTTP 500'))
     const wrapper = await loginToDevices()
-    await wrapper.get('#af-logout').trigger('click')
+    await wrapper.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
     expect(wrapper.findAll('[role="alert"]')).toHaveLength(1)
-    expect(wrapper.get('main > .af-error').text()).toBe('退出登录失败：HTTP 500')
+    expect(wrapper.get('main > .fd-error').text()).toBe('退出登录失败：HTTP 500')
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
   })
 
   it('closes the password form from its cancel button without calling the API', async () => {
     const wrapper = await loginToDevices()
-    await wrapper.get('#af-change-password').trigger('click')
+    await wrapper.get('#fd-change-password').trigger('click')
     expect(wrapper.findComponent(PasswordForm).exists()).toBe(true)
-    const buttons = wrapper.findAllComponents(PasswordForm)[0]?.findAll('button.af-button--quiet') ?? []
+    const buttons = wrapper.findAllComponents(PasswordForm)[0]?.findAll('button.fd-button--quiet') ?? []
     expect(buttons.length).toBe(1)
     await buttons[0]!.trigger('click')
     await flushPromises()
@@ -521,16 +521,16 @@ describe('App', () => {
 
   it('opens the password form, posts both fields, and reports failures', async () => {
     const wrapper = await loginToDevices()
-    await wrapper.get('#af-change-password').trigger('click')
+    await wrapper.get('#fd-change-password').trigger('click')
     expect(wrapper.findComponent(PasswordForm).exists()).toBe(true)
     await wrapper.get('form').trigger('submit')
     expect(wrapper.get('[role="alert"]').text()).toBe('当前密码和新密码不能为空')
     expect(mockedChangePassword).not.toHaveBeenCalled()
 
-    const current = wrapper.get('#af-current-password')
+    const current = wrapper.get('#fd-current-password')
     ;(current.element as HTMLInputElement).value = 'old'
     await current.trigger('input')
-    const next = wrapper.get('#af-new-password')
+    const next = wrapper.get('#fd-new-password')
     ;(next.element as HTMLInputElement).value = 'new'
     await next.trigger('input')
     await wrapper.get('form').trigger('submit')
@@ -538,11 +538,11 @@ describe('App', () => {
     expect(wrapper.findComponent(PasswordForm).exists()).toBe(false)
 
     mockedChangePassword.mockRejectedValue(new Error('修改密码失败：HTTP 401'))
-    await wrapper.get('#af-change-password').trigger('click')
-    const oldAgain = wrapper.get('#af-current-password')
+    await wrapper.get('#fd-change-password').trigger('click')
+    const oldAgain = wrapper.get('#fd-current-password')
     ;(oldAgain.element as HTMLInputElement).value = 'old'
     await oldAgain.trigger('input')
-    const again = wrapper.get('#af-new-password')
+    const again = wrapper.get('#fd-new-password')
     ;(again.element as HTMLInputElement).value = 'new'
     await again.trigger('input')
     await wrapper.get('form').trigger('submit')
@@ -563,13 +563,13 @@ describe('DeviceTable', () => {
 
   it('shows a readable empty state', () => {
     const wrapper = mount(DeviceTable, { props: { devices: [], loading: false } })
-    expect(wrapper.get('.af-empty').text()).toBe('还没有设备接入，运行 afcli 接入')
+    expect(wrapper.get('.fd-empty').text()).toBe('还没有设备接入，运行 fdcli 接入')
     expect(wrapper.find('table').exists()).toBe(false)
   })
 
   it('shows a loading state instead of the empty state', () => {
     const wrapper = mount(DeviceTable, { props: { devices, loading: true } })
-    expect(wrapper.get('.af-empty').text()).toBe('加载中…')
+    expect(wrapper.get('.fd-empty').text()).toBe('加载中…')
     expect(wrapper.text()).not.toContain('还没有设备接入')
     expect(wrapper.find('table').exists()).toBe(false)
   })
@@ -587,7 +587,7 @@ describe('DeviceTable', () => {
       props: { devices: [], loading: true, error: '网络不可达' },
     })
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：网络不可达')
-    expect(wrapper.find('.af-empty').exists()).toBe(false)
+    expect(wrapper.find('.fd-empty').exists()).toBe(false)
   })
 
   it('uses distinct status classes whose CSS backgrounds differ', () => {
@@ -600,40 +600,40 @@ describe('DeviceTable', () => {
         loading: false,
       },
     })
-    const online = wrapper.findAll('.af-status--online')
-    const offline = wrapper.findAll('.af-status--offline')
+    const online = wrapper.findAll('.fd-status--online')
+    const offline = wrapper.findAll('.fd-status--offline')
     expect(online.length).toBe(1)
     expect(offline.length).toBe(1)
     expect(online[0]?.classes()).not.toEqual(offline[0]?.classes())
-    expect(wrapper.findAll('.af-status-dot[aria-hidden="true"]').length).toBe(2)
+    expect(wrapper.findAll('.fd-status-dot[aria-hidden="true"]').length).toBe(2)
     expect(wrapper.text()).toContain('在线')
     expect(wrapper.text()).toContain('离线')
   })
 
-  it('contains literal .af-button--quiet CSS declarations in components.css', () => {
+  it('contains literal .fd-button--quiet CSS declarations in components.css', () => {
     // The quiet variant is used by 刷新 / 改密 / 登出 / 重试 / 取消, so a missing
     // rule silently falls back to the accent-filled primary button.
     const css = readFileSync('src/styles/components.css', 'utf8')
-    const base = css.match(/^\.af-button\s*\{([^}]*)\}/m)?.[1]
-    const quiet = css.match(/^\.af-button--quiet\s*\{([^}]*)\}/m)?.[1]
+    const base = css.match(/^\.fd-button\s*\{([^}]*)\}/m)?.[1]
+    const quiet = css.match(/^\.fd-button--quiet\s*\{([^}]*)\}/m)?.[1]
     expect(base).toBeDefined()
     expect(quiet).toBeDefined()
     expect(quiet).not.toBe(base)
     expect(quiet).toContain('background: transparent;')
-    expect(quiet).toContain('border-color: var(--af-border);')
-    expect(quiet).toContain('color: var(--af-text-muted);')
+    expect(quiet).toContain('border-color: var(--fd-border);')
+    expect(quiet).toContain('color: var(--fd-text-muted);')
     // Same focus/hover affordances as the base rule, not a bare colour swap.
-    expect(css).toMatch(/^\.af-button--quiet:hover\s*\{/m)
-    expect(css).toMatch(/^\.af-button--quiet:focus-visible\s*\{/m)
-    expect(css).toMatch(/^\.af-button--quiet:active\s*\{/m)
+    expect(css).toMatch(/^\.fd-button--quiet:hover\s*\{/m)
+    expect(css).toMatch(/^\.fd-button--quiet:focus-visible\s*\{/m)
+    expect(css).toMatch(/^\.fd-button--quiet:active\s*\{/m)
   })
 
   it('contains literal distinct CSS backgrounds for online and offline dots in components.css', () => {
     // Source text proves the distinct declarations exist; rendering and
     // cascade are covered by the class assertions in DeviceTable tests.
     const css = readFileSync('src/styles/components.css', 'utf8')
-    const online = css.match(/\.af-status--online \.af-status-dot\s*\{([^}]*)\}/)?.[1]
-    const offline = css.match(/\.af-status--offline \.af-status-dot\s*\{([^}]*)\}/)?.[1]
+    const online = css.match(/\.fd-status--online \.fd-status-dot\s*\{([^}]*)\}/)?.[1]
+    const offline = css.match(/\.fd-status--offline \.fd-status-dot\s*\{([^}]*)\}/)?.[1]
     expect(online).toBeDefined()
     expect(offline).toBeDefined()
     expect(online).toContain('background:')
@@ -657,20 +657,20 @@ describe('DeviceTable', () => {
         loading: false,
       },
     })
-    expect(wrapper.find('.af-status--online .af-status-dot').exists()).toBe(true)
-    expect(wrapper.find('.af-status--offline .af-status-dot').exists()).toBe(true)
+    expect(wrapper.find('.fd-status--online .fd-status-dot').exists()).toBe(true)
+    expect(wrapper.find('.fd-status--offline .fd-status-dot').exists()).toBe(true)
   })
 })
 
 describe('LoginPanel', () => {
   it('emits the submitted password and defaults to login mode', async () => {
     const wrapper = mount(LoginPanel)
-    expect(wrapper.get('h2').text()).toBe('登录 AgentFleet')
-    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('true')
-    expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('false')
+    expect(wrapper.get('h2').text()).toBe('登录 Foundry')
+    expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('false')
     // Login mode explains that the hub already has a password.
-    expect(wrapper.get('.af-hint').text()).toBe(LOGIN_HINT)
-    const input = wrapper.get('#af-password')
+    expect(wrapper.get('.fd-hint').text()).toBe(LOGIN_HINT)
+    const input = wrapper.get('#fd-password')
     ;(input.element as HTMLInputElement).value = 'typed-secret'
     await input.trigger('input')
     await wrapper.get('form').trigger('submit')
@@ -679,21 +679,21 @@ describe('LoginPanel', () => {
 
   it('opens in setup mode with the first-run hint when requested', () => {
     const wrapper = mount(LoginPanel, { props: { initialMode: 'setup' } })
-    expect(wrapper.get('h2').text()).toBe('首次设置 AgentFleet')
-    expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
-    expect(wrapper.get('.af-hint').text()).toBe(SETUP_TOKEN_HINT)
+    expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
+    expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('.fd-hint').text()).toBe(SETUP_TOKEN_HINT)
   })
 
   it('emits setup credentials after switching tabs', async () => {
     const wrapper = mount(LoginPanel)
-    await wrapper.get('#af-setup-tab').trigger('click')
-    expect(wrapper.get('h2').text()).toBe('首次设置 AgentFleet')
-    expect(wrapper.get('#af-login-tab').attributes('aria-selected')).toBe('false')
-    expect(wrapper.get('#af-setup-tab').attributes('aria-selected')).toBe('true')
-    const token = wrapper.get('#af-setup-token')
+    await wrapper.get('#fd-setup-tab').trigger('click')
+    expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
+    expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('false')
+    expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true')
+    const token = wrapper.get('#fd-setup-token')
     ;(token.element as HTMLInputElement).value = 'printed-token'
     await token.trigger('input')
-    const password = wrapper.get('#af-setup-password')
+    const password = wrapper.get('#fd-setup-password')
     ;(password.element as HTMLInputElement).value = 'new-secret'
     await password.trigger('input')
     await wrapper.get('form').trigger('submit')
@@ -702,16 +702,16 @@ describe('LoginPanel', () => {
 
   it('clears values only when switching tabs and hides the hint when an error is shown', async () => {
     const wrapper = mount(LoginPanel, { props: { error: '密码错误' } })
-    expect(wrapper.find('.af-hint').exists()).toBe(false)
-    await wrapper.get('#af-setup-tab').trigger('click')
-    const token = wrapper.get('#af-setup-token')
+    expect(wrapper.find('.fd-hint').exists()).toBe(false)
+    await wrapper.get('#fd-setup-tab').trigger('click')
+    const token = wrapper.get('#fd-setup-token')
     ;(token.element as HTMLInputElement).value = 'printed-token'
     await token.trigger('input')
-    await wrapper.get('#af-setup-tab').trigger('click')
-    expect((wrapper.get('#af-setup-token').element as HTMLInputElement).value).toBe('printed-token')
-    await wrapper.get('#af-login-tab').trigger('click')
-    await wrapper.get('#af-setup-tab').trigger('click')
-    expect((wrapper.get('#af-setup-token').element as HTMLInputElement).value).toBe('')
+    await wrapper.get('#fd-setup-tab').trigger('click')
+    expect((wrapper.get('#fd-setup-token').element as HTMLInputElement).value).toBe('printed-token')
+    await wrapper.get('#fd-login-tab').trigger('click')
+    await wrapper.get('#fd-setup-tab').trigger('click')
+    expect((wrapper.get('#fd-setup-token').element as HTMLInputElement).value).toBe('')
     expect(wrapper.get('[role="alert"]').text()).toBe('密码错误')
   })
 

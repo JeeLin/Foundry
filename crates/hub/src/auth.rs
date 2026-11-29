@@ -464,7 +464,7 @@ mod tests {
     }
 
     fn temp_db() -> TempDb {
-        TempDb::new("af-hub-auth", |_error| {}).expect("create temp db dir")
+        TempDb::new("fd-hub-auth", |_error| {}).expect("create temp db dir")
     }
 
     #[test]
@@ -1264,7 +1264,7 @@ mod tests {
 
         let calls = Arc::new(AtomicUsize::new(0));
         let observer = Arc::clone(&calls);
-        let db = TempDb::new("af-hub-auth-cleanup", move |_error| {
+        let db = TempDb::new("fd-hub-auth-cleanup", move |_error| {
             observer.fetch_add(1, Ordering::Relaxed);
         })
         .expect("create temp db dir");

@@ -28,7 +28,7 @@ crates/
   protocol/   Hub ↔ node 线上协议（与 ACP 无关，只传事件与命令）
   node/       设备侧：agent 清单 / 扫描 / 探测 / 会话管理
   hub/        Hub 侧：SQLite / 设备管理 / 会话索引 / HTTP + 长连接
-  cli/        afcli 二进制
+  cli/        fdcli 二进制
 ```
 
 五个 crate。`acp` 单独成 crate 是因为它是**唯一会随协议升级而改的地方**，
@@ -60,9 +60,9 @@ pub struct ToolCall {
     pub raw_output: Option<Value>,
 
     // 我们加的：ACP 无耗时字段
-    pub af_started_at: Timestamp,
-    pub af_finished_at: Option<Timestamp>,
-    pub af_origin: Origin,        // node / session / turn
+    pub fd_started_at: Timestamp,
+    pub fd_finished_at: Option<Timestamp>,
+    pub fd_origin: Origin,        // node / session / turn
 }
 ```
 
@@ -107,7 +107,7 @@ ACP 基线要求 agent 支持 `text` 和 `resource_link`；压成 String 以后�
 
 **标题的来源区分**：
 
-- **经 AgentFleet 发起的会话**：Hub 存标题（第一句话前 N 字）+ 创建时间，页面有标题。
+- **经 Foundry 发起的会话**：Hub 存标题（第一句话前 N 字）+ 创建时间，页面有标题。
 - **agent 原生的历史会话**：裸 UUID，无描述。
 
 ### 3.4 能力探测：initialize 握手
@@ -263,10 +263,10 @@ agent_scan(scan_id PK, node_id, agent_id, state, capabilities_json,
 
 session(session_id PK, node_id, agent_id, origin, title, cwd,
         state, created_at, last_seq)
-  -- origin: af_created | agent_native
+  -- origin: fd_created | agent_native
 
 event(event_seq PK AUTOINCREMENT, session_id, node_id,
-      kind, payload_json, af_started_at, af_finished_at)
+      kind, payload_json, fd_started_at, fd_finished_at)
   -- append-only；event_seq 全局单调，重连靠它续
 ```
 
@@ -274,7 +274,7 @@ event(event_seq PK AUTOINCREMENT, session_id, node_id,
 
 - `event` 只追加不修改，key 全局单调
 - `session.last_seq` 是冗余字段，加速「从哪续」；更新它时事件已落库
-- `title` 只在 `origin=af_created` 时有值（第一句前 N 字），agent 原生会话是裸 UUID
+- `title` 只在 `origin=fd_created` 时有值（第一句前 N 字），agent 原生会话是裸 UUID
 - 会话状态五态：`Running / Idle / WaitingPermission / Failed / Released`
 
 ---

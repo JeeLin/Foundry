@@ -17,7 +17,7 @@ export function parseDevHubBind(bind: string): DevHubBind {
   return { host, port: portNumber }
 }
 
-export const DEV_HUB_BIND = devHubConfig.AFHUB_BIND
+export const DEV_HUB_BIND = devHubConfig.FDHUB_BIND
 
 parseDevHubBind(DEV_HUB_BIND)
 

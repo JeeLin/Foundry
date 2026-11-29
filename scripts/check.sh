@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AgentFleet repository gates C1-C6.
+# Foundry repository gates C1-C6.
 #
 # Every criterion below is a shell function. The real check and its negative
 # self-test call the SAME function with a different root directory; there is no
@@ -8,7 +8,7 @@
 
 set -u
 
-root="${AFHUB_CHECK_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
+root="${FDHUB_CHECK_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
 
 declare -a gate_ids=()
 declare -A gate_rc=()
@@ -173,7 +173,7 @@ check_c3() {
   if [ ! -f "$mise" ]; then
     offenders+=("mise.toml is missing")
   else
-    hits="$(grep -nE 'AFHUB_ALLOW_NON_LOOPBACK|0\.0\.0\.0' "$mise" 2>/dev/null || true)"
+    hits="$(grep -nE 'FDHUB_ALLOW_NON_LOOPBACK|0\.0\.0\.0' "$mise" 2>/dev/null || true)"
     if [ -n "$hits" ]; then
       offenders+=("mise.toml contains a non-loopback switch or binding: $hits")
     fi
@@ -183,7 +183,7 @@ check_c3() {
     printf 'C3 FAIL:\n%s\n' "${offenders[@]}"
     return 1
   fi
-  printf 'C3 PASS: no root Dockerfile; mise.toml has no AFHUB_ALLOW_NON_LOOPBACK or 0.0.0.0\n'
+  printf 'C3 PASS: no root Dockerfile; mise.toml has no FDHUB_ALLOW_NON_LOOPBACK or 0.0.0.0\n'
   return 0
 }
 
@@ -244,15 +244,15 @@ check_c6() {
   done
   if [ ! -f "$hub_cfg" ]; then
     offenders+=("dev-hub.config.json is missing")
-  elif ! grep -Eq '"AFHUB_BIND"[[:space:]]*:[[:space:]]*"127\.0\.0\.1:8080"' "$hub_cfg"; then
+  elif ! grep -Eq '"FDHUB_BIND"[[:space:]]*:[[:space:]]*"127\.0\.0\.1:8080"' "$hub_cfg"; then
     offenders+=("dev-hub.config.json does not define the loopback bind")
   fi
-  if ! grep -qE '^AFHUB_BIND[[:space:]]*=' "$mise"; then
-    offenders+=("mise.toml has no AFHUB_BIND mirror")
+  if ! grep -qE '^FDHUB_BIND[[:space:]]*=' "$mise"; then
+    offenders+=("mise.toml has no FDHUB_BIND mirror")
   fi
-  bind_value="$(grep -E '^AFHUB_BIND[[:space:]]*=' "$mise" | head -n 1 | sed -E 's/^AFHUB_BIND[[:space:]]*=[[:space:]]*//; s/^"//; s/"$//')"
+  bind_value="$(grep -E '^FDHUB_BIND[[:space:]]*=' "$mise" | head -n 1 | sed -E 's/^FDHUB_BIND[[:space:]]*=[[:space:]]*//; s/^"//; s/"$//')"
   if [ "$bind_value" != "" ] && [ "$bind_value" != "127.0.0.1:8080" ]; then
-    offenders+=("mise.toml AFHUB_BIND differs from dev-hub.config.json")
+    offenders+=("mise.toml FDHUB_BIND differs from dev-hub.config.json")
   fi
   if grep -Eq "127\.0\.0\.1:8080|localhost:8080" "$cfg"; then
     offenders+=("dev-proxy.config.ts hardcodes the dev Hub bind instead of importing it")
@@ -337,7 +337,7 @@ FROM scratch
 EOF
   cat > "$1/mise.toml" <<'EOF'
 [tasks.dev-hub]
-env = { AFHUB_ALLOW_NON_LOOPBACK = "1", AFHUB_BIND = "0.0.0.0:8080" }
+env = { FDHUB_ALLOW_NON_LOOPBACK = "1", FDHUB_BIND = "0.0.0.0:8080" }
 run = "cargo watch -x 'run -p hub'"
 EOF
 }
@@ -374,11 +374,11 @@ export const devProxy = {
 }
 EOF
   cat > "$1/packages/web/dev-hub.config.json" <<'EOF'
-{ "AFHUB_BIND": "127.0.0.1:8080" }
+{ "FDHUB_BIND": "127.0.0.1:8080" }
 EOF
   cat > "$1/mise.toml" <<'EOF'
 [env]
-AFHUB_BIND = "127.0.0.1:8080"
+FDHUB_BIND = "127.0.0.1:8080"
 EOF
 }
 

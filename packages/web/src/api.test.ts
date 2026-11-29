@@ -130,7 +130,7 @@ describe('probeInitialized', () => {
   })
 
   it('reads the exact header the hub writes on an initialized 401', () => {
-    expect(INITIALIZED_HEADER).toBe('x-agentfleet-initialized')
+    expect(INITIALIZED_HEADER).toBe('x-foundry-initialized')
   })
 
   it('reports an unreadable probe without guessing an initialization state', async () => {
@@ -273,7 +273,7 @@ describe('fetchDevices', () => {
     ])
 
     const wrapper = mount(DeviceTable, { props: { devices, loading: false } })
-    expect(wrapper.findAll('.af-status--offline').length).toBe(1)
+    expect(wrapper.findAll('.fd-status--offline').length).toBe(1)
     expect(wrapper.text()).toContain('离线')
   })
 
@@ -297,7 +297,7 @@ describe('fetchDevices', () => {
  */
 describe('real Hub HTTP contract', () => {
   const password = 'contract-secret'
-  const expectedCookie = 'af_session=contract-session'
+  const expectedCookie = 'fd_session=contract-session'
   const expectedSetCookie = `${expectedCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
   let server: Server | undefined
   let origin: string
