@@ -506,19 +506,17 @@ fn build_scan_report_from_probe(
     let fingerprint = identity::fingerprint(&public_key);
     let mut capabilities = probe.capabilities.clone();
     capabilities.sort();
-    let canonical = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        node_id,
-        fingerprint,
-        packet.agent_id,
-        probe.state.as_str(),
-        join_canonical(&capabilities),
-        probe.note.as_deref().unwrap_or(""),
-        packet.bin.as_deref().unwrap_or(""),
+    let canonical = identity::canonical_agent_scan(&identity::AgentScanFields {
+        node_id: &node_id,
+        fingerprint: &fingerprint,
+        agent_id: &packet.agent_id,
+        state: probe.state.as_str(),
+        capabilities: &capabilities,
+        note: probe.note.as_deref(),
+        detected_bin: packet.bin.as_deref(),
         is_custom,
         scanned_at,
-        identity::canonical_hello(&node_id, &fingerprint, &capabilities),
-    );
+    });
     let signature = identity::sign(key_pair, canonical.as_bytes());
     AgentScanReportPacket {
         node_id,
@@ -532,19 +530,6 @@ fn build_scan_report_from_probe(
         signature: identity::signature_bytes(&signature),
         public_key: identity::public_key_bytes(&public_key),
     }
-}
-
-/// Length-prefixed join so capability arrays cannot be confused with a single
-/// capability containing separators.
-fn join_canonical(values: &[String]) -> String {
-    let mut out = values.len().to_string();
-    for value in values {
-        out.push('|');
-        out.push_str(&value.len().to_string());
-        out.push(':');
-        out.push_str(value);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1110,6 +1095,19 @@ mod tests {
         assert!(report.is_custom);
         assert_eq!(report.scanned_at, 1234);
         assert_eq!(report.signature.len(), 64);
+        assert!(identity::verify_agent_scan(&identity::AgentScanClaim {
+            public_key: &report.public_key,
+            signature: &report.signature,
+            claimed_node_id: &report.node_id,
+            agent_id: &report.agent_id,
+            state: report.state.as_str(),
+            capabilities: &report.capabilities,
+            note: report.note.as_deref(),
+            detected_bin: report.detected_bin.as_deref(),
+            is_custom: report.is_custom,
+            scanned_at: report.scanned_at,
+        })
+        .expect("valid scan report"));
         assert!(!identity::verify(
             &public_key,
             b"tampered",

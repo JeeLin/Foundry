@@ -1,4 +1,11 @@
 import {
+  AGENT_STATE_MISSING,
+  AGENT_STATE_READY,
+  AGENT_STATE_UNAVAILABLE,
+  AGENT_STATE_UNKNOWN,
+  type AgentState,
+} from './agent-state'
+import {
   DEVICE_STATUS_OFFLINE,
   DEVICE_STATUS_ONLINE,
   type DeviceView,
@@ -7,9 +14,35 @@ import {
 interface DevicePayload {
   node_id: string
   fingerprint: string
+  display_name: string
   status: string
   last_heartbeat: number | null
   created_at: number
+}
+
+interface AgentPayload {
+  scan_id: string
+  node_id: string
+  agent_id: string
+  state: string
+  capabilities_json: string
+  note: string | null
+  detected_bin: string | null
+  is_custom: boolean
+  scanned_at: number
+}
+
+/** Agent row projection shared by the transport layer and the panel view. */
+export interface AgentView {
+  scan_id: string
+  node_id: string
+  agent_id: string
+  state: AgentState
+  capabilities: string[]
+  note: string | null
+  detected_bin: string | null
+  is_custom: boolean
+  scanned_at: string
 }
 
 /** Distinguishes Hub answers the UI turns into user-facing wording. */
@@ -22,6 +55,11 @@ export const LOGIN_HINT = '该 Hub 已设置密码，请用密码登录'
 
 /** `/api/devices` 401: the session expired, so the UI must return to login. */
 export const SESSION_EXPIRED_MESSAGE = '未登录或会话已过期'
+
+/** `/api/agents/rescan` 409: the node is not eligible to scan right now. */
+export const RESCAN_CONFLICT_MESSAGE = '该节点当前不能重扫，请确认设备在线后重试'
+
+export const RESCAN_NOT_FOUND_MESSAGE = '未找到该节点，请刷新设备列表后重试'
 
 /** Where the setup token comes from; Hub prints it once on `stderr`. */
 export const SETUP_TOKEN_HINT = '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；该 token 只在首次创建时生成，重启不会更换）'
@@ -108,10 +146,106 @@ export async function fetchDevices(): Promise<DeviceView[]> {
   return payload.devices.map((device) => ({
     node_id: device.node_id,
     fingerprint: device.fingerprint,
+    display_name: device.display_name,
     status: device.status === DEVICE_STATUS_ONLINE ? DEVICE_STATUS_ONLINE : DEVICE_STATUS_OFFLINE,
     last_heartbeat: formatDeviceTime(device.last_heartbeat),
     created_at: formatDeviceTime(device.created_at),
   }))
+}
+
+function normalizeAgentState(value: string): AgentState {
+  switch (value) {
+    case AGENT_STATE_MISSING:
+      return AGENT_STATE_MISSING
+    case AGENT_STATE_UNAVAILABLE:
+      return AGENT_STATE_UNAVAILABLE
+    case AGENT_STATE_READY:
+      return AGENT_STATE_READY
+    default:
+      return AGENT_STATE_UNKNOWN
+  }
+}
+
+function parseCapabilities(capabilitiesJson: string): string[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(capabilitiesJson)
+  } catch {
+    return []
+  }
+  if (!Array.isArray(parsed)) {
+    return []
+  }
+  return parsed.filter((item): item is string => typeof item === 'string')
+}
+
+function normalizeAgent(agent: AgentPayload): AgentView {
+  return {
+    scan_id: agent.scan_id,
+    node_id: agent.node_id,
+    agent_id: agent.agent_id,
+    state: normalizeAgentState(agent.state),
+    capabilities: parseCapabilities(agent.capabilities_json),
+    note: agent.note,
+    detected_bin: agent.detected_bin,
+    is_custom: agent.is_custom,
+    scanned_at: formatDeviceTime(agent.scanned_at),
+  }
+}
+
+export async function fetchAgents(): Promise<AgentView[]> {
+  const response = await fetch('/api/agents', { credentials: 'same-origin' })
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`)
+  }
+  const payload: { agents: AgentPayload[] } = await response.json()
+  return payload.agents.map(normalizeAgent)
+}
+
+/** Rename a device's display label. Identity, fingerprint and heartbeat stay untouched. */
+export async function renameDevice(nodeId: string, displayName: string): Promise<void> {
+  const response = await fetch(`/api/devices/${encodeURIComponent(nodeId)}/name`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ display_name: displayName }),
+  })
+  if (response.ok) {
+    return
+  }
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (response.status === 404) {
+    throw new Error('未找到该设备')
+  }
+  throw new Error(`改名失败：HTTP ${response.status}`)
+}
+
+export async function rescanAgents(nodeId: string, bin?: string): Promise<void> {
+  const body = bin === undefined ? { node_id: nodeId } : { node_id: nodeId, bin }
+  const response = await fetch('/api/agents/rescan', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (response.ok) {
+    return
+  }
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (response.status === 404) {
+    throw new Error(RESCAN_NOT_FOUND_MESSAGE)
+  }
+  if (response.status === 409) {
+    throw new Error(RESCAN_CONFLICT_MESSAGE)
+  }
+  throw new Error(`重扫失败：HTTP ${response.status}`)
 }
 
 export async function logout(): Promise<void> {

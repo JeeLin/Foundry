@@ -3,6 +3,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
   changePassword,
+  fetchAgents,
   fetchDevices,
   formatDeviceTime,
   INITIALIZATION_MESSAGE,
@@ -11,9 +12,20 @@ import {
   LOGIN_HINT,
   logout,
   probeInitialized,
+  renameDevice,
+  rescanAgents,
+  RESCAN_CONFLICT_MESSAGE,
+  RESCAN_NOT_FOUND_MESSAGE,
+  SESSION_EXPIRED_MESSAGE,
   setup,
   SETUP_TOKEN_HINT,
 } from './api'
+import {
+  AGENT_STATE_MISSING,
+  AGENT_STATE_READY,
+  AGENT_STATE_UNAVAILABLE,
+  AGENT_STATE_UNKNOWN,
+} from './agent-state'
 import DeviceTable from './components/DeviceTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 
@@ -202,6 +214,7 @@ describe('fetchDevices', () => {
           {
             node_id: 'node-a',
             fingerprint: 'aa:bb',
+            display_name: '',
             status: DEVICE_STATUS_ONLINE,
             last_heartbeat: Date.UTC(2026, 10, 28, 1, 2, 3),
             created_at: Date.UTC(2026, 10, 27, 1, 2, 3),
@@ -209,6 +222,7 @@ describe('fetchDevices', () => {
           {
             node_id: 'node-b',
             fingerprint: 'cc:dd',
+            display_name: '',
             status: 'unexpected',
             last_heartbeat: null,
             created_at: Date.UTC(2026, 10, 27, 1, 2, 4),
@@ -228,6 +242,7 @@ describe('fetchDevices', () => {
       {
         node_id: 'node-a',
         fingerprint: 'aa:bb',
+        display_name: '',
         status: DEVICE_STATUS_ONLINE,
         last_heartbeat: '2026-11-28T01:02:03.000Z',
         created_at: '2026-11-27T01:02:03.000Z',
@@ -235,6 +250,7 @@ describe('fetchDevices', () => {
       {
         node_id: 'node-b',
         fingerprint: 'cc:dd',
+        display_name: '',
         status: DEVICE_STATUS_OFFLINE,
         last_heartbeat: '—',
         created_at: '2026-11-27T01:02:04.000Z',
@@ -251,6 +267,7 @@ describe('fetchDevices', () => {
           {
             node_id: 'node-up',
             fingerprint: 'ee:ff',
+            display_name: '',
             status: 'up',
             last_heartbeat: Date.UTC(2026, 10, 28, 1, 2, 5),
             created_at: Date.UTC(2026, 10, 27, 1, 2, 5),
@@ -266,6 +283,7 @@ describe('fetchDevices', () => {
       {
         node_id: 'node-up',
         fingerprint: 'ee:ff',
+        display_name: '',
         status: DEVICE_STATUS_OFFLINE,
         last_heartbeat: '2026-11-28T01:02:05.000Z',
         created_at: '2026-11-27T01:02:05.000Z',
@@ -285,6 +303,195 @@ describe('fetchDevices', () => {
   it('throws a readable error on server failure', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })))
     await expect(fetchDevices()).rejects.toThrow('HTTP 500')
+  })
+})
+
+describe('fetchAgents', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const payload = {
+    agents: [
+      {
+        scan_id: 'scan-1',
+        node_id: 'node-a',
+        agent_id: 'agent-ready',
+        state: AGENT_STATE_READY,
+        capabilities_json: '["session/list","session/resume"]',
+        note: null,
+        detected_bin: '/usr/bin/fdcli',
+        is_custom: false,
+        scanned_at: Date.UTC(2026, 10, 28, 1, 2, 3),
+      },
+      {
+        scan_id: 'scan-2',
+        node_id: 'node-a',
+        agent_id: 'agent-broken-json',
+        state: 'future-state',
+        capabilities_json: '{not json',
+        note: '手填备注',
+        detected_bin: null,
+        is_custom: true,
+        scanned_at: Date.UTC(2026, 10, 28, 1, 2, 4),
+      },
+    ],
+  }
+
+  it('requests the Hub-wide list with the session cookie and normalizes every field', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => payload }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agents = await fetchAgents()
+
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/agents')
+    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
+      credentials: 'same-origin',
+    })
+    expect(agents).toEqual([
+      {
+        scan_id: 'scan-1',
+        node_id: 'node-a',
+        agent_id: 'agent-ready',
+        state: AGENT_STATE_READY,
+        capabilities: ['session/list', 'session/resume'],
+        note: null,
+        detected_bin: '/usr/bin/fdcli',
+        is_custom: false,
+        scanned_at: '2026-11-28T01:02:03.000Z',
+      },
+      {
+        scan_id: 'scan-2',
+        node_id: 'node-a',
+        agent_id: 'agent-broken-json',
+        state: AGENT_STATE_UNKNOWN,
+        capabilities: [],
+        note: '手填备注',
+        detected_bin: null,
+        is_custom: true,
+        scanned_at: '2026-11-28T01:02:04.000Z',
+      },
+    ])
+  })
+
+  it('maps unknown states and non-string capability entries without crashing', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          agents: [
+            ...payload.agents.slice(0, 1),
+            {
+              ...payload.agents[0]!,
+              scan_id: 'scan-3',
+              state: AGENT_STATE_MISSING,
+              capabilities_json: '["ok",7,null]',
+            },
+            {
+              ...payload.agents[0]!,
+              scan_id: 'scan-4',
+              state: AGENT_STATE_UNAVAILABLE,
+              capabilities_json: '{"session/list":true}',
+            },
+          ],
+        }),
+      })),
+    )
+
+    const agents = await fetchAgents()
+
+    expect(agents[1]?.state).toBe(AGENT_STATE_MISSING)
+    expect(agents[1]?.capabilities).toEqual(['ok'])
+    expect(agents[2]?.state).toBe(AGENT_STATE_UNAVAILABLE)
+    expect(agents[2]?.capabilities).toEqual([])
+  })
+
+  it('throws the shared session-expired message on 401', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(fetchAgents()).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/agents')
+  })
+
+  it('throws a readable error on server failure', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })))
+    await expect(fetchAgents()).rejects.toThrow('HTTP 503')
+  })
+})
+
+describe('renameDevice', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('posts only the display_name with an encoded node id and same-origin cookie', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await renameDevice('node a/b', '工作台')
+
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/devices/node%20a%2Fb/name')
+    expectPostRequest(
+      fetchMock,
+      '/api/devices/node%20a%2Fb/name',
+      JSON.stringify({ display_name: '工作台' }),
+    )
+  })
+
+  it.each([
+    { status: 401, message: SESSION_EXPIRED_MESSAGE },
+    { status: 404, message: '未找到该设备' },
+    { status: 500, message: '改名失败：HTTP 500' },
+  ])('reports HTTP $status as a readable failure', async ({ status, message }) => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(renameDevice('node-a', '工作台')).rejects.toThrow(message)
+    expect(fetchMock.mock.calls).toHaveLength(1)
+  })
+})
+
+describe('rescanAgents', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('posts the exact compiled-in rescan body with the session cookie', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await rescanAgents('node-a')
+
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/agents/rescan')
+    expectPostRequest(fetchMock, '/api/agents/rescan', JSON.stringify({ node_id: 'node-a' }))
+  })
+
+  it('posts the exact body when a manual bin is supplied', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await rescanAgents('node-b', '/opt/bin/agent')
+
+    expectPostRequest(
+      fetchMock,
+      '/api/agents/rescan',
+      JSON.stringify({ node_id: 'node-b', bin: '/opt/bin/agent' }),
+    )
+  })
+
+  it.each([
+    { status: 401, message: SESSION_EXPIRED_MESSAGE },
+    { status: 404, message: RESCAN_NOT_FOUND_MESSAGE },
+    { status: 409, message: RESCAN_CONFLICT_MESSAGE },
+    { status: 500, message: '重扫失败：HTTP 500' },
+  ])('reports HTTP $status as a readable failure', async ({ status, message }) => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(rescanAgents('node-a')).rejects.toThrow(message)
+    expect(fetchMock.mock.calls).toHaveLength(1)
   })
 })
 
@@ -419,6 +626,7 @@ describe('real Hub HTTP contract', () => {
                 {
                   node_id: 'node-contract',
                   fingerprint: 'aa:bb',
+                  display_name: '',
                   status: 'up',
                   last_heartbeat: Date.UTC(2026, 10, 28, 1, 2, 3),
                   created_at: Date.UTC(2026, 10, 27, 1, 2, 3),
@@ -470,6 +678,7 @@ describe('real Hub HTTP contract', () => {
       {
         node_id: 'node-contract',
         fingerprint: 'aa:bb',
+        display_name: '',
         status: DEVICE_STATUS_OFFLINE,
         last_heartbeat: '2026-11-28T01:02:03.000Z',
         created_at: '2026-11-27T01:02:03.000Z',

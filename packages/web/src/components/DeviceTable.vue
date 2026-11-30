@@ -1,19 +1,68 @@
 <script setup lang="ts">
+import { ref } from 'vue'
+import AgentTable from './AgentTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
+import type { AgentView } from '../api'
 
 const STATUS_PRESENTATION = {
   [DEVICE_STATUS_ONLINE]: { label: '在线', className: 'fd-status--online' },
   [DEVICE_STATUS_OFFLINE]: { label: '离线', className: 'fd-status--offline' },
 } as const
 
-defineProps<{
+const props = defineProps<{
   devices: DeviceView[]
   loading: boolean
   error?: string
+  renamingNodeId?: string | null
+  renameFeedback?: string
+  /** Agents for the whole Hub; each row renders only its own node_id. */
+  agents?: AgentView[]
+  agentsLoading?: boolean
+  agentsError?: string
+  expandedNodeId?: string | null
+  rescanningNodeId?: string | null
+  rescanFeedback?: string
 }>()
 
-/** The owner re-runs its fetch; this component never fetches on its own. */
-const emit = defineEmits<{ retry: [] }>()
+/** The owner re-runs its fetches; this component never fetches on its own. */
+const emit = defineEmits<{
+  'retry': []
+  'toggle-agents': [nodeId: string]
+  'refresh-agents': [nodeId: string]
+  'rescan': [{ nodeId: string, bin?: string }]
+  'rename': [{ nodeId: string, displayName: string }]
+}>()
+
+const editingNodeId = ref<string | null>(null)
+const draftName = ref('')
+
+function startRename(device: DeviceView): void {
+  editingNodeId.value = device.node_id
+  draftName.value = device.display_name || device.node_id
+}
+
+function cancelRename(): void {
+  editingNodeId.value = null
+  draftName.value = ''
+}
+
+function submitRename(nodeId: string): void {
+  const name = draftName.value.trim()
+  if (name === '') {
+    return
+  }
+  emit('rename', { nodeId, displayName: name })
+  editingNodeId.value = null
+  draftName.value = ''
+}
+
+function isExpanded(nodeId: string): boolean {
+  return props.expandedNodeId === nodeId
+}
+
+function agentsFor(nodeId: string): AgentView[] {
+  return props.agents?.filter((agent) => agent.node_id === nodeId) ?? []
+}
 </script>
 
 <template>
@@ -61,15 +110,22 @@ const emit = defineEmits<{ retry: [] }>()
     >
       还没有设备接入，运行 fdcli 接入
     </p>
+    <p
+      v-if="renameFeedback"
+      class="fd-hint"
+      role="status"
+    >
+      {{ renameFeedback }}
+    </p>
     <div
-      v-else
+      v-else-if="!error && !loading && devices.length > 0"
       class="fd-table-wrap"
     >
       <table class="fd-table">
         <thead>
           <tr>
             <th scope="col">
-              设备 ID
+              设备
             </th>
             <th scope="col">
               状态
@@ -80,35 +136,106 @@ const emit = defineEmits<{ retry: [] }>()
             <th scope="col">
               首次接入
             </th>
+            <th scope="col">
+              操作
+            </th>
           </tr>
         </thead>
         <tbody>
-          <tr
+          <template
             v-for="device in devices"
             :key="device.node_id"
           >
-            <td class="fd-table__id">
-              {{ device.node_id }}
-            </td>
-            <td>
-              <span
-                class="fd-status"
-                :class="STATUS_PRESENTATION[device.status].className"
-              >
+            <tr>
+              <td class="fd-table__id">
+                <template v-if="editingNodeId === device.node_id">
+                  <input
+                    v-model="draftName"
+                    class="fd-input"
+                    :aria-label="`设备 ${device.node_id} 的显示名`"
+                    maxlength="64"
+                    @keyup.enter="submitRename(device.node_id)"
+                    @keyup.esc="cancelRename"
+                  >
+                  <button
+                    class="fd-button fd-button--quiet"
+                    type="button"
+                    :disabled="props.renamingNodeId !== null"
+                    @click="submitRename(device.node_id)"
+                  >
+                    保存
+                  </button>
+                  <button
+                    class="fd-button fd-button--quiet"
+                    type="button"
+                    @click="cancelRename"
+                  >
+                    取消
+                  </button>
+                </template>
+                <template v-else>
+                  <strong>{{ device.display_name || device.node_id }}</strong>
+                  <code v-if="device.display_name">{{ device.node_id }}</code>
+                </template>
+              </td>
+              <td>
                 <span
-                  class="fd-status-dot"
-                  aria-hidden="true"
+                  class="fd-status"
+                  :class="STATUS_PRESENTATION[device.status].className"
+                >
+                  <span
+                    class="fd-status-dot"
+                    aria-hidden="true"
+                  />
+                  <span>{{ STATUS_PRESENTATION[device.status].label }}</span>
+                </span>
+              </td>
+              <td class="fd-table__time">
+                {{ device.last_heartbeat }}
+              </td>
+              <td class="fd-table__time">
+                {{ device.created_at }}
+              </td>
+              <td>
+                <button
+                  class="fd-button fd-button--quiet"
+                  type="button"
+                  :disabled="props.renamingNodeId !== null"
+                  @click="startRename(device)"
+                >
+                  改名
+                </button>
+                <button
+                  v-if="device.status === DEVICE_STATUS_ONLINE"
+                  class="fd-button fd-button--quiet"
+                  type="button"
+                  :aria-expanded="isExpanded(device.node_id)"
+                  :aria-controls="`fd-agents-${device.node_id}`"
+                  @click="emit('toggle-agents', device.node_id)"
+                >
+                  {{ isExpanded(device.node_id) ? '收起 agent' : '查看 agent' }}
+                </button>
+              </td>
+            </tr>
+            <tr
+              v-if="isExpanded(device.node_id)"
+              class="fd-device-expand-row"
+            >
+              <td colspan="5">
+                <AgentTable
+                  :id="`fd-agents-${device.node_id}`"
+                  :agents="agentsFor(device.node_id)"
+                  :loading="agentsLoading === true"
+                  :error="agentsError"
+                  :node-id="device.node_id"
+                  :rescanning="rescanningNodeId === device.node_id"
+                  :rescan-feedback="rescanFeedback"
+                  @retry="emit('refresh-agents', device.node_id)"
+                  @rescan="emit('rescan', $event)"
                 />
-                <span>{{ STATUS_PRESENTATION[device.status].label }}</span>
-              </span>
-            </td>
-            <td class="fd-table__time">
-              {{ device.last_heartbeat }}
-            </td>
-            <td class="fd-table__time">
-              {{ device.created_at }}
-            </td>
-          </tr>
+              </td>
+            </tr>
+          </template>
         </tbody>
       </table>
     </div>

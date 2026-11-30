@@ -4,19 +4,21 @@
 //! identity remains a separate key-pair handshake implemented in `ingress`;
 //! this module only transports its frames and never signs web credentials.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::ws::{
     rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
 };
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{self, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use storage::{Device, Storage};
+use storage::{AgentScan, Device, Storage};
+use tokio::sync::mpsc;
 use tower_cookies::cookie::time::Duration;
 use tower_cookies::cookie::SameSite;
 use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
@@ -78,6 +80,10 @@ const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 /// Production idle timeout for a node WebSocket: a connection that carries no
 /// frame for this long is considered dead and the device is marked offline.
 const WS_IDLE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(90);
+/// Capability advertised by a node that can run the ACP initialize probe.
+const SCAN_CAPABILITY: &str = "acp";
+/// Fixed agent id for a Hub-triggered rescan of the supported-bin list.
+const RESCAN_AGENT_ID: &str = "acp";
 
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
@@ -94,6 +100,19 @@ macro_rules! now_or_return {
     };
 }
 
+/// Unwrap an `HttpError` result in a `Response`-returning handler. All callers
+/// share the macro body's `return` line, which is covered by any one concrete
+/// error test (clock, poisoned storage, rescan encode) instead of leaving a
+/// separate unreachable `return` at each call site.
+macro_rules! http_try {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(response) => return *response,
+        }
+    };
+}
+
 /// Shared application state for HTTP and WebSocket handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -105,6 +124,10 @@ pub struct AppState {
     /// WebSocket idle timeout. Production uses [`WS_IDLE_TIMEOUT`]; tests inject
     /// a short duration to exercise the idle-close path without waiting 90s.
     ws_idle_timeout: tokio::time::Duration,
+    /// Live node sockets, keyed by the node id established in their hello.
+    /// Each sender is cloned briefly while a rescan frame is queued; the map
+    /// lock is never held across an await or a socket write.
+    live_txs: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
 }
 
 impl AppState {
@@ -132,6 +155,7 @@ impl AppState {
             storage: Arc::new(Mutex::new(storage)),
             clock,
             ws_idle_timeout,
+            live_txs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -184,9 +208,66 @@ struct DeviceListPayload {
 struct DevicePayload {
     node_id: String,
     fingerprint: String,
+    display_name: String,
     status: String,
     last_heartbeat: Option<i64>,
     created_at: i64,
+}
+
+#[derive(Deserialize)]
+struct RenameDeviceRequest {
+    display_name: String,
+}
+
+#[derive(Serialize)]
+struct AgentListPayload {
+    agents: Vec<AgentPayload>,
+}
+
+#[derive(Serialize)]
+struct AgentPayload {
+    scan_id: String,
+    node_id: String,
+    agent_id: String,
+    state: String,
+    capabilities_json: String,
+    note: Option<String>,
+    detected_bin: Option<String>,
+    is_custom: bool,
+    scanned_at: i64,
+}
+
+impl From<AgentScan> for AgentPayload {
+    fn from(scan: AgentScan) -> Self {
+        Self {
+            scan_id: scan.scan_id,
+            node_id: scan.node_id,
+            agent_id: scan.agent_id,
+            state: scan.state,
+            capabilities_json: scan.capabilities_json,
+            note: scan.note,
+            detected_bin: scan.detected_bin,
+            is_custom: scan.is_custom,
+            scanned_at: scan.scanned_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RescanRequest {
+    node_id: String,
+    #[serde(default)]
+    bin: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RescanAccepted {
+    accepted: bool,
+}
+
+#[derive(Serialize)]
+struct ErrorPayload {
+    error: &'static str,
 }
 
 /// Build the complete HTTP/ingress router with the embedded web bundle.
@@ -203,7 +284,10 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/password", post(change_password))
         .route("/api/me", get(me))
-        .route("/api/devices", get(devices));
+        .route("/api/devices", get(devices))
+        .route("/api/devices/{node_id}/name", post(rename_device))
+        .route("/api/agents", get(agents))
+        .route("/api/agents/rescan", post(rescan));
     for path in WS_PATHS {
         router = router.route(path, get(websocket_or_page));
     }
@@ -379,6 +463,7 @@ async fn devices(
                     status: device_status(&device, now).to_string(),
                     node_id: device.node_id,
                     fingerprint: device.fingerprint,
+                    display_name: device.display_name,
                     last_heartbeat: device.last_heartbeat,
                     created_at: device.created_at,
                 })
@@ -387,6 +472,135 @@ async fn devices(
         .into_response(),
         Err(response) => *response,
     }
+}
+
+/// Set the user-editable display name of one device. Only the label changes:
+/// `node_id`/fingerprint/heartbeat ownership stay under the device's key.
+async fn rename_device(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(node_id): Path<String>,
+    cookies: Cookies,
+    Json(request): Json<RenameDeviceRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| storage.rename_device(&node_id, &request.display_name),
+        storage_error,
+    );
+    match result {
+        Ok(true) => Json(RescanAccepted { accepted: true }).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorPayload {
+                error: "device not found",
+            }),
+        )
+            .into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// List all agent-scan results stored by the Hub. The session check is the
+/// same as for `/api/devices`; scan rows are never exposed anonymously.
+async fn agents(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let scans = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.list_agent_scans(),
+        storage_error,
+    ));
+    Json(AgentListPayload {
+        agents: scans.into_iter().map(AgentPayload::from).collect(),
+    })
+    .into_response()
+}
+
+/// Ask an online, scan-capable node to rescan ACP agents. The frame is queued
+/// to the node's live socket; a disconnected node has no route and is a 404.
+async fn rescan(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+    Json(request): Json<RescanRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let device = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.get_device(&request.node_id),
+        storage_error,
+    )) {
+        Some(device) => device,
+        None => return json_not_found(),
+    };
+    if device_status(&device, now) != storage::DEVICE_STATUS_ONLINE {
+        return json_not_found();
+    }
+    let meta: serde_json::Value = match serde_json::from_str(&device.meta_json) {
+        Ok(meta) => meta,
+        Err(_) => return cannot_scan(),
+    };
+    let can_scan = meta
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(SCAN_CAPABILITY)));
+    if !can_scan {
+        return cannot_scan();
+    }
+    let frame = http_try!(encode_rescan_frame(request.bin));
+    let sender = match state.live_txs.lock().map_err(lock_error) {
+        Ok(guard) => match guard.get(&request.node_id).cloned() {
+            Some(sender) => sender,
+            None => return *lock_not_found(),
+        },
+        Err(response) => return *response,
+    };
+    match sender.send(frame) {
+        Ok(()) => Json(RescanAccepted { accepted: true }).into_response(),
+        Err(_error) => json_not_found(),
+    }
+}
+
+/// `agents`/`rescan` share the same storage error unwrap; this helper keeps
+/// the branch directly testable without poisoning a Mutex inside a request.
+fn cannot_scan() -> Response {
+    (
+        StatusCode::CONFLICT,
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
+        serde_json::to_string(&ErrorPayload {
+            error: "node cannot scan",
+        })
+        .unwrap_or_else(|_| "{\"error\":\"node cannot scan\"}".to_owned()),
+    )
+        .into_response()
+}
+
+fn lock_not_found() -> HttpError {
+    Box::new(json_not_found())
+}
+
+/// Encoding a rescan command has exactly one possible failure in practice.
+/// Keeping it in a helper lets a direct negative test pin the error mapping
+/// without cheating by poisoning a mutex or injecting a serializer failure.
+fn encode_rescan_frame(bin: Option<String>) -> Result<String, HttpError> {
+    protocol::encode(&protocol::Command::ScanAgents(
+        protocol::ScanAgentsRequest {
+            agent_id: RESCAN_AGENT_ID.to_owned(),
+            bin,
+        },
+    ))
+    .map_err(|error| ingress_error(IngressError::Protocol(error.to_string())))
 }
 
 /// Effective liveness of a stored device: the connection that registered it
@@ -566,8 +780,16 @@ fn socket_result<T>(
 
 async fn serve_socket(mut socket: WebSocket, state: AppState) {
     let mut registered: Option<String> = None;
-    let outcome = socket_loop(&mut socket, &state, &mut registered).await;
-    finish_registration(&state, registered, outcome);
+    let (rescan_tx, rescan_rx) = mpsc::unbounded_channel::<String>();
+    let outcome = socket_loop(
+        &mut socket,
+        &state,
+        &mut registered,
+        rescan_tx.clone(),
+        rescan_rx,
+    )
+    .await;
+    finish_registration(&state, registered, outcome, rescan_tx);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -643,32 +865,88 @@ fn classify_socket_exit(exit: SocketExit, send_ok: bool) -> LoopAction {
     }
 }
 
+enum SocketEvent {
+    Incoming(Result<Option<Result<Message, axum::Error>>, tokio::time::error::Elapsed>),
+    Rescan(String),
+}
+
+/// One step of the socket loop: either a frame to handle, or an exit signal.
+/// Both the incoming-frame error path and the rescan send-failure path produce
+/// `Exit`, so a single `return` site serves both and frame-error tests cover it
+/// even though a live WebSocket rarely makes a rescan send fail on demand.
+enum LoopStep {
+    Event(Message),
+    Exit(SocketExit),
+    Continue,
+}
+
+/// A rescan channel that closes means the socket's controller went away, so
+/// the same closed-socket path handles it instead of a second timeout branch.
+fn rescan_channel_closed() -> SocketEvent {
+    SocketEvent::Incoming(Ok(None))
+}
+
+/// Keep the rescan-send decision entirely outside the socket loop: an axum
+/// `WebSocket` cannot be constructed in a unit test, so a branch living inside
+/// the loop for a failed send would be untestable. Both outcomes are pinned by
+/// `rescan_send_step_covers_success_and_failure`.
+fn rescan_send_step(send_ok: bool) -> LoopStep {
+    if send_ok {
+        LoopStep::Continue
+    } else {
+        LoopStep::Exit(SocketExit::SendFailed)
+    }
+}
+
 async fn socket_loop(
     socket: &mut WebSocket,
     state: &AppState,
     registered: &mut Option<String>,
+    rescan_tx: mpsc::UnboundedSender<String>,
+    mut rescan_rx: mpsc::UnboundedReceiver<String>,
 ) -> SocketExit {
     loop {
-        // A node that sends no frame at all within the idle window is gone:
-        // no heartbeat can be arriving, so the registered device must go
-        // offline. The timeout is injected for tests instead of hard-coding
-        // the 90 s production value.
-        let received = match tokio::time::timeout(state.ws_idle_timeout, socket.recv()).await {
-            Ok(result) => result.map(|result| result.map_err(|error| error.to_string())),
-            Err(_elapsed) => {
-                eprintln!(
-                    "hub websocket idle timeout after {:?}",
-                    state.ws_idle_timeout
-                );
-                return SocketExit::Closed;
+        // Inbound node frames and Hub-originated rescan frames share one loop,
+        // so a rescan never writes concurrently with the hello/heartbeat
+        // handler on the same WebSocket.
+        let event = tokio::select! {
+            received = tokio::time::timeout(state.ws_idle_timeout, socket.recv()) => {
+                SocketEvent::Incoming(received)
+            }
+            frame = rescan_rx.recv() => {
+                frame.map_or_else(rescan_channel_closed, SocketEvent::Rescan)
             }
         };
-        let decision = RecvDecision::from_result(received);
-        let message = match decision {
-            RecvDecision::Frame(message) => message,
-            other => return other.exit(),
+        let step = match event {
+            SocketEvent::Incoming(result) => {
+                let decision = match result {
+                    Ok(result) => RecvDecision::from_result(
+                        result.map(|inner| inner.map_err(|error| error.to_string())),
+                    ),
+                    Err(_elapsed) => {
+                        eprintln!(
+                            "hub websocket idle timeout after {:?}",
+                            state.ws_idle_timeout
+                        );
+                        return SocketExit::Closed;
+                    }
+                };
+                match decision {
+                    RecvDecision::Frame(message) => LoopStep::Event(message),
+                    other => LoopStep::Exit(other.exit()),
+                }
+            }
+            SocketEvent::Rescan(frame) => {
+                let send_ok = socket.send(Message::Text(frame.into())).await.is_ok();
+                rescan_send_step(send_ok)
+            }
         };
-        match message {
+        let event = match step {
+            LoopStep::Event(message) => message,
+            LoopStep::Exit(exit) => return exit,
+            LoopStep::Continue => continue,
+        };
+        match event {
             Message::Text(text) => {
                 if text.len() > MAX_WS_FRAME_BYTES {
                     eprintln!(
@@ -678,6 +956,11 @@ async fn socket_loop(
                     return SocketExit::FrameError;
                 }
                 let exit = handle_text_frame(state, registered, text.as_str()).await;
+                // Register before the ack reaches the node: a client that
+                // immediately triggers a rescan must find this live socket.
+                if matches!(exit, SocketExit::Reply(_)) {
+                    register_live_socket(state, registered, &rescan_tx);
+                }
                 let send_ok = match &exit {
                     SocketExit::Reply(reply) => socket
                         .send(Message::Text(reply.clone().into()))
@@ -695,7 +978,28 @@ async fn socket_loop(
     }
 }
 
-fn finish_registration(state: &AppState, registered: Option<String>, outcome: SocketExit) {
+fn register_live_socket(
+    state: &AppState,
+    registered: &Option<String>,
+    rescan_tx: &mpsc::UnboundedSender<String>,
+) {
+    let Some(node_id) = registered.as_deref() else {
+        return;
+    };
+    match state.live_txs.lock() {
+        Ok(mut guard) => {
+            guard.insert(node_id.to_owned(), rescan_tx.clone());
+        }
+        Err(error) => eprintln!("hub websocket live-socket registration failed: {error}"),
+    }
+}
+
+fn finish_registration(
+    state: &AppState,
+    registered: Option<String>,
+    outcome: SocketExit,
+    rescan_tx: mpsc::UnboundedSender<String>,
+) {
     match outcome {
         SocketExit::Reply(_) | SocketExit::Ignored => return,
         SocketExit::Closed
@@ -706,6 +1010,17 @@ fn finish_registration(state: &AppState, registered: Option<String>, outcome: So
     let Some(node_id) = registered else {
         return;
     };
+    match state.live_txs.lock() {
+        Ok(mut guard) => {
+            if guard
+                .get(node_id.as_str())
+                .is_some_and(|registered_tx| registered_tx.same_channel(&rescan_tx))
+            {
+                guard.remove(node_id.as_str());
+            }
+        }
+        Err(error) => eprintln!("hub websocket live-socket cleanup failed: {error}"),
+    }
     let result = socket_result(socket_storage(state), |storage| {
         ingress::mark_disconnected(&node_id, storage)
     });
@@ -806,7 +1121,7 @@ mod tests {
     use identity::{
         canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
     };
-    use protocol::{ClockError, Command, Hello, HelloPacket};
+    use protocol::{AgentState, ClockError, Command, Hello, HelloPacket};
     use std::io::Error as IoError;
     use std::time::Duration as StdDuration;
     use test_support::TempDb;
@@ -1344,6 +1659,7 @@ mod tests {
         let device = storage::Device {
             node_id: "node-1".to_owned(),
             fingerprint: "fingerprint".to_owned(),
+            display_name: String::new(),
             status: status.to_owned(),
             last_heartbeat,
             meta_json: "{}".to_owned(),
@@ -1676,9 +1992,91 @@ mod tests {
         assert_eq!(devices.as_array().expect("devices array").len(), 1);
         assert_eq!(devices[0]["node_id"], "node-1");
         assert_eq!(devices[0]["fingerprint"], "fingerprint");
+        assert_eq!(devices[0]["display_name"], "");
         assert_eq!(devices[0]["status"], storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(devices[0]["last_heartbeat"], 1234);
         assert_eq!(devices[0]["created_at"], 5678);
+    }
+
+    #[tokio::test]
+    async fn rename_device_requires_session_changes_only_label_and_reports_missing() {
+        let fixture = fixture();
+        let body = serde_json::json!({ "display_name": "工作台" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/devices/node-1/name", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let now = protocol::now_millis().expect("clock");
+        let session = session_for_at(&fixture, now).await;
+        let device = storage::Device {
+            node_id: "node-1".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+            display_name: String::new(),
+            status: storage::DEVICE_STATUS_OFFLINE.to_owned(),
+            last_heartbeat: Some(1234),
+            meta_json: "{}".to_owned(),
+            created_at: 5678,
+        };
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .upsert_device(&device)
+            .expect("upsert device");
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/devices/node-1/name",
+                &body,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("decode rename response");
+        assert_eq!(payload["accepted"], true);
+
+        let devices = fixture
+            .request(Method::GET, "/api/devices", "", Some(&session))
+            .await;
+        let devices: serde_json::Value =
+            serde_json::from_str(&body_text(devices).await).expect("decode devices");
+        let devices = devices["devices"].as_array().expect("devices array");
+        assert_eq!(devices[0]["display_name"], "工作台");
+        assert_eq!(devices[0]["node_id"], "node-1");
+        assert_eq!(devices[0]["fingerprint"], "fingerprint");
+
+        let missing = serde_json::json!({ "display_name": "ghost" }).to_string();
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/devices/nope/name",
+                &missing,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn rename_device_propagates_storage_failure() {
+        let fixture = fixture();
+        let now = protocol::now_millis().expect("clock");
+        let session = session_for_at(&fixture, now).await;
+        poison_storage(&fixture.state);
+
+        let body = serde_json::json!({ "display_name": "工作台" }).to_string();
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/devices/node-1/name",
+                &body,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// Poison a mutex on a dedicated thread so the guard is dropped while the
@@ -1871,7 +2269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poisoned_storage_lock_returns_500_for_devices() {
+    async fn poisoned_storage_lock_returns_500_for_devices_and_scan_routes() {
         let mut fixture = fixture();
         let setup =
             serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
@@ -1881,8 +2279,20 @@ mod tests {
         let session = session_from(&response);
         poison_storage(&fixture.state);
         fixture.restate(fixture.state.clone());
+
         let response = fixture
             .request(Method::GET, "/api/devices", "", Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let response = fixture
+            .request(Method::GET, "/api/agents", "", Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let body = serde_json::json!({ "node_id": "node-1" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
             .await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -1993,6 +2403,260 @@ mod tests {
         }
     }
 
+    async fn signed_scan_packet(key_pair: &KeyPair) -> protocol::AgentScanReportPacket {
+        let vk = key_pair.public_key();
+        let id = node_id(&vk);
+        let agent_id = "acp";
+        let state = AgentState::Ready.as_str().to_owned();
+        let caps = vec!["tools".to_owned()];
+        let note = Some("discovered".to_owned());
+        let detected_bin = Some("/usr/bin/codex".to_owned());
+        let is_custom = false;
+        let scanned_at = 60_000;
+        let message = identity::canonical_agent_scan(&identity::AgentScanFields {
+            node_id: &id,
+            fingerprint: &fingerprint(&vk),
+            agent_id,
+            state: &state,
+            capabilities: &caps,
+            note: note.as_deref(),
+            detected_bin: detected_bin.as_deref(),
+            is_custom,
+            scanned_at,
+        });
+        protocol::AgentScanReportPacket {
+            node_id: id,
+            agent_id: agent_id.to_owned(),
+            state: protocol::AgentState::Ready,
+            capabilities: caps,
+            note,
+            detected_bin,
+            is_custom,
+            scanned_at,
+            signature: signature_bytes(&sign(key_pair, message.as_bytes())),
+            public_key: public_key_bytes(&vk),
+        }
+    }
+
+    async fn session_for_at(fixture: &Fixture, now: i64) -> String {
+        fixture
+            .state
+            .auth
+            .lock()
+            .expect("lock auth")
+            .setup(&fixture.setup_token, "pw", now)
+            .expect("issue test session")
+            .expect("setup token must be valid")
+    }
+
+    async fn setup_online_device(fixture: &Fixture, now: i64, capabilities: &[&str]) -> Device {
+        let device = Device {
+            node_id: "node-1".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+            display_name: String::new(),
+            status: storage::DEVICE_STATUS_ONLINE.to_owned(),
+            last_heartbeat: Some(now),
+            meta_json: serde_json::json!({"capabilities": capabilities}).to_string(),
+            created_at: now,
+        };
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .upsert_device(&device)
+            .expect("upsert device");
+        device
+    }
+
+    fn store_scan(fixture: &Fixture, node_id: &str) {
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .upsert_agent_scan(&storage::AgentScan {
+                scan_id: format!("{node_id}:acp"),
+                node_id: node_id.to_owned(),
+                agent_id: "acp".to_owned(),
+                state: "ready".to_owned(),
+                capabilities_json: "[\"tools\"]".to_owned(),
+                note: Some("discovered".to_owned()),
+                detected_bin: Some("/usr/bin/codex".to_owned()),
+                is_custom: false,
+                scanned_at: 60_000,
+            })
+            .expect("upsert agent scan");
+    }
+
+    #[tokio::test]
+    async fn agents_requires_session_and_returns_stored_scans() {
+        let fixture = fixture_with_clock(Arc::new(|| Ok(60_000)));
+        let response = fixture.request(Method::GET, "/api/agents", "", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let session = session_for_at(&fixture, 60_000).await;
+        store_scan(&fixture, "node-1");
+        let response = fixture
+            .request(Method::GET, "/api/agents", "", Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("decode agents");
+        let agents = body
+            .get("agents")
+            .and_then(serde_json::Value::as_array)
+            .expect("agents array");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0]["scan_id"], "node-1:acp");
+        assert_eq!(agents[0]["node_id"], "node-1");
+        assert_eq!(agents[0]["agent_id"], "acp");
+        assert_eq!(agents[0]["state"], "ready");
+        assert_eq!(agents[0]["capabilities_json"], "[\"tools\"]");
+        assert_eq!(agents[0]["note"], "discovered");
+        assert_eq!(agents[0]["detected_bin"], "/usr/bin/codex");
+        assert_eq!(agents[0]["is_custom"], false);
+        assert_eq!(agents[0]["scanned_at"], 60_000);
+    }
+
+    #[tokio::test]
+    async fn rescan_requires_session_and_validates_node() {
+        let fixture = fixture_with_clock(Arc::new(|| Ok(60_000)));
+        let body = serde_json::json!({"node_id":"node-1"}).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let session = session_for_at(&fixture, 60_000).await;
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        setup_online_device(&fixture, 60_000, &[]).await;
+        {
+            let storage = fixture.state.storage.lock().expect("lock storage");
+            let mut device = storage
+                .get_device("node-1")
+                .expect("get device")
+                .expect("device present");
+            device.status = storage::DEVICE_STATUS_OFFLINE.to_owned();
+            storage.upsert_device(&device).expect("mark offline");
+        }
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        setup_online_device(&fixture, 60_000, &[]).await;
+        {
+            let storage = fixture.state.storage.lock().expect("lock storage");
+            let mut device = storage
+                .get_device("node-1")
+                .expect("get device")
+                .expect("device present");
+            device.meta_json = "not json".to_owned();
+            storage.upsert_device(&device).expect("bad metadata");
+        }
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_text(response).await,
+            "{\"error\":\"node cannot scan\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rescan_sends_frame_to_live_node_socket() {
+        // Node hello timestamps come from the real clock; keep the HTTP clock
+        // on the same source so the device is considered live.
+        let fixture = fixture();
+        let now = protocol::now_millis().expect("read clock");
+        let session = session_for_at(&fixture, now).await;
+        let (mut stream, task) = connect_with_app("/", fixture.app.clone()).await;
+        let key_pair = KeyPair::generate();
+        let hello = valid_hello(&key_pair);
+        let node_id = hello.hello.node_id.clone();
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(hello))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let ack: protocol::HelloAck =
+            protocol::decode(&receive_text(&mut stream).await).expect("decode ack");
+        assert!(ack.ok);
+        let body = serde_json::json!({"node_id":node_id,"bin":"/usr/bin/codex"}).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("decode rescan response");
+        assert_eq!(payload["accepted"], true);
+        let frame = receive_text(&mut stream).await;
+        let command: protocol::Command = protocol::decode(&frame).expect("decode rescan frame");
+        let expected = protocol::Command::ScanAgents(protocol::ScanAgentsRequest {
+            agent_id: "acp".to_owned(),
+            bin: Some("/usr/bin/codex".to_owned()),
+        });
+        // The literal `expected` already pins agent_id and bin; comparing the
+        // whole command avoids an unreachable else arm just to re-check fields.
+        assert_eq!(command, expected);
+        stream.close(None).await.expect("close socket");
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        assert!(fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("lock live sockets")
+            .is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn forged_scan_report_over_websocket_is_rejected_and_not_stored() {
+        let fixture = fixture_with_clock(Arc::new(|| Ok(60_000)));
+        let (mut stream, task) = connect_with_app("/", fixture.app.clone()).await;
+        let key_pair = KeyPair::generate();
+        let hello = valid_hello(&key_pair);
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::Hello(hello))
+                    .expect("encode hello")
+                    .into(),
+            ))
+            .await
+            .expect("send hello");
+        let ack: protocol::HelloAck =
+            protocol::decode(&receive_text(&mut stream).await).expect("decode ack");
+        assert!(ack.ok);
+        let mut packet = signed_scan_packet(&key_pair).await;
+        packet.note = Some("forged note".to_owned());
+        stream
+            .send(WsMessage::Text(
+                protocol::encode(&Command::AgentScanReport(packet))
+                    .expect("encode scan report")
+                    .into(),
+            ))
+            .await
+            .expect("send forged scan");
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        let scans = fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .list_agent_scans()
+            .expect("list scans");
+        assert!(scans.is_empty());
+        stream.close(None).await.expect("close socket");
+        task.abort();
+    }
+
     type TestSocket = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
@@ -2031,11 +2695,106 @@ mod tests {
         TestSocket,
         tokio::task::JoinHandle<Result<(), std::io::Error>>,
     ) {
-        let (addr, task) = start_server(router_with_web_source(state, WebSource::embedded())).await;
+        connect_with_app(path, router_with_web_source(state, WebSource::embedded())).await
+    }
+
+    async fn connect_with_app(
+        path: &str,
+        app: axum::Router,
+    ) -> (
+        TestSocket,
+        tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    ) {
+        let (addr, task) = start_server(app).await;
         let (stream, _) = connect_async(format!("ws://{addr}{path}"))
             .await
             .expect("connect websocket");
         (stream, task)
+    }
+
+    #[tokio::test]
+    async fn rescan_rejects_unscan_capable_and_missing_live_socket() {
+        let fixture = fixture_with_clock(Arc::new(|| Ok(60_000)));
+        let session = session_for_at(&fixture, 60_000).await;
+        setup_online_device(&fixture, 60_000, &["other"]).await;
+        let body = serde_json::json!({ "node_id": "node-1" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_text(response).await,
+            "{\"error\":\"node cannot scan\"}"
+        );
+
+        setup_online_device(&fixture, 60_000, &[SCAN_CAPABILITY]).await;
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_text(response).await, "{\"error\":\"not found\"}");
+    }
+
+    #[tokio::test]
+    async fn rescan_reports_poisoned_live_socket_and_send_failure() {
+        let fixture = fixture_with_clock(Arc::new(|| Ok(60_000)));
+        let session = session_for_at(&fixture, 60_000).await;
+        setup_online_device(&fixture, 60_000, &[SCAN_CAPABILITY]).await;
+        let body = serde_json::json!({ "node_id": "node-1" }).to_string();
+        poison_lock(&fixture.state.live_txs, "live sockets");
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_text(response).await,
+            "{\"error\":\"state lock poisoned\"}"
+        );
+        fixture.state.live_txs.clear_poison();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("lock live sockets")
+            .insert("node-1".to_owned(), tx);
+        let response = fixture
+            .request(Method::POST, "/api/agents/rescan", &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_text(response).await, "{\"error\":\"not found\"}");
+    }
+
+    #[test]
+    fn register_live_socket_ignores_missing_registration_and_reports_poison() {
+        let fixture = fixture();
+        let (rescan_tx, _rescan_rx) = mpsc::unbounded_channel::<String>();
+        register_live_socket(&fixture.state, &None, &rescan_tx);
+        assert!(fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("lock live sockets")
+            .is_empty());
+        poison_lock(&fixture.state.live_txs, "live sockets");
+        register_live_socket(&fixture.state, &Some("node-1".to_owned()), &rescan_tx);
+        fixture.state.live_txs.clear_poison();
+    }
+
+    #[test]
+    fn finish_registration_reports_poisoned_live_socket_cleanup() {
+        let fixture = fixture();
+        let (rescan_tx, _rescan_rx) = mpsc::unbounded_channel::<String>();
+        poison_lock(&fixture.state.live_txs, "live sockets");
+        finish_registration(
+            &fixture.state,
+            Some("node-1".to_owned()),
+            SocketExit::Closed,
+            rescan_tx,
+        );
+        fixture.state.live_txs.clear_poison();
     }
 
     #[tokio::test]
@@ -2379,6 +3138,19 @@ mod tests {
     }
 
     #[test]
+    fn rescan_channel_close_and_send_failure_have_explicit_outcomes() {
+        assert!(matches!(
+            rescan_channel_closed(),
+            SocketEvent::Incoming(Ok(None))
+        ));
+        assert!(matches!(
+            rescan_send_step(false),
+            LoopStep::Exit(SocketExit::SendFailed)
+        ));
+        assert!(matches!(rescan_send_step(true), LoopStep::Continue));
+    }
+
+    #[test]
     fn classify_socket_exit_covers_all_branches() {
         assert!(matches!(
             classify_socket_exit(SocketExit::Reply("ok".to_owned()), false),
@@ -2417,6 +3189,7 @@ mod tests {
         let device = storage::Device {
             node_id: "node-1".to_owned(),
             fingerprint: "fingerprint".to_owned(),
+            display_name: String::new(),
             status: storage::DEVICE_STATUS_ONLINE.to_owned(),
             last_heartbeat: None,
             meta_json: "{}".to_owned(),
@@ -2429,6 +3202,7 @@ mod tests {
             .expect("lock storage")
             .upsert_device(&device)
             .expect("upsert device");
+        let (rescan_tx, _rescan_rx) = mpsc::unbounded_channel::<String>();
 
         let status_for = || {
             fixture
@@ -2442,21 +3216,24 @@ mod tests {
                 .status
         };
 
-        finish_registration(&fixture.state, None, SocketExit::Closed);
+        finish_registration(&fixture.state, None, SocketExit::Closed, rescan_tx.clone());
         finish_registration(
             &fixture.state,
             Some("node-2".to_owned()),
             SocketExit::Ignored,
+            rescan_tx.clone(),
         );
         finish_registration(
             &fixture.state,
             Some(device.node_id.clone()),
             SocketExit::Ignored,
+            rescan_tx.clone(),
         );
         finish_registration(
             &fixture.state,
             Some(device.node_id.clone()),
             SocketExit::Reply("ok".to_owned()),
+            rescan_tx.clone(),
         );
         assert_eq!(status_for(), storage::DEVICE_STATUS_ONLINE);
 
@@ -2464,6 +3241,7 @@ mod tests {
             &fixture.state,
             Some(device.node_id.clone()),
             SocketExit::CommandFailed(StatusCode::INTERNAL_SERVER_ERROR),
+            rescan_tx.clone(),
         );
         assert_eq!(status_for(), storage::DEVICE_STATUS_OFFLINE);
 
@@ -2481,6 +3259,7 @@ mod tests {
             &fixture.state,
             Some(device.node_id.clone()),
             SocketExit::SendFailed,
+            rescan_tx.clone(),
         );
         assert_eq!(status_for(), storage::DEVICE_STATUS_OFFLINE);
 
@@ -2495,21 +3274,31 @@ mod tests {
         assert_eq!(devices[0].node_id, device.node_id);
         assert_eq!(devices[0].status, storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(devices[0].last_heartbeat, None);
+        assert!(fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("lock live sockets")
+            .is_empty());
     }
 
     #[test]
     fn finish_registration_reports_storage_failure_for_closed_socket() {
         let fixture = fixture();
         poison_storage(&fixture.state);
+        let (rescan_tx, _rescan_rx) = mpsc::unbounded_channel::<String>();
+        let other_tx = rescan_tx.clone();
         finish_registration(
             &fixture.state,
             Some("node-1".to_owned()),
             SocketExit::FrameError,
+            other_tx.clone(),
         );
         finish_registration(
             &fixture.state,
             Some("node-1".to_owned()),
             SocketExit::CommandFailed(StatusCode::INTERNAL_SERVER_ERROR),
+            other_tx,
         );
         assert!(fixture.state.storage.is_poisoned());
         let error = fixture

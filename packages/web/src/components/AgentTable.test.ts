@@ -1,0 +1,191 @@
+import { mount } from '@vue/test-utils'
+import { describe, expect, it } from 'vitest'
+import AgentTable from './AgentTable.vue'
+import type { AgentView } from '../api'
+import { AGENT_STATE_MISSING, AGENT_STATE_READY, AGENT_STATE_UNAVAILABLE, AGENT_STATE_UNKNOWN } from '../agent-state'
+
+const agents: AgentView[] = [
+  {
+    scan_id: 'scan-ready',
+    node_id: 'node-a',
+    agent_id: 'agent-ready',
+    state: AGENT_STATE_READY,
+    capabilities: ['session/list', 'session/resume'],
+    note: null,
+    detected_bin: '/usr/bin/ready',
+    is_custom: false,
+    scanned_at: '2026-11-28T01:02:03.000Z',
+  },
+  {
+    scan_id: 'scan-missing',
+    node_id: 'node-a',
+    agent_id: 'agent-missing',
+    state: AGENT_STATE_MISSING,
+    capabilities: [],
+    note: '编译内扫描未命中',
+    detected_bin: null,
+    is_custom: true,
+    scanned_at: '—',
+  },
+  {
+    scan_id: 'scan-unavailable',
+    node_id: 'node-a',
+    agent_id: 'agent-unavailable',
+    state: AGENT_STATE_UNAVAILABLE,
+    capabilities: ['session/list'],
+    note: 'initialize 握手超时',
+    detected_bin: '/opt/bin/unavailable',
+    is_custom: true,
+    scanned_at: '2026-11-28T01:02:04.000Z',
+  },
+  {
+    scan_id: 'scan-unknown',
+    node_id: 'node-a',
+    agent_id: 'agent-unknown',
+    state: AGENT_STATE_UNKNOWN,
+    capabilities: [],
+    note: null,
+    detected_bin: null,
+    is_custom: false,
+    scanned_at: '2026-11-28T01:02:05.000Z',
+  },
+]
+
+describe('AgentTable', () => {
+  it('scopes the panel to its node and keeps an empty bin input by default', () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents: [], loading: false, nodeId: 'node-a' },
+    })
+    expect(wrapper.get('[data-agent-panel]').attributes('aria-label')).toBe('node-a 的 agent')
+    expect((wrapper.get('[data-agent-bin-input]').element as HTMLInputElement).value).toBe('')
+  })
+
+  it('renders an error state from an absent rescan feedback without duplicate status', () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents: [], loading: false, nodeId: 'node-a', rescanning: false },
+    })
+    expect(wrapper.find('[data-agent-rescan-feedback]').exists()).toBe(false)
+  })
+
+  it('renders all agent states with explicit classes, labels, and state dots', () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents, loading: false, nodeId: 'node-a' },
+    })
+    const rows = wrapper.findAll('.fd-agent-table tbody tr')
+    expect(rows).toHaveLength(4)
+    expect(rows.map((row) => row.find('.fd-status').classes())).toEqual([
+      expect.arrayContaining(['fd-status', 'fd-agent-status--ready']),
+      expect.arrayContaining(['fd-status', 'fd-agent-status--missing']),
+      expect.arrayContaining(['fd-status', 'fd-agent-status--unavailable']),
+      expect.arrayContaining(['fd-status', 'fd-agent-status--unknown']),
+    ])
+    expect(rows.map((row) => row.find('.fd-status').text())).toEqual(['可用', '未找到', '不可用', '未知状态'])
+    expect(wrapper.findAll('.fd-status-dot[aria-hidden="true"]')).toHaveLength(4)
+  })
+
+  it('renders capabilities, notes, detected bins, and timestamps without hiding missing data', () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents, loading: false, nodeId: 'node-a' },
+    })
+    const rows = wrapper.findAll('.fd-agent-table tbody tr')
+    expect(rows[0]?.findAll('td').map((cell) => cell.text())).toEqual([
+      'agent-ready',
+      '可用',
+      '/usr/bin/ready',
+      '—',
+      'session/list、session/resume',
+      '2026-11-28T01:02:03.000Z',
+    ])
+    expect(rows[1]?.text()).toContain('编译内扫描未命中')
+    expect(rows[1]?.text()).toContain('手填')
+    expect(rows[1]?.text()).toContain('—')
+    expect(rows[2]?.text()).toContain('initialize 握手超时')
+    expect(rows[3]?.text()).toContain('未知状态')
+  })
+
+  it('shows an empty state and a loading state without a table', () => {
+    const empty = mount(AgentTable, {
+      props: { agents: [], loading: false, nodeId: 'node-a' },
+    })
+    expect(empty.get('.fd-empty').text()).toBe('还没有发现 agent')
+    expect(empty.find('table').exists()).toBe(false)
+
+    const loading = mount(AgentTable, {
+      props: { agents, loading: true, nodeId: 'node-a' },
+    })
+    expect(loading.get('.fd-empty').text()).toBe('加载中…')
+    expect(loading.find('table').exists()).toBe(false)
+  })
+
+  it('shows a readable error and emits retry from the error block', async () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents: [], loading: false, error: 'HTTP 500', nodeId: 'node-a' },
+    })
+    expect(wrapper.get('[role="alert"]').text()).toBe('读取 agent 失败：HTTP 500')
+    const retry = wrapper.get('[data-agent-retry-button]')
+    expect(retry.text()).toBe('重试')
+    await retry.trigger('click')
+    expect(wrapper.emitted('retry')).toEqual([[]])
+  })
+
+  it('emits a compiled-in rescan payload for an empty bin input', async () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents, loading: false, nodeId: 'node-a' },
+    })
+    await wrapper.get('[data-agent-rescan-button]').trigger('click')
+    expect(wrapper.emitted('rescan')).toEqual([[{ nodeId: 'node-a' }]])
+  })
+
+  it('emits a trimmed manual-bin rescan payload and keeps typed text in sync with binInput', async () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents: [], loading: false, nodeId: 'node-b', binInput: '' },
+    })
+    const input = wrapper.get('[data-agent-bin-input]')
+    ;(input.element as HTMLInputElement).value = '  /opt/bin/custom  '
+    await input.trigger('input')
+    await wrapper.get('[data-agent-rescan-button]').trigger('click')
+    expect(wrapper.emitted('rescan')).toEqual([
+      [{ nodeId: 'node-b', bin: '/opt/bin/custom' }],
+    ])
+
+    await wrapper.setProps({ binInput: '/updated/bin' })
+    expect((wrapper.get('[data-agent-bin-input]').element as HTMLInputElement).value).toBe('/updated/bin')
+
+    await wrapper.setProps({ binInput: undefined })
+    expect((wrapper.get('[data-agent-bin-input]').element as HTMLInputElement).value).toBe('')
+  })
+
+  it('disables the controls while a rescan is in flight and shows visible feedback', () => {
+    const wrapper = mount(AgentTable, {
+      props: {
+        agents,
+        loading: false,
+        nodeId: 'node-a',
+        rescanning: true,
+        rescanFeedback: '重扫提交中…',
+      },
+    })
+    const input = wrapper.get('[data-agent-bin-input]')
+    const button = wrapper.get('[data-agent-rescan-button]')
+    expect((input.element as HTMLInputElement).disabled).toBe(true)
+    expect((button.element as HTMLButtonElement).disabled).toBe(true)
+    expect(button.attributes('aria-busy')).toBe('true')
+    expect(wrapper.get('[data-agent-rescan-feedback]').text()).toBe('重扫提交中…')
+  })
+
+  it('treats a non-boolean rescanning prop as idle', async () => {
+    const wrapper = mount(AgentTable, {
+      props: {
+        agents,
+        loading: false,
+        nodeId: 'node-a',
+        rescanning: undefined,
+      },
+    })
+    const button = wrapper.get('[data-agent-rescan-button]')
+    expect((button.element as HTMLButtonElement).disabled).toBe(false)
+    expect(button.attributes('aria-busy')).toBe('false')
+    await button.trigger('click')
+    expect(wrapper.emitted('rescan')).toEqual([[{ nodeId: 'node-a' }]])
+  })
+})

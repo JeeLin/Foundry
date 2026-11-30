@@ -6,7 +6,8 @@ use rusqlite::Row;
 pub const DEVICE_STATUS_ONLINE: &str = "online";
 pub const DEVICE_STATUS_OFFLINE: &str = "offline";
 
-const DEVICE_COLUMNS: &str = "node_id, fingerprint, status, last_heartbeat, meta_json, created_at";
+const DEVICE_COLUMNS: &str =
+    "node_id, fingerprint, display_name, status, last_heartbeat, meta_json, created_at";
 
 /// Columns parsed out of the shipped `agent_scan` DDL. The SELECT projection
 /// and INSERT column list derive from this constant so a drift is caught by
@@ -18,10 +19,11 @@ fn map_device(row: &Row<'_>) -> Result<Device, rusqlite::Error> {
     Ok(Device {
         node_id: row.get(0)?,
         fingerprint: row.get(1)?,
-        status: row.get(2)?,
-        last_heartbeat: row.get(3)?,
-        meta_json: row.get(4)?,
-        created_at: row.get(5)?,
+        display_name: row.get(2)?,
+        status: row.get(3)?,
+        last_heartbeat: row.get(4)?,
+        meta_json: row.get(5)?,
+        created_at: row.get(6)?,
     })
 }
 
@@ -116,6 +118,9 @@ pub struct AgentScan {
 pub struct Device {
     pub node_id: String,
     pub fingerprint: String,
+    /// User-editable label; empty means "not renamed yet" and the UI falls
+    /// back to `node_id`. Never affects identity, heartbeat or scan ownership.
+    pub display_name: String,
     pub status: String,
     pub last_heartbeat: Option<i64>,
     pub meta_json: String,
@@ -141,6 +146,7 @@ impl Storage {
                 "CREATE TABLE IF NOT EXISTS device (
                 node_id TEXT PRIMARY KEY,
                 fingerprint TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL,
                 last_heartbeat INTEGER,
                 meta_json TEXT NOT NULL,
@@ -187,6 +193,7 @@ impl Storage {
             rusqlite::params![
                 device.node_id,
                 device.fingerprint,
+                device.display_name,
                 device.status,
                 device.last_heartbeat,
                 device.meta_json,
@@ -221,6 +228,16 @@ impl Storage {
             rusqlite::params![node_id, DEVICE_STATUS_OFFLINE],
         )?;
         Ok(())
+    }
+
+    /// Set the user-editable display name. `false` means no device matched;
+    /// identity, fingerprint and heartbeat ownership are never touched.
+    pub fn rename_device(&self, node_id: &str, display_name: &str) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE device SET display_name = ?2 WHERE node_id = ?1",
+            rusqlite::params![node_id, display_name],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn upsert_agent_scan(&self, scan: &AgentScan) -> Result<(), StorageError> {
@@ -269,6 +286,7 @@ mod tests {
         Device {
             node_id: node_id.to_string(),
             fingerprint: "a1b2c3d4e5f60718".to_string(),
+            display_name: String::new(),
             status: DEVICE_STATUS_ONLINE.to_string(),
             last_heartbeat: Some(100),
             meta_json: "{}".to_string(),
@@ -440,13 +458,14 @@ mod tests {
         let device = Device {
             node_id: "node-order".to_string(),
             fingerprint: "fingerprint-order".to_string(),
+            display_name: "命名顺序".to_string(),
             status: DEVICE_STATUS_OFFLINE.to_string(),
             last_heartbeat: Some(4242),
             meta_json: "{\"order\":true}".to_string(),
             created_at: 777,
         };
         storage.upsert_device(&device).expect("insert device");
-        let row: (String, String, String, Option<i64>, String, i64) = storage
+        let row: (String, String, String, String, Option<i64>, String, i64) = storage
             .conn
             .query_row(
                 &format!("SELECT {DEVICE_COLUMNS} FROM device WHERE node_id = ?1"),
@@ -459,6 +478,7 @@ mod tests {
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
+                        row.get(6)?,
                     ))
                 },
             )
@@ -468,6 +488,7 @@ mod tests {
             (
                 device.node_id.clone(),
                 device.fingerprint.clone(),
+                device.display_name.clone(),
                 device.status.clone(),
                 device.last_heartbeat,
                 device.meta_json.clone(),
@@ -501,6 +522,51 @@ mod tests {
             .upsert_device(&sample_device("node-1"))
             .expect_err("upsert must fail");
         assert!(matches!(error, StorageError::Query(_)));
+    }
+
+    #[test]
+    fn rename_device_updates_only_display_name_and_reports_missing() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let original = sample_device("node-rename");
+        storage.upsert_device(&original).expect("insert device");
+
+        assert!(storage
+            .rename_device("node-rename", "我的机器")
+            .expect("rename existing"));
+        let renamed = storage
+            .get_device("node-rename")
+            .expect("read renamed")
+            .expect("device exists");
+        assert_eq!(renamed.display_name, "我的机器");
+        assert_eq!(renamed.fingerprint, original.fingerprint);
+        assert_eq!(renamed.status, original.status);
+        assert_eq!(renamed.last_heartbeat, original.last_heartbeat);
+        assert_eq!(renamed.created_at, original.created_at);
+
+        assert!(!storage
+            .rename_device("missing-node", "ghost")
+            .expect("rename missing"));
+        assert_eq!(
+            storage.get_device("missing-node").expect("read missing"),
+            None
+        );
+    }
+
+    #[test]
+    fn rename_device_propagates_query_error() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .conn
+            .execute_batch("DROP TABLE device")
+            .expect("drop device table");
+        assert!(matches!(
+            storage
+                .rename_device("node-1", "name")
+                .expect_err("rename must fail"),
+            StorageError::Query(_)
+        ));
     }
 
     #[test]

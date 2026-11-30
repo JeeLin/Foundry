@@ -273,6 +273,81 @@ pub fn verify_hello(
     Ok(verify(&public_key, msg.as_bytes(), &signature))
 }
 
+/// Byte-level fields covered by an agent-scan signature. The exact canonical
+/// byte layout is shared with the node's packet builder so Hub verification
+/// cannot drift from what the node signed.
+pub struct AgentScanFields<'a> {
+    pub node_id: &'a str,
+    pub fingerprint: &'a str,
+    pub agent_id: &'a str,
+    pub state: &'a str,
+    pub capabilities: &'a [String],
+    pub note: Option<&'a str>,
+    pub detected_bin: Option<&'a str>,
+    pub is_custom: bool,
+    pub scanned_at: i64,
+}
+
+/// Build the canonical string covered by an agent-scan signature.
+pub fn canonical_agent_scan(fields: &AgentScanFields<'_>) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        fields.node_id,
+        fields.fingerprint,
+        fields.agent_id,
+        fields.state,
+        canonical_strings(fields.capabilities),
+        fields.note.unwrap_or(""),
+        fields.detected_bin.unwrap_or(""),
+        fields.is_custom,
+        fields.scanned_at,
+        canonical_hello(fields.node_id, fields.fingerprint, fields.capabilities),
+    )
+}
+
+/// Byte-level view of a signed agent-scan report. The node_id is claimed on
+/// the wire; the fingerprint is derived from the public key and bound into
+/// the signature, so it is deliberately absent from this struct.
+pub struct AgentScanClaim<'a> {
+    pub public_key: &'a [u8],
+    pub signature: &'a [u8],
+    pub claimed_node_id: &'a str,
+    pub agent_id: &'a str,
+    pub state: &'a str,
+    pub capabilities: &'a [String],
+    pub note: Option<&'a str>,
+    pub detected_bin: Option<&'a str>,
+    pub is_custom: bool,
+    pub scanned_at: i64,
+}
+
+/// Fully verify a signed agent-scan report from byte-level inputs.
+///
+/// The claimed node id is checked against the id derived from `public_key`;
+/// a mismatch is a well-formed but invalid report (`Ok(false)`). The
+/// fingerprint is likewise derived rather than trusted from the wire.
+pub fn verify_agent_scan(claim: &AgentScanClaim<'_>) -> Result<bool, IdentityError> {
+    let public_key = verifying_key_from_bytes(claim.public_key)?;
+    let signature = signature_from_bytes(claim.signature)?;
+    let derived_id = node_id(&public_key);
+    if derived_id != claim.claimed_node_id {
+        return Ok(false);
+    }
+    let derived_fp = fingerprint(&public_key);
+    let msg = canonical_agent_scan(&AgentScanFields {
+        node_id: &derived_id,
+        fingerprint: &derived_fp,
+        agent_id: claim.agent_id,
+        state: claim.state,
+        capabilities: claim.capabilities,
+        note: claim.note,
+        detected_bin: claim.detected_bin,
+        is_custom: claim.is_custom,
+        scanned_at: claim.scanned_at,
+    });
+    Ok(verify(&public_key, msg.as_bytes(), &signature))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +559,111 @@ mod tests {
             Err(IdentityError::InvalidSignature)
         );
     }
+    #[test]
+    fn canonical_agent_scan_verification_binds_every_field_and_identity() {
+        let key_pair = KeyPair::generate();
+        let public_key = key_pair.public_key();
+        let id = node_id(&public_key);
+        let fp = fingerprint(&public_key);
+        let caps = vec!["prompt/image".to_owned(), "session/list".to_owned()];
+        let canonical = canonical_agent_scan(&AgentScanFields {
+            node_id: &id,
+            fingerprint: &fp,
+            agent_id: "agent-1",
+            state: "ready",
+            capabilities: &caps,
+            note: Some("ok"),
+            detected_bin: Some("/bin/agent"),
+            is_custom: true,
+            scanned_at: 1234,
+        });
+        let signature = signature_bytes(&sign(&key_pair, canonical.as_bytes()));
+        let pub_bytes = public_key_bytes(&public_key);
+
+        assert!(verify_agent_scan(&AgentScanClaim {
+            public_key: &pub_bytes,
+            signature: &signature,
+            claimed_node_id: &id,
+            agent_id: "agent-1",
+            state: "ready",
+            capabilities: &caps,
+            note: Some("ok"),
+            detected_bin: Some("/bin/agent"),
+            is_custom: true,
+            scanned_at: 1234,
+        })
+        .expect("valid scan report"));
+        assert!(!verify_agent_scan(&AgentScanClaim {
+            public_key: &pub_bytes,
+            signature: &signature,
+            claimed_node_id: "victim",
+            agent_id: "agent-1",
+            state: "ready",
+            capabilities: &caps,
+            note: Some("ok"),
+            detected_bin: Some("/bin/agent"),
+            is_custom: true,
+            scanned_at: 1234,
+        })
+        .expect("spoofed node id"));
+        assert!(!verify_agent_scan(&AgentScanClaim {
+            public_key: &pub_bytes,
+            signature: &signature,
+            claimed_node_id: &id,
+            agent_id: "agent-1",
+            state: "ready",
+            capabilities: &caps,
+            note: Some("tampered"),
+            detected_bin: Some("/bin/agent"),
+            is_custom: true,
+            scanned_at: 1234,
+        })
+        .expect("tampered note"));
+        assert!(!verify_agent_scan(&AgentScanClaim {
+            public_key: &pub_bytes,
+            signature: &signature,
+            claimed_node_id: &id,
+            agent_id: "agent-1",
+            state: "ready",
+            capabilities: &caps,
+            note: Some("ok"),
+            detected_bin: Some("/bin/agent"),
+            is_custom: true,
+            scanned_at: 5678,
+        })
+        .expect("tampered timestamp"));
+        assert_eq!(
+            verify_agent_scan(&AgentScanClaim {
+                public_key: &[0u8; 5],
+                signature: &signature,
+                claimed_node_id: &id,
+                agent_id: "agent-1",
+                state: "ready",
+                capabilities: &caps,
+                note: None,
+                detected_bin: None,
+                is_custom: false,
+                scanned_at: 1234,
+            }),
+            Err(IdentityError::InvalidPublicKey)
+        );
+        assert_eq!(
+            verify_agent_scan(&AgentScanClaim {
+                public_key: &pub_bytes,
+                signature: &[0u8; 5],
+                claimed_node_id: &id,
+                agent_id: "agent-1",
+                state: "ready",
+                capabilities: &caps,
+                note: None,
+                detected_bin: None,
+                is_custom: false,
+                scanned_at: 1234,
+            }),
+            Err(IdentityError::InvalidSignature)
+        );
+    }
+
     #[test]
     fn canonical_encodings_bind_array_boundaries() {
         let two = vec!["acp".to_owned(), "session/list".to_owned()];

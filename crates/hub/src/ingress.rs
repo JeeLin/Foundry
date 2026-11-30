@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::{Command, HeartbeatPacket, HelloAck, HelloPacket};
-use storage::{Device, Storage, DEVICE_STATUS_ONLINE};
+use protocol::{AgentScanReportPacket, Command, HeartbeatPacket, HelloAck, HelloPacket};
+use storage::{AgentScan, Device, Storage, DEVICE_STATUS_ONLINE};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -61,12 +61,10 @@ impl From<protocol::ProtocolError> for IngressError {
 
 impl From<storage::StorageError> for IngressError {
     fn from(error: storage::StorageError) -> Self {
-        let detail = match error {
-            storage::StorageError::Open(source) | storage::StorageError::Query(source) => {
-                source.to_string()
-            }
+        let detail = match &error {
+            storage::StorageError::Open(source) | storage::StorageError::Query(source) => source,
         };
-        Self::Storage(detail)
+        Self::Storage(detail.to_string())
     }
 }
 
@@ -100,9 +98,16 @@ pub fn handle_hello(
     if !ok {
         return Err(IngressError::Unauthorized("bad hello signature".into()));
     }
+    // A reconnecting device must keep its user-assigned display name: hello
+    // carries only identity, never a client-supplied name.
+    let display_name = storage
+        .get_device(&packet.hello.node_id)?
+        .map(|device| device.display_name)
+        .unwrap_or_default();
     storage.upsert_device(&Device {
         node_id: packet.hello.node_id.clone(),
         fingerprint: packet.hello.fingerprint.clone(),
+        display_name,
         status: DEVICE_STATUS_ONLINE.into(),
         last_heartbeat: Some(now),
         meta_json: serde_json::json!({ "capabilities": packet.hello.capabilities }).to_string(),
@@ -153,6 +158,7 @@ pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(
     storage.upsert_device(&Device {
         node_id: hb.node_id.clone(),
         fingerprint: existing.fingerprint,
+        display_name: existing.display_name,
         status: DEVICE_STATUS_ONLINE.into(),
         last_heartbeat: Some(received_at),
         meta_json: serde_json::json!({
@@ -163,6 +169,56 @@ pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(
         })
         .to_string(),
         created_at: existing.created_at,
+    })?;
+    Ok(())
+}
+
+/// Verify a signed agent-scan report and persist it. The node must already
+/// have completed a hello on the same connection, so a report cannot be
+/// injected by a different device or before device identity is established.
+pub fn handle_agent_scan(
+    packet: &AgentScanReportPacket,
+    storage: &Storage,
+) -> Result<(), IngressError> {
+    let valid = identity::verify_agent_scan(&identity::AgentScanClaim {
+        public_key: &packet.public_key,
+        signature: &packet.signature,
+        claimed_node_id: &packet.node_id,
+        agent_id: &packet.agent_id,
+        state: packet.state.as_str(),
+        capabilities: &packet.capabilities,
+        note: packet.note.as_deref(),
+        detected_bin: packet.detected_bin.as_deref(),
+        is_custom: packet.is_custom,
+        scanned_at: packet.scanned_at,
+    })
+    .map_err(|_| IngressError::Unauthorized("agent scan identity or signature rejected".into()))?;
+    if !valid {
+        return Err(IngressError::Unauthorized(
+            "agent scan identity or signature rejected".into(),
+        ));
+    }
+    // A Vec<String> serializes infallibly; build the JSON value directly so
+    // there is no unreachable error branch to fake coverage for.
+    let capabilities_json = serde_json::Value::Array(
+        packet
+            .capabilities
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect(),
+    )
+    .to_string();
+    storage.upsert_agent_scan(&AgentScan {
+        scan_id: format!("{}:{}", packet.node_id, packet.agent_id),
+        node_id: packet.node_id.clone(),
+        agent_id: packet.agent_id.clone(),
+        state: packet.state.as_str().to_owned(),
+        capabilities_json,
+        note: packet.note.clone(),
+        detected_bin: packet.detected_bin.clone(),
+        is_custom: packet.is_custom,
+        scanned_at: packet.scanned_at,
     })?;
     Ok(())
 }
@@ -199,6 +255,7 @@ enum CommandDecision {
         timestamp: i64,
     },
     Heartbeat(protocol::HeartbeatPacket),
+    AgentScan(AgentScanReportPacket),
     Shutdown,
     Ignore,
 }
@@ -220,12 +277,19 @@ fn decide_command(
             }
             Ok(CommandDecision::Heartbeat(packet))
         }
+        Ok(Command::AgentScanReport(packet)) => {
+            if registered.as_deref() != Some(packet.node_id.as_str()) {
+                return Err(IngressError::Unauthorized(
+                    "agent scan identity or signature rejected".into(),
+                ));
+            }
+            Ok(CommandDecision::AgentScan(packet))
+        }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
-        // Scan frames are defined in subtask 1; the agent-scan handling is
-        // wired in subtask 3. Until then they are acknowledged and ignored
-        // rather than treated as fatal, matching the "unknown message does
-        // not crash" contract.
-        Ok(Command::ScanAgents(_)) | Ok(Command::AgentScanReport(_)) => Ok(CommandDecision::Ignore),
+        // ScanAgents is Hub → node only. A node sending one to the Hub is
+        // ignored rather than treated as fatal, matching the "unknown message
+        // does not crash" contract.
+        Ok(Command::ScanAgents(_)) => Ok(CommandDecision::Ignore),
         Err(error) => {
             eprintln!("ingress ignoring undecodable frame: {error}");
             Ok(CommandDecision::Ignore)
@@ -251,6 +315,10 @@ pub fn handle_command(
         }
         CommandDecision::Heartbeat(packet) => {
             handle_heartbeat(&packet, storage)?;
+            Ok((None, false))
+        }
+        CommandDecision::AgentScan(packet) => {
+            handle_agent_scan(&packet, storage)?;
             Ok((None, false))
         }
         CommandDecision::Shutdown => Ok((None, true)),
@@ -285,6 +353,11 @@ impl StorageActor {
             }
             CommandDecision::Heartbeat(packet) => {
                 self.apply(move |storage| handle_heartbeat(&packet, storage))
+                    .await?;
+                Ok((None, false))
+            }
+            CommandDecision::AgentScan(packet) => {
+                self.apply(move |storage| handle_agent_scan(&packet, storage))
                     .await?;
                 Ok((None, false))
             }
@@ -431,7 +504,7 @@ mod tests {
     use identity::{
         canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
     };
-    use protocol::Heartbeat;
+    use protocol::{AgentState, Heartbeat, ScanAgentsRequest};
     use std::sync::atomic::AtomicUsize;
     use test_support::TempDb;
     use tokio::io::AsyncWriteExt;
@@ -505,6 +578,41 @@ mod tests {
         let db = ingress_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         (db, storage)
+    }
+
+    fn valid_scan_packet(key_pair: &KeyPair, node_id: &str) -> protocol::AgentScanReportPacket {
+        let public_key = key_pair.public_key();
+        let capabilities = vec!["prompt/image".to_owned(), "session/list".to_owned()];
+        let canonical = identity::canonical_agent_scan(&identity::AgentScanFields {
+            node_id,
+            fingerprint: &fingerprint(&public_key),
+            agent_id: "dsh",
+            state: AgentState::Ready.as_str(),
+            capabilities: &capabilities,
+            note: Some("ok"),
+            detected_bin: Some("/bin/dsh"),
+            is_custom: false,
+            scanned_at: 1234,
+        });
+        protocol::AgentScanReportPacket {
+            node_id: node_id.to_owned(),
+            agent_id: "dsh".to_owned(),
+            state: AgentState::Ready,
+            capabilities,
+            note: Some("ok".to_owned()),
+            detected_bin: Some("/bin/dsh".to_owned()),
+            is_custom: false,
+            scanned_at: 1234,
+            signature: signature_bytes(&sign(key_pair, canonical.as_bytes())),
+            public_key: public_key_bytes(&public_key),
+        }
+    }
+
+    fn assert_unauthorized_scan(error: IngressError) {
+        assert!(
+            matches!(&error, IngressError::Unauthorized(detail) if detail == "agent scan identity or signature rejected"),
+            "unexpected rejection reason: {error:?}"
+        );
     }
 
     fn start_actor(storage: Storage) -> (StorageActor, tokio::task::JoinHandle<()>) {
@@ -639,6 +747,7 @@ mod tests {
             .upsert_device(&Device {
                 node_id: hello.hello.node_id.clone(),
                 fingerprint: String::new(),
+                display_name: String::new(),
                 status: DEVICE_STATUS_ONLINE.into(),
                 last_heartbeat: None,
                 meta_json: "{}".into(),
@@ -846,10 +955,9 @@ mod tests {
             "last_heartbeat {recorded} must be Hub receive time in [{hb_before}, {hb_after}]"
         );
 
-        // Scan frames are defined by the protocol layer but the agent-scan
-        // handling is wired in a later subtask; until then they must be
-        // acknowledged with no reply and must not terminate the connection.
-        let scan_request = Command::ScanAgents(protocol::ScanAgentsRequest {
+        // Hub → node scan requests are ignored on the ingress side; node → Hub
+        // reports are stored only with a prior hello on this connection.
+        let scan_request = Command::ScanAgents(ScanAgentsRequest {
             agent_id: "dsh".to_owned(),
             bin: None,
         });
@@ -857,22 +965,18 @@ mod tests {
             .expect("scan request ignored");
         assert!(reply.is_none());
         assert!(!stop);
-        let scan_report = Command::AgentScanReport(protocol::AgentScanReportPacket {
-            node_id: packet.hello.node_id.clone(),
-            agent_id: "dsh".to_owned(),
-            state: protocol::AgentState::Ready,
-            capabilities: Vec::new(),
-            note: None,
-            detected_bin: None,
-            is_custom: false,
-            scanned_at: 42,
-            signature: Vec::new(),
-            public_key: Vec::new(),
-        });
-        let (reply, stop) = handle_command(Ok(scan_report), &storage, &mut registered)
-            .expect("scan report ignored");
+        let scan_report = valid_scan_packet(&key_pair, &packet.hello.node_id);
+        let (reply, stop) = handle_command(
+            Ok(Command::AgentScanReport(scan_report)),
+            &storage,
+            &mut registered,
+        )
+        .expect("valid scan report stored");
         assert!(reply.is_none());
         assert!(!stop);
+        let scans = storage.list_agent_scans().expect("list scans");
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].scan_id, format!("{}:dsh", packet.hello.node_id));
 
         let (reply, stop) = handle_command(Ok(Command::Shutdown), &storage, &mut registered)
             .expect("shutdown command");
@@ -893,6 +997,68 @@ mod tests {
         let error = handle_command(Ok(Command::Hello(malformed)), &storage, &mut registered)
             .expect_err("malformed fingerprint rejected");
         assert!(error.to_string().contains("fingerprint does not match"));
+    }
+
+    #[test]
+    fn agent_scan_rejects_unregistered_spoofed_and_tampered_packets() {
+        let (_db, storage) = sample_storage();
+        let key_pair = KeyPair::generate();
+        let node_id = node_id(&key_pair.public_key());
+        let valid = valid_scan_packet(&key_pair, &node_id);
+
+        let mut unregistered = None;
+        let error = handle_command(
+            Ok(Command::AgentScanReport(valid.clone())),
+            &storage,
+            &mut unregistered,
+        )
+        .expect_err("unregistered report");
+        assert_unauthorized_scan(error);
+        assert!(storage.list_agent_scans().expect("list scans").is_empty());
+
+        handle_hello(&valid_packet(&key_pair), &storage, 100).expect("register device");
+        let mut spoofed = valid.clone();
+        spoofed.node_id = "00000000000000000000000000000000".to_owned();
+        let error = handle_agent_scan(&spoofed, &storage).expect_err("spoofed node id");
+        assert_unauthorized_scan(error);
+
+        let mut tampered = valid.clone();
+        if let Some(first) = tampered.signature.first_mut() {
+            *first ^= 0x01;
+        }
+        let error = handle_agent_scan(&tampered, &storage).expect_err("tampered signature");
+        assert_unauthorized_scan(error);
+
+        let mut bad_bytes = valid.clone();
+        bad_bytes.public_key = vec![0; 5];
+        let error = handle_agent_scan(&bad_bytes, &storage).expect_err("bad public key");
+        assert_unauthorized_scan(error);
+        assert!(storage.list_agent_scans().expect("list scans").is_empty());
+    }
+
+    #[test]
+    fn agent_scan_upserts_deterministic_scan_id() {
+        let (_db, storage) = sample_storage();
+        let key_pair = KeyPair::generate();
+        let node_id = node_id(&key_pair.public_key());
+        let valid = valid_scan_packet(&key_pair, &node_id);
+        handle_agent_scan(&valid, &storage).expect("store first scan");
+        handle_agent_scan(&valid, &storage).expect("overwrite with rescan");
+
+        let scans = storage.list_agent_scans().expect("list scans");
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].scan_id, format!("{node_id}:dsh"));
+        assert_eq!(scans[0].node_id, node_id);
+        assert_eq!(scans[0].agent_id, "dsh");
+        assert_eq!(scans[0].state, "ready");
+        assert_eq!(
+            scans[0].capabilities_json,
+            serde_json::json!(["prompt/image", "session/list"]).to_string()
+        );
+        assert_eq!(scans[0].note.as_deref(), Some("ok"));
+        assert_eq!(scans[0].detected_bin.as_deref(), Some("/bin/dsh"));
+        assert!(!scans[0].is_custom);
+        assert_eq!(scans[0].scanned_at, 1234);
     }
 
     #[tokio::test]
@@ -933,6 +1099,42 @@ mod tests {
         assert!(reply.is_none());
         assert!(!stop);
         assert_eq!(registered.as_deref(), Some(packet.hello.node_id.as_str()));
+
+        let scan_packet = valid_scan_packet(&key_pair, &packet.hello.node_id);
+        let (reply, stop) = actor
+            .handle_command(
+                Ok(Command::AgentScanReport(scan_packet.clone())),
+                &mut registered,
+            )
+            .await
+            .expect("scan report through actor");
+        assert!(reply.is_none());
+        assert!(!stop);
+        let mut actor_unregistered = None;
+        let error = actor
+            .handle_command(
+                Ok(Command::AgentScanReport(scan_packet.clone())),
+                &mut actor_unregistered,
+            )
+            .await
+            .expect_err("actor scan without prior hello");
+        assert_unauthorized_scan(error);
+        let mut spoofed = scan_packet.clone();
+        spoofed.node_id = "00000000000000000000000000000000".to_owned();
+        let error = actor
+            .handle_command(Ok(Command::AgentScanReport(spoofed)), &mut registered)
+            .await
+            .expect_err("actor rejects spoofed scan");
+        assert_unauthorized_scan(error);
+        let mut tampered = scan_packet;
+        if let Some(first) = tampered.signature.first_mut() {
+            *first ^= 0x01;
+        }
+        let error = actor
+            .handle_command(Ok(Command::AgentScanReport(tampered)), &mut registered)
+            .await
+            .expect_err("actor rejects tampered scan");
+        assert_unauthorized_scan(error);
 
         let (reply, stop) = actor
             .handle_command(Ok(Command::Shutdown), &mut registered)
