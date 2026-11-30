@@ -8,6 +8,12 @@ pub const DEVICE_STATUS_OFFLINE: &str = "offline";
 
 const DEVICE_COLUMNS: &str = "node_id, fingerprint, status, last_heartbeat, meta_json, created_at";
 
+/// Columns parsed out of the shipped `agent_scan` DDL. The SELECT projection
+/// and INSERT column list derive from this constant so a drift is caught by
+/// SQLite rather than silently binding the wrong value.
+const AGENT_SCAN_COLUMNS: &str =
+    "scan_id, node_id, agent_id, state, capabilities_json, note, detected_bin, is_custom, scanned_at";
+
 fn map_device(row: &Row<'_>) -> Result<Device, rusqlite::Error> {
     Ok(Device {
         node_id: row.get(0)?,
@@ -54,6 +60,56 @@ fn upsert_device_sql() -> String {
 pub enum StorageError {
     Open(rusqlite::Error),
     Query(rusqlite::Error),
+}
+
+fn map_agent_scan(row: &Row<'_>) -> Result<AgentScan, rusqlite::Error> {
+    Ok(AgentScan {
+        scan_id: row.get(0)?,
+        node_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        state: row.get(3)?,
+        capabilities_json: row.get(4)?,
+        note: row.get(5)?,
+        detected_bin: row.get(6)?,
+        is_custom: row.get(7)?,
+        scanned_at: row.get(8)?,
+    })
+}
+
+fn agent_scan_column_names() -> Vec<&'static str> {
+    AGENT_SCAN_COLUMNS.split(',').map(str::trim).collect()
+}
+
+fn agent_scan_placeholders() -> Vec<String> {
+    (1..=agent_scan_column_names().len())
+        .map(|index| format!("?{index}"))
+        .collect()
+}
+
+fn upsert_agent_scan_sql() -> String {
+    let updates = agent_scan_column_names()
+        .into_iter()
+        .filter(|column| *column != "scan_id")
+        .map(|column| format!("{column} = excluded.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "INSERT INTO agent_scan ({AGENT_SCAN_COLUMNS}) VALUES ({}) ON CONFLICT(scan_id) DO UPDATE SET {updates}",
+        agent_scan_placeholders().join(", ")
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentScan {
+    pub scan_id: String,
+    pub node_id: String,
+    pub agent_id: String,
+    pub state: String,
+    pub capabilities_json: String,
+    pub note: Option<String>,
+    pub detected_bin: Option<String>,
+    pub is_custom: bool,
+    pub scanned_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +221,32 @@ impl Storage {
             rusqlite::params![node_id, DEVICE_STATUS_OFFLINE],
         )?;
         Ok(())
+    }
+
+    pub fn upsert_agent_scan(&self, scan: &AgentScan) -> Result<(), StorageError> {
+        self.conn.execute(
+            &upsert_agent_scan_sql(),
+            rusqlite::params![
+                scan.scan_id,
+                scan.node_id,
+                scan.agent_id,
+                scan.state,
+                scan.capabilities_json,
+                scan.note,
+                scan.detected_bin,
+                scan.is_custom,
+                scan.scanned_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_scans(&self) -> Result<Vec<AgentScan>, StorageError> {
+        let sql = format!("SELECT {AGENT_SCAN_COLUMNS} FROM agent_scan ORDER BY node_id, agent_id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_agent_scan)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
     }
 }
 
@@ -466,5 +548,103 @@ mod tests {
             .expect("drop device table");
         let error = storage.list_devices().expect_err("list_devices must fail");
         assert!(matches!(error, StorageError::Query(_)));
+    }
+
+    fn sample_agent_scan(scan_id: &str, node_id: &str, agent_id: &str) -> AgentScan {
+        AgentScan {
+            scan_id: scan_id.to_owned(),
+            node_id: node_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            state: "ready".to_owned(),
+            capabilities_json: "[]".to_owned(),
+            note: None,
+            detected_bin: Some("/usr/bin/codex".to_owned()),
+            is_custom: false,
+            scanned_at: 1,
+        }
+    }
+
+    #[test]
+    fn upsert_and_list_agent_scans_sorted_and_overwritten() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        assert!(storage.list_agent_scans().expect("list empty").is_empty());
+
+        storage
+            .upsert_agent_scan(&sample_agent_scan("s-2", "node-1", "b-agent"))
+            .expect("insert b");
+        storage
+            .upsert_agent_scan(&sample_agent_scan("s-1", "node-1", "a-agent"))
+            .expect("insert a");
+        let scans = storage.list_agent_scans().expect("list scans");
+        let ids: Vec<&str> = scans.iter().map(|scan| scan.agent_id.as_str()).collect();
+        assert_eq!(ids, vec!["a-agent", "b-agent"]);
+
+        let updated = AgentScan {
+            state: "unavailable".to_owned(),
+            note: Some("timeout".to_owned()),
+            scanned_at: 2,
+            ..sample_agent_scan("s-1", "node-1", "a-agent")
+        };
+        storage
+            .upsert_agent_scan(&updated)
+            .expect("update existing scan_id");
+        let scans = storage.list_agent_scans().expect("list updated");
+        let first = scans
+            .iter()
+            .find(|scan| scan.scan_id == "s-1")
+            .expect("scan exists");
+        assert_eq!(first.state, "unavailable");
+        assert_eq!(first.note.as_deref(), Some("timeout"));
+        assert_eq!(first.scanned_at, 2);
+    }
+
+    #[test]
+    fn agent_scan_sql_is_derived_from_shipped_ddl() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let mut stmt = storage
+            .conn
+            .prepare("PRAGMA table_info(agent_scan)")
+            .expect("prepare table_info");
+        let table_columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query table_info")
+            .collect::<Result<_, _>>()
+            .expect("collect columns");
+        assert_eq!(
+            agent_scan_column_names(),
+            table_columns.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        let sql = upsert_agent_scan_sql();
+        assert_eq!(
+            agent_scan_placeholders(),
+            (1..=table_columns.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(sql.contains("state = excluded.state"));
+        assert!(!sql.contains("scan_id = excluded.scan_id"));
+        assert!(storage.conn.prepare(&sql).is_ok());
+    }
+
+    #[test]
+    fn agent_scan_queries_propagate_query_errors() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .conn
+            .execute_batch("DROP TABLE agent_scan")
+            .expect("drop agent_scan table");
+        assert!(matches!(
+            storage
+                .upsert_agent_scan(&sample_agent_scan("s", "n", "a"))
+                .expect_err("upsert must fail"),
+            StorageError::Query(_)
+        ));
+        assert!(matches!(
+            storage.list_agent_scans().expect_err("list must fail"),
+            StorageError::Query(_)
+        ));
     }
 }

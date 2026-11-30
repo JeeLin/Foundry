@@ -221,6 +221,11 @@ fn decide_command(
             Ok(CommandDecision::Heartbeat(packet))
         }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
+        // Scan frames are defined in subtask 1; the agent-scan handling is
+        // wired in subtask 3. Until then they are acknowledged and ignored
+        // rather than treated as fatal, matching the "unknown message does
+        // not crash" contract.
+        Ok(Command::ScanAgents(_)) | Ok(Command::AgentScanReport(_)) => Ok(CommandDecision::Ignore),
         Err(error) => {
             eprintln!("ingress ignoring undecodable frame: {error}");
             Ok(CommandDecision::Ignore)

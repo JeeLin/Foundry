@@ -58,7 +58,57 @@ pub fn now_millis() -> Result<i64, ClockError> {
 pub enum Command {
     Hello(HelloPacket),
     Heartbeat(HeartbeatPacket),
+    /// Hub → node: ask the node to (re)scan ACP agents, optionally testing a
+    /// manually supplied binary path.
+    ScanAgents(ScanAgentsRequest),
+    /// node → Hub: signed scan results for one agent on one node.
+    AgentScanReport(AgentScanReportPacket),
     Shutdown,
+}
+
+/// Hub → node scan request. `bin` is the手填 bin path; `None` means scan the
+/// compiled-in support list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanAgentsRequest {
+    pub agent_id: String,
+    pub bin: Option<String>,
+}
+
+/// node → Hub scan result. Fields mirror the `agent_scan` DDL in storage; the
+/// signature and public key reuse the device-identity proof path so a forged
+/// node cannot inject statuses for someone else.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentScanReportPacket {
+    pub node_id: String,
+    pub agent_id: String,
+    pub state: AgentState,
+    pub capabilities: Vec<String>,
+    pub note: Option<String>,
+    pub detected_bin: Option<String>,
+    pub is_custom: bool,
+    pub scanned_at: i64,
+    pub signature: Vec<u8>,
+    pub public_key: Vec<u8>,
+}
+
+/// Three-state result of the 2-second `initialize` probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Missing,
+    Unavailable,
+    Ready,
+}
+
+impl AgentState {
+    /// Stable wire string stored in `agent_scan.state`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Unavailable => "unavailable",
+            Self::Ready => "ready",
+        }
+    }
 }
 
 /// Acknowledgement returned by the Hub after a valid hello handshake.
@@ -218,6 +268,49 @@ mod tests {
         }
     }
 
+    fn sample_scan_request() -> ScanAgentsRequest {
+        ScanAgentsRequest {
+            agent_id: "dsh".to_owned(),
+            bin: Some("/usr/local/bin/dsh".to_owned()),
+        }
+    }
+
+    fn sample_scan_report() -> AgentScanReportPacket {
+        AgentScanReportPacket {
+            node_id: "node-a".to_owned(),
+            agent_id: "dsh".to_owned(),
+            state: AgentState::Ready,
+            capabilities: vec!["session/list".to_owned(), "session/resume".to_owned()],
+            note: None,
+            detected_bin: Some("/usr/local/bin/dsh".to_owned()),
+            is_custom: true,
+            scanned_at: 1_700_000_000,
+            signature: vec![0x11; 16],
+            public_key: vec![0x01; 32],
+        }
+    }
+
+    #[test]
+    fn scan_request_round_trip() {
+        let request = sample_scan_request();
+        let frame = encode(&request).expect("encode scan request");
+        let decoded: ScanAgentsRequest = decode(&frame).expect("decode scan request");
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn scan_report_round_trip_and_state_strings() {
+        let report = sample_scan_report();
+        let frame = encode(&report).expect("encode scan report");
+        let decoded: AgentScanReportPacket = decode(&frame).expect("decode scan report");
+        assert_eq!(decoded, report);
+        assert_eq!(AgentState::Missing.as_str(), "missing");
+        assert_eq!(AgentState::Unavailable.as_str(), "unavailable");
+        assert_eq!(AgentState::Ready.as_str(), "ready");
+        let state_frame = encode(&AgentState::Ready).expect("encode state");
+        assert_eq!(state_frame, r#""ready""#);
+    }
+
     #[test]
     fn heartbeat_packet_round_trip() {
         let packet = sample_heartbeat_packet();
@@ -240,6 +333,8 @@ mod tests {
         for command in [
             Command::Hello(sample_hello_packet()),
             Command::Heartbeat(sample_heartbeat_packet()),
+            Command::ScanAgents(sample_scan_request()),
+            Command::AgentScanReport(sample_scan_report()),
             Command::Shutdown,
         ] {
             let frame = encode(&command).expect("encode command");
