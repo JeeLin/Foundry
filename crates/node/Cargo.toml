@@ -8,6 +8,7 @@ name = "fdcli"
 path = "src/main.rs"
 
 [dependencies]
+acp.workspace = true
 identity.workspace = true
 protocol.workspace = true
 tokio.workspace = true

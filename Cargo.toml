@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hub", "crates/storage", "crates/protocol", "crates/identity", "crates/node", "crates/test-support"]
+members = ["crates/hub", "crates/storage", "crates/protocol", "crates/identity", "crates/node", "crates/test-support", "crates/acp"]
 
 [workspace.package]
 edition = "2021"
@@ -12,6 +12,8 @@ pbkdf2 = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+agent-client-protocol-schema = "1"
+acp = { path = "crates/acp" }
 ed25519-dalek = "2"
 sha2 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }

@@ -47,6 +47,14 @@ run = "cd packages/web && bun run test:coverage"
 description = "Frontend production build via bun"
 run = "cd packages/web && bun run build"
 
+[tasks.fdcli]
+description = "Run the fdcli node process with the given arguments"
+run = "cargo run -p node --bin fdcli --"
+
+[tasks.fdcli-scan]
+description = "Run one ACP agent scan on this machine"
+run = "cargo run -p node --bin fdcli -- scan"
+
 [tasks.ci]
 description = "Full gate suite; every gate is a dependency, recorded individually"
 depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]

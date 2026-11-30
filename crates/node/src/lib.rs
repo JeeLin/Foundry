@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use identity::KeyPair;
-use protocol::{Command, Heartbeat, HeartbeatPacket, Hello, HelloPacket};
+use protocol::{
+    AgentScanReportPacket, AgentState, Command, Heartbeat, HeartbeatPacket, Hello, HelloPacket,
+    ScanAgentsRequest,
+};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -203,6 +206,345 @@ pub async fn send_heartbeat_loop(
 /// Current Unix time in milliseconds, with a readable error on clock failure.
 fn now_millis() -> Result<i64, NodeError> {
     protocol::now_millis().map_err(|error| NodeError::Transport(error.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// ACP agent scan (subtask 2)
+// ---------------------------------------------------------------------------
+
+/// ACP-capable binaries compiled into the binary. This list ships with a
+/// release; scanning never fetches it from the network and never updates it.
+pub const ACP_SUPPORT_LIST: &[&str] = &["dsh", "opencode", "claude"];
+
+/// Timeout applied to every ACP initialize handshake.
+pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Full outcome of one initialize probe, including the fields needed for the
+/// signed report.
+#[derive(Debug)]
+pub struct ProbeResult {
+    pub state: AgentState,
+    pub capabilities: Vec<String>,
+    pub note: Option<String>,
+}
+
+/// Resolve `bin` against a `PATH` value. A bin containing a path separator is
+/// treated as an explicit path; otherwise the first executable match wins.
+pub fn find_bin(bin: &str, path: &str) -> Option<std::path::PathBuf> {
+    if bin.contains(std::path::MAIN_SEPARATOR) {
+        let candidate = std::path::PathBuf::from(bin);
+        return is_executable(&candidate).then_some(candidate);
+    }
+    for dir in std::env::split_paths(path) {
+        let candidate = dir.join(bin);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Whether `path` is an executable regular file.
+fn is_executable(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(path) {
+            Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Probe a binary name on the current process `PATH`.
+pub fn probe_initialize(bin: &str, timeout: Duration) -> AgentState {
+    probe_by_path(bin, &path_env(), timeout).state
+}
+
+/// Resolve then probe a binary; kept separate so tests can inject a PATH.
+fn probe_by_path(bin: &str, path: &str, timeout: Duration) -> ProbeResult {
+    match find_bin(bin, path) {
+        Some(candidate) => probe_path_initialize(&candidate, timeout),
+        None => ProbeResult {
+            state: AgentState::Missing,
+            capabilities: Vec::new(),
+            note: Some(format!("{bin} not found on PATH")),
+        },
+    }
+}
+
+/// Probe one resolved executable with the ACP initialize JSON-RPC request.
+fn probe_path_initialize(path: &std::path::Path, timeout: Duration) -> ProbeResult {
+    match probe_path_result(path, timeout) {
+        Ok(result) => result,
+        Err(error) => unavailable(error),
+    }
+}
+
+/// Fallible body of [`probe_path_initialize`]. Every error is a readable
+/// string; the public probe maps it to `Unavailable`.
+fn probe_path_result(path: &std::path::Path, timeout: Duration) -> Result<ProbeResult, String> {
+    let mut child = spawn_probe(path)?;
+    write_initialize_request(&mut child)?;
+    let line = match read_one_line_with_timeout(&mut child, timeout)? {
+        Some(line) => line,
+        None => {
+            terminate(&mut child);
+            return Err("agent closed stdout without an initialize result".to_owned());
+        }
+    };
+    let result = match acp::decode_initialize_result(line.trim()) {
+        Ok(result) => result,
+        Err(error) => {
+            terminate(&mut child);
+            return Err(error.to_string());
+        }
+    };
+    let probe = match child.wait() {
+        Ok(status) if status.success() => ready(&result),
+        _ => unavailable("agent did not exit successfully".to_owned()),
+    };
+    Ok(probe)
+}
+
+/// Spawn an agent with a sanitized environment: `GIT_*` and `SSH_*` variables
+/// are never passed to a scanned binary.
+fn spawn_probe(path: &std::path::Path) -> Result<std::process::Child, String> {
+    std::process::Command::new(path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env_clear()
+        .env("PATH", path_env())
+        .envs(sanitized_environment())
+        .spawn()
+        .map_err(|error| format!("cannot start {}: {error}", path.display()))
+}
+
+/// Write one newline-terminated ACP initialize request to the child's stdin.
+fn write_initialize_request(child: &mut std::process::Child) -> Result<(), String> {
+    let mut stdin = child.stdin.take().ok_or("stdin unavailable".to_owned())?;
+    let request = format!("{}\n", acp::initialize_request_line());
+    std::io::Write::write_all(&mut stdin, request.as_bytes())
+        .map_err(|error| format!("initialize write failed: {error}"))
+}
+
+/// Read one line from the child's stdout within `timeout`. A timeout kills and
+/// reaps the child so a hung agent never leaks a process.
+fn read_one_line_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    let stdout = child.stdout.take().ok_or("stdout unavailable".to_owned())?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut line = String::new();
+        let size = std::io::BufReader::new(stdout)
+            .read_line(&mut line)
+            .unwrap_or_default();
+        let _sent = sender.send((size, line));
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok((0, _)) => Ok(None),
+        Ok((_, line)) => Ok(Some(line)),
+        Err(_) => {
+            terminate(child);
+            Err("initialize timed out".to_owned())
+        }
+    }
+}
+
+/// Best-effort termination and reaping of a probe child.
+fn terminate(child: &mut std::process::Child) {
+    let _killed = child.kill();
+    let _waited = child.wait();
+}
+
+/// Current process PATH, with a safe default when unset.
+fn path_env() -> String {
+    std::env::var("PATH").unwrap_or_default()
+}
+
+/// Environment variables safe to pass to an agent probe. `GIT_*` and `SSH_*`
+/// are deliberately excluded so a scan cannot leak credentials.
+fn sanitized_environment() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(key, _)| !key.starts_with("GIT_") && !key.starts_with("SSH_"))
+        .collect()
+}
+
+fn unavailable(note: String) -> ProbeResult {
+    ProbeResult {
+        state: AgentState::Unavailable,
+        capabilities: Vec::new(),
+        note: Some(note),
+    }
+}
+
+fn ready(result: &acp::InitializeResult) -> ProbeResult {
+    let capabilities = capability_names(&result.agent_capabilities);
+    ProbeResult {
+        state: AgentState::Ready,
+        capabilities,
+        note: None,
+    }
+}
+
+/// Derive stable capability names from the ACP projection for the signed
+/// report and the page's capability-based buttons.
+fn capability_names(capabilities: &acp::AgentCapabilities) -> Vec<String> {
+    let mut names = Vec::new();
+    if capabilities.load_session {
+        names.push("session/load".to_owned());
+    }
+    if capabilities
+        .prompt_capabilities
+        .get("image")
+        .and_then(|value| value.as_bool())
+        == Some(true)
+    {
+        names.push("prompt/image".to_owned());
+    }
+    if capabilities
+        .session_capabilities
+        .get("list")
+        .map(|value| !value.is_null())
+        == Some(true)
+    {
+        names.push("session/list".to_owned());
+    }
+    if capabilities
+        .session_capabilities
+        .get("resume")
+        .map(|value| !value.is_null())
+        == Some(true)
+    {
+        names.push("session/resume".to_owned());
+    }
+    names
+}
+
+/// Scan the compiled-in support list, or one manually supplied bin, probing
+/// each candidate with the 2s initialize handshake and signing one report per
+/// candidate. Missing bins are reported so the page can show all three states.
+pub fn scan_agents(
+    packet: ScanAgentsRequest,
+    key_pair: &KeyPair,
+) -> Result<Vec<AgentScanReportPacket>, NodeError> {
+    let path = path_env();
+    let bins: Vec<(String, bool)> = match packet.bin {
+        Some(bin) => vec![(bin, true)],
+        None => ACP_SUPPORT_LIST
+            .iter()
+            .map(|bin| ((*bin).to_owned(), false))
+            .collect(),
+    };
+    let scanned_at = now_millis()?;
+    let mut reports = Vec::with_capacity(bins.len());
+    for (bin, is_custom) in bins {
+        let probe = probe_by_path(&bin, &path, INITIALIZE_TIMEOUT);
+        let request = ScanAgentsRequest {
+            // Support-list scanning reports one agent per binary; an explicit
+            // agent_id (e.g. the CLI default "cli") describes the request
+            // source, not the discovered agent identity.
+            agent_id: if is_custom {
+                packet.agent_id.clone()
+            } else {
+                bin.clone()
+            },
+            bin: Some(bin),
+        };
+        // `build_scan_report_from_probe` signs caller-owned values and cannot
+        // fail today; keep the Result contract at the helper boundary, but do
+        // not invent an unreachable branch that no test can execute.
+        let report = build_scan_report_from_probe(request, key_pair, &probe, scanned_at, is_custom);
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+/// Build a signed agent-scan report from a probe result.
+///
+/// Reuses the device-identity canonical/sign path; the Hub re-derives the node
+/// id from `public_key` and verifies the signature over every reported field.
+pub fn build_scan_report(
+    packet: ScanAgentsRequest,
+    key_pair: &KeyPair,
+) -> Result<AgentScanReportPacket, NodeError> {
+    let probe = match packet.bin.as_ref() {
+        Some(bin) => probe_by_path(bin, &path_env(), INITIALIZE_TIMEOUT),
+        None => ProbeResult {
+            state: AgentState::Missing,
+            capabilities: Vec::new(),
+            note: Some("no bin supplied".to_owned()),
+        },
+    };
+    Ok(build_scan_report_from_probe(
+        packet,
+        key_pair,
+        &probe,
+        now_millis()?,
+        false,
+    ))
+}
+
+/// Build a signed report packet from an existing probe result and timestamp.
+fn build_scan_report_from_probe(
+    packet: ScanAgentsRequest,
+    key_pair: &KeyPair,
+    probe: &ProbeResult,
+    scanned_at: i64,
+    is_custom: bool,
+) -> AgentScanReportPacket {
+    let public_key = key_pair.public_key();
+    let node_id = identity::node_id(&public_key);
+    let fingerprint = identity::fingerprint(&public_key);
+    let mut capabilities = probe.capabilities.clone();
+    capabilities.sort();
+    let canonical = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        node_id,
+        fingerprint,
+        packet.agent_id,
+        probe.state.as_str(),
+        join_canonical(&capabilities),
+        probe.note.as_deref().unwrap_or(""),
+        packet.bin.as_deref().unwrap_or(""),
+        is_custom,
+        scanned_at,
+        identity::canonical_hello(&node_id, &fingerprint, &capabilities),
+    );
+    let signature = identity::sign(key_pair, canonical.as_bytes());
+    AgentScanReportPacket {
+        node_id,
+        agent_id: packet.agent_id,
+        state: probe.state,
+        capabilities,
+        note: probe.note.clone(),
+        detected_bin: packet.bin,
+        is_custom,
+        scanned_at,
+        signature: identity::signature_bytes(&signature),
+        public_key: identity::public_key_bytes(&public_key),
+    }
+}
+
+/// Length-prefixed join so capability arrays cannot be confused with a single
+/// capability containing separators.
+fn join_canonical(values: &[String]) -> String {
+    let mut out = values.len().to_string();
+    for value in values {
+        out.push('|');
+        out.push_str(&value.len().to_string());
+        out.push(':');
+        out.push_str(value);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -546,5 +888,294 @@ mod tests {
     fn now_millis_returns_positive_epoch_millis() {
         let now = now_millis().expect("system clock");
         assert!(now > 1_600_000_000_000);
+    }
+
+    // -----------------------------------------------------------------------
+    // Agent scan tests (subtask 2)
+    // -----------------------------------------------------------------------
+
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    struct ScanTmp {
+        dir: PathBuf,
+    }
+
+    impl ScanTmp {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "fdcli-scan-{}-{}",
+                std::process::id(),
+                NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self { dir }
+        }
+
+        fn write_script(&self, name: &str, body: &str) -> String {
+            let path = self.dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+            let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).expect("chmod script");
+            path.to_string_lossy().into_owned()
+        }
+
+        fn path(&self) -> String {
+            self.dir.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for ScanTmp {
+        fn drop(&mut self) {
+            let _removed = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const READY_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false},"sessionCapabilities":{"list":{},"resume":{}}}}}"#;
+
+    #[test]
+    fn probe_initialize_uses_current_process_path() {
+        assert_eq!(
+            probe_initialize("definitely-not-an-agent", Duration::from_millis(10)),
+            AgentState::Missing
+        );
+    }
+
+    #[test]
+    fn build_scan_report_with_bin_uses_same_probe_path() {
+        let key_pair = KeyPair::generate();
+        let report = build_scan_report(
+            ScanAgentsRequest {
+                agent_id: "agent-probe".to_owned(),
+                bin: Some("definitely-not-an-agent".to_owned()),
+            },
+            &key_pair,
+        )
+        .expect("missing report");
+        assert_eq!(report.state, AgentState::Missing);
+        assert_eq!(
+            report.detected_bin.as_deref(),
+            Some("definitely-not-an-agent")
+        );
+    }
+
+    #[test]
+    fn support_list_is_compiled_in_and_non_empty() {
+        assert_eq!(ACP_SUPPORT_LIST.len(), 3);
+        assert!(ACP_SUPPORT_LIST.contains(&"dsh"));
+        assert!(ACP_SUPPORT_LIST.contains(&"opencode"));
+        assert!(ACP_SUPPORT_LIST.contains(&"claude"));
+        assert_eq!(INITIALIZE_TIMEOUT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn find_bin_handles_search_path_manual_path_and_missing() {
+        let tmp = ScanTmp::new();
+        let explicit = tmp.write_script("manual", "exit 0\n");
+        assert_eq!(
+            find_bin("manual", &tmp.path()),
+            Some(PathBuf::from(&explicit))
+        );
+        assert_eq!(find_bin(&explicit, ""), Some(PathBuf::from(&explicit)));
+        assert_eq!(find_bin("missing", &tmp.path()), None);
+        assert_eq!(find_bin("", &tmp.path()), None);
+    }
+
+    #[test]
+    fn ready_probe_validates_initialize_and_returns_capabilities() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script(
+            "ready",
+            &format!("cat >/dev/null; echo '{}'", READY_RESPONSE),
+        );
+        let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
+        assert_eq!(result.state, AgentState::Ready);
+        assert!(result.capabilities.contains(&"session/load".to_owned()));
+        assert!(result.capabilities.contains(&"prompt/image".to_owned()));
+        assert!(result.capabilities.contains(&"session/list".to_owned()));
+        assert!(result.capabilities.contains(&"session/resume".to_owned()));
+        assert!(result.note.is_none());
+    }
+
+    #[test]
+    fn invalid_json_response_is_unavailable() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script("bad-json", "cat >/dev/null; echo 'not json'");
+        let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
+        assert_eq!(result.state, AgentState::Unavailable);
+    }
+
+    #[test]
+    fn nonzero_exit_is_unavailable() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script(
+            "nonzero",
+            &format!("cat >/dev/null; echo '{}'; exit 7", READY_RESPONSE),
+        );
+        let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
+        assert_eq!(result.state, AgentState::Unavailable);
+    }
+
+    #[test]
+    fn empty_stdout_is_unavailable() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script("silent", "cat >/dev/null; exit 0");
+        let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
+        assert_eq!(result.state, AgentState::Unavailable);
+        assert!(result
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("without an initialize result"));
+    }
+
+    #[test]
+    fn timeout_probe_kills_hung_agent() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script("hung", "cat >/dev/null; sleep 30");
+        let started = std::time::Instant::now();
+        let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_millis(100));
+        assert_eq!(result.state, AgentState::Unavailable);
+        assert!(result.note.as_deref().unwrap_or("").contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn missing_binary_probe_is_missing() {
+        let tmp = ScanTmp::new();
+        let result = probe_by_path(
+            "definitely-not-an-agent",
+            &tmp.path(),
+            Duration::from_millis(10),
+        );
+        assert_eq!(result.state, AgentState::Missing);
+        assert_eq!(result.capabilities, Vec::<String>::new());
+    }
+
+    #[test]
+    fn capability_names_reads_acp_projection_fields() {
+        let value: acp::InitializeResult = serde_json::from_value(serde_json::json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "promptCapabilities": {"image": true},
+                "sessionCapabilities": {"list": {}, "resume": null},
+                "mcpCapabilities": {},
+                "auth": {}
+            },
+            "authMethods": []
+        }))
+        .expect("projection");
+        let names = capability_names(&value.agent_capabilities);
+        assert_eq!(
+            names,
+            vec![
+                "session/load".to_owned(),
+                "prompt/image".to_owned(),
+                "session/list".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn signed_report_has_identity_shape_and_all_fields() {
+        let key_pair = KeyPair::generate();
+        let packet = ScanAgentsRequest {
+            agent_id: "agent-1".to_owned(),
+            bin: Some("manual".to_owned()),
+        };
+        let probe = ProbeResult {
+            state: AgentState::Ready,
+            capabilities: vec!["session/load".to_owned(), "prompt/image".to_owned()],
+            note: Some("ok".to_owned()),
+        };
+        let report = build_scan_report_from_probe(packet, &key_pair, &probe, 1234, true);
+        let public_key =
+            identity::verifying_key_from_bytes(&report.public_key).expect("public key");
+        assert_eq!(report.node_id, identity::node_id(&public_key));
+        assert_eq!(
+            identity::fingerprint(&public_key),
+            identity::node_id(&public_key)
+        );
+        assert_eq!(report.agent_id, "agent-1");
+        assert_eq!(report.state, AgentState::Ready);
+        assert_eq!(report.capabilities, vec!["prompt/image", "session/load"]);
+        assert_eq!(report.note.as_deref(), Some("ok"));
+        assert_eq!(report.detected_bin.as_deref(), Some("manual"));
+        assert!(report.is_custom);
+        assert_eq!(report.scanned_at, 1234);
+        assert_eq!(report.signature.len(), 64);
+        assert!(!identity::verify(
+            &public_key,
+            b"tampered",
+            &identity::signature_from_bytes(&report.signature).expect("signature")
+        ));
+    }
+
+    #[test]
+    fn build_scan_report_without_bin_is_missing_and_signed() {
+        let key_pair = KeyPair::generate();
+        let report = build_scan_report(
+            ScanAgentsRequest {
+                agent_id: "agent-2".to_owned(),
+                bin: None,
+            },
+            &key_pair,
+        )
+        .expect("missing report");
+        assert_eq!(report.state, AgentState::Missing);
+        assert!(!report.is_custom);
+        assert!(report.detected_bin.is_none());
+        assert_eq!(report.public_key.len(), 32);
+        assert_eq!(report.signature.len(), 64);
+    }
+
+    #[test]
+    fn scan_agents_probes_manual_bin_and_signs_report() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script(
+            "manual-agent",
+            &format!("cat >/dev/null; echo '{}'", READY_RESPONSE),
+        );
+        let key_pair = KeyPair::generate();
+        let reports = scan_agents(
+            ScanAgentsRequest {
+                agent_id: "agent-3".to_owned(),
+                bin: Some(bin.clone()),
+            },
+            &key_pair,
+        )
+        .expect("scan reports");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].state, AgentState::Ready);
+        assert!(reports[0].is_custom);
+        assert_eq!(reports[0].detected_bin.as_deref(), Some(bin.as_str()));
+        assert!(!reports[0].signature.is_empty());
+    }
+
+    #[test]
+    fn scan_agents_without_bin_reports_all_compiled_in_bins() {
+        let key_pair = KeyPair::generate();
+        let reports = scan_agents(
+            ScanAgentsRequest {
+                agent_id: "agent-4".to_owned(),
+                bin: None,
+            },
+            &key_pair,
+        )
+        .expect("scan reports");
+        assert_eq!(reports.len(), ACP_SUPPORT_LIST.len());
+        for (report, bin) in reports.iter().zip(ACP_SUPPORT_LIST.iter()) {
+            assert!(!report.is_custom);
+            assert_eq!(report.agent_id.as_str(), *bin);
+            assert_eq!(report.detected_bin.as_deref(), Some(*bin));
+            assert_eq!(report.public_key.len(), 32);
+            assert_eq!(report.signature.len(), 64);
+        }
     }
 }

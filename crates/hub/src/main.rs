@@ -17,6 +17,15 @@ fn main() -> std::process::ExitCode {
                 .unwrap_or_else(std::env::temp_dir);
             base.join("foundry-hub").join("hub.sqlite")
         });
+    if let Some(parent) = db_path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!(
+                "hub: cannot create data directory {}: {error}",
+                parent.display()
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {

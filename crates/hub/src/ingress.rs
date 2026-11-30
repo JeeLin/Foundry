@@ -846,6 +846,34 @@ mod tests {
             "last_heartbeat {recorded} must be Hub receive time in [{hb_before}, {hb_after}]"
         );
 
+        // Scan frames are defined by the protocol layer but the agent-scan
+        // handling is wired in a later subtask; until then they must be
+        // acknowledged with no reply and must not terminate the connection.
+        let scan_request = Command::ScanAgents(protocol::ScanAgentsRequest {
+            agent_id: "dsh".to_owned(),
+            bin: None,
+        });
+        let (reply, stop) = handle_command(Ok(scan_request), &storage, &mut registered)
+            .expect("scan request ignored");
+        assert!(reply.is_none());
+        assert!(!stop);
+        let scan_report = Command::AgentScanReport(protocol::AgentScanReportPacket {
+            node_id: packet.hello.node_id.clone(),
+            agent_id: "dsh".to_owned(),
+            state: protocol::AgentState::Ready,
+            capabilities: Vec::new(),
+            note: None,
+            detected_bin: None,
+            is_custom: false,
+            scanned_at: 42,
+            signature: Vec::new(),
+            public_key: Vec::new(),
+        });
+        let (reply, stop) = handle_command(Ok(scan_report), &storage, &mut registered)
+            .expect("scan report ignored");
+        assert!(reply.is_none());
+        assert!(!stop);
+
         let (reply, stop) = handle_command(Ok(Command::Shutdown), &storage, &mut registered)
             .expect("shutdown command");
         assert!(reply.is_none());

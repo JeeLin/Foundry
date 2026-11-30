@@ -6,10 +6,11 @@ use futures_util::SinkExt;
 use identity::KeyPair;
 #[cfg(not(test))]
 use node::{
-    build_hello, connect, hub_url_from, send_heartbeat_loop, wait_for_hello_ack, NodeError,
+    build_hello, connect, hub_url_from, scan_agents, send_heartbeat_loop, wait_for_hello_ack,
+    NodeError,
 };
 #[cfg(not(test))]
-use protocol::Command;
+use protocol::{Command, ScanAgentsRequest};
 #[cfg(not(test))]
 use std::time::Duration;
 #[cfg(not(test))]
@@ -34,6 +35,32 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+
+    let mut args = std::env::args().skip(1);
+    if matches!(args.next().as_deref(), Some("scan")) {
+        // CLI: `fdcli scan [agent_id] [bin]`. With no bin, `scan_agents` reports
+        // one agent per compiled-in bin and derives each `agent_id` from the
+        // bin name, so the default `cli` placeholder is never surfaced.
+        let agent_id = args.next().unwrap_or_else(|| "cli".to_owned());
+        let bin = args.next();
+        return match scan_agents(ScanAgentsRequest { agent_id, bin }, &key_pair) {
+            Ok(reports) => {
+                match serde_json::to_string(&reports) {
+                    Ok(json) => println!("{json}"),
+                    Err(error) => {
+                        eprintln!("fdcli: scan report encode failed: {error}");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                }
+                std::process::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("fdcli: scan failed: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+
     let capabilities = vec!["acp".to_owned()];
     let result = async {
         let packet = build_hello(&key_pair, capabilities.clone())?;
