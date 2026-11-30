@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import AgentTable from './AgentTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
 import type { AgentView } from '../api'
+import { AGENT_STATE_READY } from '../agent-state'
 
 const STATUS_PRESENTATION = {
   [DEVICE_STATUS_ONLINE]: { label: '在线', className: 'fd-status--online' },
@@ -63,6 +64,19 @@ function isExpanded(nodeId: string): boolean {
 function agentsFor(nodeId: string): AgentView[] {
   return props.agents?.filter((agent) => agent.node_id === nodeId) ?? []
 }
+
+/**
+ * Device rows must answer "does this device have a usable agent?" without
+ * opening the panel; the panel stays the place for diagnostics.
+ */
+function agentSummary(nodeId: string): string {
+  const found = agentsFor(nodeId)
+  if (found.length === 0) {
+    return '—'
+  }
+  const ready = found.filter((agent) => agent.state === AGENT_STATE_READY).length
+  return `${found.length} 个 · 可用 ${ready}`
+}
 </script>
 
 <template>
@@ -108,7 +122,7 @@ function agentsFor(nodeId: string): AgentView[] {
       v-else-if="devices.length === 0"
       class="fd-empty"
     >
-      还没有设备接入，运行 fdcli 接入
+      还没有设备接入。装好 fdcli 后运行 mise run cli，设备会主动连上来。
     </p>
     <p
       v-if="renameFeedback"
@@ -118,7 +132,7 @@ function agentsFor(nodeId: string): AgentView[] {
       {{ renameFeedback }}
     </p>
     <div
-      v-else-if="!error && !loading && devices.length > 0"
+      v-if="!error && !loading && devices.length > 0"
       class="fd-table-wrap"
     >
       <table class="fd-table">
@@ -129,6 +143,9 @@ function agentsFor(nodeId: string): AgentView[] {
             </th>
             <th scope="col">
               状态
+            </th>
+            <th scope="col">
+              agent
             </th>
             <th scope="col">
               最近心跳
@@ -190,6 +207,12 @@ function agentsFor(nodeId: string): AgentView[] {
                   <span>{{ STATUS_PRESENTATION[device.status].label }}</span>
                 </span>
               </td>
+              <td
+                class="fd-table__agents"
+                data-device-agents
+              >
+                {{ agentSummary(device.node_id) }}
+              </td>
               <td class="fd-table__time">
                 {{ device.last_heartbeat }}
               </td>
@@ -221,7 +244,7 @@ function agentsFor(nodeId: string): AgentView[] {
               v-if="isExpanded(device.node_id)"
               class="fd-device-expand-row"
             >
-              <td colspan="5">
+              <td colspan="6">
                 <AgentTable
                   :id="`fd-agents-${device.node_id}`"
                   :agents="agentsFor(device.node_id)"

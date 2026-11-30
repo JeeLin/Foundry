@@ -19,17 +19,24 @@ body {
   line-height: var(--fd-line-md);
 }
 
+/* The signed-in workspace is a full-height app frame: the topbar sits at the
+   very top and the page area below it scrolls. Centring it (as the login
+   card is) leaves a dead band above the topbar on tall screens. */
 .fd-shell {
   display: grid;
-  gap: var(--fd-space-5);
-  max-width: 120ch;
-  margin: 0 auto;
-  padding: var(--fd-space-6) var(--fd-space-4);
+  gap: 0;
+  min-height: 100vh;
+  align-content: stretch;
+  padding: 0;
 }
 
+/* 登录页面不再垂直居中：卡片在顶部区域有一定留白，避免顶部过大空白；
+   只保留水平居中，与大屏下的登录卡片比例一致。 */
 .fd-shell--login {
-  place-content: center;
-  min-height: 100vh;
+  justify-self: center;
+  max-width: 120ch;
+  margin: 0 auto;
+  padding-top: var(--fd-space-6);
 }
 
 .fd-card {
@@ -231,8 +238,14 @@ body {
 }
 
 .fd-table__id,
-.fd-table__time {
+.fd-table__time,
+.fd-table__agents {
   font-variant-numeric: tabular-nums;
+}
+
+/* Counts ("2 个 · 可用 1") must not wrap and shove the row taller. */
+.fd-table__agents {
+  white-space: nowrap;
 }
 
 .fd-empty {
@@ -277,8 +290,8 @@ body {
   }
 }
 
-/* Page actions for the signed-in view: 刷新 / 改密 / 登出 share one header
-   rendered above the device table (表格 → 操作区). */
+/* Page actions for the signed-in view: 刷新 / 改密 / 登出 share one topbar
+   action group across all authenticated pages. */
 .fd-actions {
   display: flex;
   flex-wrap: wrap;
@@ -348,4 +361,172 @@ body {
 .fd-agent-status--unknown .fd-status-dot {
   border: var(--fd-border-width) solid var(--fd-text-muted);
   background: var(--fd-bg);
+}
+
+/* Page-level shell: top bar owns global actions, side nav owns navigation,
+   and the main panel owns the current page. This is structural, not decoration. */
+/* App frame: topbar pinned to the top edge, nav column and page area filling
+   the rest of the viewport and scrolling on their own. */
+.fd-workspace {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  overflow: hidden;
+}
+
+.fd-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fd-space-4);
+  padding: var(--fd-space-3) var(--fd-space-4);
+  border-bottom: var(--fd-border-width) solid var(--fd-border);
+}
+
+.fd-brand {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fd-space-3);
+}
+
+.fd-stage {
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+}
+
+.fd-workspace__body {
+  display: grid;
+  grid-template-columns: 12ch minmax(0, 1fr);
+  gap: var(--fd-space-5);
+  min-height: 0;
+  padding: var(--fd-space-4);
+  overflow: hidden;
+}
+
+.fd-sidenav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fd-space-2);
+  border-left: var(--fd-border-width) solid var(--fd-border);
+  overflow-y: auto;
+}
+
+.fd-navitem {
+  border: 0;
+  border-left: var(--fd-accent-border-width) solid transparent;
+  background: transparent;
+  color: var(--fd-text-muted);
+  font: inherit;
+  text-align: left;
+  padding: var(--fd-space-2) var(--fd-space-3);
+  cursor: pointer;
+}
+
+.fd-navitem:hover {
+  color: var(--fd-text);
+  background: var(--fd-surface-raised);
+}
+
+.fd-navitem:focus-visible {
+  outline: 2px solid var(--fd-accent);
+  outline-offset: 2px;
+}
+
+.fd-navitem--active {
+  border-left-color: var(--fd-accent);
+  color: var(--fd-accent);
+  background: var(--fd-accent-soft);
+}
+
+/* Login has no nav column, so it keeps the shared slot with its own padding. */
+.fd-workspace__main {
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.fd-workspace > .fd-workspace__main {
+  padding: var(--fd-space-4);
+}
+
+.fd-page {
+  display: grid;
+  gap: var(--fd-space-4);
+}
+
+.fd-page__header {
+  display: grid;
+  gap: var(--fd-space-2);
+  padding-bottom: var(--fd-space-3);
+  border-bottom: var(--fd-border-width) solid var(--fd-border);
+}
+
+.fd-page__title {
+  margin: 0;
+  font-size: var(--fd-font-xl);
+  line-height: var(--fd-line-xl);
+  font-weight: 600;
+}
+
+.fd-page__description {
+  margin: 0;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+}
+
+.fd-state-line {
+  margin: 0;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+}
+
+.fd-page--devices {
+  border-left: var(--fd-accent-border-width) solid var(--fd-success);
+  padding-left: var(--fd-space-4);
+}
+
+.fd-page--agents {
+  border-left: var(--fd-accent-border-width) solid var(--fd-danger);
+  padding-left: var(--fd-space-4);
+}
+
+.fd-page--placeholder {
+  border-left: var(--fd-accent-border-width) solid var(--fd-accent);
+  padding-left: var(--fd-space-4);
+}
+
+.fd-empty__title {
+  margin: 0 0 var(--fd-space-2);
+  color: var(--fd-text);
+  font-weight: 600;
+}
+
+@media (max-width: 720px) {
+  .fd-workspace__body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fd-sidenav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-left: 0;
+    border-bottom: var(--fd-border-width) solid var(--fd-border);
+  }
+
+  /* A 100vh frame with a wrapped nav leaves almost no room for the page. */
+  .fd-workspace {
+    height: auto;
+    overflow: visible;
+  }
+
+  .fd-workspace__body {
+    overflow: visible;
+  }
+
+  .fd-workspace__main {
+    overflow: visible;
+  }
 }

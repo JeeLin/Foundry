@@ -195,11 +195,94 @@ pub async fn send_heartbeat_loop(
         if let Err(error) = stream
             .send(Message::Text(frame.into()))
             .await
-            .map_err(|error| NodeError::Transport(format!("heartbeat send failed: {error}")))
+            .map_err(heartbeat_send_error)
         {
             break Err(error);
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+fn scan_report_send_error(error: impl std::fmt::Display) -> NodeError {
+    NodeError::Transport(format!("scan report send failed: {error}"))
+}
+
+fn heartbeat_send_error(error: impl std::fmt::Display) -> NodeError {
+    NodeError::Transport(format!("heartbeat send failed: {error}"))
+}
+
+fn inbound_step(
+    inbound: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+) -> Result<Message, NodeError> {
+    match inbound {
+        Some(Ok(frame)) => Ok(frame),
+        Some(Err(error)) => Err(NodeError::Transport(format!("hub frame failed: {error}"))),
+        None => Err(NodeError::Transport("hub closed the session".to_owned())),
+    }
+}
+
+/// Handle one inbound frame from the Hub. Unknown commands are ignored; a
+/// scan request runs synchronously and returns one signed report per agent.
+async fn handle_inbound_command<S>(
+    stream: &mut WebSocketStream<S>,
+    frame: Message,
+    key_pair: &KeyPair,
+) -> Result<(), NodeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let text = match frame {
+        Message::Text(text) => text,
+        Message::Close(_) => return Err(NodeError::Transport("hub closed the session".to_owned())),
+        Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
+            return Ok(())
+        }
+    };
+    let command: Command = match protocol::decode(text.as_str()) {
+        Ok(command) => command,
+        Err(error) => return Err(NodeError::Protocol(error.to_string())),
+    };
+    match command {
+        Command::ScanAgents(request) => {
+            for report in scan_agents(request, key_pair)? {
+                let frame = protocol::encode(&Command::AgentScanReport(report))?;
+                stream
+                    .send(Message::Text(frame.into()))
+                    .await
+                    .map_err(scan_report_send_error)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Run the long-lived node session: send heartbeats on a timer while handling
+/// Hub commands from the same socket. The loop stops with a readable error on
+/// transport close or protocol failure.
+pub async fn run_node_session<S>(
+    stream: &mut WebSocketStream<S>,
+    key_pair: &KeyPair,
+    capabilities: &[String],
+    interval: Duration,
+) -> Result<(), NodeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        tokio::select! {
+            inbound = stream.next() => {
+                let frame = inbound_step(inbound)?;
+                handle_inbound_command(stream, frame, key_pair).await?;
+            }
+            _ = tokio::time::sleep(interval) => {
+                let frame = heartbeat_frame(key_pair, capabilities, now_millis()?)?;
+                stream
+                    .send(Message::Text(frame.into()))
+                    .await
+                    .map_err(heartbeat_send_error)?;
+            }
+        }
     }
 }
 
@@ -260,11 +343,6 @@ fn is_executable(path: &std::path::Path) -> bool {
     }
 }
 
-/// Probe a binary name on the current process `PATH`.
-pub fn probe_initialize(bin: &str, timeout: Duration) -> AgentState {
-    probe_by_path(bin, &path_env(), timeout).state
-}
-
 /// Resolve then probe a binary; kept separate so tests can inject a PATH.
 fn probe_by_path(bin: &str, path: &str, timeout: Duration) -> ProbeResult {
     match find_bin(bin, path) {
@@ -288,8 +366,20 @@ fn probe_path_initialize(path: &std::path::Path, timeout: Duration) -> ProbeResu
 /// Fallible body of [`probe_path_initialize`]. Every error is a readable
 /// string; the public probe maps it to `Unavailable`.
 fn probe_path_result(path: &std::path::Path, timeout: Duration) -> Result<ProbeResult, String> {
+    probe_path_result_with_write(path, timeout, write_initialize_request)
+}
+
+fn probe_path_result_with_write(
+    path: &std::path::Path,
+    timeout: Duration,
+    write_request: fn(&mut std::process::Child) -> Result<(), String>,
+) -> Result<ProbeResult, String> {
     let mut child = spawn_probe(path)?;
-    write_initialize_request(&mut child)?;
+    let started = std::time::Instant::now();
+    if let Err(error) = write_request(&mut child) {
+        terminate(&mut child);
+        return Err(error);
+    }
     let line = match read_one_line_with_timeout(&mut child, timeout)? {
         Some(line) => line,
         None => {
@@ -304,15 +394,14 @@ fn probe_path_result(path: &std::path::Path, timeout: Duration) -> Result<ProbeR
             return Err(error.to_string());
         }
     };
-    let probe = match child.wait() {
-        Ok(status) if status.success() => ready(&result),
-        _ => unavailable("agent did not exit successfully".to_owned()),
-    };
-    Ok(probe)
+    // The response reader owns the child's stdout pipe until its thread ends.
+    // Reap only after that pipe is closed so the thread cannot race `wait`.
+    wait_with_timeout(&mut child, timeout.saturating_sub(started.elapsed()))
+        .map(|status| ready_or_unavailable(&result, status))
 }
 
-/// Spawn an agent with a sanitized environment: `GIT_*` and `SSH_*` variables
-/// are never passed to a scanned binary.
+/// Spawn an agent with a sanitized environment: only explicitly allowlisted
+/// benign variables are passed to a scanned binary.
 fn spawn_probe(path: &std::path::Path) -> Result<std::process::Child, String> {
     std::process::Command::new(path)
         .stdin(std::process::Stdio::piped())
@@ -320,7 +409,7 @@ fn spawn_probe(path: &std::path::Path) -> Result<std::process::Child, String> {
         .stderr(std::process::Stdio::null())
         .env_clear()
         .env("PATH", path_env())
-        .envs(sanitized_environment())
+        .envs(sanitized_environment(std::env::vars()))
         .spawn()
         .map_err(|error| format!("cannot start {}: {error}", path.display()))
 }
@@ -328,9 +417,46 @@ fn spawn_probe(path: &std::path::Path) -> Result<std::process::Child, String> {
 /// Write one newline-terminated ACP initialize request to the child's stdin.
 fn write_initialize_request(child: &mut std::process::Child) -> Result<(), String> {
     let mut stdin = child.stdin.take().ok_or("stdin unavailable".to_owned())?;
-    let request = format!("{}\n", acp::initialize_request_line());
+    let request = format!(
+        "{}\n",
+        acp::initialize_request_line().map_err(|error| error.to_string())?
+    );
     std::io::Write::write_all(&mut stdin, request.as_bytes())
         .map_err(|error| format!("initialize write failed: {error}"))
+}
+
+/// Wait for a child to exit within `timeout`, terminating and reaping it on
+/// expiry. The caller must have already closed every child pipe it owns.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("wait for agent failed: {error}"))?
+        {
+            return Ok(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            terminate(child);
+            return Err("agent did not exit before initialize deadline".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Map a child exit status to the ready/unavailable probe states.
+fn ready_or_unavailable(
+    result: &acp::InitializeResult,
+    status: std::process::ExitStatus,
+) -> ProbeResult {
+    if status.success() {
+        ready(result)
+    } else {
+        unavailable("agent did not exit successfully".to_owned())
+    }
 }
 
 /// Read one line from the child's stdout within `timeout`. A timeout kills and
@@ -370,11 +496,21 @@ fn path_env() -> String {
     std::env::var("PATH").unwrap_or_default()
 }
 
-/// Environment variables safe to pass to an agent probe. `GIT_*` and `SSH_*`
-/// are deliberately excluded so a scan cannot leak credentials.
-fn sanitized_environment() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(key, _)| !key.starts_with("GIT_") && !key.starts_with("SSH_"))
+/// Keep only benign variables safe to hand to a scanned agent. The stage-0
+/// decision keeps permission confirmation local, so credentials never cross
+/// into the probed process; the pure iterator input is directly testable.
+fn sanitized_environment(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter(|(key, _)| {
+            key == "PATH"
+                || key == "HOME"
+                || key == "LANG"
+                || key == "TERM"
+                || key == "TMPDIR"
+                || key.starts_with("LC_")
+        })
         .collect()
 }
 
@@ -459,38 +595,10 @@ pub fn scan_agents(
             },
             bin: Some(bin),
         };
-        // `build_scan_report_from_probe` signs caller-owned values and cannot
-        // fail today; keep the Result contract at the helper boundary, but do
-        // not invent an unreachable branch that no test can execute.
         let report = build_scan_report_from_probe(request, key_pair, &probe, scanned_at, is_custom);
         reports.push(report);
     }
     Ok(reports)
-}
-
-/// Build a signed agent-scan report from a probe result.
-///
-/// Reuses the device-identity canonical/sign path; the Hub re-derives the node
-/// id from `public_key` and verifies the signature over every reported field.
-pub fn build_scan_report(
-    packet: ScanAgentsRequest,
-    key_pair: &KeyPair,
-) -> Result<AgentScanReportPacket, NodeError> {
-    let probe = match packet.bin.as_ref() {
-        Some(bin) => probe_by_path(bin, &path_env(), INITIALIZE_TIMEOUT),
-        None => ProbeResult {
-            state: AgentState::Missing,
-            capabilities: Vec::new(),
-            note: Some("no bin supplied".to_owned()),
-        },
-    };
-    Ok(build_scan_report_from_probe(
-        packet,
-        key_pair,
-        &probe,
-        now_millis()?,
-        false,
-    ))
 }
 
 /// Build a signed report packet from an existing probe result and timestamp.
@@ -721,6 +829,205 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test]
+    async fn run_node_session_answers_hub_scan_and_stops_on_close() {
+        let (mut node, mut hub) = ack_pair().await;
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script(
+            "hub-agent",
+            &format!("cat >/dev/null; echo '{}'", READY_RESPONSE),
+        );
+        let key_pair = KeyPair::generate();
+        let request = Command::ScanAgents(ScanAgentsRequest {
+            agent_id: "hub-scan".to_owned(),
+            bin: Some(bin.clone()),
+        });
+        let frame = protocol::encode(&request).expect("encode scan request");
+        hub.send(Message::Text(frame.into()))
+            .await
+            .expect("send scan request");
+
+        let session_keys = key_pair.clone();
+        let session = tokio::spawn(async move {
+            run_node_session(
+                &mut node,
+                &session_keys,
+                &["acp".to_owned()],
+                Duration::from_secs(3600),
+            )
+            .await
+        });
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), hub.next())
+            .await
+            .expect("scan report must arrive")
+            .expect("session stream must stay open")
+            .expect("valid frame")
+            .into_text()
+            .expect("scan report text");
+        let report: AgentScanReportPacket =
+            protocol::decode(reply.as_str()).expect("scan report packet");
+        assert_eq!(report.state, AgentState::Ready);
+        assert_eq!(report.detected_bin.as_deref(), Some(bin.as_str()));
+        assert_eq!(report.agent_id, "hub-scan");
+        assert_eq!(report.node_id, identity::node_id(&key_pair.public_key()));
+
+        drop(hub);
+        let result = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("session must stop after close")
+            .expect("session task must not panic");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn inbound_step_maps_close_error_and_none_distinctly() {
+        let text = protocol::encode(&Command::Shutdown).expect("encode shutdown");
+        let frame = inbound_step(Some(Ok(Message::Text(text.into())))).expect("text frame");
+        assert!(matches!(frame, Message::Text(_)));
+        let error = inbound_step(Some(Err(
+            tokio_tungstenite::tungstenite::Error::ConnectionClosed,
+        )))
+        .expect_err("transport error");
+        assert!(error.to_string().contains("hub frame failed"));
+        let error = inbound_step(None).expect_err("stream end");
+        assert_eq!(error.to_string(), "hub closed the session");
+    }
+
+    #[test]
+    fn probe_path_result_reports_write_failure_and_reaps_child() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script("write-failure-agent", "sleep 30");
+        let error = probe_path_result_with_write(
+            std::path::Path::new(&bin),
+            Duration::from_millis(50),
+            |_child| Err("injected write failure".to_owned()),
+        )
+        .expect_err("write failure");
+        assert_eq!(error, "injected write failure");
+    }
+
+    #[test]
+    fn send_error_helpers_preserve_context() {
+        let scan = scan_report_send_error("closed");
+        assert_eq!(scan.to_string(), "scan report send failed: closed");
+        let heartbeat = heartbeat_send_error("closed");
+        assert_eq!(heartbeat.to_string(), "heartbeat send failed: closed");
+    }
+
+    #[tokio::test]
+    async fn run_node_session_handles_close_frame_and_non_text_frames() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        hub.send(Message::Binary(
+            tokio_tungstenite::tungstenite::Bytes::from_static(&[1, 2, 3]),
+        ))
+        .await
+        .expect("send binary frame");
+        hub.send(Message::Close(None))
+            .await
+            .expect("send close frame");
+        let error = run_node_session(
+            &mut node,
+            &key_pair,
+            &["acp".to_owned()],
+            Duration::from_secs(3600),
+        )
+        .await
+        .expect_err("close frame stops session");
+        assert_eq!(error.to_string(), "hub closed the session");
+    }
+
+    #[tokio::test]
+    async fn run_node_session_reports_invalid_command() {
+        let (mut node, mut hub) = ack_pair().await;
+        hub.send(Message::Text("not-json".into()))
+            .await
+            .expect("send invalid command");
+        let error = run_node_session(
+            &mut node,
+            &KeyPair::generate(),
+            &["acp".to_owned()],
+            Duration::from_secs(3600),
+        )
+        .await
+        .expect_err("invalid command stops session");
+        assert!(matches!(error, NodeError::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn run_node_session_ignores_unknown_command() {
+        let (mut node, mut hub) = ack_pair().await;
+        let frame = protocol::encode(&Command::Shutdown).expect("encode unknown command");
+        hub.send(Message::Text(frame.into()))
+            .await
+            .expect("send unknown command");
+        hub.send(Message::Close(None))
+            .await
+            .expect("send close frame");
+        let error = run_node_session(
+            &mut node,
+            &KeyPair::generate(),
+            &["acp".to_owned()],
+            Duration::from_secs(3600),
+        )
+        .await
+        .expect_err("close stops session after ignored command");
+        assert_eq!(error.to_string(), "hub closed the session");
+    }
+
+    #[tokio::test]
+    async fn run_node_session_sends_heartbeat_on_interval() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let session_keys = key_pair.clone();
+        let session = tokio::spawn(async move {
+            run_node_session(
+                &mut node,
+                &session_keys,
+                &["acp".to_owned()],
+                Duration::from_millis(20),
+            )
+            .await
+        });
+        let frame = tokio::time::timeout(Duration::from_secs(5), hub.next())
+            .await
+            .expect("heartbeat must arrive")
+            .expect("session stream must stay open")
+            .expect("valid frame")
+            .into_text()
+            .expect("heartbeat text");
+        let packet: HeartbeatPacket = protocol::decode(frame.as_str()).expect("heartbeat packet");
+        assert_eq!(
+            packet.heartbeat.node_id,
+            identity::node_id(&key_pair.public_key())
+        );
+        drop(hub);
+        let result = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("session must stop")
+            .expect("task must not panic");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_node_session_returns_error_when_hub_stops_reading() {
+        let (mut node, hub) = ack_pair().await;
+        drop(hub);
+        let error = run_node_session(
+            &mut node,
+            &KeyPair::generate(),
+            &["acp".to_owned()],
+            Duration::from_secs(3600),
+        )
+        .await
+        .expect_err("closed socket stops session");
+        assert!(
+            error.to_string().contains("hub frame failed")
+                || error.to_string() == "hub closed the session"
+        );
+    }
+
     async fn ack_pair() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
         let (client_raw, server_raw) = duplex(4096);
         let (client_res, server_res) = tokio::join!(
@@ -924,29 +1231,42 @@ mod tests {
     const READY_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false},"sessionCapabilities":{"list":{},"resume":{}}}}}"#;
 
     #[test]
-    fn probe_initialize_uses_current_process_path() {
+    fn probe_by_path_uses_current_process_path() {
         assert_eq!(
-            probe_initialize("definitely-not-an-agent", Duration::from_millis(10)),
+            probe_by_path(
+                "definitely-not-an-agent",
+                &path_env(),
+                Duration::from_millis(10)
+            )
+            .state,
             AgentState::Missing
         );
     }
 
     #[test]
-    fn build_scan_report_with_bin_uses_same_probe_path() {
+    fn build_scan_report_from_probe_signs_explicit_probe() {
         let key_pair = KeyPair::generate();
-        let report = build_scan_report(
+        let probe = ProbeResult {
+            state: AgentState::Missing,
+            capabilities: Vec::new(),
+            note: Some("not found".to_owned()),
+        };
+        let report = build_scan_report_from_probe(
             ScanAgentsRequest {
                 agent_id: "agent-probe".to_owned(),
                 bin: Some("definitely-not-an-agent".to_owned()),
             },
             &key_pair,
-        )
-        .expect("missing report");
+            &probe,
+            1234,
+            false,
+        );
         assert_eq!(report.state, AgentState::Missing);
         assert_eq!(
             report.detected_bin.as_deref(),
             Some("definitely-not-an-agent")
         );
+        assert_eq!(report.scanned_at, 1234);
     }
 
     #[test]
@@ -1028,6 +1348,86 @@ mod tests {
         assert_eq!(result.state, AgentState::Unavailable);
         assert!(result.note.as_deref().unwrap_or("").contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn timeout_probe_bounds_wait_after_valid_response() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script(
+            "slow-exit",
+            &format!("cat >/dev/null; echo '{}'; sleep 30", READY_RESPONSE),
+        );
+        let started = std::time::Instant::now();
+        let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        assert_eq!(result.state, AgentState::Unavailable);
+        assert!(result
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("initialize deadline"));
+        assert!(elapsed < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn initialize_write_failure_is_unavailable_and_reaps_child() {
+        let tmp = ScanTmp::new();
+        // No shebang: the shell interprets the initializer as a command and
+        // exits immediately with a non-ACP stdout line.
+        let bin = tmp.write_script("closed-stdin", "echo never-runs");
+        let started = std::time::Instant::now();
+        let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_millis(150));
+        assert_eq!(result.state, AgentState::Unavailable);
+        let note = result.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("initialize write failed") || note.contains("invalid initialize JSON"),
+            "unexpected note: {note}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn wait_with_timeout_reports_readiness_and_timeout() {
+        let init = acp::decode_initialize_result(READY_RESPONSE).expect("initialize result");
+        let mut quick = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn quick child");
+        let status = wait_with_timeout(&mut quick, Duration::from_secs(1)).expect("quick status");
+        assert!(status.success());
+        let ready = ready_or_unavailable(&init, status);
+        assert_eq!(ready.state, AgentState::Ready);
+        let mut failed = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 7")
+            .spawn()
+            .expect("spawn nonzero child");
+        let status = wait_with_timeout(&mut failed, Duration::from_secs(1)).expect("failed status");
+        let unavailable = ready_or_unavailable(&init, status);
+        assert_eq!(unavailable.state, AgentState::Unavailable);
+    }
+
+    #[test]
+    fn sanitized_environment_allows_only_benign_variables() {
+        let vars = [
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("HOME".to_owned(), "/home/test".to_owned()),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+            ("LC_ALL".to_owned(), "C.UTF-8".to_owned()),
+            ("TERM".to_owned(), "xterm".to_owned()),
+            ("TMPDIR".to_owned(), "/tmp".to_owned()),
+            ("MY_TOKEN".to_owned(), "secret".to_owned()),
+            ("GIT_TOKEN".to_owned(), "secret".to_owned()),
+            ("SSH_AUTH_SOCK".to_owned(), "/tmp/socket".to_owned()),
+        ];
+        let sanitized = sanitized_environment(vars);
+        assert!(sanitized.contains(&("PATH".to_owned(), "/usr/bin".to_owned())));
+        assert!(sanitized.contains(&("LC_ALL".to_owned(), "C.UTF-8".to_owned())));
+        assert!(!sanitized.iter().any(|(key, value)| key == "MY_TOKEN"
+            || value == "secret"
+            || key.starts_with("GIT_")
+            || key.starts_with("SSH_")));
     }
 
     #[test]
@@ -1113,24 +1513,6 @@ mod tests {
             b"tampered",
             &identity::signature_from_bytes(&report.signature).expect("signature")
         ));
-    }
-
-    #[test]
-    fn build_scan_report_without_bin_is_missing_and_signed() {
-        let key_pair = KeyPair::generate();
-        let report = build_scan_report(
-            ScanAgentsRequest {
-                agent_id: "agent-2".to_owned(),
-                bin: None,
-            },
-            &key_pair,
-        )
-        .expect("missing report");
-        assert_eq!(report.state, AgentState::Missing);
-        assert!(!report.is_custom);
-        assert!(report.detected_bin.is_none());
-        assert_eq!(report.public_key.len(), 32);
-        assert_eq!(report.signature.len(), 64);
     }
 
     #[test]

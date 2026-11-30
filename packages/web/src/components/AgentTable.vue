@@ -124,6 +124,9 @@ function submitRescan(): void {
         <thead>
           <tr>
             <th scope="col">
+              归属设备
+            </th>
+            <th scope="col">
               agent ID
             </th>
             <th scope="col">
@@ -148,6 +151,9 @@ function submitRescan(): void {
             v-for="agent in agents"
             :key="agent.scan_id"
           >
+            <td class="fd-table__id">
+              {{ agent.node_id }}
+            </td>
             <td class="fd-table__id">
               {{ agent.agent_id }}
             </td>

@@ -89,6 +89,7 @@ describe('AgentTable', () => {
     })
     const rows = wrapper.findAll('.fd-agent-table tbody tr')
     expect(rows[0]?.findAll('td').map((cell) => cell.text())).toEqual([
+      'node-a',
       'agent-ready',
       '可用',
       '/usr/bin/ready',
@@ -101,6 +102,29 @@ describe('AgentTable', () => {
     expect(rows[1]?.text()).toContain('—')
     expect(rows[2]?.text()).toContain('initialize 握手超时')
     expect(rows[3]?.text()).toContain('未知状态')
+  })
+
+  it('names the owning device in a dedicated column so the Hub-wide list stays readable', () => {
+    const crossDevice: AgentView[] = [
+      agents[0]!,
+      { ...agents[1]!, node_id: 'node-b', scan_id: 'scan-other' },
+    ]
+    const wrapper = mount(AgentTable, {
+      props: { agents: crossDevice, loading: false, nodeId: '所有设备' },
+    })
+    expect(wrapper.findAll('th').map((header) => header.text())).toEqual([
+      '归属设备',
+      'agent ID',
+      '状态',
+      '检测到的 bin',
+      '备注',
+      '能力',
+      '扫描时间',
+    ])
+    expect(wrapper.findAll('.fd-agent-table tbody tr').map((row) => row.findAll('td')[0]?.text())).toEqual([
+      'node-a',
+      'node-b',
+    ])
   })
 
   it('shows an empty state and a loading state without a table', () => {

@@ -6,7 +6,7 @@ use futures_util::SinkExt;
 use identity::KeyPair;
 #[cfg(not(test))]
 use node::{
-    build_hello, connect, hub_url_from, scan_agents, send_heartbeat_loop, wait_for_hello_ack,
+    build_hello, connect, hub_url_from, run_node_session, scan_agents, wait_for_hello_ack,
     NodeError,
 };
 #[cfg(not(test))]
@@ -72,7 +72,7 @@ fn main() -> std::process::ExitCode {
             .await
             .map_err(|error| NodeError::Transport(format!("hello send failed: {error}")))?;
         wait_for_hello_ack(&mut stream, Duration::from_secs(5)).await?;
-        send_heartbeat_loop(
+        run_node_session(
             &mut stream,
             &key_pair,
             &capabilities,

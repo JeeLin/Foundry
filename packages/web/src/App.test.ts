@@ -4,13 +4,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import AgentTable from './components/AgentTable.vue'
 import DeviceTable from './components/DeviceTable.vue'
+import PageShell from './components/PageShell.vue'
 import LoginPanel from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 import type { AgentView } from './api'
 import type { DeviceView as DeviceRecord } from './device-status'
+import type { PageKey } from './page-key'
 import { LOGIN_HINT, SESSION_EXPIRED_MESSAGE, SETUP_TOKEN_HINT } from './api'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 import { AGENT_STATE_MISSING, AGENT_STATE_READY } from './agent-state'
+
+const PAGE_KEYS: PageKey[] = ['devices', 'agents', 'sessions', 'trace']
 
 // Keep the real hint constants so an assertion against them pins the real
 // `api.ts` text; only the network functions are replaced with spies.
@@ -135,7 +139,7 @@ describe('App', () => {
     await vi.waitFor(() => expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true'))
     expect(mockedProbe).toHaveBeenCalledTimes(1)
     expect(wrapper.find('#app-shell').exists()).toBe(true)
-    expect(wrapper.get('h1').text()).toBe('Foundry')
+    expect(wrapper.get('.fd-brand strong').text()).toBe('Foundry')
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
     expect(wrapper.get('h2').text()).toBe('登录 Foundry')
@@ -226,7 +230,7 @@ describe('App', () => {
     expect(mockedFetch).toHaveBeenCalledTimes(1)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
-    expect(wrapper.get('h1').text()).toBe('Foundry')
+    expect(wrapper.get('.fd-brand strong').text()).toBe('Foundry')
   })
 
   it('renders real device rows after login in four columns', async () => {
@@ -251,7 +255,7 @@ describe('App', () => {
     mockedFetch.mockResolvedValue(devices)
     const wrapper = await loginToDevices()
     const headers = wrapper.findAll('th').map((header) => header.text())
-    expect(headers).toEqual(['设备', '状态', '最近心跳', '首次接入', '操作'])
+    expect(headers).toEqual(['设备', '状态', 'agent', '最近心跳', '首次接入', '操作'])
     expect(wrapper.get('tbody tr:first-child .fd-table__id').text()).toBe('node-01')
     expect(wrapper.get('tbody tr:first-child .fd-table__time').text()).toBe('2026-11-28T01:02:03.000Z')
     expect(wrapper.findAll('.fd-status--online').length).toBe(1)
@@ -364,7 +368,7 @@ describe('App', () => {
     expect(table.text()).not.toContain('还没有设备接入')
     const refresh = wrapper.get('#fd-refresh')
     expect((refresh.element as HTMLButtonElement).disabled).toBe(true)
-    expect(refresh.attributes('disabled')).toBeDefined()
+    expect(refresh.attributes('aria-busy')).toBe('true')
     resolveFetch?.([])
     await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).props('loading')).toBe(false))
     expect((wrapper.get('#fd-refresh').element as HTMLButtonElement).disabled).toBe(false)
@@ -465,18 +469,22 @@ describe('App', () => {
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
   })
 
-  it('renders the action header above the device table so 表格 → 操作区 never interleaves', async () => {
+  it('renders the page shell with navigation and global actions in distinct regions', async () => {
     const wrapper = await loginToDevices()
-    const root = wrapper.element as HTMLElement
-    const order = Array.from(root.querySelectorAll<HTMLElement>('header.fd-actions, table, .fd-empty'))
-    expect(order[0]?.classList.contains('fd-actions')).toBe(true)
-    // 刷新 / 改密 / 登出 all live in that one header, in a fixed left-to-right order.
-    const ids = Array.from(root.querySelectorAll<HTMLButtonElement>('header.fd-actions button')).map(
-      (button) => button.id,
-    )
+    const shell = wrapper.getComponent(PageShell)
+    expect(shell.find('#fd-nav-devices').exists()).toBe(true)
+    expect(shell.find('#fd-nav-agents').exists()).toBe(true)
+    expect(shell.find('#fd-nav-sessions').exists()).toBe(true)
+    expect(shell.find('#fd-nav-trace').exists()).toBe(true)
+    const ids = Array.from(
+      shell.element.querySelectorAll('.fd-topbar .fd-actions button'),
+    ).map((button) => (button as HTMLButtonElement).id)
     expect(ids).toEqual(['fd-refresh', 'fd-change-password', 'fd-logout'])
-    const tableIndex = order.findIndex((node) => !node.classList.contains('fd-actions'))
-    expect(tableIndex).toBe(1)
+    expect(shell.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
+    expect(wrapper.text()).toContain('阶段 0 · 接入与对话')
+    expect(wrapper.find('.fd-page--devices').exists()).toBe(true)
+    expect(wrapper.find('.fd-page--agents').exists()).toBe(false)
+    expect(PAGE_KEYS).toEqual(['devices', 'agents', 'sessions', 'trace'])
   })
 
   it('does not render the refresh button before authentication', async () => {
@@ -577,6 +585,67 @@ describe('App', () => {
     expect(wrapper.findAll('button[aria-controls="fd-agents-node-b"]')).toHaveLength(0)
 
     await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+    expect(wrapper.findComponent(AgentTable).exists()).toBe(false)
+    expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows session and trace skeleton pages through the page navigation', async () => {
+    const wrapper = await loginToDevices()
+    expect(wrapper.find('[data-page="sessions-placeholder"]').exists()).toBe(false)
+
+    await wrapper.get('#fd-nav-sessions').trigger('click')
+    expect(wrapper.find('.fd-page--placeholder').exists()).toBe(true)
+    expect(wrapper.get('[data-page="sessions-placeholder"]').text()).toContain('会话页面骨架')
+    expect(wrapper.get('#fd-nav-sessions').attributes('aria-current')).toBe('page')
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+
+    await wrapper.get('#fd-nav-trace').trigger('click')
+    expect(wrapper.get('[data-page="trace-placeholder"]').text()).toContain('轨迹页面骨架')
+    expect(wrapper.get('#fd-nav-trace').attributes('aria-current')).toBe('page')
+    expect(wrapper.find('[data-page="sessions-placeholder"]').exists()).toBe(false)
+  })
+
+  it('offers a page-level agent list after login and can return to devices', async () => {
+    const agents: AgentView[] = [
+      {
+        scan_id: 'scan-a',
+        node_id: 'node-a',
+        agent_id: 'agent-a',
+        state: AGENT_STATE_READY,
+        capabilities: [],
+        note: null,
+        detected_bin: null,
+        is_custom: false,
+        scanned_at: '2026-11-28T01:02:03.000Z',
+      },
+      {
+        scan_id: 'scan-b',
+        node_id: 'node-b',
+        agent_id: 'agent-b',
+        state: AGENT_STATE_MISSING,
+        capabilities: [],
+        note: null,
+        detected_bin: null,
+        is_custom: false,
+        scanned_at: '2026-11-28T01:02:04.000Z',
+      },
+    ]
+    mockedFetchAgents.mockResolvedValue(agents)
+    const wrapper = await loginToDevices()
+    expect(wrapper.findComponent(AgentTable).exists()).toBe(false)
+
+    await wrapper.get('#fd-nav-agents').trigger('click')
+    await vi.waitFor(() => expect(mockedFetchAgents).toHaveBeenCalledTimes(1))
+    const panel = wrapper.getComponent(AgentTable)
+    expect(panel.props('nodeId')).toBe('所有设备')
+    expect(panel.props('agents')).toEqual(agents)
+    expect(panel.text()).toContain('agent-a')
+    expect(panel.text()).toContain('agent-b')
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    expect(wrapper.get('#fd-nav-agents').attributes('aria-current')).toBe('page')
+
+    await wrapper.get('#fd-nav-devices').trigger('click')
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
     expect(wrapper.findComponent(AgentTable).exists()).toBe(false)
     expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
   })
@@ -712,6 +781,7 @@ describe('App', () => {
     await vi.waitFor(() => expect(mockedRenameDevice).toHaveBeenCalledWith('node-a', '工作台'))
     expect(mockedFetch.mock.calls.length).toBe(callCountBeforeRename + 1)
     await vi.waitFor(() => expect(wrapper.get('[role="status"]').text()).toBe('设备改名成功'))
+    expect(wrapper.findComponent(DeviceTable).find('table').exists()).toBe(true)
   })
 
   it('shows a rename failure as visible feedback without returning to login', async () => {
@@ -928,7 +998,7 @@ describe('App', () => {
     await wrapper.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
     expect(wrapper.findAll('[role="alert"]')).toHaveLength(1)
-    expect(wrapper.get('main > .fd-error').text()).toBe('退出登录失败：HTTP 500')
+    expect(wrapper.get('.fd-workspace__main > .fd-error').text()).toBe('退出登录失败：HTTP 500')
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
   })
 
@@ -1037,9 +1107,47 @@ describe('DeviceTable', () => {
     expect(wrapper.find('input.fd-input').exists()).toBe(false)
   })
 
+  it('summarises each device agent count and ready count in its own column', () => {
+    const withAgents = mount(DeviceTable, {
+      props: {
+        devices,
+        loading: false,
+        agents: [
+          {
+            scan_id: 'scan-ready',
+            node_id: 'node-a',
+            agent_id: 'agent-ready',
+            state: AGENT_STATE_READY,
+            capabilities: [],
+            note: null,
+            detected_bin: null,
+            is_custom: false,
+            scanned_at: '2026-11-28T01:02:03.000Z',
+          },
+          {
+            scan_id: 'scan-missing',
+            node_id: 'node-a',
+            agent_id: 'agent-missing',
+            state: AGENT_STATE_MISSING,
+            capabilities: [],
+            note: null,
+            detected_bin: null,
+            is_custom: false,
+            scanned_at: '2026-11-28T01:02:04.000Z',
+          },
+        ],
+      },
+    })
+    const cells = withAgents.findAll('[data-device-agents]')
+    expect(cells.map((cell) => cell.text())).toEqual(['2 个 · 可用 1'])
+
+    const withoutAgents = mount(DeviceTable, { props: { devices, loading: false } })
+    expect(withoutAgents.findAll('[data-device-agents]').map((cell) => cell.text())).toEqual(['—'])
+  })
+
   it('shows a readable empty state', () => {
     const wrapper = mount(DeviceTable, { props: { devices: [], loading: false } })
-    expect(wrapper.get('.fd-empty').text()).toBe('还没有设备接入，运行 fdcli 接入')
+    expect(wrapper.get('.fd-empty').text()).toBe('还没有设备接入。装好 fdcli 后运行 mise run cli，设备会主动连上来。')
     expect(wrapper.find('table').exists()).toBe(false)
   })
 

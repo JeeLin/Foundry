@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+### Added
+
+- agent 扫描三态：新建 `crates/acp` 作为 ACP schema 的唯一投影点（字段照抄 ACP、扩展带 `fd_`），node 侧以 2 秒总预算同时覆盖 `initialize` 写入、首行读取与子进程 wait，把每个 agent 判成「没找到 / 起不来 / 能用」，扫描子进程用环境白名单启动。
+- agent 数据链路：`agent_scan` 表按 `(node_id, agent_id)` 落库，node 在主循环内消费 Hub 下发的 `ScanAgents` 并回 `AgentScanReport`，Hub 验签后入库，`GET /api/agents` 与 `POST /api/agents/rescan` 供页面读取与重扫，支持手填 bin 走自定义路径。
+- 设备改名：`device.display_name` 列（旧库用 `ALTER TABLE` 就地迁移），`POST /api/devices/{node_id}/name` 改名接口，设备重连时保留用户设定的名字，改名不影响 node_id 与指纹。
+- 页面级设计与导航：`PageShell` 提供顶栏全局动作（刷新 / 改密 / 登出）与左侧四页导航（设备 / agent / 会话 / 轨迹），工作台改为满宽 app frame、顶栏贴顶、主区独立滚动；agent 为独立页面，会话与轨迹为明确文案的骨架页；设备 / agent / 会话三类页面用不同强调色区分。
+- 归属关系可见：agent 列表首列显示「归属设备」，设备行新增 `agent` 列显示 `<N> 个 · 可用 <R>`，不展开面板即可判断该设备有无可用 agent。
+- 工程入口：`mise` 增加 cli / cli-scan 任务（长驻 fdcli 走 cargo watch 热更新），`RenameDeviceRequest` 与前端 `renameDevice` API 打通。
+
+### Fixed
+
+- agent 扫描签名的字段边界可被伪造：`canonical_optional_string` 改为 `N` / `S<字节长度>:<值>` 编码，`None` 与 `Some("")` 不再等价，值内嵌 `|` 也不会造成歧义。
+- 旧数据库升级失败：`migrate()` 用 `PRAGMA table_info(device)` 探测并补 `display_name` 列，v0.3.0 旧库可直接升级，不再报 `no such column: display_name`。
+- `initialize` 探测被 `child.wait()` 卡死：读与 wait 共享同一 2 秒预算，写入失败会先 terminate 再回收子进程，慢启动的二进制不再拖住扫描。
+- Hub 重扫命令此前无人消费：node 主循环现在真正接收并响应 `ScanAgents`，在线设备的重新扫描才会落到数据库。
+- 扫描子进程环境泄漏：改为白名单透传（`PATH` / `HOME` / `LANG` / `LC_*` / `TERM` / `TMPDIR`），宿主环境的 `*_TOKEN` 等凭据不再传给被探测的二进制。
+- 改名反馈会遮住设备表格：反馈提示改为独立 `v-if`，表格不再从 DOM 消失。
+- 界面显示问题：修复已登录工作台被压窄、顶栏上方大片空白（登录态不再垂直居中），以及 agent 跨设备列表分不清归属。
+- 5 轮审查共 37 条 Bugs 全部验证通过，含文档漂移（数字列清单、外壳布局描述、改密表单位置）、页面强调色缺可失败测试、`PagePlaceholder` 恒真断言、`2px` 边框硬编码收敛为 `--fd-accent-border-width`。
+
+### Added
+
+- Three-state agent scanning: new `crates/acp` crate is the single ACP schema projection point (field names copied from ACP, extensions prefixed `fd_`); the node side spends one 2-second budget covering the `initialize` write, the first output line, and `child.wait()`, classifying each agent as missing / unavailable / ready, and spawns probe processes with an environment allowlist.
+- Agent data path: `agent_scan` rows are keyed by `(node_id, agent_id)`; the node consumes Hub `ScanAgents` commands in its session loop and answers with `AgentScanReport`; the Hub verifies signatures before persisting, and `GET /api/agents` plus `POST /api/agents/rescan` drive the page, including manual bin overrides.
+- Device renaming: `device.display_name` column (migrated in place with `ALTER TABLE` for old databases), `POST /api/devices/{node_id}/name`, user-assigned names preserved across reconnects, and renaming never touches node_id or fingerprints.
+- Page-level design and navigation: `PageShell` owns a topbar action group (refresh / change password / logout) and a four-page left navigation (devices / agents / sessions / trace); the signed-in workspace became a full-width app frame with a pinned topbar and an independently scrolling main area; agents get their own page while sessions and trace are explicit placeholder pages, and the three page kinds use distinct accent colours.
+- Visible ownership: the agent table leads with an owning-device column, and device rows show `<N> 个 · 可用 <R>` so availability is readable without expanding a panel.
+- Tooling entries: new `mise` cli / cli-scan tasks (the long-running fdcli uses cargo watch), plus the `RenameDeviceRequest` payload and the frontend `renameDevice` API.
+
+### Fixed
+
+- Forgeable field boundaries in agent-scan signatures: `canonical_optional_string` now encodes `N` or `S<byte-length>:<value>`, so `None` differs from `Some("")` and embedded `|` cannot shift field boundaries.
+- Old-database upgrade failure: `migrate()` inspects `PRAGMA table_info(device)` and adds `display_name`, so v0.3.0 databases upgrade in place instead of failing with `no such column: display_name`.
+- `initialize` probing could hang in `child.wait()`: reads and the wait now share the same 2-second budget, write failures terminate and reap the child first, and slow-starting binaries no longer stall a scan.
+- Hub rescan commands had no consumer: the node session loop now receives and answers `ScanAgents`, so rescanning an online device actually reaches the database.
+- Probe environment leakage: only an allowlist (`PATH` / `HOME` / `LANG` / `LC_*` / `TERM` / `TMPDIR`) is passed through; host credentials such as `*_TOKEN` never reach the probed binary.
+- Rename feedback hid the device table: the banner is now an independent `v-if`, so the table stays in the DOM.
+- Layout defects: the signed-in workspace no longer collapses into a narrow centred column with a dead band above the topbar (the login view is no longer vertically centred), and the cross-device agent list now shows ownership.
+- All 37 Bugs across 5 review rounds verified fixed, including doc drift (numeric-column list, shell layout description, password form placement), untestable page-accent classes, a tautological `PagePlaceholder` assertion, and the `2px` border hardcode collapsed into `--fd-accent-border-width`.
+
+
 ## [0.3.0] - 2026-11-29
 
 ### Added

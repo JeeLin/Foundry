@@ -14,7 +14,11 @@ import {
   type AgentView,
 } from './api'
 import DeviceTable from './components/DeviceTable.vue'
+import AgentTable from './components/AgentTable.vue'
+import PageShell from './components/PageShell.vue'
+import PagePlaceholder from './components/PagePlaceholder.vue'
 import type { DeviceView } from './device-status'
+import type { PageKey } from './page-key'
 import LoginPanel, { type AuthMode } from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 
@@ -35,6 +39,7 @@ const passwordError = ref<string | undefined>(undefined)
 const agents = ref<AgentView[]>([])
 const agentsLoading = ref(false)
 const agentsError = ref<string | undefined>(undefined)
+const activePage = ref<PageKey>('devices')
 const expandedNodeId = ref<string | null>(null)
 const rescanningNodeId = ref<string | null>(null)
 const rescanFeedback = ref<string | undefined>(undefined)
@@ -56,6 +61,7 @@ function returnToLogin(reason: string): void {
   agents.value = []
   agentsError.value = undefined
   agentsLoading.value = false
+  activePage.value = 'devices'
   expandedNodeId.value = null
   rescanningNodeId.value = null
   rescanFeedback.value = undefined
@@ -160,6 +166,13 @@ async function toggleAgents(nodeId: string): Promise<void> {
   await loadAgents()
 }
 
+async function navigate(page: PageKey): Promise<void> {
+  activePage.value = page
+  if (page === 'agents') {
+    await loadAgents()
+  }
+}
+
 async function rescan(nodeId: string, bin?: string): Promise<void> {
   if (rescanningNodeId.value !== null) {
     return
@@ -188,6 +201,7 @@ async function authenticate(submit: () => Promise<void>) {
   try {
     await submit()
     authenticated.value = true
+    activePage.value = 'devices'
     await loadDevices()
   } catch (error) {
     loginError.value = message(error)
@@ -218,6 +232,7 @@ async function onLogout() {
     deviceError.value = undefined
     agents.value = []
     agentsError.value = undefined
+    activePage.value = 'devices'
     expandedNodeId.value = null
     rescanningNodeId.value = null
     rescanFeedback.value = undefined
@@ -253,9 +268,6 @@ onMounted(async () => {
       await loadDevices()
       return
     }
-    // `authenticated` returned above, so only 'uninitialized' opens the
-    // first-run form; 'unauthenticated' means a configured hub without a
-    // session and must land on the login tab.
     initialMode.value = state === 'uninitialized' ? 'setup' : 'login'
   } catch (error) {
     loginError.value = message(error)
@@ -269,78 +281,104 @@ onMounted(async () => {
     class="fd-shell"
     :class="authenticated ? '' : 'fd-shell--login'"
   >
-    <h1 class="fd-page-title">
-      Foundry
-    </h1>
-    <LoginPanel
-      v-if="!authenticated"
-      :error="loginError ?? authError"
-      :initial-mode="initialMode"
-      @submit="onLogin"
-      @setup="onSetup"
-    />
-    <template v-else>
-      <!-- Actions sit above the table so 表格 → 操作区 never interleaves;
-           the refresh button shares this header with 改密 / 登出. -->
-      <header class="fd-actions">
-        <button
-          id="fd-refresh"
-          class="fd-button fd-button--quiet"
-          type="button"
-          :disabled="loading"
-          :aria-busy="loading"
-          @click="loadDevices"
-        >
-          刷新
-        </button>
-        <button
-          id="fd-change-password"
-          class="fd-button fd-button--quiet"
-          type="button"
-          @click="openPasswordForm = true"
-        >
-          改密
-        </button>
-        <button
-          id="fd-logout"
-          class="fd-button fd-button--quiet"
-          type="button"
-          @click="onLogout"
-        >
-          登出
-        </button>
-      </header>
-      <DeviceTable
-        :devices="devices"
-        :loading="loading"
-        :error="deviceError"
-        :agents="agents"
-        :agents-loading="agentsLoading"
-        :agents-error="agentsError"
-        :expanded-node-id="expandedNodeId"
-        :rescanning-node-id="rescanningNodeId"
-        :rescan-feedback="rescanFeedback"
-        :renaming-node-id="renamingNodeId"
-        :rename-feedback="renameFeedback"
-        @retry="loadDevices"
-        @toggle-agents="toggleAgents"
-        @refresh-agents="loadAgents"
-        @rescan="rescan($event.nodeId, $event.bin)"
-        @rename="rename($event.nodeId, $event.displayName)"
+    <PageShell
+      :authenticated="authenticated"
+      :active="activePage"
+      :refresh-disabled="loading"
+      :refresh-busy="loading"
+      @navigate="navigate($event)"
+      @refresh="loadDevices"
+      @change-password="openPasswordForm = true"
+      @logout="onLogout"
+    >
+      <LoginPanel
+        v-if="!authenticated"
+        :error="loginError ?? authError"
+        :initial-mode="initialMode"
+        @submit="onLogin"
+        @setup="onSetup"
       />
-      <p
-        v-if="authError"
-        class="fd-error"
-        role="alert"
-      >
-        {{ authError }}
-      </p>
-      <PasswordForm
-        v-if="openPasswordForm"
-        :error="passwordError"
-        @submit="onChangePassword"
-        @cancel="openPasswordForm = false"
-      />
-    </template>
+      <template v-else>
+        <div
+          v-if="activePage === 'devices'"
+          class="fd-page fd-page--devices"
+        >
+          <header class="fd-page__header">
+            <h2 class="fd-page__title">
+              设备
+            </h2>
+            <p class="fd-page__description">
+              现场清单：确认设备在线状态，再进入 agent 或会话。
+            </p>
+          </header>
+          <DeviceTable
+            :devices="devices"
+            :loading="loading"
+            :error="deviceError"
+            :agents="agents"
+            :agents-loading="agentsLoading"
+            :agents-error="agentsError"
+            :expanded-node-id="expandedNodeId"
+            :rescanning-node-id="rescanningNodeId"
+            :rescan-feedback="rescanFeedback"
+            :renaming-node-id="renamingNodeId"
+            :rename-feedback="renameFeedback"
+            @retry="loadDevices"
+            @toggle-agents="toggleAgents"
+            @refresh-agents="loadAgents"
+            @rescan="rescan($event.nodeId, $event.bin)"
+            @rename="rename($event.nodeId, $event.displayName)"
+          />
+        </div>
+        <div
+          v-else-if="activePage === 'agents'"
+          class="fd-page fd-page--agents"
+        >
+          <header class="fd-page__header">
+            <h2 class="fd-page__title">
+              agent
+            </h2>
+            <p class="fd-state-line">
+              诊断与能力：先看三态，再用可用 agent 进入会话。
+            </p>
+          </header>
+          <AgentTable
+            id="fd-all-agents-panel"
+            :agents="agents"
+            :loading="agentsLoading"
+            :error="agentsError"
+            node-id="所有设备"
+            @retry="loadAgents"
+          />
+        </div>
+        <PagePlaceholder
+          v-else-if="activePage === 'sessions'"
+          title="会话"
+          description="连续工作：从这里继续 Foundry 发起的会话，或导入 agent 原生会话。"
+          state-line="阶段 0 · 会话页骨架"
+          test-id="sessions-placeholder"
+        />
+        <PagePlaceholder
+          v-else
+          title="轨迹"
+          description="查看事件流、工具调用卡片与失败原因。"
+          state-line="阶段 0 · 轨迹页骨架"
+          test-id="trace-placeholder"
+        />
+        <p
+          v-if="authError"
+          class="fd-error"
+          role="alert"
+        >
+          {{ authError }}
+        </p>
+        <PasswordForm
+          v-if="openPasswordForm"
+          :error="passwordError"
+          @submit="onChangePassword"
+          @cancel="openPasswordForm = false"
+        />
+      </template>
+    </PageShell>
   </main>
 </template>

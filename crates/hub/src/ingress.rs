@@ -18,6 +18,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
+/// Shared detail for rejected agent-scan reports.
+const AGENT_SCAN_REJECTED: &str = "agent scan identity or signature rejected";
+
 /// Errors reported by the device ingress subsystem.
 #[derive(Debug)]
 pub enum IngressError {
@@ -192,11 +195,9 @@ pub fn handle_agent_scan(
         is_custom: packet.is_custom,
         scanned_at: packet.scanned_at,
     })
-    .map_err(|_| IngressError::Unauthorized("agent scan identity or signature rejected".into()))?;
+    .map_err(|_| IngressError::Unauthorized(AGENT_SCAN_REJECTED.into()))?;
     if !valid {
-        return Err(IngressError::Unauthorized(
-            "agent scan identity or signature rejected".into(),
-        ));
+        return Err(IngressError::Unauthorized(AGENT_SCAN_REJECTED.into()));
     }
     // A Vec<String> serializes infallibly; build the JSON value directly so
     // there is no unreachable error branch to fake coverage for.
@@ -279,9 +280,7 @@ fn decide_command(
         }
         Ok(Command::AgentScanReport(packet)) => {
             if registered.as_deref() != Some(packet.node_id.as_str()) {
-                return Err(IngressError::Unauthorized(
-                    "agent scan identity or signature rejected".into(),
-                ));
+                return Err(IngressError::Unauthorized(AGENT_SCAN_REJECTED.into()));
             }
             Ok(CommandDecision::AgentScan(packet))
         }
@@ -610,7 +609,7 @@ mod tests {
 
     fn assert_unauthorized_scan(error: IngressError) {
         assert!(
-            matches!(&error, IngressError::Unauthorized(detail) if detail == "agent scan identity or signature rejected"),
+            matches!(&error, IngressError::Unauthorized(detail) if detail == AGENT_SCAN_REJECTED),
             "unexpected rejection reason: {error:?}"
         );
     }

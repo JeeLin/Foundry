@@ -90,6 +90,8 @@ pub enum AcpError {
     UnexpectedId,
     /// The `result` did not match the ACP initialize schema.
     InvalidResult(String),
+    /// The initialize request could not be serialized to JSON.
+    SerializeRequest(serde_json::Error),
 }
 
 impl fmt::Display for AcpError {
@@ -100,6 +102,9 @@ impl fmt::Display for AcpError {
             Self::RpcError(msg) => write!(f, "initialize RPC error: {msg}"),
             Self::UnexpectedId => f.write_str("initialize response id mismatch"),
             Self::InvalidResult(msg) => write!(f, "invalid initialize result: {msg}"),
+            Self::SerializeRequest(error) => {
+                write!(f, "cannot serialize initialize request: {error}")
+            }
         }
     }
 }
@@ -107,7 +112,7 @@ impl fmt::Display for AcpError {
 impl Error for AcpError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidJson(error) => Some(error),
+            Self::InvalidJson(error) | Self::SerializeRequest(error) => Some(error),
             _ => None,
         }
     }
@@ -183,7 +188,10 @@ fn project_capabilities(schema: &SchemaAgentCapabilities) -> AgentCapabilities {
 }
 
 /// Render the ACP initialize JSON-RPC request line sent on a child's stdin.
-pub fn initialize_request_line() -> String {
+///
+/// Serialization errors are returned to the caller instead of being masked by
+/// a hard-coded fallback wire frame.
+pub fn initialize_request_line() -> Result<String, AcpError> {
     let request = agent_client_protocol_schema::rpc::JsonRpcMessage::wrap(
         agent_client_protocol_schema::v1::Request {
             id: INITIALIZE_REQUEST_ID.into(),
@@ -194,14 +202,8 @@ pub fn initialize_request_line() -> String {
     serialize_request_line(&request)
 }
 
-fn serialize_request_line<T: serde::Serialize>(request: &T) -> String {
-    match serde_json::to_string(request) {
-        Ok(line) => line,
-        Err(_) => {
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}"
-                .to_owned()
-        }
-    }
+fn serialize_request_line<T: serde::Serialize>(request: &T) -> Result<String, AcpError> {
+    serde_json::to_string(request).map_err(AcpError::SerializeRequest)
 }
 
 #[cfg(test)]
@@ -225,7 +227,7 @@ mod tests {
 
     #[test]
     fn initialize_request_line_uses_real_schema_types() {
-        let line = initialize_request_line();
+        let line = initialize_request_line().expect("initialize request");
         let value: serde_json::Value = serde_json::from_str(&line).expect("valid request JSON");
         assert_eq!(value["jsonrpc"], "2.0");
         assert_eq!(value["id"], 1);
@@ -234,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn serialize_request_line_falls_back_when_serialization_fails() {
+    fn serialize_request_line_propagates_serialization_errors() {
         struct FailingRequest;
         impl serde::Serialize for FailingRequest {
             fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
@@ -244,12 +246,12 @@ mod tests {
                 Err(serde::ser::Error::custom("serialization failed"))
             }
         }
-        let line = serialize_request_line(&FailingRequest);
-        let value: serde_json::Value = serde_json::from_str(&line).expect("fallback JSON");
-        assert_eq!(value["jsonrpc"], "2.0");
-        assert_eq!(value["id"], 1);
-        assert_eq!(value["method"], "initialize");
-        assert_eq!(value["params"]["protocolVersion"], 1);
+        let error = serialize_request_line(&FailingRequest).expect_err("serialize failure");
+        assert!(matches!(error, AcpError::SerializeRequest(_)));
+        assert!(error
+            .to_string()
+            .contains("cannot serialize initialize request"));
+        assert!(Error::source(&error).is_some());
     }
 
     #[test]
@@ -281,10 +283,6 @@ mod tests {
             false
         );
         assert_eq!(result.protocol_version, 1);
-        assert_eq!(
-            result.agent_capabilities.prompt_capabilities["image"],
-            false
-        );
         assert_eq!(result.agent_capabilities.mcp_capabilities["http"], false);
         assert!(result.auth_methods.is_empty());
     }

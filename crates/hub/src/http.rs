@@ -2751,6 +2751,7 @@ mod tests {
             "{\"error\":\"state lock poisoned\"}"
         );
         fixture.state.live_txs.clear_poison();
+        assert!(fixture.state.live_txs.lock().is_ok());
 
         let (tx, rx) = mpsc::unbounded_channel();
         drop(rx);
@@ -2781,6 +2782,7 @@ mod tests {
         poison_lock(&fixture.state.live_txs, "live sockets");
         register_live_socket(&fixture.state, &Some("node-1".to_owned()), &rescan_tx);
         fixture.state.live_txs.clear_poison();
+        assert!(fixture.state.live_txs.lock().is_ok());
     }
 
     #[test]
@@ -2795,6 +2797,7 @@ mod tests {
             rescan_tx,
         );
         fixture.state.live_txs.clear_poison();
+        assert!(fixture.state.live_txs.lock().is_ok());
     }
 
     #[tokio::test]

@@ -288,6 +288,16 @@ pub struct AgentScanFields<'a> {
     pub scanned_at: i64,
 }
 
+/// Encode an optional wire string as `N` (None) or `S<byte-len>:<value>`.
+/// The explicit tag separates `None` from `Some("")`, and the byte length
+/// makes embedded `|` unambiguous inside the value.
+fn canonical_optional_string(value: Option<&str>) -> String {
+    match value {
+        None => "N".to_owned(),
+        Some(value) => format!("S{}:{}", value.len(), value),
+    }
+}
+
 /// Build the canonical string covered by an agent-scan signature.
 pub fn canonical_agent_scan(fields: &AgentScanFields<'_>) -> String {
     format!(
@@ -297,8 +307,8 @@ pub fn canonical_agent_scan(fields: &AgentScanFields<'_>) -> String {
         fields.agent_id,
         fields.state,
         canonical_strings(fields.capabilities),
-        fields.note.unwrap_or(""),
-        fields.detected_bin.unwrap_or(""),
+        canonical_optional_string(fields.note),
+        canonical_optional_string(fields.detected_bin),
         fields.is_custom,
         fields.scanned_at,
         canonical_hello(fields.node_id, fields.fingerprint, fields.capabilities),
@@ -580,58 +590,125 @@ mod tests {
         let signature = signature_bytes(&sign(&key_pair, canonical.as_bytes()));
         let pub_bytes = public_key_bytes(&public_key);
 
-        assert!(verify_agent_scan(&AgentScanClaim {
-            public_key: &pub_bytes,
-            signature: &signature,
-            claimed_node_id: &id,
-            agent_id: "agent-1",
-            state: "ready",
-            capabilities: &caps,
-            note: Some("ok"),
-            detected_bin: Some("/bin/agent"),
-            is_custom: true,
-            scanned_at: 1234,
-        })
-        .expect("valid scan report"));
-        assert!(!verify_agent_scan(&AgentScanClaim {
-            public_key: &pub_bytes,
-            signature: &signature,
-            claimed_node_id: "victim",
-            agent_id: "agent-1",
-            state: "ready",
-            capabilities: &caps,
-            note: Some("ok"),
-            detected_bin: Some("/bin/agent"),
-            is_custom: true,
-            scanned_at: 1234,
-        })
-        .expect("spoofed node id"));
-        assert!(!verify_agent_scan(&AgentScanClaim {
-            public_key: &pub_bytes,
-            signature: &signature,
-            claimed_node_id: &id,
-            agent_id: "agent-1",
-            state: "ready",
-            capabilities: &caps,
-            note: Some("tampered"),
-            detected_bin: Some("/bin/agent"),
-            is_custom: true,
-            scanned_at: 1234,
-        })
-        .expect("tampered note"));
-        assert!(!verify_agent_scan(&AgentScanClaim {
-            public_key: &pub_bytes,
-            signature: &signature,
-            claimed_node_id: &id,
-            agent_id: "agent-1",
-            state: "ready",
-            capabilities: &caps,
-            note: Some("ok"),
-            detected_bin: Some("/bin/agent"),
-            is_custom: true,
-            scanned_at: 5678,
-        })
-        .expect("tampered timestamp"));
+        let verify_with = |claimed_node_id: &str,
+                           agent_id: &str,
+                           state: &str,
+                           capabilities: &[String],
+                           note: Option<&str>,
+                           detected_bin: Option<&str>,
+                           is_custom: bool,
+                           scanned_at: i64|
+         -> bool {
+            verify_agent_scan(&AgentScanClaim {
+                public_key: &pub_bytes,
+                signature: &signature,
+                claimed_node_id,
+                agent_id,
+                state,
+                capabilities,
+                note,
+                detected_bin,
+                is_custom,
+                scanned_at,
+            })
+            .expect("well-formed scan report")
+        };
+
+        // Baseline must verify; every mutation below changes exactly one
+        // signed field and must fail against the unchanged signature.
+        assert!(verify_with(
+            &id,
+            "agent-1",
+            "ready",
+            &caps,
+            Some("ok"),
+            Some("/bin/agent"),
+            true,
+            1234
+        ));
+        // node_id is claimed on the wire and checked against the public key.
+        assert!(!verify_with(
+            "victim",
+            "agent-1",
+            "ready",
+            &caps,
+            Some("ok"),
+            Some("/bin/agent"),
+            true,
+            1234
+        ));
+        assert!(!verify_with(
+            &id,
+            "agent-2",
+            "ready",
+            &caps,
+            Some("ok"),
+            Some("/bin/agent"),
+            true,
+            1234
+        ));
+        assert!(!verify_with(
+            &id,
+            "agent-1",
+            "busy",
+            &caps,
+            Some("ok"),
+            Some("/bin/agent"),
+            true,
+            1234
+        ));
+        let other_caps = vec!["prompt/image".to_owned()];
+        assert!(!verify_with(
+            &id,
+            "agent-1",
+            "ready",
+            &other_caps,
+            Some("ok"),
+            Some("/bin/agent"),
+            true,
+            1234
+        ));
+        assert!(!verify_with(
+            &id,
+            "agent-1",
+            "ready",
+            &caps,
+            Some("tampered"),
+            Some("/bin/agent"),
+            true,
+            1234
+        ));
+        assert!(!verify_with(
+            &id,
+            "agent-1",
+            "ready",
+            &caps,
+            Some("ok"),
+            Some("/bin/tampered"),
+            true,
+            1234
+        ));
+        assert!(!verify_with(
+            &id,
+            "agent-1",
+            "ready",
+            &caps,
+            Some("ok"),
+            Some("/bin/agent"),
+            false,
+            1234
+        ));
+        assert!(!verify_with(
+            &id,
+            "agent-1",
+            "ready",
+            &caps,
+            Some("ok"),
+            Some("/bin/agent"),
+            true,
+            5678
+        ));
+
         assert_eq!(
             verify_agent_scan(&AgentScanClaim {
                 public_key: &[0u8; 5],
@@ -662,6 +739,119 @@ mod tests {
             }),
             Err(IdentityError::InvalidSignature)
         );
+    }
+
+    #[test]
+    fn agent_scan_optional_fields_do_not_move_pipe_boundaries() {
+        let key_pair = KeyPair::generate();
+        let public_key = key_pair.public_key();
+        let id = node_id(&public_key);
+        let fp = fingerprint(&public_key);
+        let base = AgentScanFields {
+            node_id: &id,
+            fingerprint: &fp,
+            agent_id: "agent",
+            state: "ready",
+            capabilities: &[],
+            note: Some("a|b"),
+            detected_bin: Some("c"),
+            is_custom: false,
+            scanned_at: 1,
+        };
+        let shifted = AgentScanFields {
+            note: Some("a"),
+            detected_bin: Some("b|c"),
+            ..base
+        };
+        assert_ne!(canonical_agent_scan(&base), canonical_agent_scan(&shifted));
+
+        let signature = signature_bytes(&sign(&key_pair, canonical_agent_scan(&base).as_bytes()));
+        let pub_bytes = public_key_bytes(&public_key);
+        assert!(verify_agent_scan(&AgentScanClaim {
+            public_key: &pub_bytes,
+            signature: &signature,
+            claimed_node_id: &id,
+            agent_id: "agent",
+            state: "ready",
+            capabilities: &[],
+            note: Some("a|b"),
+            detected_bin: Some("c"),
+            is_custom: false,
+            scanned_at: 1,
+        })
+        .expect("original report is valid"));
+        assert!(!verify_agent_scan(&AgentScanClaim {
+            public_key: &pub_bytes,
+            signature: &signature,
+            claimed_node_id: &id,
+            agent_id: "agent",
+            state: "ready",
+            capabilities: &[],
+            note: Some("a"),
+            detected_bin: Some("b|c"),
+            is_custom: false,
+            scanned_at: 1,
+        })
+        .expect("pipe-shifted report must be rejected"));
+    }
+
+    #[test]
+    fn canonical_agent_scan_distinguishes_none_from_some_empty() {
+        let key_pair = KeyPair::generate();
+        let public_key = key_pair.public_key();
+        let id = node_id(&public_key);
+        let fp = fingerprint(&public_key);
+        let none_fields = AgentScanFields {
+            node_id: &id,
+            fingerprint: &fp,
+            agent_id: "agent",
+            state: "ready",
+            capabilities: &[],
+            note: None,
+            detected_bin: None,
+            is_custom: false,
+            scanned_at: 1,
+        };
+        let some_empty_fields = AgentScanFields {
+            note: Some(""),
+            detected_bin: Some(""),
+            ..none_fields
+        };
+        assert_ne!(
+            canonical_agent_scan(&none_fields),
+            canonical_agent_scan(&some_empty_fields)
+        );
+        let signature = signature_bytes(&sign(
+            &key_pair,
+            canonical_agent_scan(&none_fields).as_bytes(),
+        ));
+        let pub_bytes = public_key_bytes(&public_key);
+        assert!(verify_agent_scan(&AgentScanClaim {
+            public_key: &pub_bytes,
+            signature: &signature,
+            claimed_node_id: &id,
+            agent_id: "agent",
+            state: "ready",
+            capabilities: &[],
+            note: None,
+            detected_bin: None,
+            is_custom: false,
+            scanned_at: 1,
+        })
+        .expect("None report matches signed canonical"));
+        assert!(!verify_agent_scan(&AgentScanClaim {
+            public_key: &pub_bytes,
+            signature: &signature,
+            claimed_node_id: &id,
+            agent_id: "agent",
+            state: "ready",
+            capabilities: &[],
+            note: Some(""),
+            detected_bin: Some(""),
+            is_custom: false,
+            scanned_at: 1,
+        })
+        .expect("Some(\"\") must not match a None signature"));
     }
 
     #[test]

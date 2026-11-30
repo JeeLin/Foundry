@@ -184,7 +184,36 @@ impl Storage {
                 fd_finished_at INTEGER
              );",
             )
-            .map_err(StorageError::Query)
+            .map_err(StorageError::Query)?;
+
+        // Databases created by v0.3.0 have a `device` table without
+        // `display_name`. `CREATE TABLE IF NOT EXISTS` does not add the column
+        // to those tables, so upgrade them in place. Inspecting `table_info`
+        // makes this idempotent for both old and current schemas.
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(device)")
+            .map_err(StorageError::Query)?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(StorageError::Query)?;
+        let mut has_display_name = false;
+        for column in columns {
+            if column.map_err(StorageError::Query)? == "display_name" {
+                has_display_name = true;
+                break;
+            }
+        }
+        drop(stmt);
+        if !has_display_name {
+            self.conn
+                .execute(
+                    "ALTER TABLE device ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(StorageError::Query)?;
+        }
+        Ok(())
     }
 
     pub fn upsert_device(&self, device: &Device) -> Result<(), StorageError> {
@@ -330,6 +359,64 @@ mod tests {
         let db = storage_temp_db();
         let impossible = db.path().join("missing-parent").join("db.sqlite");
         assert!(Storage::open(&impossible).is_err());
+    }
+
+    #[test]
+    fn open_migrates_legacy_device_table_without_display_name() {
+        let db = storage_temp_db();
+        // Recreate the shipped v0.3.0 schema: device has no display_name yet.
+        {
+            let conn = rusqlite::Connection::open(db.path()).expect("create legacy db");
+            conn.execute_batch(
+                "CREATE TABLE device (
+                    node_id TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    last_heartbeat INTEGER,
+                    meta_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO device (node_id, fingerprint, status, last_heartbeat, meta_json, created_at)
+                 VALUES ('legacy-node', 'a1b2c3d4e5f60718', 'offline', 42, '{\"legacy\":true}', 7);",
+            )
+            .expect("create legacy schema and row");
+        }
+
+        // Reopening through Storage must add the column in place and leave
+        // existing data intact.
+        let storage = Storage::open(&db.path()).expect("open legacy db");
+        let expected = Device {
+            node_id: "legacy-node".to_owned(),
+            fingerprint: "a1b2c3d4e5f60718".to_owned(),
+            display_name: String::new(),
+            status: DEVICE_STATUS_OFFLINE.to_owned(),
+            last_heartbeat: Some(42),
+            meta_json: "{\"legacy\":true}".to_owned(),
+            created_at: 7,
+        };
+        assert_eq!(
+            storage
+                .get_device("legacy-node")
+                .expect("get migrated device"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            storage.list_devices().expect("list migrated devices"),
+            vec![expected]
+        );
+
+        // Migration is idempotent: reopening the already-migrated database
+        // must not fail or re-add the column.
+        drop(storage);
+        let reopened = Storage::open(&db.path()).expect("reopen migrated db");
+        assert_eq!(
+            reopened
+                .get_device("legacy-node")
+                .expect("get device after reopen")
+                .expect("device exists")
+                .display_name,
+            ""
+        );
     }
 
     #[test]
