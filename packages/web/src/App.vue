@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import {
   changePassword,
+  EXTERNAL_ACCESS_WARNING,
   fetchAgents,
   fetchDevices,
   login,
@@ -23,6 +24,7 @@ import LoginPanel, { type AuthMode } from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 
 const authenticated = ref(false)
+const externalAccess = ref(false)
 const loginError = ref<string | undefined>(undefined)
 const authError = ref<string | undefined>(undefined)
 const devices = ref<DeviceView[]>([])
@@ -263,12 +265,13 @@ async function onChangePassword(currentPassword: string, newPassword: string) {
 onMounted(async () => {
   try {
     const state = await probeInitialized()
-    if (state === 'authenticated') {
+    externalAccess.value = state.external_access
+    if (state.kind === 'authenticated') {
       authenticated.value = true
       await loadDevices()
       return
     }
-    initialMode.value = state === 'uninitialized' ? 'setup' : 'login'
+    initialMode.value = state.kind === 'uninitialized' ? 'setup' : 'login'
   } catch (error) {
     loginError.value = message(error)
   }
@@ -281,6 +284,14 @@ onMounted(async () => {
     class="fd-shell"
     :class="authenticated ? '' : 'fd-shell--login'"
   >
+    <div
+      v-if="externalAccess"
+      role="alert"
+      data-testid="external-access-warning"
+      class="external-access-warning"
+    >
+      {{ EXTERNAL_ACCESS_WARNING }}
+    </div>
     <PageShell
       :authenticated="authenticated"
       :active="activePage"
@@ -382,3 +393,14 @@ onMounted(async () => {
     </PageShell>
   </main>
 </template>
+
+<style scoped>
+.external-access-warning {
+  border: 1px solid var(--fd-warning, #f0b429);
+  background: color-mix(in srgb, var(--fd-warning, #f0b429) 12%, transparent);
+  color: var(--fd-fg, #f5f5f5);
+  padding: 10px 16px;
+  font-weight: 600;
+  text-align: center;
+}
+</style>

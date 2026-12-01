@@ -9,6 +9,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    let external_access = hub::ingress::is_externally_bound(addr);
     let db_path = std::env::var_os("FDHUB_DB")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -61,9 +62,12 @@ fn main() -> std::process::ExitCode {
         if !setup_token.is_empty() && !auth.is_initialized() {
             eprintln!("hub: initial setup token: {setup_token}");
         }
-        hub::http::serve(addr, hub::http::AppState::new(auth, storage))
-            .await
-            .map_err(|error| eprintln!("hub: HTTP service stopped: {error}"))
+        hub::http::serve(
+            addr,
+            hub::http::AppState::with_external_access(auth, storage, external_access),
+        )
+        .await
+        .map_err(|error| eprintln!("hub: HTTP service stopped: {error}"))
     });
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

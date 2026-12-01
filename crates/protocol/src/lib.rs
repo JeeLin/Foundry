@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 /// Default Hub bind address, shared by the Hub listener and the fdcli client.
 /// One source of truth so the bind side and the connect side cannot drift.
-pub const DEFAULT_HUB_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_HUB_BIND: &str = "0.0.0.0:8080";
 
 /// Seconds between node heartbeats. Shared by the node sender and the Hub
 /// online-offline detector so the two cannot drift apart.

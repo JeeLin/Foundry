@@ -265,12 +265,19 @@ pub fn bind_addr(raw: &str) -> Result<SocketAddr, IngressError> {
     let addr: SocketAddr = raw
         .parse()
         .map_err(|e| IngressError::Bind(format!("invalid bind address {raw}: {e}")))?;
-    if !addr.ip().is_loopback() {
+    if !(addr.ip().is_loopback() || addr.ip().is_unspecified()) {
         return Err(IngressError::Bind(format!(
-            "invalid bind address {raw}: only loopback binding is allowed"
+            "invalid bind address {raw}: only loopback or wildcard binding is allowed; \
+             choose 127.0.0.1/[::1] for local access or 0.0.0.0/[::] to accept external connections"
         )));
     }
     Ok(addr)
+}
+
+/// Whether a validated bind address exposes the Hub beyond loopback.
+/// Wildcard addresses listen on every interface, so they are externally bound.
+pub fn is_externally_bound(addr: SocketAddr) -> bool {
+    !addr.ip().is_loopback()
 }
 
 /// Current Unix time in milliseconds, with a readable error on clock failure.
@@ -1069,23 +1076,39 @@ mod tests {
     fn bind_addr_accepts_valid_and_rejects_invalid() {
         let addr = bind_addr("127.0.0.1:8080").expect("valid bind");
         assert_eq!(addr.to_string(), "127.0.0.1:8080");
+        let addr = bind_addr("0.0.0.0:8080").expect("wildcard bind is allowed");
+        assert_eq!(addr.to_string(), "0.0.0.0:8080");
+        let addr = bind_addr("[::]:8080").expect("ipv6 wildcard bind is allowed");
+        assert_eq!(addr.to_string(), "[::]:8080");
         let error = bind_addr("not-an-address").expect_err("invalid bind");
         assert!(error.to_string().contains("invalid bind address"));
         assert!(matches!(error, IngressError::Bind(_)));
 
-        for non_loopback in ["0.0.0.0:8080", "192.168.1.10:8080", "[::]:8080"] {
-            let error = bind_addr(non_loopback).expect_err("non-loopback bind rejected");
+        for concrete_remote in ["192.168.1.10:8080", "203.0.113.5:9000"] {
+            let error = bind_addr(concrete_remote).expect_err("concrete remote bind rejected");
             assert!(
                 matches!(error, IngressError::Bind(_)),
-                "{non_loopback} must be Bind, got {error:?}"
+                "{concrete_remote} must be Bind, got {error:?}"
             );
             assert!(
                 error
                     .to_string()
-                    .contains("only loopback binding is allowed"),
-                "{non_loopback} must explain the loopback rule, got {error}"
+                    .contains("only loopback or wildcard binding is allowed"),
+                "{concrete_remote} must explain the binding rule, got {error}"
             );
         }
+    }
+
+    #[test]
+    fn is_externally_bound_distinguishes_wildcard_from_loopback() {
+        let loopback = bind_addr("127.0.0.1:8080").expect("loopback bind");
+        assert!(!is_externally_bound(loopback));
+        let loopback_v6 = bind_addr("[::1]:8080").expect("ipv6 loopback bind");
+        assert!(!is_externally_bound(loopback_v6));
+        let wildcard = bind_addr("0.0.0.0:8080").expect("wildcard bind");
+        assert!(is_externally_bound(wildcard));
+        let wildcard_v6 = bind_addr("[::]:8080").expect("ipv6 wildcard bind");
+        assert!(is_externally_bound(wildcard_v6));
     }
 
     #[test]

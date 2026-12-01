@@ -8,8 +8,9 @@ bun = "latest"
 rust = "1.99.0"
 
 [env]
-# Runtime bind address for the Hub dev task; mirror of packages/web/dev-hub.config.json.
-FDHUB_BIND = "127.0.0.1:8080"
+# Default runtime bind address for a deployable Hub. Local dev still uses the
+# loopback address in packages/web/dev-hub.config.json.
+FDHUB_BIND = "0.0.0.0:8080"
 
 [tasks.lint]
 description = "Rust workspace clippy with warnings denied"

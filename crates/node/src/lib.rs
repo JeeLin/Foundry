@@ -83,9 +83,13 @@ pub fn hub_url(bind: &str) -> Result<String, NodeError> {
         .parse()
         .map_err(|e| NodeError::Address(format!("invalid hub bind {bind}: {e}")))?;
     if addr.ip().is_unspecified() {
-        return Err(NodeError::Address(format!(
-            "hub bind {bind} must be a concrete address"
-        )));
+        // A wildcard bind is a server-side listening scope, not a connect
+        // address. From this host, the Hub is reachable on its loopback
+        // equivalent; keep the port unchanged.
+        if addr.is_ipv4() {
+            return Ok(format!("ws://127.0.0.1:{}", addr.port()));
+        }
+        return Ok(format!("ws://[::1]:{}", addr.port()));
     }
     Ok(format!("ws://{bind}"))
 }
@@ -960,21 +964,24 @@ mod tests {
         let url = hub_url("127.0.0.1:8080").expect("valid url");
         assert_eq!(url, "ws://127.0.0.1:8080");
         assert_eq!(hub_url("[::1]:9000").expect("ipv6 url"), "ws://[::1]:9000");
-        for bad in ["not-an-address", "0.0.0.0:8080", "[::]:8080"] {
-            let error = hub_url(bad).expect_err("invalid bind");
-            assert!(
-                error.to_string().contains("invalid hub bind")
-                    || error.to_string().contains("concrete")
-            );
-        }
+        assert_eq!(
+            hub_url("0.0.0.0:8080").expect("ipv4 wildcard"),
+            "ws://127.0.0.1:8080"
+        );
+        assert_eq!(
+            hub_url("[::]:8080").expect("ipv6 wildcard"),
+            "ws://[::1]:8080"
+        );
+        let error = hub_url("not-an-address").expect_err("invalid bind");
+        assert!(error.to_string().contains("invalid hub bind"));
     }
 
     #[test]
     fn hub_url_from_uses_env_bind() {
         let url = hub_url_from(|_| Ok("127.0.0.1:9001".to_owned())).expect("env bind url");
         assert_eq!(url, "ws://127.0.0.1:9001");
-        let error = hub_url_from(|_| Ok("0.0.0.0:9001".to_owned())).expect_err("invalid bind");
-        assert!(error.to_string().contains("concrete"));
+        let url = hub_url_from(|_| Ok("0.0.0.0:9001".to_owned())).expect("wildcard env bind url");
+        assert_eq!(url, "ws://127.0.0.1:9001");
     }
 
     #[test]

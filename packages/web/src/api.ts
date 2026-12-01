@@ -50,6 +50,10 @@ export const HTTP_UNAUTHORIZED = 401
 
 export const INITIALIZATION_MESSAGE = '无法确认 Hub 是否已完成首次设置，请检查 Hub 服务是否可达'
 
+/** Persistent plaintext-access warning when the Hub binds a non-loopback address. */
+export const EXTERNAL_ACCESS_WARNING
+  = '当前通过非回环地址访问且 Hub 未启用内置 TLS，请确认已由 HTTPS 反向代理保护'
+
 /** Why a configured Hub shows the login form instead of first-run setup. */
 export const LOGIN_HINT = '该 Hub 已设置密码，请用密码登录'
 
@@ -114,7 +118,10 @@ export const INITIALIZED_HEADER = 'x-foundry-initialized'
  * Session states `GET /api/me` can express: an existing session, a configured
  * Hub without one, and a Hub that has never been set up.
  */
-export type SessionState = 'authenticated' | 'unauthenticated' | 'uninitialized'
+export interface SessionState {
+  kind: 'authenticated' | 'unauthenticated' | 'uninitialized'
+  external_access: boolean
+}
 
 export async function probeInitialized(): Promise<SessionState> {
   let response: Response
@@ -125,11 +132,24 @@ export async function probeInitialized(): Promise<SessionState> {
     // no state information; report the same readable initialization guidance.
     throw new Error(INITIALIZATION_MESSAGE)
   }
+  let externalAccess = false
+  try {
+    const body: unknown = await response.json()
+    if (typeof body === 'object' && body !== null && 'external_access' in body) {
+      externalAccess = (body as { external_access?: unknown }).external_access === true
+    }
+  } catch {
+    // Older Hub builds answer with an empty body. Keep the legacy state
+    // behavior; a missing flag is treated as local access.
+  }
   if (response.ok) {
-    return 'authenticated'
+    return { kind: 'authenticated', external_access: externalAccess }
   }
   if (response.status === HTTP_UNAUTHORIZED) {
-    return response.headers.get(INITIALIZED_HEADER) === '1' ? 'unauthenticated' : 'uninitialized'
+    return {
+      kind: response.headers.get(INITIALIZED_HEADER) === '1' ? 'unauthenticated' : 'uninitialized',
+      external_access: externalAccess,
+    }
   }
   throw new Error(INITIALIZATION_MESSAGE)
 }

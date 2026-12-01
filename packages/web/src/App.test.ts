@@ -7,14 +7,19 @@ import DeviceTable from './components/DeviceTable.vue'
 import PageShell from './components/PageShell.vue'
 import LoginPanel from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
-import type { AgentView } from './api'
+import type { AgentView, SessionState } from './api'
 import type { DeviceView as DeviceRecord } from './device-status'
 import type { PageKey } from './page-key'
-import { LOGIN_HINT, SESSION_EXPIRED_MESSAGE, SETUP_TOKEN_HINT } from './api'
+import { EXTERNAL_ACCESS_WARNING, LOGIN_HINT, SESSION_EXPIRED_MESSAGE, SETUP_TOKEN_HINT } from './api'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 import { AGENT_STATE_MISSING, AGENT_STATE_READY } from './agent-state'
 
 const PAGE_KEYS: PageKey[] = ['devices', 'agents', 'sessions', 'trace']
+
+const probe = (kind: SessionState['kind'], externalAccess = false): SessionState => ({
+  kind,
+  external_access: externalAccess,
+})
 
 // Keep the real hint constants so an assertion against them pins the real
 // `api.ts` text; only the network functions are replaced with spies.
@@ -129,7 +134,28 @@ describe('App', () => {
     mockedFetchAgents.mockResolvedValue([])
     mockedRescanAgents.mockResolvedValue(undefined)
     mockedRenameDevice.mockResolvedValue(undefined)
-    mockedProbe.mockResolvedValue('unauthenticated')
+    mockedProbe.mockResolvedValue(probe('unauthenticated'))
+  })
+
+  it('hides the external access warning for a loopback Hub', async () => {
+    const wrapper = mount(App)
+    await vi.waitFor(() => expect(wrapper.find('#fd-login-tab').exists()).toBe(true))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="external-access-warning"]').exists()).toBe(false)
+  })
+
+  it('shows a persistent external access warning for a non-loopback Hub', async () => {
+    mockedProbe.mockResolvedValue(probe('unauthenticated', true))
+    const wrapper = mount(App)
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="external-access-warning"]').exists()).toBe(true))
+    expect(wrapper.get('[data-testid="external-access-warning"]').text()).toBe(EXTERNAL_ACCESS_WARNING)
+
+    mockedLogin.mockResolvedValue(undefined)
+    mockedFetch.mockResolvedValue([])
+    await wrapper.get('#fd-password').setValue('secret')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).exists()).toBe(true))
+    expect(wrapper.find('[data-testid="external-access-warning"]').exists()).toBe(true)
   })
 
   it('opens a configured hub without a session on the login form, not first-time setup', async () => {
@@ -149,7 +175,7 @@ describe('App', () => {
   })
 
   it('opens a freshly probed uninitialized hub on setup and shows where the token is printed', async () => {
-    mockedProbe.mockResolvedValue('uninitialized')
+    mockedProbe.mockResolvedValue(probe('uninitialized'))
     const wrapper = mount(App)
     await vi.waitFor(() => expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true'))
     expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
@@ -158,10 +184,10 @@ describe('App', () => {
   })
 
   it('keeps the login tab until the probe settles, then shows the resulting mode', async () => {
-    let resolveProbe: ((state: 'authenticated' | 'unauthenticated' | 'uninitialized') => void) | undefined
+    let resolveProbe: ((state: SessionState) => void) | undefined
     mockedProbe.mockImplementation(
       () =>
-        new Promise<'authenticated' | 'unauthenticated' | 'uninitialized'>((resolve) => {
+        new Promise<SessionState>((resolve) => {
           resolveProbe = resolve
         }),
     )
@@ -171,7 +197,7 @@ describe('App', () => {
     // login tab, login title, and the configured-hub login hint.
     expect(wrapper.get('h2').text()).toBe('登录 Foundry')
     expect(wrapper.get('.fd-hint').text()).toBe(LOGIN_HINT)
-    resolveProbe?.('uninitialized')
+    resolveProbe?.(probe('uninitialized'))
     await vi.waitFor(() => {
       expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true')
     })
@@ -179,7 +205,7 @@ describe('App', () => {
   })
 
   it('treats an authenticated probe as a session and loads devices without a login form', async () => {
-    mockedProbe.mockResolvedValue('authenticated')
+    mockedProbe.mockResolvedValue(probe('authenticated'))
     mockedFetch.mockResolvedValue([
       {
         node_id: 'node-01',
@@ -287,7 +313,7 @@ describe('App', () => {
   })
 
   it('sets the initial password from a setup token and fetches devices', async () => {
-    mockedProbe.mockResolvedValue('uninitialized')
+    mockedProbe.mockResolvedValue(probe('uninitialized'))
     const wrapper = await setup()
     expect(mockedSetup).toHaveBeenCalledWith('printed-token', 'initial-secret')
     expect(mockedFetch).toHaveBeenCalledTimes(1)
@@ -296,7 +322,7 @@ describe('App', () => {
   })
 
   it('shows setup validation errors without calling the API', async () => {
-    mockedProbe.mockResolvedValue('uninitialized')
+    mockedProbe.mockResolvedValue(probe('uninitialized'))
     const wrapper = await submitAuthCredentials({
       mode: 'setup',
       fields: [
@@ -311,7 +337,7 @@ describe('App', () => {
   })
 
   it('shows a setup API error and stays on the setup panel', async () => {
-    mockedProbe.mockResolvedValue('uninitialized')
+    mockedProbe.mockResolvedValue(probe('uninitialized'))
     mockedSetup.mockRejectedValue(new Error('密码错误'))
     const wrapper = await submitAuthCredentials({
       mode: 'setup',
@@ -327,7 +353,7 @@ describe('App', () => {
   })
 
   it('shows a non-Error setup failure as a string', async () => {
-    mockedProbe.mockResolvedValue('uninitialized')
+    mockedProbe.mockResolvedValue(probe('uninitialized'))
     mockedSetup.mockRejectedValue('plain setup failure')
     await submitAuthCredentials({
       mode: 'setup',

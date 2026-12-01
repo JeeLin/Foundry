@@ -160,22 +160,22 @@ check_c2() {
   return 0
 }
 
-# C3: no root Dockerfile and no non-loopback switch/binding in mise.toml.
+# C3: no root Dockerfile and no loopback-only guard in the Hub bind parser.
 check_c3() {
   local repo_root="$1"
   local -a offenders=()
-  local mise="$repo_root/mise.toml"
+  local ingress="$repo_root/crates/hub/src/ingress.rs"
   local hits
 
   if [ -e "$repo_root/Dockerfile" ]; then
     offenders+=("root Dockerfile exists")
   fi
-  if [ ! -f "$mise" ]; then
-    offenders+=("mise.toml is missing")
+  if [ ! -f "$ingress" ]; then
+    offenders+=("crates/hub/src/ingress.rs is missing")
   else
-    hits="$(grep -nE 'FDHUB_ALLOW_NON_LOOPBACK|0\.0\.0\.0' "$mise" 2>/dev/null || true)"
+    hits="$(grep -nF 'only loopback binding is allowed' "$ingress" 2>/dev/null || true)"
     if [ -n "$hits" ]; then
-      offenders+=("mise.toml contains a non-loopback switch or binding: $hits")
+      offenders+=("Hub bind parser reintroduced a loopback-only guard: $hits")
     fi
   fi
 
@@ -183,7 +183,7 @@ check_c3() {
     printf 'C3 FAIL:\n%s\n' "${offenders[@]}"
     return 1
   fi
-  printf 'C3 PASS: no root Dockerfile; mise.toml has no FDHUB_ALLOW_NON_LOOPBACK or 0.0.0.0\n'
+  printf 'C3 PASS: no root Dockerfile; Hub bind parser has no loopback-only guard\n'
   return 0
 }
 
@@ -251,8 +251,12 @@ check_c6() {
     offenders+=("mise.toml has no FDHUB_BIND mirror")
   fi
   bind_value="$(grep -E '^FDHUB_BIND[[:space:]]*=' "$mise" | head -n 1 | sed -E 's/^FDHUB_BIND[[:space:]]*=[[:space:]]*//; s/^"//; s/"$//')"
-  if [ "$bind_value" != "" ] && [ "$bind_value" != "127.0.0.1:8080" ]; then
-    offenders+=("mise.toml FDHUB_BIND differs from dev-hub.config.json")
+  # The global default may be the deployable wildcard bind; the dev-only
+  # loopback bind stays authoritative in dev-hub.config.json for the proxy.
+  if [ "$bind_value" != "" ] \
+    && [ "$bind_value" != "127.0.0.1:8080" ] \
+    && [ "$bind_value" != "0.0.0.0:8080" ]; then
+    offenders+=("mise.toml FDHUB_BIND is neither the dev loopback bind nor the deployable wildcard bind")
   fi
   if grep -Eq "127\.0\.0\.1:8080|localhost:8080" "$cfg"; then
     offenders+=("dev-proxy.config.ts hardcodes the dev Hub bind instead of importing it")
@@ -342,6 +346,15 @@ run = "cargo watch -x 'run -p hub'"
 EOF
 }
 
+neg_c3_guard_setup() {
+  mkdir -p "$1/crates/hub/src"
+  cat > "$1/crates/hub/src/ingress.rs" <<'EOF'
+pub fn bind_addr(raw: &str) -> Result<(), String> {
+    Err(format!("invalid bind address {raw}: only loopback binding is allowed"))
+}
+EOF
+}
+
 neg_c4_setup() {
   mkdir -p "$1/packages/web"
   cat > "$1/packages/web/package.json" <<'EOF'
@@ -408,7 +421,7 @@ run_negative() {
 printf 'Repository root: %s\n\n' "$root"
 run_gate C1 'dependency sources confined to root workspace' check_c1 "$root"
 run_gate C2 'production Rust code has no forbidden patterns' check_c2 "$root"
-run_gate C3 'no Dockerfile / non-loopback switch' check_c3 "$root"
+run_gate C3 'no Dockerfile / loopback-only guard' check_c3 "$root"
 run_gate C4 'frontend scripts use bun only' check_c4 "$root"
 run_gate C5 'Vite binds 0.0.0.0' check_c5 "$root"
 run_gate C6 'proxy table exists with /login + /setup bypass' check_c6 "$root"
@@ -417,6 +430,7 @@ printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
 run_negative C2 'production forbidden patterns incl cfg(not(test)) + cfg(feature="test-utils")' check_c2 neg_c2_setup
 run_negative C3 'Dockerfile plus non-loopback mise switch' check_c3 neg_c3_setup
+run_negative C3 'loopback-only guard in Hub bind parser' check_c3 neg_c3_guard_setup
 run_negative C4 'npm run in package.json scripts' check_c4 neg_c4_setup
 run_negative C5 'Vite bound to loopback only' check_c5 neg_c5_setup
 run_negative C6 'proxy routes without bypass' check_c6 neg_c6_setup

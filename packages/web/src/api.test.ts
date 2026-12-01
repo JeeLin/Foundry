@@ -3,6 +3,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
   changePassword,
+  EXTERNAL_ACCESS_WARNING,
   fetchAgents,
   fetchDevices,
   formatDeviceTime,
@@ -122,19 +123,24 @@ describe('probeInitialized', () => {
   })
 
   it.each([
-    { name: 'a live session', status: 200, ok: true, initialized: null, expected: 'authenticated' },
-    { name: 'a configured hub without a session', status: 401, ok: false, initialized: '1', expected: 'unauthenticated' },
-    { name: 'a fresh database', status: 401, ok: false, initialized: null, expected: 'uninitialized' },
-    { name: 'a configured hub whose flag is not `1`', status: 401, ok: false, initialized: '0', expected: 'uninitialized' },
-  ])('maps a session probe to $expected for $name', async ({ status, ok, initialized, expected }) => {
+    { name: 'a live session', status: 200, ok: true, initialized: null, externalAccess: false, expected: 'authenticated' },
+    { name: 'a configured hub without a session', status: 401, ok: false, initialized: '1', externalAccess: true, expected: 'unauthenticated' },
+    { name: 'a fresh database', status: 401, ok: false, initialized: null, externalAccess: false, expected: 'uninitialized' },
+    { name: 'a configured hub whose flag is not `1`', status: 401, ok: false, initialized: '0', externalAccess: true, expected: 'uninitialized' },
+  ])('maps a session probe to $expected for $name', async ({ status, ok, initialized, externalAccess, expected }) => {
     const headers = new Headers()
     if (initialized !== null) {
       headers.set(INITIALIZED_HEADER, initialized)
     }
-    const fetchMock = vi.fn(async () => ({ ok, status, headers }))
+    const fetchMock = vi.fn(async () => ({
+      ok,
+      status,
+      headers,
+      json: async () => ({ external_access: externalAccess }),
+    }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(probeInitialized()).resolves.toBe(expected)
+    await expect(probeInitialized()).resolves.toEqual({ kind: expected, external_access: externalAccess })
     expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/me')
     expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
       credentials: 'same-origin',
@@ -146,8 +152,31 @@ describe('probeInitialized', () => {
   })
 
   it('reports an unreadable probe without guessing an initialization state', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, headers: new Headers() })))
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+      json: async () => ({ external_access: false }),
+    })))
     await expect(probeInitialized()).rejects.toThrow(INITIALIZATION_MESSAGE)
+  })
+
+  it('treats an unreadable body as local access and keeps the session state', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => {
+        throw new SyntaxError('empty body')
+      },
+    })))
+    await expect(probeInitialized()).resolves.toEqual({ kind: 'authenticated', external_access: false })
+  })
+
+  it('reports an external binding when the flag is true', async () => {
+    expect(EXTERNAL_ACCESS_WARNING).toBe(
+      '当前通过非回环地址访问且 Hub 未启用内置 TLS，请确认已由 HTTPS 反向代理保护',
+    )
   })
 
   it('turns a fetch rejection into readable initialization guidance', async () => {
@@ -596,14 +625,14 @@ describe('real Hub HTTP contract', () => {
           meCookie = request.headers.cookie
           if (meCookie === expectedCookie) {
             response.writeHead(200)
-            response.end()
+            response.end('{}')
             return
           }
           // The configured-hub 401 differs from a fresh-database 401 only by
           // this exact header, which the frontend must distinguish.
           const headers = meRequests === 2 ? { [INITIALIZED_HEADER]: '1' } : {}
           response.writeHead(401, headers)
-          response.end()
+          response.end('{}')
           return
         }
         if (path === '/api/login' && request.method === 'POST') {
@@ -658,8 +687,8 @@ describe('real Hub HTTP contract', () => {
 
     // A fresh hub and a configured hub both answer 401; only the real header
     // makes the second one 'unauthenticated' rather than 'uninitialized'.
-    await expect(probeInitialized()).resolves.toBe('uninitialized')
-    await expect(probeInitialized()).resolves.toBe('unauthenticated')
+    await expect(probeInitialized()).resolves.toEqual({ kind: 'uninitialized', external_access: false })
+    await expect(probeInitialized()).resolves.toEqual({ kind: 'unauthenticated', external_access: false })
     expect(meRequests).toBe(2)
     expect(meCookie).toBeUndefined()
 
@@ -669,7 +698,7 @@ describe('real Hub HTTP contract', () => {
     expect(loginBody).toEqual({ password })
     expect(lastSetCookie).toBe(expectedSetCookie)
 
-    await expect(probeInitialized()).resolves.toBe('authenticated')
+    await expect(probeInitialized()).resolves.toEqual({ kind: 'authenticated', external_access: false })
     expect(meCookie).toBe(expectedCookie)
 
     const devices = await fetchDevices()

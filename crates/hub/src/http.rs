@@ -1,8 +1,10 @@
 //! Hub HTTP surface: health, single-user auth and device WebSocket ingress.
 //!
-//! HTTP and device ingress share one loopback `FDHUB_BIND` listener. Node
-//! identity remains a separate key-pair handshake implemented in `ingress`;
-//! this module only transports its frames and never signs web credentials.
+//! HTTP and device ingress share one `FDHUB_BIND` listener, which may bind
+//! loopback for local use or a wildcard address for an externally reachable
+//! Hub behind a TLS reverse proxy. Node identity remains a separate key-pair
+//! handshake implemented in `ingress`; this module only transports its frames
+//! and never signs web credentials.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -68,12 +70,12 @@ const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 /// Anonymous endpoints share the router with WebSocket upgrades, so the
 /// explicit cap protects them instead of disabling body limits globally.
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// The Hub listens on loopback only, so a plain HTTP cookie cannot be
-/// intercepted on the wire and `Secure` would prevent the browser from ever
-/// sending the cookie back. A TLS-terminating reverse proxy in front of the
-/// Hub would change that: flip this to `true` at compile time in that
-/// deployment so the browser is required to use HTTPS for the session cookie.
-const SESSION_COOKIE_SECURE: bool = false;
+/// The Hub itself never terminates TLS: TLS is handled by a reverse proxy in
+/// front of it. On loopback, a `Secure` cookie would never be sent back over
+/// plain HTTP; behind the proxy, the Hub only sees HTTP and the proxy adds
+/// `Secure` to the HTTPS response. Keep the flag off at the Hub in both
+/// binding scopes and decide it from the runtime bind scope.
+const HUB_TERMINATES_TLS: bool = false;
 /// Maximum size of a single WebSocket text frame accepted from a node. Larger
 /// frames are a protocol violation and terminate the connection.
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -118,6 +120,9 @@ macro_rules! http_try {
 pub struct AppState {
     auth: Arc<Mutex<AuthState>>,
     storage: Arc<Mutex<Storage>>,
+    /// True when the configured bind exposes the Hub beyond loopback. Used by
+    /// `/api/me` to render the plaintext-access warning in the web client.
+    external_access: bool,
     /// Production always reads the real clock; tests inject a concrete error
     /// value so every handler's clock-failure response is exercised for real.
     clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
@@ -132,16 +137,23 @@ pub struct AppState {
 
 impl AppState {
     /// Construct application state from an already opened auth state and store.
-    pub fn new(auth: AuthState, storage: Storage) -> Self {
-        Self::with_clock(auth, storage, Arc::new(protocol::now_millis))
+    /// Production constructor that carries the bind scope into HTTP handlers.
+    pub fn with_external_access(auth: AuthState, storage: Storage, external_access: bool) -> Self {
+        Self::with_clock_and_external_access(
+            auth,
+            storage,
+            Arc::new(protocol::now_millis),
+            external_access,
+        )
     }
 
-    fn with_clock(
+    fn with_clock_and_external_access(
         auth: AuthState,
         storage: Storage,
         clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
+        external_access: bool,
     ) -> Self {
-        Self::with_clock_and_ws_timeout(auth, storage, clock, WS_IDLE_TIMEOUT)
+        Self::with_clock_and_ws_timeout(auth, storage, clock, WS_IDLE_TIMEOUT, external_access)
     }
 
     fn with_clock_and_ws_timeout(
@@ -149,10 +161,12 @@ impl AppState {
         storage: Storage,
         clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
         ws_idle_timeout: tokio::time::Duration,
+        external_access: bool,
     ) -> Self {
         Self {
             auth: Arc::new(Mutex::new(auth)),
             storage: Arc::new(Mutex::new(storage)),
+            external_access,
             clock,
             ws_idle_timeout,
             live_txs: Arc::new(Mutex::new(HashMap::new())),
@@ -316,7 +330,7 @@ fn accept_error(error: std::io::Error) -> IngressError {
     IngressError::Accept(error.to_string())
 }
 
-/// Serve an arbitrary router. `AppState::new` binds the production clock;
+/// Serve an arbitrary router. `AppState::with_external_access` binds the production clock;
 /// tests clone the state and inject a failing clock to exercise the serve
 /// error path without a privileged listener.
 async fn serve_router(addr: SocketAddr, app: Router) -> Result<(), IngressError> {
@@ -339,7 +353,7 @@ async fn setup(
     let result = auth_result(state.auth.lock(), |auth| {
         auth.setup(&request.token, &request.password, now)
     });
-    finish_auth(result, &cookies)
+    finish_auth(result, &cookies, state.external_access)
 }
 
 async fn login(
@@ -349,7 +363,7 @@ async fn login(
 ) -> Response {
     let now = now_or_return!(&state);
     let result = auth_result(state.auth.lock(), |auth| auth.login(&request.password, now));
-    finish_auth(result, &cookies)
+    finish_auth(result, &cookies, state.external_access)
 }
 
 async fn logout(
@@ -365,7 +379,7 @@ async fn logout(
     };
     match result {
         Ok(()) => {
-            cookies.remove(session_cookie(""));
+            cookies.remove(session_cookie("", state.external_access));
             StatusCode::OK.into_response()
         }
         Err(response) => *response,
@@ -381,13 +395,17 @@ async fn change_password(
     let result = auth_result(state.auth.lock(), |auth| {
         auth.change_password(&request.current_password, &request.new_password, now)
     });
-    finish_auth(result, &cookies)
+    finish_auth(result, &cookies, state.external_access)
 }
 
-fn finish_auth(result: Result<Option<String>, HttpError>, cookies: &Cookies) -> Response {
+fn finish_auth(
+    result: Result<Option<String>, HttpError>,
+    cookies: &Cookies,
+    external_access: bool,
+) -> Response {
     match result {
         Ok(Some(token)) => {
-            add_session_cookie(cookies, &token);
+            add_session_cookie(cookies, &token, external_access);
             StatusCode::OK.into_response()
         }
         Ok(None) => unauthorized(),
@@ -422,9 +440,19 @@ async fn me(
         Err(error) => return *lock_error(error),
     };
     match require_session(&state, &cookies, now) {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(response) => anonymous_me(*response, initialized),
+        Ok(()) => Json(MePayload {
+            external_access: state.external_access,
+        })
+        .into_response(),
+        Err(response) => anonymous_me(*response, initialized, state.external_access),
     }
+}
+
+/// Body shared by authenticated and anonymous `/api/me` answers so the web
+/// client can warn about plaintext external access on every probe result.
+#[derive(Serialize)]
+struct MePayload {
+    external_access: bool,
 }
 
 /// Answer an unauthenticated `/api/me`. The 401 status is unchanged; a hub
@@ -432,14 +460,16 @@ async fn me(
 /// browser opens the login panel instead of first-time setup. `initialized`
 /// comes from the lock `me` already probed, so the hint can never be guessed
 /// from a cookie and a lock error is always a 500 that never reaches here.
-fn anonymous_me(mut response: Response, initialized: bool) -> Response {
+fn anonymous_me(response: Response, initialized: bool, external_access: bool) -> Response {
+    let mut answer = Json(MePayload { external_access }).into_response();
+    *answer.status_mut() = response.status();
     if initialized {
-        response.headers_mut().insert(
+        answer.headers_mut().insert(
             http::HeaderName::from_static(INITIALIZED_HEADER),
             http::HeaderValue::from_static(INITIALIZED_HEADER_VALUE),
         );
     }
-    response
+    answer
 }
 
 async fn devices(
@@ -1029,21 +1059,25 @@ fn finish_registration(
     }
 }
 
-fn session_cookie(value: &str) -> Cookie<'static> {
+/// Decide the `Secure` flag from the bind scope. Both scopes stay `false`:
+/// loopback uses plain HTTP, and external HTTP is fronted by a TLS proxy that
+/// owns `Secure`; the Hub can never observe HTTPS itself.
+fn session_cookie_secure(external_access: bool) -> bool {
+    external_access && HUB_TERMINATES_TLS
+}
+
+fn session_cookie(value: &str, external_access: bool) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE, value.to_owned()))
         .max_age(Duration::seconds(crate::SESSION_TTL_MS / 1000))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
-        // `secure(false)` explicitly clears the flag under the loopback
-        // default; flipping `SESSION_COOKIE_SECURE` to `true` at compile time
-        // emits `Secure` in the Set-Cookie response with no branch to cover.
-        .secure(SESSION_COOKIE_SECURE)
+        .secure(session_cookie_secure(external_access))
         .build()
 }
 
-fn add_session_cookie(cookies: &Cookies, token: &str) {
-    cookies.add(session_cookie(token));
+fn add_session_cookie(cookies: &Cookies, token: &str, external_access: bool) {
+    cookies.add(session_cookie(token, external_access));
 }
 
 fn cookie_value(cookies: &Cookies) -> Option<String> {
@@ -1184,7 +1218,19 @@ mod tests {
 
     fn fixture_with_clock(clock: Arc<dyn Fn() -> ClockResult + Send + Sync>) -> Fixture {
         let (db, storage, auth, setup_token) = temp_state_inputs("fd-hub-http");
-        let state = AppState::with_clock(auth, storage, clock);
+        let state = AppState::with_clock_and_external_access(auth, storage, clock, false);
+        let app = router_with_web_source(state.clone(), WebSource::embedded());
+        Fixture {
+            _db: Some(db),
+            app,
+            state,
+            setup_token,
+        }
+    }
+
+    fn fixture_with_external_access(external_access: bool) -> Fixture {
+        let (db, storage, auth, setup_token) = temp_state_inputs("fd-hub-http-external");
+        let state = AppState::with_external_access(auth, storage, external_access);
         let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
             _db: Some(db),
@@ -1201,6 +1247,7 @@ mod tests {
             storage,
             Arc::new(protocol::now_millis),
             timeout,
+            false,
         );
         let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
@@ -1294,7 +1341,7 @@ mod tests {
     #[tokio::test]
     async fn production_state_constructor_uses_real_clock() {
         let (_db, storage, auth, _) = temp_state_inputs("fd-hub-http-prod-state");
-        let state = AppState::new(auth, storage);
+        let state = AppState::with_external_access(auth, storage, false);
         let app = router(state);
         let response = app
             .oneshot(
@@ -1307,6 +1354,52 @@ mod tests {
             .expect("call app");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(body_text(response).await, "ok");
+    }
+
+    #[test]
+    fn session_cookie_secure_is_off_for_both_bind_scopes() {
+        assert!(!session_cookie_secure(false));
+        assert!(!session_cookie_secure(true));
+    }
+
+    #[tokio::test]
+    async fn me_reports_external_access_for_authenticated_and_anonymous_callers() {
+        for external_access in [false, true] {
+            let fixture = fixture_with_external_access(external_access);
+            let response = anonymous_me_response(&fixture).await;
+            let body: serde_json::Value = serde_json::from_str(&body_text(response).await)
+                .expect("anonymous me body is json");
+            assert_eq!(body["external_access"], external_access);
+
+            let body =
+                serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+            let response = fixture
+                .request(Method::POST, "/api/setup", &body, None)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let session = session_from(&response);
+            let response = with_cookie(&fixture.app, Method::GET, "/api/me", &session).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_str(&body_text(response).await).expect("me body is json");
+            assert_eq!(body["external_access"], external_access);
+        }
+    }
+
+    #[tokio::test]
+    async fn external_cookie_keeps_secure_off_because_tls_is_proxied() {
+        let fixture = fixture_with_external_access(true);
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = cookie_header(&response);
+        assert!(
+            !cookie.contains("Secure"),
+            "reverse-proxy TLS means the Hub must not set Secure: {cookie}"
+        );
     }
 
     #[tokio::test]
