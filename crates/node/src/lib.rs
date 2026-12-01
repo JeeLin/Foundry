@@ -1,12 +1,18 @@
 //! `fdcli` node process: device identity, hub connection and heartbeat loop.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use futures_util::{SinkExt, StreamExt};
 use identity::KeyPair;
 use protocol::{
     AgentScanReportPacket, AgentState, Command, Heartbeat, HeartbeatPacket, Hello, HelloPacket,
-    ScanAgentsRequest,
+    JoinAckPacket, JoinRequest, ScanAgentsRequest,
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -119,6 +125,156 @@ pub fn parse_hello_ack(text: &str) -> Result<(), NodeError> {
         Ok(())
     } else {
         Err(NodeError::Transport("hub rejected hello".to_owned()))
+    }
+}
+
+/// Persistent Hub address written after a successful join.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubConfig {
+    pub hub_url: String,
+}
+
+fn hub_config_io_error(action: &str, path: &Path, error: std::io::Error) -> NodeError {
+    NodeError::Transport(format!("{action} hub config {}: {error}", path.display()))
+}
+
+fn write_private_text(path: &Path, text: &str) -> Result<(), NodeError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| hub_config_io_error("cannot create", parent, error))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(path)
+        .map_err(|error| hub_config_io_error("cannot write", path, error))?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|error| hub_config_io_error("cannot secure", path, error))?;
+    file.write_all(text.as_bytes())
+        .map_err(|error| hub_config_io_error("cannot write", path, error))?;
+    file.flush()
+        .map_err(|error| hub_config_io_error("cannot flush", path, error))?;
+    file.sync_all()
+        .map_err(|error| hub_config_io_error("cannot sync", path, error))
+}
+
+/// Persist the Hub URL next to the device key with owner-only permissions.
+pub fn save_hub_config(key_path: &Path, config: &HubConfig) -> Result<(), NodeError> {
+    let path = hub_config_path(key_path);
+    let value = serde_json::json!({ "hub_url": config.hub_url });
+    write_private_text(&path, &value.to_string())
+}
+
+fn parse_hub_config_value(value: &serde_json::Value) -> Result<HubConfig, NodeError> {
+    let hub_url = value
+        .get("hub_url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| NodeError::Protocol("hub config needs a string hub_url".to_owned()))?;
+    Ok(HubConfig {
+        hub_url: hub_url.to_owned(),
+    })
+}
+
+/// Load the Hub URL saved by `fdcli join`; a missing file means first use.
+pub fn load_hub_config(key_path: &Path) -> Result<Option<HubConfig>, NodeError> {
+    let path = hub_config_path(key_path);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(hub_config_io_error("cannot read", &path, error)),
+    };
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| NodeError::Protocol(format!("invalid hub config: {error}")))?;
+    parse_hub_config_value(&value).map(Some)
+}
+
+/// Resolve the sibling `hub.json` for a device key path.
+pub fn hub_config_path(key_path: &Path) -> PathBuf {
+    match key_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("hub.json"),
+        _ => PathBuf::from("hub.json"),
+    }
+}
+
+/// Encode a join request through the protocol crate's canonical codec.
+pub fn join_frame(token: &str) -> Result<String, NodeError> {
+    Ok(protocol::encode(&Command::Join(JoinRequest {
+        token: token.to_owned(),
+    }))?)
+}
+
+/// Decode and validate the Hub's join acknowledgement.
+pub fn parse_join_ack(text: &str) -> Result<(), NodeError> {
+    let ack: JoinAckPacket = protocol::decode(text)?;
+    if ack.ok {
+        return Ok(());
+    }
+    let reason = ack.error.unwrap_or_else(|| "hub rejected join".to_owned());
+    Err(NodeError::Transport(reason))
+}
+
+/// Wait for the Hub's join acknowledgement with a bounded timeout.
+pub async fn perform_join<S>(
+    stream: &mut WebSocketStream<S>,
+    token: &str,
+    timeout: Duration,
+) -> Result<(), NodeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let frame = join_frame(token)?;
+    stream
+        .send(Message::Text(frame.into()))
+        .await
+        .map_err(|error| NodeError::Transport(format!("join send failed: {error}")))?;
+    join_ack_from_inbound(receive_join_ack(stream, timeout).await?)
+}
+
+async fn receive_join_ack<S>(
+    stream: &mut WebSocketStream<S>,
+    timeout: Duration,
+) -> Result<JoinAckReply, NodeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let ack = tokio::time::timeout(timeout, stream.next())
+        .await
+        .map_err(|_| NodeError::Transport("timed out waiting for join ack".to_owned()))?;
+    classify_join_ack(ack)
+}
+
+fn classify_join_ack(
+    ack: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+) -> Result<JoinAckReply, NodeError> {
+    match ack {
+        Some(Ok(Message::Text(text))) => Ok(JoinAckReply::Text(text.to_string())),
+        Some(Ok(Message::Close(_))) | None => Ok(JoinAckReply::Closed),
+        Some(Ok(other)) => Ok(JoinAckReply::Unexpected(other.to_string())),
+        Some(Err(error)) => Err(NodeError::Transport(format!("join reply failed: {error}"))),
+    }
+}
+
+#[derive(Debug)]
+enum JoinAckReply {
+    Text(String),
+    Closed,
+    Unexpected(String),
+}
+
+fn join_ack_from_inbound(reply: JoinAckReply) -> Result<(), NodeError> {
+    match reply {
+        JoinAckReply::Text(text) => parse_join_ack(&text),
+        JoinAckReply::Closed => Err(NodeError::Transport(
+            "hub closed before join ack".to_owned(),
+        )),
+        JoinAckReply::Unexpected(other) => Err(NodeError::Transport(format!(
+            "unexpected join reply: {other}"
+        ))),
     }
 }
 
@@ -645,9 +801,118 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use std::net::TcpListener as StdTcpListener;
+    use std::os::unix::fs::PermissionsExt;
     use tokio::io::{duplex, DuplexStream};
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
+
+    #[test]
+    fn join_frame_uses_exact_wire_shape() {
+        assert_eq!(
+            join_frame("t").expect("encoded join"),
+            r#"{"command":"join","token":"t"}"#
+        );
+    }
+
+    #[test]
+    fn parse_join_ack_accepts_ok_and_preserves_error_text() {
+        let ok = protocol::encode(&JoinAckPacket {
+            ok: true,
+            error: None,
+        })
+        .expect("encode ok ack");
+        parse_join_ack(&ok).expect("ok ack accepted");
+
+        let rejected = protocol::encode(&JoinAckPacket {
+            ok: false,
+            error: Some("token 无效或已被使用".to_owned()),
+        })
+        .expect("encode rejected ack");
+        let error = parse_join_ack(&rejected).expect_err("rejected ack");
+        assert!(matches!(error, NodeError::Transport(_)));
+        assert_eq!(error.to_string(), "token 无效或已被使用");
+
+        let fallback = parse_join_ack(r#"{"ok":false}"#).expect_err("reason fallback");
+        assert_eq!(fallback.to_string(), "hub rejected join");
+    }
+
+    #[test]
+    fn hub_config_path_uses_key_directory_or_current_directory() {
+        assert_eq!(
+            hub_config_path(std::path::Path::new("/tmp/keys/device.key")),
+            std::path::PathBuf::from("/tmp/keys/hub.json")
+        );
+        assert_eq!(
+            hub_config_path(std::path::Path::new("device.key")),
+            std::path::PathBuf::from("hub.json")
+        );
+    }
+
+    #[test]
+    fn hub_config_round_trip_and_missing_file() {
+        let tmp = ScanTmp::new();
+        let key = tmp.dir.join("device.key");
+        assert_eq!(load_hub_config(&key).expect("missing config"), None);
+
+        let nested = tmp.dir.join("nested").join("keys").join("device.key");
+        save_hub_config(
+            &nested,
+            &HubConfig {
+                hub_url: "ws://127.0.0.1:9999".to_owned(),
+            },
+        )
+        .expect("save config");
+        let path = hub_config_path(&nested);
+        assert!(path.is_file(), "config directory and file must exist");
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("config metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            load_hub_config(&nested).expect("load config"),
+            Some(HubConfig {
+                hub_url: "ws://127.0.0.1:9999".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn hub_config_errors_are_not_swallowed() {
+        let tmp = ScanTmp::new();
+        let bad_json = tmp.dir.join("hub.json");
+        fs::write(&bad_json, "not-json").expect("write bad config");
+        let error = load_hub_config(&tmp.dir.join("device.key")).expect_err("invalid json");
+        assert!(matches!(error, NodeError::Protocol(_)));
+
+        let wrong_shape = tmp.dir.join("hub.json");
+        fs::write(&wrong_shape, r#"{"hub_url":42}"#).expect("write wrong shape");
+        let error = load_hub_config(&tmp.dir.join("device.key")).expect_err("invalid shape");
+        assert_eq!(error.to_string(), "hub config needs a string hub_url");
+
+        let unreadable = tmp.dir.join("unreadable");
+        fs::create_dir_all(unreadable.join("hub.json")).expect("create unreadable config path");
+        let error = load_hub_config(&unreadable.join("device.key"))
+            .expect_err("directory cannot be read as text");
+        assert!(
+            error.to_string().contains("cannot read hub config"),
+            "actual error: {error}"
+        );
+
+        let blocked = tmp.dir.join("blocked").join("keys").join("device.key");
+        fs::write(tmp.dir.join("blocked"), "not a directory").expect("block parent");
+        let error = save_hub_config(
+            &blocked,
+            &HubConfig {
+                hub_url: "ws://127.0.0.1:1".to_owned(),
+            },
+        )
+        .expect_err("directory creation must fail");
+        assert!(error.to_string().contains("cannot create hub config"));
+    }
 
     #[test]
     fn parse_hello_ack_accepts_ok_true() {
@@ -1114,6 +1379,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn perform_join_sends_join_and_accepts_ok_ack() {
+        let (mut client, mut server) = ack_pair().await;
+        let ack = protocol::encode(&JoinAckPacket {
+            ok: true,
+            error: None,
+        })
+        .expect("encode ack");
+        let (result, ()) = tokio::join!(
+            perform_join(&mut client, "join-token", Duration::from_secs(2)),
+            async {
+                let frame = server
+                    .next()
+                    .await
+                    .expect("frame")
+                    .expect("valid frame")
+                    .into_text()
+                    .expect("text frame");
+                assert_eq!(frame, r#"{"command":"join","token":"join-token"}"#);
+                server
+                    .send(Message::Text(ack.into()))
+                    .await
+                    .expect("send ack");
+            }
+        );
+        result.expect("join accepted");
+    }
+
+    #[tokio::test]
+    async fn perform_join_reports_not_ok_ack() {
+        let (mut client, mut server) = ack_pair().await;
+        let ack = protocol::encode(&JoinAckPacket {
+            ok: false,
+            error: Some("invalid or used join token".to_owned()),
+        })
+        .expect("encode ack");
+        let (result, ()) = tokio::join!(
+            perform_join(&mut client, "bad-token", Duration::from_secs(2)),
+            async {
+                server.next().await.expect("frame").expect("valid frame");
+                server
+                    .send(Message::Text(ack.into()))
+                    .await
+                    .expect("send ack");
+            }
+        );
+        let error = result.expect_err("join rejected");
+        assert_eq!(error.to_string(), "invalid or used join token");
+    }
+
+    #[tokio::test]
+    async fn perform_join_times_out_without_ack() {
+        let (mut client, _server) = ack_pair().await;
+        let error = perform_join(&mut client, "token", Duration::from_millis(20))
+            .await
+            .expect_err("timeout");
+        assert_eq!(error.to_string(), "timed out waiting for join ack");
+    }
+
+    #[test]
+    fn join_ack_inbound_maps_distinct_replies() {
+        let text = protocol::encode(&JoinAckPacket {
+            ok: true,
+            error: None,
+        })
+        .expect("encode ack");
+        join_ack_from_inbound(JoinAckReply::Text(text)).expect("text ack");
+        let closed = join_ack_from_inbound(JoinAckReply::Closed).expect_err("closed");
+        assert_eq!(closed.to_string(), "hub closed before join ack");
+        let unexpected = join_ack_from_inbound(JoinAckReply::Unexpected("binary".to_owned()))
+            .expect_err("unexpected frame");
+        assert_eq!(unexpected.to_string(), "unexpected join reply: binary");
+    }
+
+    #[test]
+    fn classify_join_ack_maps_every_inbound_shape() {
+        let text = protocol::encode(&JoinAckPacket {
+            ok: true,
+            error: None,
+        })
+        .expect("encode ack");
+        let text = classify_join_ack(Some(Ok(Message::Text(text.into())))).expect("text ack");
+        assert!(matches!(text, JoinAckReply::Text(_)));
+        let closed = classify_join_ack(Some(Ok(Message::Close(None)))).expect("close frame");
+        assert!(matches!(closed, JoinAckReply::Closed));
+        let none = classify_join_ack(None).expect("stream end");
+        assert!(matches!(none, JoinAckReply::Closed));
+        let unexpected =
+            classify_join_ack(Some(Ok(Message::Binary(vec![1, 2].into())))).expect("binary frame");
+        assert!(matches!(unexpected, JoinAckReply::Unexpected(_)));
+        let error = classify_join_ack(Some(Err(
+            tokio_tungstenite::tungstenite::Error::ConnectionClosed,
+        )))
+        .expect_err("transport error");
+        assert!(
+            error.to_string().starts_with("join reply failed"),
+            "actual error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn perform_join_reports_transport_error() {
+        let (mut client, server) = ack_pair().await;
+        drop(server);
+        let error = perform_join(&mut client, "token", Duration::from_secs(2))
+            .await
+            .expect_err("transport error");
+        assert!(
+            error.to_string().starts_with("join send failed")
+                || error.to_string().starts_with("join reply failed"),
+            "actual error: {}",
+            error
+        );
+    }
+
+    #[tokio::test]
     async fn handshake_helper_sends_hello_and_parses_typed_ack() {
         let key_pair = KeyPair::generate();
         let capabilities = vec!["acp".to_owned()];
@@ -1187,7 +1567,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
