@@ -149,8 +149,9 @@ export async function probeInitialized(): Promise<SessionState> {
       externalAccess = (body as { external_access?: unknown }).external_access === true
     }
   } catch {
-    // Older Hub builds answer with an empty body. Keep the legacy state
-    // behavior; a missing flag is treated as local access.
+    // A malformed body carries no trustworthy access-mode flag. Fail safe and
+    // surface the external-access warning instead of claiming local access.
+    externalAccess = true
   }
   if (response.ok) {
     return { kind: 'authenticated', external_access: externalAccess }
@@ -305,14 +306,22 @@ export async function changePassword(currentPassword: string, newPassword: strin
   }
 }
 
-export async function fetchTokens(): Promise<TokenView[]> {
-  const response = await fetch('/api/tokens', { credentials: 'same-origin' })
+/** Shared status guard for token endpoints; `notFoundMessage` stays optional. */
+function ensureTokenResponse(response: Response, notFoundMessage?: string): void {
   if (response.status === HTTP_UNAUTHORIZED) {
     throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (notFoundMessage !== undefined && response.status === 404) {
+    throw new Error(notFoundMessage)
   }
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`)
   }
+}
+
+export async function fetchTokens(): Promise<TokenView[]> {
+  const response = await fetch('/api/tokens', { credentials: 'same-origin' })
+  ensureTokenResponse(response)
   const payload: { tokens: TokenView[] } = await response.json()
   return payload.tokens
 }
@@ -324,12 +333,7 @@ export async function createToken(): Promise<{ token_id: string, token: string }
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
   })
-  if (response.status === HTTP_UNAUTHORIZED) {
-    throw new Error(SESSION_EXPIRED_MESSAGE)
-  }
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`)
-  }
+  ensureTokenResponse(response)
   const payload: { token_id: string, token: string } = await response.json()
   return { token_id: payload.token_id, token: payload.token }
 }
@@ -339,13 +343,5 @@ export async function revokeToken(tokenId: string): Promise<void> {
     method: 'DELETE',
     credentials: 'same-origin',
   })
-  if (response.status === HTTP_UNAUTHORIZED) {
-    throw new Error(SESSION_EXPIRED_MESSAGE)
-  }
-  if (response.status === 404) {
-    throw new Error('未找到该令牌')
-  }
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`)
-  }
+  ensureTokenResponse(response, '未找到该令牌')
 }

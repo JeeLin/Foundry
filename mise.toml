@@ -7,11 +7,6 @@ bun = "latest"
 # Pin Rust: coverage and clippy results are toolchain-sensitive.
 rust = "1.99.0"
 
-[env]
-# Default runtime bind address for a deployable Hub. Local dev still uses the
-# loopback address in packages/web/dev-hub.config.json.
-FDHUB_BIND = "0.0.0.0:8080"
-
 [tasks.lint]
 description = "Rust workspace clippy with warnings denied"
 run = "cargo clippy --workspace --all-targets -- -D warnings"
@@ -60,10 +55,12 @@ run = "cargo run -p node --bin fdcli -- scan"
 description = "Full gate suite; every gate is a dependency, recorded individually"
 depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]
 
-# Local development: Hub binds loopback 127.0.0.1:8080 (FDHUB_BIND).
+# Local development: the dev Hub bind is derived from
+# packages/web/dev-hub.config.json (loopback 127.0.0.1:8080). No global
+# FDHUB_BIND is declared here; deployment binds are passed on the command line.
 [tasks.dev-hub]
-description = "Rust hub watch; bind address comes from FDHUB_BIND"
-run = "cargo watch -x 'run -p hub'"
+description = "Rust hub watch; FDHUB_BIND derived from packages/web/dev-hub.config.json (loopback)"
+run = "FDHUB_BIND=$(python3 -c \"import json;print(json.load(open('packages/web/dev-hub.config.json'))['FDHUB_BIND'])\") cargo watch -x 'run -p hub'"
 
 [tasks.dev-web]
 description = "Vite dev server via bun for external access on port 3002 (see vite.config.ts)"

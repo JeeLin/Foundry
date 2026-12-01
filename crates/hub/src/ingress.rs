@@ -333,10 +333,10 @@ fn decide_command(
             Ok(CommandDecision::AgentScan(packet))
         }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
-        // ScanAgents is Hub → node only. A node sending one to the Hub is
-        // ignored rather than treated as fatal, matching the "unknown message
-        // does not crash" contract.
-        Ok(Command::ScanAgents(_)) => Ok(CommandDecision::Ignore),
+        // ScanAgents and JoinAck are Hub → node only. A node sending one to
+        // the Hub is ignored rather than treated as fatal, matching the
+        // "unknown message does not crash" contract.
+        Ok(Command::ScanAgents(_)) | Ok(Command::JoinAck(_)) => Ok(CommandDecision::Ignore),
         Err(error) => {
             eprintln!("ingress ignoring undecodable frame: {error}");
             Ok(CommandDecision::Ignore)
@@ -362,7 +362,7 @@ pub fn handle_command(
         }
         CommandDecision::Join(packet) => {
             let ack = handle_join(&packet, storage, now_millis()?)?;
-            let text = protocol::encode(&ack)?;
+            let text = protocol::encode(&Command::JoinAck(ack))?;
             Ok((Some(text), false))
         }
         CommandDecision::Heartbeat(packet) => {
@@ -412,7 +412,7 @@ impl StorageActor {
                 let text = self
                     .apply(move |storage| {
                         let ack = handle_join(&packet, storage, timestamp)?;
-                        protocol::encode(&ack).map_err(IngressError::from)
+                        protocol::encode(&Command::JoinAck(ack)).map_err(IngressError::from)
                     })
                     .await?;
                 Ok((Some(text), false))
@@ -779,13 +779,17 @@ mod tests {
         assert!(!stop);
         assert!(unregistered.is_none());
         let text = reply.expect("join ack frame");
-        let ack: JoinAckPacket = protocol::decode(&text).expect("decode join ack");
+        assert!(
+            text.contains(r#""command":"join_ack""#),
+            "join ack must carry command tag: {text}"
+        );
+        let command: Command = protocol::decode(&text).expect("decode join ack");
         assert_eq!(
-            ack,
-            JoinAckPacket {
+            command,
+            Command::JoinAck(JoinAckPacket {
                 ok: true,
                 error: None
-            }
+            })
         );
 
         let mut registered = Some("already-registered".to_owned());
@@ -824,13 +828,17 @@ mod tests {
         assert!(!stop);
         assert!(registered.is_none());
         let text = reply.expect("join ack frame");
-        let ack: JoinAckPacket = protocol::decode(&text).expect("decode join ack");
+        assert!(
+            text.contains(r#""command":"join_ack""#),
+            "join ack must carry command tag: {text}"
+        );
+        let command: Command = protocol::decode(&text).expect("decode join ack");
         assert_eq!(
-            ack,
-            JoinAckPacket {
+            command,
+            Command::JoinAck(JoinAckPacket {
                 ok: true,
                 error: None
-            }
+            })
         );
 
         let mut registered = Some("already-registered".to_owned());
@@ -1198,14 +1206,26 @@ mod tests {
             "last_heartbeat {recorded} must be Hub receive time in [{hb_before}, {hb_after}]"
         );
 
-        // Hub → node scan requests are ignored on the ingress side; node → Hub
-        // reports are stored only with a prior hello on this connection.
+        // Hub → node scan requests and join acks are ignored on the ingress
+        // side; node → Hub reports are stored only with a prior hello on this
+        // connection.
         let scan_request = Command::ScanAgents(ScanAgentsRequest {
             agent_id: "dsh".to_owned(),
             bin: None,
         });
         let (reply, stop) = handle_command(Ok(scan_request), &storage, &mut registered)
             .expect("scan request ignored");
+        assert!(reply.is_none());
+        assert!(!stop);
+        let (reply, stop) = handle_command(
+            Ok(Command::JoinAck(JoinAckPacket {
+                ok: true,
+                error: None,
+            })),
+            &storage,
+            &mut registered,
+        )
+        .expect("join ack ignored on ingress");
         assert!(reply.is_none());
         assert!(!stop);
         let scan_report = valid_scan_packet(&key_pair, &packet.hello.node_id);

@@ -11,8 +11,42 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+
+#[cfg(unix)]
+fn insecure_private_key_mode(path: &Path) -> Result<Option<String>, IdentityError> {
+    let mode = std::fs::metadata(path)
+        .map_err(|error| IdentityError::KeyStore(error.to_string()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        Ok(Some(format!("{mode:o}")))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(unix))]
+fn insecure_private_key_mode(_path: &Path) -> Result<Option<String>, IdentityError> {
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn private_key_open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    options
+}
+
+#[cfg(not(unix))]
+fn private_key_open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    options
+}
 
 /// Errors returned when parsing keys/signatures or reading the key store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,14 +114,9 @@ impl KeyPair {
     /// a fresh one on first use. Rejects files with permissions looser than 0600.
     pub fn load_or_generate(path: &Path) -> Result<Self, IdentityError> {
         if path.exists() {
-            let mode = std::fs::metadata(path)
-                .map_err(|error| IdentityError::KeyStore(error.to_string()))?
-                .permissions()
-                .mode()
-                & 0o777;
-            if mode & 0o077 != 0 {
+            if let Some(mode) = insecure_private_key_mode(path)? {
                 return Err(IdentityError::KeyStore(format!(
-                    "{} has insecure permissions {mode:o}; expected 0600",
+                    "{} has insecure permissions {mode}; expected 0600",
                     path.display()
                 )));
             }
@@ -107,10 +136,7 @@ impl KeyPair {
         let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
         std::fs::create_dir_all(parent)
             .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut file = private_key_open_options()
             .open(path)
             .map_err(|error| IdentityError::KeyStore(error.to_string()))?;
         file.write_all(encoded.as_bytes())
@@ -475,16 +501,16 @@ mod tests {
         let first = KeyPair::load_or_generate(&path).expect("generate");
         let second = KeyPair::load_or_generate(&path).expect("reuse");
         assert_eq!(first.public_key(), second.public_key());
-        let mode = std::fs::metadata(&path)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
             let loaded = KeyPair::load_or_generate(&path);
             assert!(matches!(

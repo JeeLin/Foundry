@@ -60,6 +60,9 @@ pub enum Command {
     Heartbeat(HeartbeatPacket),
     /// node → Hub: redeem a one-time join token for first-time admission.
     Join(JoinRequest),
+    /// Hub → node: answer to a join request. The wire frame carries the same
+    /// `command` tag as every other command so peers can dispatch uniformly.
+    JoinAck(JoinAckPacket),
     /// Hub → node: ask the node to (re)scan ACP agents, optionally testing a
     /// manually supplied binary path.
     ScanAgents(ScanAgentsRequest),
@@ -352,6 +355,10 @@ mod tests {
             Command::Join(JoinRequest {
                 token: "join-token".to_owned(),
             }),
+            Command::JoinAck(JoinAckPacket {
+                ok: true,
+                error: None,
+            }),
             Command::ScanAgents(sample_scan_request()),
             Command::AgentScanReport(sample_scan_report()),
             Command::Shutdown,
@@ -390,9 +397,14 @@ mod tests {
                 error: Some("invalid or used join token".to_owned()),
             },
         ] {
-            let frame = encode(&ack).expect("encode join ack");
-            let decoded: JoinAckPacket = decode(&frame).expect("decode join ack");
-            assert_eq!(decoded, ack);
+            let expected = ack.clone();
+            let frame = encode(&Command::JoinAck(ack)).expect("encode join ack");
+            assert!(
+                frame.contains(r#""command":"join_ack""#),
+                "join_ack frame must carry the command tag: {frame}"
+            );
+            let decoded: Command = decode(&frame).expect("decode join ack");
+            assert_eq!(decoded, Command::JoinAck(expected));
         }
     }
 

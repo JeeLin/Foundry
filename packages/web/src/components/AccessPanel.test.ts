@@ -159,4 +159,20 @@ describe('AccessPanel', () => {
     await wrapper.get('[data-testid="access-retry"]').trigger('click')
     expect(wrapper.emitted('retry')).toEqual([[]])
   })
+
+  it('hides retry for a non-retryable error', () => {
+    const wrapper = mount(AccessPanel, {
+      props: {
+        tokens: [],
+        loading: false,
+        error: '生成令牌失败：HTTP 500',
+        retryable: false,
+        hubUrl: HUB_URL,
+      },
+    })
+
+    expect(wrapper.find('[data-testid="access-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="access-retry"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="access-dismiss-error"]').exists()).toBe(true)
+  })
 })

@@ -8,11 +8,12 @@ const props = withDefaults(
     tokens: TokenView[]
     loading: boolean
     error?: string
+    retryable?: boolean
     /** One-time plaintext token from `POST /api/tokens`; absent means placeholder. */
     feedback?: string
     hubUrl: string
   }>(),
-  { error: undefined, feedback: undefined },
+  { error: undefined, retryable: true, feedback: undefined },
 )
 
 const emit = defineEmits<{
@@ -62,12 +63,22 @@ async function copy(text: string): Promise<void> {
         {{ error }}
       </p>
       <button
+        v-if="retryable"
         type="button"
         class="fd-button fd-button--quiet"
         data-testid="access-retry"
         @click="emit('retry')"
       >
         重试
+      </button>
+      <button
+        v-else
+        type="button"
+        class="fd-button fd-button--quiet"
+        data-testid="access-dismiss-error"
+        @click="emit('retry')"
+      >
+        返回
       </button>
     </div>
 

@@ -387,8 +387,9 @@ impl Storage {
 }
 
 /// Pure classifier for the follow-up existence check. Extracted so the query
-/// error arm is directly testable: on a live connection the preceding UPDATE
-/// fails first when the table is gone, so this branch cannot be reached there.
+/// result can be classified without a live connection. On a live connection
+/// the preceding UPDATE fails first when the table is gone; this classifier
+/// only maps the SELECT result after that UPDATE has succeeded.
 fn classify_join_token_existence(
     exists: Result<bool, rusqlite::Error>,
 ) -> Result<ConsumeOutcome, StorageError> {
@@ -1060,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn join_token_consume_propagates_existence_query_error() {
+    fn join_token_consume_propagates_update_query_error() {
         let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         storage
@@ -1076,7 +1077,7 @@ mod tests {
         assert!(matches!(
             storage
                 .consume_join_token("hash", 20)
-                .expect_err("existence check must fail"),
+                .expect_err("conditional update must fail"),
             StorageError::Query(_)
         ));
     }

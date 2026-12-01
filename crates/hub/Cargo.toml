@@ -3,6 +3,10 @@ name = "hub"
 edition.workspace = true
 version.workspace = true
 
+[[bin]]
+name = "fdhub"
+path = "src/main.rs"
+
 [dependencies]
 axum.workspace = true
 futures-util.workspace = true

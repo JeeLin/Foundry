@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use identity::KeyPair;
 use protocol::{
     AgentScanReportPacket, AgentState, Command, Heartbeat, HeartbeatPacket, Hello, HelloPacket,
-    JoinAckPacket, JoinRequest, ScanAgentsRequest,
+    JoinRequest, ScanAgentsRequest,
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -142,6 +142,31 @@ fn hub_config_io_error(action: &str, path: &Path, error: std::io::Error) -> Node
     NodeError::Transport(format!("{action} hub config {}: {error}", path.display()))
 }
 
+#[cfg(unix)]
+fn private_text_open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true).mode(0o600);
+    options
+}
+
+#[cfg(not(unix))]
+fn private_text_open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    options
+}
+
+#[cfg(unix)]
+fn secure_private_text_file(file: &fs::File, path: &Path) -> Result<(), NodeError> {
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|error| hub_config_io_error("cannot secure", path, error))
+}
+
+#[cfg(not(unix))]
+fn secure_private_text_file(_file: &fs::File, _path: &Path) -> Result<(), NodeError> {
+    Ok(())
+}
+
 fn write_private_text(path: &Path, text: &str) -> Result<(), NodeError> {
     let parent = path
         .parent()
@@ -149,16 +174,10 @@ fn write_private_text(path: &Path, text: &str) -> Result<(), NodeError> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|error| hub_config_io_error("cannot create", parent, error))?;
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
+    let mut file = private_text_open_options()
         .open(path)
         .map_err(|error| hub_config_io_error("cannot write", path, error))?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|error| hub_config_io_error("cannot secure", path, error))?;
+    secure_private_text_file(&file, path)?;
     file.write_all(text.as_bytes())
         .map_err(|error| hub_config_io_error("cannot write", path, error))?;
     file.flush()
@@ -214,7 +233,15 @@ pub fn join_frame(token: &str) -> Result<String, NodeError> {
 
 /// Decode and validate the Hub's join acknowledgement.
 pub fn parse_join_ack(text: &str) -> Result<(), NodeError> {
-    let ack: JoinAckPacket = protocol::decode(text)?;
+    let command: Command = protocol::decode(text)?;
+    let ack = match command {
+        Command::JoinAck(ack) => ack,
+        _ => {
+            return Err(NodeError::Protocol(
+                "expected command=join_ack frame".to_owned(),
+            ))
+        }
+    };
     if ack.ok {
         return Ok(());
     }
@@ -804,11 +831,32 @@ fn build_scan_report_from_probe(
 mod tests {
     use super::*;
     use futures_util::StreamExt;
+    use protocol::JoinAckPacket;
     use std::net::TcpListener as StdTcpListener;
-    use std::os::unix::fs::PermissionsExt;
     use tokio::io::{duplex, DuplexStream};
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
+
+    #[cfg(unix)]
+    fn config_file_mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .expect("config metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    fn make_script_executable(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).expect("chmod script");
+    }
+
+    #[cfg(not(unix))]
+    fn make_script_executable(_path: &std::path::Path) {}
 
     #[test]
     fn join_frame_uses_exact_wire_shape() {
@@ -820,24 +868,40 @@ mod tests {
 
     #[test]
     fn parse_join_ack_accepts_ok_and_preserves_error_text() {
-        let ok = protocol::encode(&JoinAckPacket {
+        let ok = protocol::encode(&Command::JoinAck(JoinAckPacket {
             ok: true,
             error: None,
-        })
+        }))
         .expect("encode ok ack");
+        assert!(
+            ok.contains(r#""command":"join_ack""#),
+            "join ack wire frame must carry command tag: {ok}"
+        );
         parse_join_ack(&ok).expect("ok ack accepted");
 
-        let rejected = protocol::encode(&JoinAckPacket {
+        let rejected = protocol::encode(&Command::JoinAck(JoinAckPacket {
             ok: false,
             error: Some("token 无效或已被使用".to_owned()),
-        })
+        }))
         .expect("encode rejected ack");
         let error = parse_join_ack(&rejected).expect_err("rejected ack");
         assert!(matches!(error, NodeError::Transport(_)));
         assert_eq!(error.to_string(), "token 无效或已被使用");
 
-        let fallback = parse_join_ack(r#"{"ok":false}"#).expect_err("reason fallback");
-        assert_eq!(fallback.to_string(), "hub rejected join");
+        let fallback = protocol::encode(&Command::JoinAck(JoinAckPacket {
+            ok: false,
+            error: None,
+        }))
+        .expect("encode fallback ack");
+        let error = parse_join_ack(&fallback).expect_err("reason fallback");
+        assert_eq!(error.to_string(), "hub rejected join");
+
+        let wrong_command = protocol::encode(&Command::Shutdown).expect("encode shutdown");
+        let error = parse_join_ack(&wrong_command).expect_err("non-ack command rejected");
+        assert!(matches!(error, NodeError::Protocol(_)));
+        assert!(error
+            .to_string()
+            .contains("expected command=join_ack frame"));
     }
 
     #[test]
@@ -868,14 +932,8 @@ mod tests {
         .expect("save config");
         let path = hub_config_path(&nested);
         assert!(path.is_file(), "config directory and file must exist");
-        assert_eq!(
-            fs::metadata(&path)
-                .expect("config metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        assert_eq!(config_file_mode(&path), 0o600);
         assert_eq!(
             load_hub_config(&nested).expect("load config"),
             Some(HubConfig {
@@ -1388,11 +1446,15 @@ mod tests {
     #[tokio::test]
     async fn perform_join_sends_join_and_accepts_ok_ack() {
         let (mut client, mut server) = ack_pair().await;
-        let ack = protocol::encode(&JoinAckPacket {
+        let ack = protocol::encode(&Command::JoinAck(JoinAckPacket {
             ok: true,
             error: None,
-        })
+        }))
         .expect("encode ack");
+        assert!(
+            ack.contains(r#""command":"join_ack""#),
+            "join ack wire frame must carry command tag: {ack}"
+        );
         let (result, ()) = tokio::join!(
             perform_join(&mut client, "join-token", Duration::from_secs(2)),
             async {
@@ -1416,10 +1478,10 @@ mod tests {
     #[tokio::test]
     async fn perform_join_reports_not_ok_ack() {
         let (mut client, mut server) = ack_pair().await;
-        let ack = protocol::encode(&JoinAckPacket {
+        let ack = protocol::encode(&Command::JoinAck(JoinAckPacket {
             ok: false,
             error: Some("invalid or used join token".to_owned()),
-        })
+        }))
         .expect("encode ack");
         let (result, ()) = tokio::join!(
             perform_join(&mut client, "bad-token", Duration::from_secs(2)),
@@ -1446,10 +1508,10 @@ mod tests {
 
     #[test]
     fn join_ack_inbound_maps_distinct_replies() {
-        let text = protocol::encode(&JoinAckPacket {
+        let text = protocol::encode(&Command::JoinAck(JoinAckPacket {
             ok: true,
             error: None,
-        })
+        }))
         .expect("encode ack");
         join_ack_from_inbound(JoinAckReply::Text(text)).expect("text ack");
         let closed = join_ack_from_inbound(JoinAckReply::Closed).expect_err("closed");
@@ -1461,10 +1523,10 @@ mod tests {
 
     #[test]
     fn classify_join_ack_maps_every_inbound_shape() {
-        let text = protocol::encode(&JoinAckPacket {
+        let text = protocol::encode(&Command::JoinAck(JoinAckPacket {
             ok: true,
             error: None,
-        })
+        }))
         .expect("encode ack");
         let text = classify_join_ack(Some(Ok(Message::Text(text.into())))).expect("text ack");
         assert!(matches!(text, JoinAckReply::Text(_)));
@@ -1597,9 +1659,7 @@ mod tests {
         fn write_script(&self, name: &str, body: &str) -> String {
             let path = self.dir.join(name);
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-            let mut permissions = fs::metadata(&path).expect("metadata").permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&path, permissions).expect("chmod script");
+            make_script_executable(&path);
             path.to_string_lossy().into_owned()
         }
 

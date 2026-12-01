@@ -69,6 +69,14 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Token state is session-scoped and must never survive a login-surface reset. */
+function resetTokenState(): void {
+  tokens.value = []
+  tokensLoading.value = false
+  tokenError.value = undefined
+  generatedToken.value = undefined
+}
+
 /**
  * Centralised so device, agent, and rescan reads share the same mid-session
  * expiry behaviour instead of each reinventing the login fallback.
@@ -86,10 +94,7 @@ function returnToLogin(reason: string): void {
   rescanFeedback.value = undefined
   renamingNodeId.value = null
   renameFeedback.value = undefined
-  tokens.value = []
-  tokensLoading.value = false
-  tokenError.value = undefined
-  generatedToken.value = undefined
+  resetTokenState()
   initialMode.value = 'login'
   loginError.value = reason
   authError.value = undefined
@@ -310,10 +315,7 @@ async function onLogout() {
     expandedNodeId.value = null
     rescanningNodeId.value = null
     rescanFeedback.value = undefined
-    tokens.value = []
-    tokensLoading.value = false
-    tokenError.value = undefined
-    generatedToken.value = undefined
+    resetTokenState()
     authError.value = undefined
     openPasswordForm.value = false
     passwordError.value = undefined
@@ -403,6 +405,7 @@ onMounted(async () => {
             :tokens="tokens"
             :loading="tokensLoading"
             :error="tokenError"
+            :retryable="tokenError?.startsWith('读取令牌失败')"
             :feedback="generatedToken"
             :hub-url="hubUrl"
             @create="createAccessToken"
@@ -483,10 +486,10 @@ onMounted(async () => {
 
 <style scoped>
 .external-access-warning {
-  border: 1px solid var(--fd-warning, #f0b429);
-  background: color-mix(in srgb, var(--fd-warning, #f0b429) 12%, transparent);
-  color: var(--fd-fg, #f5f5f5);
-  padding: 10px 16px;
+  border: var(--fd-border-width) solid var(--fd-danger);
+  background: var(--fd-surface-raised);
+  color: var(--fd-danger);
+  padding: var(--fd-space-3) var(--fd-space-4);
   font-weight: 600;
   text-align: center;
 }

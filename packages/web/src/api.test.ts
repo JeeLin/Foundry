@@ -171,7 +171,7 @@ describe('probeInitialized', () => {
     await expect(probeInitialized()).rejects.toThrow(INITIALIZATION_MESSAGE)
   })
 
-  it('treats an unreadable body as local access and keeps the session state', async () => {
+  it('fails safe to external access when the probe body is unreadable', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({
       ok: true,
       status: 200,
@@ -180,7 +180,21 @@ describe('probeInitialized', () => {
         throw new SyntaxError('empty body')
       },
     })))
-    await expect(probeInitialized()).resolves.toEqual({ kind: 'authenticated', external_access: false })
+    await expect(probeInitialized()).resolves.toEqual({ kind: 'authenticated', external_access: true })
+  })
+
+  it('keeps the session state but warns externally when a 401 body is malformed', async () => {
+    const headers = new Headers()
+    headers.set(INITIALIZED_HEADER, '1')
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 401,
+      headers,
+      json: async () => {
+        throw new SyntaxError('empty body')
+      },
+    })))
+    await expect(probeInitialized()).resolves.toEqual({ kind: 'unauthenticated', external_access: true })
   })
 
   it('reports an external binding when the flag is true', async () => {
@@ -788,6 +802,16 @@ describe('join token transport', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(call()).rejects.toThrow(message)
+  })
+
+  it.each([
+    { name: 'list 404', call: () => fetchTokens() },
+    { name: 'create 404', call: () => createToken() },
+  ])('reports $name with HTTP 404 instead of the revoke-only message', async ({ call }) => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 404 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(call()).rejects.toThrow('HTTP 404')
   })
 
   it('reports a missing token on revoke 404', async () => {

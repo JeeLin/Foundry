@@ -202,6 +202,27 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="external-access-warning"]').exists()).toBe(true)
   })
 
+  it('shows the external warning when the probe fails safe on a malformed body', async () => {
+    mockedProbe.mockResolvedValue(probe('authenticated', true))
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
+    expect(wrapper.get('[data-testid="external-access-warning"]').text()).toBe(EXTERNAL_ACCESS_WARNING)
+  })
+
+  it('styles the external warning with existing design tokens only', () => {
+    const source = readFileSync('src/App.vue', 'utf8')
+    const removedToken = `--fd-${'warning'}`
+    const removedColor = `#${'f0b429'}`
+    expect(source).not.toContain(removedToken)
+    expect(source).not.toContain(removedColor)
+    const style = source.match(/\.external-access-warning\s*\{([^}]*)\}/)?.[1]
+    expect(style).toBeDefined()
+    expect(style).toContain('var(--fd-danger)')
+    expect(style).toContain('background: var(--fd-surface-raised);')
+    expect(style).toContain('color: var(--fd-danger);')
+  })
+
   it('opens a configured hub without a session on the login form, not first-time setup', async () => {
     // `unauthenticated` = a password exists but this browser has no session,
     // i.e. exactly the state a logged-out or expired cold load hits.
@@ -1462,7 +1483,7 @@ describe('DeviceTable', () => {
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
     ])
-    await wrapper.get('[data-testid="access-retry"]').trigger('click')
+    await wrapper.get('[data-testid="access-dismiss-error"]').trigger('click')
     await flushPromises()
 
     mockedRevokeToken.mockRejectedValueOnce(new Error('未找到该令牌'))
@@ -1505,6 +1526,28 @@ describe('DeviceTable', () => {
     expect(second.findComponent(AccessPanel).exists()).toBe(false)
   })
 
+  it('clears the one-time token state when a create reports session expiry', async () => {
+    const tokenRows = [
+      { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
+    ]
+    mockedFetchTokens.mockResolvedValue(tokenRows)
+    const first = await loginToDevices()
+    await flushPromises()
+    await first.get('[data-testid="generate-token"]').trigger('click')
+    await flushPromises()
+    expect(first.getComponent(AccessPanel).props('feedback')).toBe('generated-token')
+
+    mockedCreateToken.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
+    await first.get('[data-testid="generate-token"]').trigger('click')
+    await vi.waitFor(() => expect(first.findComponent(LoginPanel).exists()).toBe(true))
+
+    const second = await loginToDevices()
+    await flushPromises()
+    expect(second.getComponent(AccessPanel).props('feedback')).toBeUndefined()
+    expect(second.getComponent(AccessPanel).props('tokens')).toEqual(tokenRows)
+    expect(second.getComponent(AccessPanel).props('error')).toBeUndefined()
+  })
+
   it('clears token state on logout', async () => {
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
@@ -1513,9 +1556,17 @@ describe('DeviceTable', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="token-row"]').exists()).toBe(true)
 
+    await wrapper.get('[data-testid="generate-token"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(AccessPanel).props('feedback')).toBe('generated-token')
+
     await wrapper.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(wrapper.findComponent(LoginPanel).exists()).toBe(true))
     expect(wrapper.findComponent(AccessPanel).exists()).toBe(false)
+
+    const next = await loginToDevices()
+    await flushPromises()
+    expect(next.getComponent(AccessPanel).props('feedback')).toBeUndefined()
   })
 
   it('builds the hub URL from a secure page origin', async () => {

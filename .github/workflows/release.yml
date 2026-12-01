@@ -1,57 +1,669 @@
+# Foundry v0.5.0 发布通路：打 tag（`v*`）或手动 `workflow_dispatch` 即产出二进制与 GitHub Release。
+#
+# **这是本仓唯一的 workflow**（`ci.yml` 已删除）：门禁就在产线里，`gate-static` /
+# `gate-coverage` / `gate-web` 三个 job 的步骤合起来就是 `mise run ci` 的全部 depends，
+# 任何一条红，下游所有产物与 Release 全部 skip，没有例外。
+#
+# 覆盖率门槛是 **100% 行级**（Rust 与前端都适用）：Rust 走 `bash scripts/cov-gate.sh`，
+# 前端走 `bun run test:coverage`。工具链版本只从 `mise.toml [tools]` 读，不在此写死。
 name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
+  # 手动补发（tag 已存在但某一步失败时用，不必删 tag 重打）：
+  # 输入一个已存在的 tag 名即可。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（已存在，如 v0.5.0）'
+        required: true
+        type: string
 
+# 最小权限：只有 release job 需要写仓库内容（创建 Release / 上传资产）；
+# 其余 job 只读。没有镜像推送，因此不需要 packages 权限。
 permissions:
   contents: write
 
+# 同一 tag 的重复触发（手动补发）串行化，避免两条流水线同时往同一个 Release 里传文件。
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # 由 `on.push.tags` 或 `workflow_dispatch` 二选一而来，下游一律读它。
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
 jobs:
-  release:
-    name: Build and publish release binaries
-    runs-on: ubuntu-latest
+  # ---------------------------------------------------------------------------
+  # 0. 门禁：产线自己等门禁，不靠「tag 只在本地全绿后才打」这条人工纪律。
+  #    三个 gate job 逐项对应 `mise run ci` 的 depends；失败即阻断发布。
+  # ---------------------------------------------------------------------------
+  gate-static:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install mise with project tools
-        uses: jdx/mise-action@v2
+      - uses: actions/checkout@v5
         with:
-          install: true
-          cache: true
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - name: Install Rust components
-        run: rustup component add clippy rustfmt llvm-tools-preview
-
-      - name: Install Rust helper tools
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
         run: |
-          cargo install cargo-llvm-cov --locked
-          cargo install cargo-watch --locked
+          set -euo pipefail
+          for t in node bun rust; do
+            v=$(sed -nE "s/^${t} = \"([^\"]+)\".*/\1/p" mise.toml | head -1)
+            [ -n "$v" ] || { echo "mise.toml 里读不到 $t 的版本" >&2; exit 1; }
+            echo "$t=$v" >> "$GITHUB_OUTPUT"
+          done
 
-      - name: Install frontend dependencies
+      - name: 装 Rust ${{ steps.tools.outputs.rust }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+          # 显式列全组件：本地 mise 会自动补装，CI 里 cargo 来自这个 action，
+          # 缺组件就是真的没有。
+          components: rustfmt, clippy
+
+      - name: 装工具链版本缓存（cargo 编译产物按 Cargo.lock 键控）
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gate-linux
+          save-if: true
+
+      - name: check（mise run check）
+        run: scripts/check.sh
+
+      - name: fmt（mise run fmt）
+        run: cargo fmt --check
+
+      - name: lint（mise run lint）
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test-doc（mise run test-doc）
+        run: cargo test --workspace --doc
+
+  gate-coverage:
+    needs: [gate-web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      # 覆盖率门禁与本地同态：复用 gate-web 唯一一次构建的 dist，不重复编前端。
+      - name: 取回前端产物
+        uses: actions/download-artifact@v7
+        with:
+          name: web-dist
+          path: packages/web/dist
+
+      - name: 校验 dist（覆盖率与本地同态）
+        run: |
+          set -euo pipefail
+          test -f packages/web/dist/index.html \
+            || { echo "packages/web/dist/index.html 不在位" >&2; exit 1; }
+
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
+        run: |
+          set -euo pipefail
+          v=$(sed -nE 's/^rust = "([^"]+)".*/\1/p' mise.toml | head -1)
+          [ -n "$v" ] || { echo "mise.toml 里读不到 rust 的版本" >&2; exit 1; }
+          echo "rust=$v" >> "$GITHUB_OUTPUT"
+
+      - name: 装 Rust ${{ steps.tools.outputs.rust }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+          components: llvm-tools-preview
+
+      - name: 装 cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      # 全量插桩 + 链接峰值需要充足空闲磁盘，先清掉 runner 镜像里的大块非必需软件。
+      - name: 腾磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h /
+
+      - name: 装工具链版本缓存（cargo 编译产物按 Cargo.lock 键控）
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-gate-coverage
+
+      # 行覆盖率 100% 硬判据：与本地 `mise run cov-gate` 同一条命令，不是两套判据。
+      - name: cov-gate（mise run cov-gate）
+        run: bash scripts/cov-gate.sh
+
+  gate-web:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
+        run: |
+          set -euo pipefail
+          for t in node bun; do
+            v=$(sed -nE "s/^${t} = \"([^\"]+)\".*/\1/p" mise.toml | head -1)
+            [ -n "$v" ] || { echo "mise.toml 里读不到 $t 的版本" >&2; exit 1; }
+            echo "$t=$v" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: 装 Node ${{ steps.tools.outputs.node }}
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+          # setup-node v5 起若 package.json 里有 `packageManager` 就自动开缓存；
+          # 本仓用 bun，npm 缓存格式不通用，显式关掉。
+          package-manager-cache: false
+
+      - name: 装 Bun ${{ steps.tools.outputs.bun }}
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.tools.outputs.bun }}
+
+      - name: 前端依赖
         working-directory: packages/web
         run: bun install --frozen-lockfile
 
-      - name: Run all gates
-        run: mise run ci
+      - name: web-check（mise run web-check）
+        working-directory: packages/web
+        run: bun run type-check && bun run lint
 
-      - name: Build release binaries
-        run: mise run build
+      - name: web-test（mise run web-test）
+        working-directory: packages/web
+        run: bun run test
 
-      - name: Generate checksums
-        working-directory: target/release
+      - name: web-cov（mise run web-cov）
+        working-directory: packages/web
+        run: bun run test:coverage
+
+      - name: web-build（mise run web-build）
+        working-directory: packages/web
+        run: bun run build
+
+      # 全 run 唯一一次前端构建/上传：覆盖率、build-frontend、build-binaries 都复用。
+      - name: 校验 dist 非空
+        working-directory: packages/web
         run: |
-          sha256sum fdhub > fdhub.sha256
-          sha256sum fdcli > fdcli.sha256
+          set -euo pipefail
+          test -f dist/index.html \
+            || { echo "dist/index.html 不存在，前端构建产物是空的" >&2; exit 1; }
+          ls -la dist | head -20
 
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v6
         with:
-          generate_release_notes: true
-          files: |
-            target/release/fdhub
-            target/release/fdcli
-            target/release/fdhub.sha256
-            target/release/fdcli.sha256
+          name: web-dist
+          path: packages/web/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 1. 前端产物校验 —— 发布链的硬前置，不是优化
+  # ---------------------------------------------------------------------------
+  # `include_dir!` 在编译期把 `packages/web/dist` 嵌进 `fdhub`。dist 缺失时
+  # `crates/hub/build.rs` 不会失败：它造一个占位页、打一条 cargo:warning，
+  # 二进制照编。于是「装起来打开是占位页」能一路走到用户手里而不红任何一步。
+  # 所以 build-binaries 必须 needs 本 job 并下载 artifact，下载后再断言
+  # `packages/web/dist/index.html` 存在。
+  build-frontend:
+    needs: [gate-static, gate-coverage, gate-web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      # dist 由 gate-web 编好；这里只取回并校验，绝不重复编译。
+      - name: 取回前端产物
+        uses: actions/download-artifact@v7
+        with:
+          name: web-dist
+          path: packages/web/dist
+
+      - name: 校验 dist 非空
+        run: |
+          set -euo pipefail
+          test -f packages/web/dist/index.html \
+            || { echo "packages/web/dist/index.html 不存在，构建产物是空的" >&2; exit 1; }
+          ls -la packages/web/dist | head -20
+
+  # ---------------------------------------------------------------------------
+  # 2. Linux musl 二进制（amd64 / arm64 两个原生 runner）
+  # ---------------------------------------------------------------------------
+  # 只编 musl：本仓 reqwest 是 rustls-tls，不链系统 OpenSSL，剩下 libc 由 musl
+  # 静态链解决。矩阵里每条都是原生编译，避免交叉编的架构错配。
+  build-binaries:
+    needs: [gate-static, gate-coverage, gate-web, build-frontend]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            suffix: linux-amd64-musl
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            suffix: linux-arm64-musl
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
+        run: |
+          set -euo pipefail
+          v=$(sed -nE 's/^rust = "([^"]+)".*/\1/p' mise.toml | head -1)
+          [ -n "$v" ] || { echo "mise.toml 里读不到 rust 的版本" >&2; exit 1; }
+          echo "rust=$v" >> "$GITHUB_OUTPUT"
+
+      - name: 装 Rust ${{ steps.tools.outputs.rust }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+          targets: ${{ matrix.target }}
+
+      - name: 装工具链版本缓存（cargo 编译产物按 Cargo.lock 键控）
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-${{ matrix.target }}
+          save-if: true
+
+      # musl 目标的链接器（musl-gcc）不在 runner 镜像里，按目标装。
+      # `binutils` 提供 readelf；下面 PIE 判据依赖它，不能靠 gcc 的隐式依赖。
+      - name: 装目标链接器
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            *-musl)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq musl-tools binutils
+              echo "CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_LINKER=musl-gcc" >> "$GITHUB_ENV"
+              # 必须关 PIE：Rust 的 linux-musl 目标默认产 PIE，带 interpreter
+              # 会在运行时找系统 musl loader，版本不匹配直接段错误。
+              echo "RUSTFLAGS=-C relocation-model=static -C link-arg=-no-pie" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      - name: 取回前端产物
+        uses: actions/download-artifact@v7
+        with:
+          name: web-dist
+          path: packages/web/dist
+
+      - name: 校验 dist（include_dir! 的输入）
+        run: |
+          set -euo pipefail
+          test -f packages/web/dist/index.html \
+            || { echo "packages/web/dist/index.html 不在位，拒绝编出内嵌占位页的二进制" >&2; exit 1; }
+
+      # 编译整个 workspace；这一步对应 `mise run build` 的 Rust 部分。
+      - name: 编译 release 二进制
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+
+      # 自包含断言：判据是**静态且非 PIE**。ldd 说静态只是必要条件，PIE 产物
+      # ldd 同样报 "statically linked"，却带 interpreter 会在运行时段错误。
+      - name: 断言二进制自包含 / 不依赖 OpenSSL
+        run: |
+          set -euo pipefail
+          for bin in fdhub fdcli; do
+            f="target/${{ matrix.target }}/release/${bin}"
+            test -f "$f" || { echo "缺少产物 $f" >&2; exit 1; }
+            case "${{ matrix.target }}" in
+              *-linux-musl)
+                # 不看 ldd 的退出码：静态二进制 ldd 返回 rc=1，写成
+                # `ldd || exit 1` 会把正确产物判成失败。
+                ldd_out=$(ldd "$f" 2>&1 || true)
+                case "$ldd_out" in
+                  *"not a dynamic executable"*|*"statically linked"*)
+                    echo "OK $f: 静态"
+                    ;;
+                  *)
+                    echo "FAIL $f: musl 目标必须静态，ldd 实际输出:" >&2
+                    echo "$ldd_out" | head -5 >&2
+                    exit 1
+                    ;;
+                esac
+                # ldd 说静态还不够：直接查 ELF 有没有 PT_INTERP。
+                command -v readelf >/dev/null \
+                  || { echo "readelf 缺失（binutils 未装），PIE 判据无法执行" >&2; exit 1; }
+                if readelf -l "$f" | grep -q 'interpreter'; then
+                  echo "FAIL $f: musl 产物带 interpreter（PIE 未关），运行时会段错误" >&2
+                  readelf -l "$f" | grep 'interpreter' >&2
+                  exit 1
+                fi
+                if file "$f" | grep -q 'pie executable'; then
+                  echo "FAIL $f: musl 产物仍是 PIE" >&2
+                  file "$f" >&2
+                  exit 1
+                fi
+                echo "OK $f: 静态且非 PIE"
+                ;;
+              *)
+                echo "FAIL 矩阵里出现了非 musl 目标：${{ matrix.target }}" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: 收集产物（按平台后缀命名）
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for bin in fdhub fdcli; do
+            cp "target/${{ matrix.target }}/release/${bin}" \
+               "out/${bin}-${{ matrix.suffix }}"
+          done
+          ls -la out
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bin-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 3. 桌面平台：只编 fdcli（Windows amd64 / macOS arm64 原生 runner）
+  # ---------------------------------------------------------------------------
+  # 不与 build-binaries 合并：那里编整个 workspace（`fdhub` 非 Linux 不编），
+  # 且 musl 的 readelf/ldd 断言在 Windows/macOS 上没有对应工具。
+  build-desktop:
+    # 不等 build-frontend：前端 dist 是 `crates/hub/build.rs` 的编译期输入，
+    # 这里只编 `node` 的 fdcli，多等一个 job 只会拖慢并混淆排错方向。
+    needs: [gate-static, gate-coverage, gate-web]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            suffix: windows-amd64
+            ext: .exe
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            suffix: macos-arm64
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=$(sed -nE 's/^rust = "([^"]+)".*/\1/p' mise.toml | head -1)
+          [ -n "$v" ] || { echo "mise.toml 里读不到 rust 的版本" >&2; exit 1; }
+          echo "rust=$v" >> "$GITHUB_OUTPUT"
+
+      - name: 装 Rust ${{ steps.tools.outputs.rust }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-${{ matrix.target }}
+          save-if: true
+
+      - name: 编译 fdcli（release）
+        run: cargo build --release -p node --bin fdcli --target ${{ matrix.target }}
+
+      # 产物存在性单独断言：cargo build 因 cfg 没产出 bin 时，报错应指向
+      # 「目标没产出」而不是后面的 copy 步骤。
+      - name: 断言 fdcli 产物在位
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="target/${{ matrix.target }}/release/fdcli${{ matrix.ext }}"
+          test -f "$f" || { echo "缺少产物 $f" >&2; ls -la "target/${{ matrix.target }}/release" >&2; exit 1; }
+          echo "OK $f"
+
+      - name: 收集产物（按平台后缀命名）
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/fdcli${{ matrix.ext }}" \
+             "out/fdcli-${{ matrix.suffix }}${{ matrix.ext }}"
+          ls -la out
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bin-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 4. 桌面平台测试：在真 Windows / macOS runner 上跑 node 的全部测试
+  # ---------------------------------------------------------------------------
+  test-desktop:
+    needs: [build-desktop]
+    # 挂死要快速红，不能等 GitHub 默认 6 小时超时。
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=$(sed -nE 's/^rust = "([^"]+)".*/\1/p' mise.toml | head -1)
+          [ -n "$v" ] || { echo "mise.toml 里读不到 rust 的版本" >&2; exit 1; }
+          echo "rust=$v" >> "$GITHUB_OUTPUT"
+
+      - name: 装 Rust ${{ steps.tools.outputs.rust }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-${{ matrix.target }}
+          save-if: false
+
+      - name: 跑 node 测试
+        run: cargo test --release -p node --all-targets --target ${{ matrix.target }}
+
+  # ---------------------------------------------------------------------------
+  # 5. GitHub Release + SHA256SUMS
+  # ---------------------------------------------------------------------------
+  release:
+    needs:
+      - gate-static
+      - gate-coverage
+      - gate-web
+      - build-frontend
+      - build-binaries
+      - build-desktop
+      - test-desktop
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 取回全部二进制
+        uses: actions/download-artifact@v7
+        with:
+          # 只要 bin-*，不要把 web-dist 也拉进发布包
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          mkdir -p ../out
+          # 附件清单写死：6 个二进制（Linux musl 四份 + 桌面两份）。
+          # 显式列出而不是通配，避免将来多出来的文件被误带进 Release。
+          for f in \
+            fdhub-linux-amd64-musl fdhub-linux-arm64-musl \
+            fdcli-linux-amd64-musl fdcli-linux-arm64-musl \
+            fdcli-windows-amd64.exe fdcli-macos-arm64; do
+            test -f "$f" || { echo "缺少产物 $f" >&2; ls -la >&2; exit 1; }
+            cp "$f" "../out/$f"
+          done
+          cd ../out
+          # 排序：sha256sum 的顺序依赖文件系统，不同 runner 上不稳定。
+          sha256sum $(ls | sort) > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: 断言附件清单与写死的白名单完全一致
+        run: |
+          set -euo pipefail
+          cd out
+          # 白名单写死：多一个或少一个都要红。前端 dist 刻意不进 Release
+          # （它已由 crates/hub/build.rs 编进 fdhub，单独发会出现两份真相源）。
+          extra=$(ls | grep -vE '^(fdhub-linux-(amd64|arm64)-musl|fdcli-linux-(amd64|arm64)-musl|fdcli-windows-amd64\.exe|fdcli-macos-arm64|SHA256SUMS)$' || true)
+          if [ -n "$extra" ]; then
+            echo "FAIL 附件里有预期之外的文件：$extra" >&2
+            exit 1
+          fi
+          n=$(ls | wc -l)
+          if [ "$n" -ne 7 ]; then
+            echo "FAIL 期望 7 个附件（6 个二进制 + SHA256SUMS），实际 $n 个：" >&2
+            ls -la >&2
+            exit 1
+          fi
+          echo "OK 附件 = 6 个二进制 + SHA256SUMS"
+
+      # 从 CHANGELOG.md 抽当前版本段做 Release body。抽不到就 fail：
+      # 空 body 的 Release 比没有 Release 更糟。
+      - name: 从 CHANGELOG 抽 Release body
+        id: notes
+        run: |
+          set -euo pipefail
+          # `v0.5.0` → `0.5.0`
+          ver="${RELEASE_TAG#v}"
+          body=$(awk -v v="$ver" '
+            $0 ~ "^## \\[" v "\\]" { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+          ' CHANGELOG.md)
+          if [ -z "$(printf '%s' "$body" | tr -d '[:space:]')" ]; then
+            echo "CHANGELOG.md 里找不到 [${ver}] 段；拒绝发出空 body 的 Release" >&2
+            exit 1
+          fi
+          {
+            printf '%s\n\n' "$body"
+            printf '**Full changelog / 完整变更**：[CHANGELOG.md](%s/blob/%s/CHANGELOG.md)\n' \
+              "${{ github.server_url }}/${{ github.repository }}" "$RELEASE_TAG"
+          } > release-body.md
+          echo "----- body -----"
+          head -40 release-body.md
+
+      # 手动补发时 Release 可能已存在，`create` 会红；先决定用 create 还是 upload。
+      - name: 发布 Release
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 预发判据：tag 里带 `-` 即预发（semver 预发段可以是任意标识符）。
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            stable=false
+          else
+            stable=true
+          fi
+          echo "RELEASE_TAG=$RELEASE_TAG 稳定版=$stable"
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG 已存在，改为覆盖资产并订正标记"
+            gh release upload "$RELEASE_TAG" out/* --clobber
+            gh release edit "$RELEASE_TAG" --notes-file release-body.md
+            if [ "$stable" = true ]; then
+              gh release edit "$RELEASE_TAG" --latest
+            else
+              gh release edit "$RELEASE_TAG" --prerelease --latest=false
+            fi
+          else
+            flags=()
+            if [ "$stable" = true ]; then
+              flags+=(--latest)
+            else
+              flags+=(--prerelease --latest=false)
+            fi
+            gh release create "$RELEASE_TAG" out/* \
+              --title "$RELEASE_TAG" \
+              --notes-file release-body.md \
+              --verify-tag \
+              "${flags[@]}"
+          fi
+
+      - name: 断言 Latest 与预发标记正确
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 发布完再读回来核一遍：gh release view --json 没有 isLatest 字段，
+          # 只能从 REST API 问两个独立事实：
+          #   ① 预发标记 → releases/tags/<tag> 的 prerelease 布尔；
+          #   ② Latest 归属 → releases/latest 的 tag_name。
+          pre=$(gh api "repos/${{ github.repository }}/releases/tags/$RELEASE_TAG" \
+                  --jq '.prerelease')
+          echo "远端 prerelease = $pre"
+
+          latest_tag=$(gh api "repos/${{ github.repository }}/releases/latest" \
+                        --jq '.tag_name' 2>/dev/null || echo "<none>")
+          echo "远端 releases/latest 的 tag = $latest_tag"
+
+          if [ "${{ steps.rel.outputs.stable }}" = true ]; then
+            if [ "$pre" != "false" ]; then
+              echo "FAIL $RELEASE_TAG：稳定版的 prerelease 必须是 false，实际 $pre" >&2
+              exit 1
+            fi
+            if [ "$latest_tag" != "$RELEASE_TAG" ]; then
+              echo "FAIL $RELEASE_TAG：稳定版必须占据 releases/latest，实际是 $latest_tag" >&2
+              exit 1
+            fi
+          else
+            if [ "$pre" != "true" ]; then
+              echo "FAIL $RELEASE_TAG：预发版的 prerelease 必须是 true，实际 $pre" >&2
+              exit 1
+            fi
+            if [ "$latest_tag" = "$RELEASE_TAG" ]; then
+              echo "FAIL $RELEASE_TAG：预发版不得占据 releases/latest" >&2
+              exit 1
+            fi
+          fi
+          echo "OK $RELEASE_TAG：Latest 标记与预发标记符合判据"

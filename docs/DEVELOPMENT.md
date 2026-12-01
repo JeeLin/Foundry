@@ -54,16 +54,18 @@
 - **缺陷池 bug**：0 个
 
 
-### v0.5.0 对外接入与发布
-- **核心功能**：让 Hub 能部署在自己的服务器上被外部设备接入——join token 一次性准入、Hub 显式绑定 `0.0.0.0`（TLS 由外部反代承担，Hub 自己不做 TLS；非回环 + 明文访问时页面常驻告警）、页面生成/撤销 token、首设令牌写入数据目录 `setup-token.txt`（0600，设完密码即删）；同时把 CI 改成「CI 通过后打 tag 推送触发」的发布流程，产出可下载的二进制。
+### v0.5.0 对外接入与发布 ✅ 已完成
+- **核心功能**：让 Hub 能部署在自己的服务器上被外部设备接入——join token 一次性准入、Hub 显式绑定 `0.0.0.0`（TLS 由外部反代承担，Hub 自己不做 TLS；非回环 + 明文访问时页面常驻告警）、页面生成/撤销 token、首设令牌写入数据目录 `setup-token.txt`（0600，设完密码即删）；同时把发布改为 tag 推送触发唯一远端 workflow，产出可下载的二进制。
 - **子任务预估**：5 个（join token 存取与 Join/JoinAck 帧、node 首次接入流程与密钥身份、Hub 绑定与明文告警、token 管理 API 与页面、发布工作流与产物）
 - **依赖**：v0.4.0 Agent 接入与页面
 - **版本类型**：minor
 - **版本号**：v0.5.0
 - **缺陷池 bug**：0 个（`docs/BUGS.md` 不存在，缺陷池为空）
 
-### v0.6.0 前端设计（下一个里程碑，不再往后推）
+### v0.6.0 前端设计（规划预告，下一个里程碑；不属于 v0.5.0 子任务 5 交付范围）
+- **状态说明**：用户 m11485 明确要求记录；本节是规划预告，不属于 v0.5.0 子任务 5（发布流程文档）交付范围。
 - **核心功能**：按使用场景重做前端——场景驱动的 4 个页面结构（对话工作区 / 设备概览 / 接入设备 / agent 详情）、完整 `design-language.md` v2（颜色 / 字体 / 间距 / 组件全量）、**三套主题可切换：明亮 / 护眼 / 黑暗**（默认黑暗，跟随系统 `prefers-color-scheme`，手动选择后覆盖并持久化到 `localStorage`；每页须在三套主题下验收）。v0.5.0 的接入扇区在此重做为正式「接入一台设备」页。
+- **插件扩展点记录（用户 m11494 裁定）**：前端注册点 + Hub 编译期 trait，不做独立进程插件、不做设备侧 connector 插件；保留为后续待规划 TODO，本里程碑不实现（同步记录在 `docs/PRODUCT.md`「阶段 0 待规划 TODO」）。
 - **子任务预估**：待规划
 - **依赖**：v0.5.0 对外接入与发布（接入页需要真实 join token 数据流）
 - **版本类型**：minor
@@ -72,20 +74,24 @@
 
 ## 发布流程
 
-- **tag 规则**：只认 `v*` 标签（如 `v0.5.0`）。本地打 tag 并推送：
-  `git tag v0.5.0 && git push origin v0.5.0`。`ci.yml` 与 `release.yml` 都
-  **只对 `v*` tag 推送触发**；普通 push 与 PR **不跑**远端全量门禁。
-- **远端门禁顺序**：`release.yml` 先跑完整的 `mise run ci`（全部门禁，红则不发布），
-  再跑 `mise run build`（`web-build` + `cargo build --release --workspace`）产出二进制。
-  门禁未过就没有产物。
-- **日常守卫**：本地 `mise run -j 1 ci` 是日常唯一守卫；提交前本地跑通即可，
-  不必等远端。
-- **产物清单**（Release 附件，4 个文件，位于 `target/release/`）：
-  - `fdhub`：Hub 二进制（设备装一次、页面对话的那个）
-  - `fdcli`：node 二进制
-  - `fdhub.sha256`：`fdhub` 的 SHA-256 校验和
-  - `fdcli.sha256`：`fdcli` 的 SHA-256 校验和
-- **校验和**：发布时用 `sha256sum` 对两个二进制分别生成同名 `.sha256` 文件并一起上传。
-  下载后把二进制与对应 `.sha256` 放同一目录，执行 `sha256sum -c fdhub.sha256` /
-  `sha256sum -c fdcli.sha256` 验证，两项都通过再部署。
-- **发布说明**：由 `generate_release_notes: true` 自动生成，不手写。
+- **唯一 workflow**：`.github/workflows/release.yml` 从 `origin/main` 复制后按当前
+  develop 适配；仓库没有第二个 workflow，普通 push 与 PR 不触发远端流水线。
+- **触发规则**：推送 `v*` tag（如 `v0.5.0`）触发唯一的远端 workflow；也支持
+  `workflow_dispatch` 手动补发已存在的 tag。本地打 tag 并推送：
+  `git tag v0.5.0 && git push origin v0.5.0`。
+- **远端门禁**：同一个 workflow 中的 `gate-static` / `gate-coverage` / `gate-web`
+  三个 job，步骤合集逐项对应 `mise run ci` 的门禁；任一项失败，所有构建与
+  Release 跳过。
+- **覆盖率与前端门禁**：`gate-coverage` 运行 `bash scripts/cov-gate.sh`，行覆盖率
+  硬门槛为 **100%**（Rust 与前端一致）；`gate-web` 依次运行 `web-check`、
+  `web-test`、`web-cov`、`web-build`。
+- **构建产物**：Linux 二进制为 musl 静态链接的 `fdhub` / `fdcli`（amd64 与 arm64）；
+  桌面二进制为 `fdcli`（Windows amd64、macOS arm64）。前端 dist 只在编译期嵌入，
+  不单独作为附件上传。
+- **Release 附件**：上述 6 个二进制加 `SHA256SUMS`，共 7 个文件；发布说明从
+  `CHANGELOG.md` 的当前版本段生成。
+- **范围裁剪**：不构建容器镜像、不附安装脚本；当前 develop 没有
+  `Dockerfile.hub`、`Dockerfile.node`、`install.sh`，不从 `origin/main` 继承
+  对应步骤或附件。
+- **本地日常守卫**：`mise run -j 1 ci` 仍是本地日常唯一守卫；tag 推送后才触发
+  远端唯一 workflow。

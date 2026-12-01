@@ -160,30 +160,69 @@ check_c2() {
   return 0
 }
 
-# C3: no root Dockerfile and no loopback-only guard in the Hub bind parser.
-check_c3() {
+# C3: deployment must not reintroduce a root Dockerfile or a one-click
+# non-loopback switch; the bind parser must accept wildcard (not loopback-only);
+# and the external-bind path must warn on stderr and in the page.
+c3_offenders() {
   local repo_root="$1"
-  local -a offenders=()
   local ingress="$repo_root/crates/hub/src/ingress.rs"
+  local main_rs="$repo_root/crates/hub/src/main.rs"
+  local api_ts="$repo_root/packages/web/src/api.ts"
+  local app_vue="$repo_root/packages/web/src/App.vue"
   local hits
 
+  # 1. No root Dockerfile: this gate script legitimately names the switch below,
+  #    so it is excluded from its own search.
   if [ -e "$repo_root/Dockerfile" ]; then
-    offenders+=("root Dockerfile exists")
+    echo "root Dockerfile exists"
   fi
+
+  # 2. No one-click non-loopback switch. A boolean env switch would bypass the
+  #    external-access warning; wildcard must be an explicit FDHUB_BIND value.
+  hits="$(grep -rnF 'FDHUB_ALLOW_NON_LOOPBACK' "$repo_root" \
+    --exclude='check.sh' --exclude-dir=.git --exclude-dir=node_modules \
+    --exclude-dir=target --exclude-dir=.mdflow 2>/dev/null || true)"
+  if [ -n "$hits" ]; then
+    echo "one-click non-loopback switch found: $hits"
+  fi
+
+  # 3. Loopback-only guard detection by semantics, never by a fixed error
+  #    string: bind_addr must consider is_unspecified() (wildcard accepted) and
+  #    the module must expose is_externally_bound() for the warning path.
   if [ ! -f "$ingress" ]; then
-    offenders+=("crates/hub/src/ingress.rs is missing")
+    echo "crates/hub/src/ingress.rs is missing"
   else
-    hits="$(grep -nF 'only loopback binding is allowed' "$ingress" 2>/dev/null || true)"
-    if [ -n "$hits" ]; then
-      offenders+=("Hub bind parser reintroduced a loopback-only guard: $hits")
+    if ! grep -Eq 'is_unspecified[[:space:]]*\(' "$ingress"; then
+      echo "crates/hub/src/ingress.rs has loopback-only bind semantics: wildcard (is_unspecified) is not accepted"
+    fi
+    if ! grep -Eq 'pub[[:space:]]+fn[[:space:]]+is_externally_bound' "$ingress"; then
+      echo "crates/hub/src/ingress.rs has no is_externally_bound: external bind cannot be detected for warnings"
     fi
   fi
 
-  if [ "${#offenders[@]}" -gt 0 ]; then
-    printf 'C3 FAIL:\n%s\n' "${offenders[@]}"
+  # 4. Positive: wildcard bind must carry both stderr and page warning text.
+  if [ ! -f "$main_rs" ] \
+    || ! grep -Eqi 'plain[[:space:]]+HTTP' "$main_rs" \
+    || ! grep -Eqi 'TLS[[:space:]]+reverse[[:space:]]+proxy' "$main_rs"; then
+    echo "crates/hub/src/main.rs missing stderr warning for plain HTTP behind TLS reverse proxy"
+  fi
+  if [ ! -f "$api_ts" ] || ! grep -q 'EXTERNAL_ACCESS_WARNING' "$api_ts"; then
+    echo "packages/web/src/api.ts missing EXTERNAL_ACCESS_WARNING"
+  fi
+  if [ ! -f "$app_vue" ] || ! grep -q 'EXTERNAL_ACCESS_WARNING' "$app_vue"; then
+    echo "packages/web/src/App.vue missing page warning EXTERNAL_ACCESS_WARNING"
+  fi
+}
+
+check_c3() {
+  local repo_root="$1"
+  local hits
+  hits="$(c3_offenders "$repo_root")"
+  if [ -n "$hits" ]; then
+    printf 'C3 FAIL:\n%s\n' "$hits"
     return 1
   fi
-  printf 'C3 PASS: no root Dockerfile; Hub bind parser has no loopback-only guard\n'
+  printf 'C3 PASS: no root Dockerfile; no one-click non-loopback switch; bind parser accepts wildcard; stderr/page external-access warnings present\n'
   return 0
 }
 
@@ -222,14 +261,17 @@ check_c5() {
 }
 
 # C6: proxy table exists and /login + /setup have bypass entries; the dev Hub
-# bind address has exactly one source of truth shared by mise and the frontend.
+# bind has exactly one source of truth: packages/web/dev-hub.config.json.
+# mise.toml must not declare a global [env] FDHUB_BIND (the old wildcard second
+# source); any local declaration must equal the JSON loopback value, and the
+# dev-hub task must derive its bind from that JSON.
 check_c6() {
   local repo_root="$1"
   local cfg="$repo_root/packages/web/dev-proxy.config.ts"
   local hub_cfg="$repo_root/packages/web/dev-hub.config.json"
   local mise="$repo_root/mise.toml"
   local -a offenders=()
-  local route bind_value
+  local route env_hits local_hits wildcard_hits declared_value expected_value dev_hub_line
   if [ ! -f "$cfg" ]; then
     printf 'C6 FAIL: %s is missing\n' "$cfg"
     return 1
@@ -247,17 +289,43 @@ check_c6() {
   elif ! grep -Eq '"FDHUB_BIND"[[:space:]]*:[[:space:]]*"127\.0\.0\.1:8080"' "$hub_cfg"; then
     offenders+=("dev-hub.config.json does not define the loopback bind")
   fi
-  if ! grep -qE '^FDHUB_BIND[[:space:]]*=' "$mise"; then
-    offenders+=("mise.toml has no FDHUB_BIND mirror")
+
+  if [ -f "$mise" ]; then
+    # A global [env] declaration is the forbidden second source of truth.
+    env_hits="$(awk '
+      /^[[:space:]]*\[/ { s=$0; sub(/^[[:space:]]*/,"",s) }
+      s=="[env]" && /^[[:space:]]*"?FDHUB_BIND"?[[:space:]]*=/ { print NR ":" $0 }
+    ' "$mise")"
+    if [ -n "$env_hits" ]; then
+      offenders+=("mise.toml [env] declares global FDHUB_BIND (wildcard second source): $env_hits")
+    fi
+
+    # Any other FDHUB_BIND declaration must mirror the JSON loopback value.
+    local_hits="$(awk '
+      /^[[:space:]]*\[/ { s=$0; sub(/^[[:space:]]*/,"",s) }
+      s!="[env]" && /^[[:space:]]*"?FDHUB_BIND"?[[:space:]]*=/ { print NR ":" $0 }
+    ' "$mise")"
+    expected_value="$(grep -oE '"FDHUB_BIND"[[:space:]]*:[[:space:]]*"[^"]+"' "$hub_cfg" 2>/dev/null | head -n 1 | sed -E 's/.*:[[:space:]]*"([^"]+)"/\1/')"
+    if [ -n "$local_hits" ]; then
+      declared_value="$(printf '%s\n' "$local_hits" | sed -E 's/.*=[[:space:]]*//; s/^"//; s/"$//')"
+      if [ "$declared_value" != "$expected_value" ]; then
+        offenders+=("mise.toml FDHUB_BIND ($declared_value) must equal dev-hub.config.json ($expected_value)")
+      fi
+    fi
+
+    wildcard_hits="$(grep -nE '(FDHUB_BIND|bind).*(0\.0\.0\.0:8080|\[::\]:8080)' "$mise" || true)"
+    if [ -n "$wildcard_hits" ]; then
+      offenders+=("mise.toml contains wildcard bind literal: $wildcard_hits")
+    fi
+
+    dev_hub_line="$(grep -nE 'FDHUB_BIND.*dev-hub\.config|dev-hub\.config.*FDHUB_BIND' "$mise" || true)"
+    if [ -z "$dev_hub_line" ]; then
+      offenders+=("mise.toml dev-hub task does not derive FDHUB_BIND from dev-hub.config.json")
+    fi
+  else
+    offenders+=("mise.toml is missing")
   fi
-  bind_value="$(grep -E '^FDHUB_BIND[[:space:]]*=' "$mise" | head -n 1 | sed -E 's/^FDHUB_BIND[[:space:]]*=[[:space:]]*//; s/^"//; s/"$//')"
-  # The global default may be the deployable wildcard bind; the dev-only
-  # loopback bind stays authoritative in dev-hub.config.json for the proxy.
-  if [ "$bind_value" != "" ] \
-    && [ "$bind_value" != "127.0.0.1:8080" ] \
-    && [ "$bind_value" != "0.0.0.0:8080" ]; then
-    offenders+=("mise.toml FDHUB_BIND is neither the dev loopback bind nor the deployable wildcard bind")
-  fi
+
   if grep -Eq "127\.0\.0\.1:8080|localhost:8080" "$cfg"; then
     offenders+=("dev-proxy.config.ts hardcodes the dev Hub bind instead of importing it")
   fi
@@ -265,114 +333,384 @@ check_c6() {
     printf 'C6 FAIL:\n%s\n' "${offenders[@]}"
     return 1
   fi
-  printf 'C6 PASS: devProxy exists; /login and /setup declare bypass; dev Hub bind has a single source\n'
+  printf 'C6 PASS: devProxy exists; /login and /setup declare bypass; dev Hub bind derives solely from dev-hub.config.json; mise.toml has no global/wildcard FDHUB_BIND\n'
   return 0
 }
 
-# C7: workflows must not run the full gate suite on every push or PR.
-# A workflow `on:` block may use `push` only with a filter (tags/branches/paths)
-# and must not contain `pull_request`. Additionally, release.yml must parse as
-# YAML and run `mise run ci` on a line before `mise run build`.
-# Implemented with a stdlib-only Python parser so no PyYAML is needed in CI.
+# C7: the single release workflow is the authority for all CI gates.
+# One Python criterion implementation is shared by the real check and every
+# negative fixture below. It parses release.yml with PyYAML and mise.toml with
+# stdlib tomllib, then checks workflow shape, gate-task parity, downstream
+# dependencies, command text, and stale/expected tokens.
 c7_offenders() {
   local repo_root="$1"
   python3 - "$repo_root" <<'PY'
+import ast
 import os
 import re
 import sys
 
+try:
+    import yaml
+except ImportError:
+    yaml = None
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
 root = sys.argv[1]
 wf_dir = os.path.join(root, ".github", "workflows")
+wf_path = os.path.join(wf_dir, "release.yml")
+mise_path = os.path.join(root, "mise.toml")
+rel_wf = ".github/workflows/release.yml"
 offenders = []
-filter_keys = ("tags", "branches", "paths", "tags-ignore", "branches-ignore", "paths-ignore")
-pr_keys = {"pull_request", "pull_request_target"}
-event_re = re.compile(r"^\s*([A-Za-z_][\w-]*)\s*:(.*)$")
-filter_re = re.compile(r"^\s*(" + "|".join(filter_keys) + r")\s*:")
+
+expected_gate_jobs = {"gate-static", "gate-coverage", "gate-web"}
+gate_task_re = re.compile(r"（mise run ([a-z0-9-]+)）")
+stale_tokens = (
+    "afhub", "afcli", "AFHUB_", "AFCLI_", "hub-server", "node-cli",
+    "node-connector", "install.sh", "Dockerfile", "--fail-under-lines 98",
+    "mise run web-ci", "v0.7.", "REX", "ConPTY",
+    "rust-toolchain@stable",
+)
+expected_tokens = ("fdhub", "fdcli")
 
 
-def parse_on_block(lines):
-    on_idx = None
-    for i, line in enumerate(lines):
-        if re.match(r"""^(?:["']?on["']?)\s*:""", line):
-            on_idx = i
-            break
-    if on_idx is None:
+def as_str_list(value):
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return [str(value)]
+
+
+def steps_of(job):
+    if not isinstance(job, dict):
+        return []
+    steps = job.get("steps")
+    return steps if isinstance(steps, list) else []
+
+
+def runs_of(job):
+    result = []
+    for step in steps_of(job):
+        if isinstance(step, dict) and step.get("run") is not None:
+            result.append(str(step["run"]))
+    return result
+
+
+def task_of_step(step):
+    if not isinstance(step, dict):
         return None
-    base = len(lines[on_idx]) - len(lines[on_idx].lstrip(" "))
-    events = []
-    i = on_idx + 1
-    while i < len(lines):
-        raw = lines[i]
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            i += 1
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        if indent <= base:
-            break
-        match = event_re.match(raw)
-        if indent == base + 2 and match:
-            name = match.group(1)
-            rest = match.group(2)
-            children = []
-            j = i + 1
-            while j < len(lines):
-                nxt = lines[j]
-                s = nxt.strip()
-                if not s or s.startswith("#"):
-                    j += 1
-                    continue
-                ind2 = len(nxt) - len(nxt.lstrip(" "))
-                if ind2 <= indent:
-                    break
-                children.append(s)
-                j += 1
-            events.append((name, rest, children))
-            i = j
-            continue
-        i += 1
-    return events
+    name = step.get("name")
+    if not isinstance(name, str):
+        return None
+    match = gate_task_re.search(name)
+    return match.group(1) if match else None
 
 
-files = []
-if os.path.isdir(wf_dir):
-    for fn in sorted(os.listdir(wf_dir)):
-        if fn.endswith(".yml") or fn.endswith(".yaml"):
-            files.append(os.path.join(wf_dir, fn))
+# (a) exactly one workflow file.
+if not os.path.isdir(wf_dir):
+    offenders.append(".github/workflows is missing")
+else:
+    entries = sorted(os.listdir(wf_dir))
+    if entries != ["release.yml"]:
+        offenders.append(".github/workflows must contain only release.yml; found: %r" % entries)
 
-for path in files:
+workflow_text = None
+if not os.path.isfile(wf_path):
+    offenders.append("%s is missing" % rel_wf)
+else:
     try:
-        with open(path, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
+        with open(wf_path, encoding="utf-8") as fh:
+            workflow_text = fh.read()
     except OSError as exc:
-        offenders.append(f"{path}: unreadable: {exc}")
-        continue
-    rel = os.path.relpath(path, root)
-    events = parse_on_block(lines)
-    if events is None:
-        continue
-    for name, rest, children in events:
-        if name in pr_keys:
-            offenders.append(f"{rel}: on.{name} is forbidden")
-        elif name == "push":
-            filtered = any(filter_re.match(c) for c in children)
-            filtered = filtered or any(k in rest for k in filter_keys)
-            if not filtered:
-                offenders.append(f"{rel}: on.push is unfiltered (requires tags/branches/paths)")
+        offenders.append("%s: unreadable: %s" % (rel_wf, exc))
 
-release = os.path.join(wf_dir, "release.yml")
-if os.path.isfile(release):
-    with open(release, encoding="utf-8") as fh:
-        text = fh.read()
-    ci_lines = [n for n, line in enumerate(text.splitlines(), 1) if "mise run ci" in line]
-    build_lines = [n for n, line in enumerate(text.splitlines(), 1) if "mise run build" in line]
-    if not ci_lines or not build_lines:
-        offenders.append(".github/workflows/release.yml: missing 'mise run ci' or 'mise run build'")
-    elif min(ci_lines) > min(build_lines):
+mise_data = None
+if not os.path.isfile(mise_path):
+    offenders.append("mise.toml is missing")
+elif tomllib is not None:
+    try:
+        with open(mise_path, "rb") as fh:
+            mise_data = tomllib.load(fh)
+    except Exception as exc:
+        offenders.append("mise.toml: unreadable: %s" % exc)
+else:
+    # Minimal TOML fallback for the only key C7 needs.
+    try:
+        section = None
+        depends = None
+        with open(mise_path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    section = line
+                elif section == "[tasks.ci]" and line.startswith("depends"):
+                    depends = ast.literal_eval(line.split("=", 1)[1].strip())
+        mise_data = {"tasks": {"ci": {"depends": depends}}}
+    except Exception as exc:
+        offenders.append("mise.toml: unreadable: %s" % exc)
+
+workflow = None
+if workflow_text is not None:
+    if yaml is None:
+        offenders.append("PyYAML is unavailable; cannot parse %s" % rel_wf)
+    else:
+        try:
+            workflow = yaml.safe_load(workflow_text) or {}
+        except Exception as exc:
+            offenders.append("%s: YAML parse failed: %s" % (rel_wf, exc))
+        if isinstance(workflow, dict) and True in workflow:
+            # PyYAML 1.1 reads an unquoted `on:` key as boolean True.
+            if "on" not in workflow:
+                workflow["on"] = workflow.pop(True)
+            else:
+                workflow.pop(True)
+        if not isinstance(workflow, dict):
+            offenders.append("%s: top level must be a mapping" % rel_wf)
+            workflow = None
+
+jobs = {}
+if workflow is not None:
+    raw_jobs = workflow.get("jobs")
+    if not isinstance(raw_jobs, dict):
+        offenders.append("%s: jobs must be a mapping" % rel_wf)
+    else:
+        jobs = {str(name): body for name, body in raw_jobs.items()}
+
+    # (b) trigger policy.
+    events = workflow.get("on")
+    if not isinstance(events, dict):
+        offenders.append("%s: on must be a mapping" % rel_wf)
+    else:
+        event_names = {str(name) for name in events}
+        for bad in ("pull_request", "pull_request_target"):
+            if bad in event_names:
+                offenders.append("%s: on.%s is forbidden" % (rel_wf, bad))
+        push = events.get("push") if "push" in events else None
+        if push is None and True in events:
+            push = events[True]
+        if not isinstance(push, dict):
+            offenders.append("%s: on.push is missing or has no filter mapping" % rel_wf)
+        elif not ({"tags", "branches", "paths"} & {str(k) for k in push}):
+            offenders.append("%s: on.push requires tags/branches/paths filter" % rel_wf)
+
+    # (d) gate jobs are exactly the three named jobs.
+    present_gate_jobs = {name for name in jobs if name.startswith("gate-")}
+    if present_gate_jobs != expected_gate_jobs:
         offenders.append(
-            ".github/workflows/release.yml: 'mise run ci' (line %d) must precede 'mise run build' (line %d)"
-            % (min(ci_lines), min(build_lines))
+            "%s: gate jobs must be exactly %s; found %s"
+            % (rel_wf, sorted(expected_gate_jobs), sorted(present_gate_jobs))
         )
+
+    tasks_by_job = {}
+    for name in sorted(expected_gate_jobs):
+        job = jobs.get(name)
+        if not isinstance(job, dict):
+            offenders.append("%s: job %s is missing or invalid" % (rel_wf, name))
+            continue
+        steps = steps_of(job)
+        if not steps:
+            offenders.append("%s: job %s has no steps" % (rel_wf, name))
+        tasks_by_job[name] = [task for task in (task_of_step(s) for s in steps) if task]
+
+    # (c) gate task set must equal mise.toml [tasks.ci].depends.
+    gate_tasks = sorted(task for tasks in tasks_by_job.values() for task in tasks)
+    depends = None
+    if not isinstance(mise_data, dict):
+        offenders.append("mise.toml: [tasks.ci].depends is unavailable")
+    else:
+        try:
+            depends = mise_data["tasks"]["ci"]["depends"]
+        except (KeyError, TypeError):
+            offenders.append("mise.toml: [tasks.ci].depends is missing")
+        if depends is not None:
+            if not isinstance(depends, list):
+                offenders.append("mise.toml: [tasks.ci].depends must be a list")
+            else:
+                depends_list = [str(v) for v in depends]
+                if gate_tasks != sorted(depends_list):
+                    offenders.append(
+                        "gate tasks %r != sorted [tasks.ci].depends %r"
+                        % (gate_tasks, sorted(depends_list))
+                    )
+
+    gate_coverage = jobs.get("gate-coverage")
+    if isinstance(gate_coverage, dict):
+        needs = as_str_list(gate_coverage.get("needs"))
+        if "gate-web" not in needs:
+            offenders.append("%s: gate-coverage must need gate-web" % rel_wf)
+
+        # (f) cov-gate runs the repository script, not an inline threshold.
+        cov_steps = [
+            step for step in steps_of(gate_coverage)
+            if isinstance(step, dict) and step.get("name") == "cov-gate（mise run cov-gate）"
+        ]
+        if len(cov_steps) != 1:
+            offenders.append("%s: gate-coverage must have exactly one cov-gate（mise run cov-gate） step" % rel_wf)
+        else:
+            cov_run = str(cov_steps[0].get("run", ""))
+            if "bash scripts/cov-gate.sh" not in cov_run:
+                offenders.append("%s: cov-gate step must run bash scripts/cov-gate.sh" % rel_wf)
+            if "--fail-under-lines 98" in cov_run:
+                offenders.append("%s: cov-gate step must not use --fail-under-lines 98" % rel_wf)
+
+    gate_static = jobs.get("gate-static")
+    if isinstance(gate_static, dict):
+        static_runs = runs_of(gate_static)
+        for command in (
+            "scripts/check.sh",
+            "cargo fmt --check",
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "cargo test --workspace --doc",
+        ):
+            if not any(command in run for run in static_runs):
+                offenders.append("%s: gate-static is missing command: %s" % (rel_wf, command))
+
+    gate_web = jobs.get("gate-web")
+    if isinstance(gate_web, dict):
+        web_steps = [step for step in steps_of(gate_web) if task_of_step(step)]
+        web_tasks = sorted(task_of_step(step) for step in web_steps)
+        if web_tasks != ["web-build", "web-check", "web-cov", "web-test"]:
+            offenders.append(
+                "%s: gate-web must have exactly web-check/web-test/web-cov/web-build; found %r"
+                % (rel_wf, web_tasks)
+            )
+        expected_web_commands = {
+            "web-check": r"^\s*bun run type-check && bun run lint\s*$",
+            "web-test": r"^\s*bun run test\s*$",
+            "web-cov": r"^\s*bun run test:coverage\s*$",
+            "web-build": r"^\s*bun run build\s*$",
+        }
+        for task, pattern in expected_web_commands.items():
+            matching = [step for step in web_steps if task_of_step(step) == task]
+            if len(matching) != 1:
+                offenders.append("%s: gate-web must have exactly one %s step" % (rel_wf, task))
+                continue
+            run = str(matching[0].get("run", ""))
+            if not re.search(pattern, run, re.MULTILINE):
+                offenders.append("%s: %s command must be exactly %s" % (rel_wf, task, pattern.strip("^$")))
+
+    # (h) workflow_dispatch must check out the requested tag, not the default branch.
+    checkout_steps = []
+    for job in jobs.values():
+        for step in steps_of(job):
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses", ""))
+            if uses.startswith("actions/checkout@"):
+                checkout_steps.append(step)
+    if not checkout_steps:
+        offenders.append("%s: at least one actions/checkout step is required" % rel_wf)
+    expected_checkout_ref = "${{ github.event.inputs.tag || github.ref }}"
+    for step in checkout_steps:
+        with_block = step.get("with")
+        ref = with_block.get("ref") if isinstance(with_block, dict) else None
+        if str(ref).replace(" ", "") != expected_checkout_ref.replace(" ", ""):
+            offenders.append(
+                "%s: actions/checkout must pin ref to %s; found %r"
+                % (rel_wf, expected_checkout_ref, ref)
+            )
+
+    # Rust toolchain steps must read the pinned version from mise.toml.
+    expected_toolchain = "${{ steps.tools.outputs.rust }}"
+    for job_name, job in jobs.items():
+        steps = steps_of(job)
+        if not any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@") for step in steps if isinstance(step, dict)):
+            continue
+        tools_steps = [
+            step for step in steps
+            if isinstance(step, dict) and str(step.get("id", "")) == "tools"
+        ]
+        if not tools_steps:
+            offenders.append("%s: job %s uses rust-toolchain without a tools step" % (rel_wf, job_name))
+        for step in tools_steps:
+            run = str(step.get("run", ""))
+            if "mise.toml" not in run or "rust" not in run or "GITHUB_OUTPUT" not in run:
+                offenders.append(
+                    "%s: job %s tools step must read rust from mise.toml and export it" % (rel_wf, job_name)
+                )
+            if re.search(r'echo\s+"rust=[^"$]+', run):
+                offenders.append("%s: job %s tools step hardcodes rust version" % (rel_wf, job_name))
+        for step in steps:
+            if not isinstance(step, dict) or not str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@"):
+                continue
+            with_block = step.get("with")
+            toolchain = with_block.get("toolchain") if isinstance(with_block, dict) else None
+            if str(toolchain).replace(" ", "") != expected_toolchain.replace(" ", ""):
+                offenders.append(
+                    "%s: job %s rust-toolchain must pin %s; found %r"
+                    % (rel_wf, job_name, expected_toolchain, toolchain)
+                )
+
+    # (i) one frontend build and one web-dist upload in the whole workflow.
+    all_runs = [run for job in jobs.values() for run in runs_of(job)]
+    build_count = sum(len(re.findall(r"^\s*bun run build\s*$", run, re.MULTILINE)) for run in all_runs)
+    if build_count != 1:
+        offenders.append("%s: bun run build must appear exactly once; found %d" % (rel_wf, build_count))
+    upload_count = 0
+    for job in jobs.values():
+        for step in steps_of(job):
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses", ""))
+            if not uses.startswith("actions/upload-artifact@"):
+                continue
+            with_block = step.get("with")
+            if isinstance(with_block, dict) and str(with_block.get("name")) == "web-dist":
+                upload_count += 1
+    if upload_count != 1:
+        offenders.append("%s: web-dist upload must appear exactly once; found %d" % (rel_wf, upload_count))
+
+    # (j) downstream jobs must all be gated.
+    for name in ("build-frontend", "build-binaries", "build-desktop", "release"):
+        job = jobs.get(name)
+        if not isinstance(job, dict):
+            offenders.append("%s: job %s is missing or invalid" % (rel_wf, name))
+            continue
+        needs = set(as_str_list(job.get("needs")))
+        missing = sorted(expected_gate_jobs - needs)
+        if missing:
+            offenders.append("%s: %s must need all gate jobs; missing %s" % (rel_wf, name, missing))
+
+    test_desktop = jobs.get("test-desktop")
+    if not isinstance(test_desktop, dict):
+        offenders.append("%s: job test-desktop is missing or invalid" % rel_wf)
+    else:
+        if "build-desktop" not in set(as_str_list(test_desktop.get("needs"))):
+            offenders.append("%s: test-desktop must need build-desktop" % rel_wf)
+        timeout = test_desktop.get("timeout-minutes")
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            offenders.append("%s: test-desktop needs positive timeout-minutes; got %r" % (rel_wf, timeout))
+        test_pattern = r"^\s*cargo test --release -p node --all-targets --target(?:\s|$)"
+        if not any(re.match(test_pattern, line) for run in runs_of(test_desktop) for line in run.splitlines()):
+            offenders.append("%s: test-desktop must run cargo test --release -p node --all-targets --target" % rel_wf)
+
+    release_job = jobs.get("release")
+    if not isinstance(release_job, dict):
+        offenders.append("%s: job release is missing or invalid" % rel_wf)
+    else:
+        release_runs = runs_of(release_job)
+        if not any("gh release create" in run and "--notes-file release-body.md" in run for run in release_runs):
+            offenders.append("%s: release must create with --notes-file release-body.md" % rel_wf)
+        edit_lines = [line for run in release_runs for line in run.splitlines() if "gh release edit" in line]
+        if not edit_lines:
+            offenders.append("%s: existing release branch with gh release edit is required" % rel_wf)
+        if not any("--notes-file release-body.md" in line for line in edit_lines):
+            offenders.append("%s: existing release must be edited with --notes-file release-body.md" % rel_wf)
+
+# (k-m) raw-text invariants include comments.
+if workflow_text is not None:
+    if "continue-on-error" in workflow_text:
+        offenders.append("%s: continue-on-error is forbidden" % rel_wf)
+    for token in stale_tokens:
+        if token in workflow_text:
+            offenders.append("%s: stale token %r" % (rel_wf, token))
+    for token in expected_tokens:
+        if token not in workflow_text:
+            offenders.append("%s: missing expected token %r" % (rel_wf, token))
 
 for offender in offenders:
     print(offender)
@@ -385,10 +723,10 @@ check_c7() {
   local hits
   hits="$(c7_offenders "$repo_root")"
   if [ -n "$hits" ]; then
-    printf 'C7 FAIL: workflow trigger policy violated:\n%s\n' "$hits"
+    printf 'C7 FAIL: single release workflow gate policy violated:\n%s\n' "$hits"
     return 1
   fi
-  printf 'C7 PASS: no unfiltered push / pull_request in workflows; release.yml ci-before-build order verified\n'
+  printf 'C7 PASS: single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean\n'
   return 0
 }
 
@@ -458,24 +796,61 @@ fn helper() {
 EOF
 }
 
-neg_c3_setup() {
-  cat > "$1/Dockerfile" <<'EOF'
-FROM scratch
+# A minimal fixture that satisfies every C3 sub-check; each negative below
+# breaks exactly one property so the failure is isolated and falsifiable.
+c3_valid_fixture_setup() {
+  mkdir -p "$1/crates/hub/src" "$1/packages/web/src"
+  cat > "$1/crates/hub/src/ingress.rs" <<'EOF'
+pub fn accepts_wildcard(ip: std::net::IpAddr) -> bool {
+    ip.is_unspecified()
+}
+pub fn bind_addr(raw: &str) -> Result<String, String> {
+    if raw.starts_with("127.0.0.1:") || raw.starts_with("[::1]:") || raw == "0.0.0.0:8080" {
+        return Ok(raw.to_owned())
+    }
+    Err(format!("invalid bind address {raw}: only loopback or wildcard binding is allowed"))
+}
+pub fn is_externally_bound(addr: &str) -> bool {
+    !addr.starts_with("127.0.0.1:") && !addr.starts_with("[::1]:")
+}
 EOF
-  cat > "$1/mise.toml" <<'EOF'
-[tasks.dev-hub]
-env = { FDHUB_ALLOW_NON_LOOPBACK = "1", FDHUB_BIND = "0.0.0.0:8080" }
-run = "cargo watch -x 'run -p hub'"
+  cat > "$1/crates/hub/src/main.rs" <<'EOF'
+// External bind uses plain HTTP; terminate TLS at a TLS reverse proxy.
+fn main() {}
+EOF
+  cat > "$1/packages/web/src/api.ts" <<'EOF'
+export const EXTERNAL_ACCESS_WARNING = 'external bind is not protected by HTTPS'
+EOF
+  cat > "$1/packages/web/src/App.vue" <<'EOF'
+<template><div>{{ EXTERNAL_ACCESS_WARNING }}</div></template>
 EOF
 }
 
-neg_c3_guard_setup() {
-  mkdir -p "$1/crates/hub/src"
+neg_c3_dockerfile_setup() {
+  c3_valid_fixture_setup "$1"
+  printf 'FROM scratch\n' > "$1/Dockerfile"
+}
+
+neg_c3_switch_setup() {
+  c3_valid_fixture_setup "$1"
+  mkdir -p "$1/deploy"
+  printf 'FDHUB_ALLOW_NON_LOOPBACK=1\n' > "$1/deploy/env.sh"
+}
+
+neg_c3_loopback_guard_setup() {
+  c3_valid_fixture_setup "$1"
   cat > "$1/crates/hub/src/ingress.rs" <<'EOF'
 pub fn bind_addr(raw: &str) -> Result<(), String> {
     Err(format!("invalid bind address {raw}: only loopback binding is allowed"))
 }
 EOF
+}
+
+neg_c3_no_warning_setup() {
+  c3_valid_fixture_setup "$1"
+  printf 'fn main() {}\n' > "$1/crates/hub/src/main.rs"
+  printf 'export const API_BASE = "/"\n' > "$1/packages/web/src/api.ts"
+  printf '<template><div>no warning here</div></template>\n' > "$1/packages/web/src/App.vue"
 }
 
 neg_c4_setup() {
@@ -500,8 +875,28 @@ export default {
 EOF
 }
 
-neg_c6_setup() {
+# A minimal fixture that satisfies every C6 sub-check; each negative below
+# breaks exactly one property so the failure is isolated and falsifiable.
+c6_valid_fixture_setup() {
   mkdir -p "$1/packages/web"
+  cat > "$1/packages/web/dev-proxy.config.ts" <<'EOF'
+import { HUB_HTTP } from './dev-hub.config'
+export const devProxy = {
+  '/login': { target: HUB_HTTP, bypass: () => undefined },
+  '/setup': { target: HUB_HTTP, bypass: () => undefined },
+}
+EOF
+  cat > "$1/packages/web/dev-hub.config.json" <<'EOF'
+{ "FDHUB_BIND": "127.0.0.1:8080" }
+EOF
+  cat > "$1/mise.toml" <<'EOF'
+[tasks.dev-hub]
+run = "FDHUB_BIND=$(python3 -c \"import json;print(json.load(open('packages/web/dev-hub.config.json'))['FDHUB_BIND'])\") cargo watch -x 'run -p hub'"
+EOF
+}
+
+neg_c6_no_bypass_setup() {
+  c6_valid_fixture_setup "$1"
   cat > "$1/packages/web/dev-proxy.config.ts" <<'EOF'
 import { HUB_HTTP } from './dev-hub.config'
 export const devProxy = {
@@ -509,41 +904,255 @@ export const devProxy = {
   '/setup': { target: HUB_HTTP },
 }
 EOF
-  cat > "$1/packages/web/dev-hub.config.json" <<'EOF'
-{ "FDHUB_BIND": "127.0.0.1:8080" }
+}
+
+neg_c6_global_wildcard_bind_setup() {
+  c6_valid_fixture_setup "$1"
+  cat >> "$1/mise.toml" <<'EOF'
+
+[env]
+FDHUB_BIND = "0.0.0.0:8080"
+EOF
+}
+
+# A minimal fixture that satisfies every C7 sub-check; each negative below
+# breaks exactly one property so the failure is isolated and falsifiable.
+c7_valid_fixture_setup() {
+  mkdir -p "$1/.github/workflows"
+  cat > "$1/.github/workflows/release.yml" <<'EOF'
+name: Release
+on:
+  push:
+    tags: ['v*']
+    branches: ['main']
+    paths:
+      - 'crates/**'
+      - 'packages/web/**'
+  workflow_dispatch:
+jobs:
+  gate-static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: check（mise run check）
+        run: bash scripts/check.sh
+      - name: fmt（mise run fmt）
+        run: cargo fmt --check
+      - name: lint（mise run lint）
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test-doc（mise run test-doc）
+        run: cargo test --workspace --doc
+  gate-coverage:
+    needs: [gate-web]
+    runs-on: ubuntu-latest
+    steps:
+      - name: cov-gate（mise run cov-gate）
+        run: bash scripts/cov-gate.sh
+  gate-web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: web-check（mise run web-check）
+        run: bun run type-check && bun run lint
+      - name: web-test（mise run web-test）
+        run: bun run test
+      - name: web-cov（mise run web-cov）
+        run: bun run test:coverage
+      - name: web-build（mise run web-build）
+        run: bun run build
+      - name: upload web-dist
+        uses: actions/upload-artifact@v6
+        with:
+          name: web-dist
+          path: packages/web/dist
+  build-frontend:
+    needs: [gate-static, gate-coverage, gate-web]
+    runs-on: ubuntu-latest
+    steps:
+      - run: mkdir -p packages/web/dist
+  build-binaries:
+    needs: [gate-static, gate-coverage, gate-web]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build-binaries
+  build-desktop:
+    needs: [gate-static, gate-coverage, gate-web]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build-desktop
+  test-desktop:
+    needs: [build-desktop]
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [x86_64-pc-windows-msvc]
+    steps:
+      - name: test node
+        run: cargo test --release -p node --all-targets --target ${{ matrix.target }}
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
+        run: |
+          v=$(sed -nE 's/^rust = "([^"]+)".*/\1/p' mise.toml | head -1)
+          [ -n "$v" ] || { echo "mise.toml 里读不到 rust 的版本" >&2; exit 1; }
+          echo "rust=$v" >> "$GITHUB_OUTPUT"
+      - name: 装 Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+  release:
+    needs: [gate-static, gate-coverage, gate-web]
+    runs-on: ubuntu-latest
+    steps:
+      - name: publish release
+        run: |
+          echo fdhub fdcli release
+          gh release create "$RELEASE_TAG" out/* --title "$RELEASE_TAG" --notes-file release-body.md --verify-tag
+          gh release edit "$RELEASE_TAG" --notes-file release-body.md
 EOF
   cat > "$1/mise.toml" <<'EOF'
-[env]
-FDHUB_BIND = "127.0.0.1:8080"
+[tasks.ci]
+depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]
 EOF
 }
 
 neg_c7_unfiltered_push_setup() {
-  mkdir -p "$1/.github/workflows"
-  cat > "$1/.github/workflows/bad.yml" <<'EOF'
-name: Bad push
-on:
-  push:
-jobs:
-  ci:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "unfiltered push must be rejected"
-EOF
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+out = []
+skipping = False
+for line in lines:
+    if line.strip() == "workflow_dispatch:":
+        skipping = False
+    if skipping:
+        continue
+    if line.strip() == "push:":
+        out.append(line)
+        skipping = True
+        continue
+    out.append(line)
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(out) + "\n")
+PY
+}
+
+neg_c7_checkout_missing_ref_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+block = "      - uses: actions/checkout@v5\n        with:\n          ref: ${{ github.event.inputs.tag || github.ref }}\n"
+if block not in text:
+    raise SystemExit("fixture checkout ref anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(block, "      - uses: actions/checkout@v5\n", 1))
+PY
+}
+
+neg_c7_stable_toolchain_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = "uses: dtolnay/rust-toolchain@master"
+new = "uses: dtolnay/rust-toolchain@stable"
+if old not in text:
+    raise SystemExit("fixture rust-toolchain anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, new, 1))
+PY
+}
+
+neg_c7_existing_release_body_not_updated_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = '          gh release edit "$RELEASE_TAG" --notes-file release-body.md\n'
+if old not in text:
+    raise SystemExit("fixture release body anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, '          gh release edit "$RELEASE_TAG"\n', 1))
+PY
+}
+
+neg_c7_tools_rust_hardcoded_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = """        run: |
+          v=$(sed -nE 's/^rust = \"([^\"]+)\".*/\\1/p' mise.toml | head -1)
+          [ -n \"$v\" ] || { echo \"mise.toml 里读不到 rust 的版本\" >&2; exit 1; }
+          echo \"rust=$v\" >> \"$GITHUB_OUTPUT\"
+"""
+new = '        run: echo "rust=stable" >> "$GITHUB_OUTPUT"\n'
+if old not in text:
+    raise SystemExit("fixture tools run anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, new, 1))
+PY
 }
 
 neg_c7_pull_request_setup() {
-  mkdir -p "$1/.github/workflows"
-  cat > "$1/.github/workflows/bad.yml" <<'EOF'
-name: Bad PR
-on:
-  pull_request:
-jobs:
-  ci:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "pull_request must be rejected"
-EOF
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = "on:\n  push:\n"
+new = "on:\n  pull_request:\n  push:\n"
+if old not in text:
+    raise SystemExit("fixture trigger anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, new, 1))
+PY
+}
+
+neg_c7_missing_gate_task_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+block = "      - name: web-build（mise run web-build）\n        run: bun run build\n"
+if block not in text:
+    raise SystemExit("fixture web-build step missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(block, "", 1))
+PY
+}
+
+neg_c7_downstream_missing_gate_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+start = text.index("  build-frontend:\n")
+needle = "    needs: [gate-static, gate-coverage, gate-web]\n"
+pos = text.index(needle, start)
+replacement = "    needs: [gate-static, gate-web]\n"
+text = text[:pos] + replacement + text[pos + len(needle):]
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
 }
 
 run_negative() {
@@ -551,9 +1160,16 @@ run_negative() {
   local label="$2"
   local fn="$3"
   local setup="$4"
-  local tmp rc
+  local tmp setup_rc rc
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/afhub-check-XXXXXX")"
-  "$setup" "$tmp"
+  setup_rc=0
+  "$setup" "$tmp" || setup_rc=$?
+  if [ "$setup_rc" -ne 0 ]; then
+    printf '[%s-negative] FAIL rc=%d — negative fixture setup failed\n' "$id" "$setup_rc"
+    negative_fail=1
+    rm -rf -- "$tmp"
+    return
+  fi
   "$fn" "$tmp" >/dev/null 2>&1
   rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -572,22 +1188,31 @@ run_negative() {
 printf 'Repository root: %s\n\n' "$root"
 run_gate C1 'dependency sources confined to root workspace' check_c1 "$root"
 run_gate C2 'production Rust code has no forbidden patterns' check_c2 "$root"
-run_gate C3 'no Dockerfile / loopback-only guard' check_c3 "$root"
+run_gate C3 'no Dockerfile / non-loopback switch / loopback-only guard; external warnings present' check_c3 "$root"
 run_gate C4 'frontend scripts use bun only' check_c4 "$root"
 run_gate C5 'Vite binds 0.0.0.0' check_c5 "$root"
-run_gate C6 'proxy table exists with /login + /setup bypass' check_c6 "$root"
-run_gate C7 'workflows: no unfiltered push / pull_request; release ci before build' check_c7 "$root"
+run_gate C6 'bypass routes; dev bind derives solely from JSON (no global/wildcard FDHUB_BIND)' check_c6 "$root"
+run_gate C7 'single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean' check_c7 "$root"
 
 printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
 run_negative C2 'production forbidden patterns incl cfg(not(test)) + cfg(feature="test-utils")' check_c2 neg_c2_setup
-run_negative C3 'Dockerfile plus non-loopback mise switch' check_c3 neg_c3_setup
-run_negative C3 'loopback-only guard in Hub bind parser' check_c3 neg_c3_guard_setup
+run_negative C3 'root Dockerfile only' check_c3 neg_c3_dockerfile_setup
+run_negative C3 'one-click non-loopback switch only' check_c3 neg_c3_switch_setup
+run_negative C3 'loopback-only bind semantics only' check_c3 neg_c3_loopback_guard_setup
+run_negative C3 'missing external-access warning text only' check_c3 neg_c3_no_warning_setup
 run_negative C4 'npm run in package.json scripts' check_c4 neg_c4_setup
 run_negative C5 'Vite bound to loopback only' check_c5 neg_c5_setup
-run_negative C6 'proxy routes without bypass' check_c6 neg_c6_setup
-run_negative C7 'unfiltered push in a workflow' check_c7 neg_c7_unfiltered_push_setup
-run_negative C7 'pull_request in a workflow' check_c7 neg_c7_pull_request_setup
+run_negative C6 'proxy routes without bypass only' check_c6 neg_c6_no_bypass_setup
+run_negative C6 'global wildcard FDHUB_BIND only' check_c6 neg_c6_global_wildcard_bind_setup
+run_negative C7 'unfiltered push in release.yml' check_c7 neg_c7_unfiltered_push_setup
+run_negative C7 'pull_request in release.yml' check_c7 neg_c7_pull_request_setup
+run_negative C7 'checkout without input tag ref in release.yml' check_c7 neg_c7_checkout_missing_ref_setup
+run_negative C7 'stable rust toolchain in release.yml' check_c7 neg_c7_stable_toolchain_setup
+run_negative C7 'hardcoded rust version in tools step' check_c7 neg_c7_tools_rust_hardcoded_setup
+run_negative C7 'existing release body not updated in release.yml' check_c7 neg_c7_existing_release_body_not_updated_setup
+run_negative C7 'missing gate task in release.yml' check_c7 neg_c7_missing_gate_task_setup
+run_negative C7 'downstream missing gate dependency in release.yml' check_c7 neg_c7_downstream_missing_gate_setup
 
 printf '\n=== Summary ===\n'
 failed=0

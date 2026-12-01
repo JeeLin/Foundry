@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
+### Added
+
+- 对外接入：Hub 支持 `0.0.0.0` 绑定；非回环 + 明文 HTTP 时 stderr 与页面同时显示常驻告警，TLS 由外部反代承担。
+- 一次性 join token：`Join`/`JoinAck` 独立准入帧、token 只存 SHA-256、页面生成/列出/撤销；`fdcli join --hub <url> --token <t>` 保存配置后自动首连准入。
+- 单用户首设令牌写入数据目录 `setup-token.txt`（0600，双行日志，设完密码即删；文件被删后自动轮换）。
+- 发布流程：单一 `.github/workflows/release.yml` 由 tag `v*` / `workflow_dispatch` 触发；gate 通过后构建 Linux musl `fdhub`/`fdcli` 与 Windows/macOS `fdcli`，上传 Release、SHA256SUMS，并更新已有 Release body。
+- 仓库门禁新增 C7：校验唯一 workflow、tag 触发、gate 与 `mise.toml` 对齐、checkout ref、工具链来源、Release body、fd 命名与 stale token。
+
+### Changed
+
+- `ci.yml` 删除，普通 push / PR 不再触发远端全量门禁；本地 `mise run ci` 仍是开发唯一守卫。
+- `protocol` 默认 bind 由 `127.0.0.1:8080` 改为 `0.0.0.0:8080`，外部 TLS 仍是部署前置条件。
+- Hub 二进制显式命名为 `fdhub`，与 `fdcli` 一起纳入发布产物。
+
+### Fixed
+
+- 6 轮审查共 31 条 Bugs 全部验证通过，含 JoinAck wire 标签、setup-token 可读窗口、发布工具链漂移、Release body 不更新、C7 负样本假绿与无效断言。
+- Rust 与前端行覆盖率维持 100%；`cov-gate` 输出 9185/9185，前端 171/171 测试全绿。
+
+### Added
+
+- External access: Hub supports `0.0.0.0` binding with persistent stderr and in-page warnings when plain HTTP is exposed; TLS is delegated to an external reverse proxy.
+- One-time join tokens: dedicated `Join`/`JoinAck` admission frames, SHA-256-only storage, page-based create/list/revoke, and `fdcli join --hub <url> --token <t>` configuration for first-connection admission.
+- Single-user setup token: written to `<data-dir>/setup-token.txt` with mode 0600, logged in two lines, deleted after password setup, and rotated when the plaintext file is removed before setup.
+- Release workflow: one `.github/workflows/release.yml` triggered by `v*` tags or `workflow_dispatch`; after gates it builds Linux musl `fdhub`/`fdcli` and Windows/macOS `fdcli`, uploads assets plus SHA256SUMS, and refreshes an existing Release body.
+- Repository gate C7 validates the single workflow, tag-only trigger, gate/`mise.toml` alignment, pinned checkout ref, toolchain source, Release body, fd naming, and stale-token policy.
+
+### Changed
+
+- `ci.yml` is removed; ordinary pushes and pull requests no longer trigger the full remote pipeline. Local `mise run ci` remains the development gate.
+- `protocol` default bind changes from `127.0.0.1:8080` to `0.0.0.0:8080`; external TLS remains a deployment prerequisite.
+- The Hub binary is explicitly named `fdhub` and published alongside `fdcli`.
+
+### Fixed
+
+- All 31 Bugs across six review rounds are verified fixed, including the JoinAck wire tag, readable setup-token window, release toolchain drift, stale Release body, C7 false-green negative samples, and invalid assertions.
+- Rust and frontend line coverage stay at 100%: `cov-gate` reports 9185/9185 and all 171 frontend tests pass.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

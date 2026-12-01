@@ -70,12 +70,6 @@ const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 /// Anonymous endpoints share the router with WebSocket upgrades, so the
 /// explicit cap protects them instead of disabling body limits globally.
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// The Hub itself never terminates TLS: TLS is handled by a reverse proxy in
-/// front of it. On loopback, a `Secure` cookie would never be sent back over
-/// plain HTTP; behind the proxy, the Hub only sees HTTP and the proxy adds
-/// `Secure` to the HTTPS response. Keep the flag off at the Hub in both
-/// binding scopes and decide it from the runtime bind scope.
-const HUB_TERMINATES_TLS: bool = false;
 /// Maximum size of a single WebSocket text frame accepted from a node. Larger
 /// frames are a protocol violation and terminate the connection.
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -378,7 +372,7 @@ async fn setup(
     let result = auth_result(state.auth.lock(), |auth| {
         auth.setup(&request.token, &request.password, now)
     });
-    finish_auth(result, &cookies, state.external_access)
+    finish_auth(result, &cookies)
 }
 
 async fn login(
@@ -388,7 +382,7 @@ async fn login(
 ) -> Response {
     let now = now_or_return!(&state);
     let result = auth_result(state.auth.lock(), |auth| auth.login(&request.password, now));
-    finish_auth(result, &cookies, state.external_access)
+    finish_auth(result, &cookies)
 }
 
 async fn logout(
@@ -404,7 +398,7 @@ async fn logout(
     };
     match result {
         Ok(()) => {
-            cookies.remove(session_cookie("", state.external_access));
+            cookies.remove(session_cookie(""));
             StatusCode::OK.into_response()
         }
         Err(response) => *response,
@@ -420,17 +414,13 @@ async fn change_password(
     let result = auth_result(state.auth.lock(), |auth| {
         auth.change_password(&request.current_password, &request.new_password, now)
     });
-    finish_auth(result, &cookies, state.external_access)
+    finish_auth(result, &cookies)
 }
 
-fn finish_auth(
-    result: Result<Option<String>, HttpError>,
-    cookies: &Cookies,
-    external_access: bool,
-) -> Response {
+fn finish_auth(result: Result<Option<String>, HttpError>, cookies: &Cookies) -> Response {
     match result {
         Ok(Some(token)) => {
-            add_session_cookie(cookies, &token, external_access);
+            add_session_cookie(cookies, &token);
             StatusCode::OK.into_response()
         }
         Ok(None) => unauthorized(),
@@ -1167,25 +1157,21 @@ fn finish_registration(
     }
 }
 
-/// Decide the `Secure` flag from the bind scope. Both scopes stay `false`:
-/// loopback uses plain HTTP, and external HTTP is fronted by a TLS proxy that
-/// owns `Secure`; the Hub can never observe HTTPS itself.
-fn session_cookie_secure(external_access: bool) -> bool {
-    external_access && HUB_TERMINATES_TLS
-}
-
-fn session_cookie(value: &str, external_access: bool) -> Cookie<'static> {
+/// The Hub never terminates TLS or observes HTTPS: TLS is owned by an external
+/// reverse proxy. The cookie is therefore always plain HTTP, and `Secure` is
+/// deliberately off for both loopback and externally bound deployments.
+fn session_cookie(value: &str) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE, value.to_owned()))
         .max_age(Duration::seconds(crate::SESSION_TTL_MS / 1000))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
-        .secure(session_cookie_secure(external_access))
+        .secure(false)
         .build()
 }
 
-fn add_session_cookie(cookies: &Cookies, token: &str, external_access: bool) {
-    cookies.add(session_cookie(token, external_access));
+fn add_session_cookie(cookies: &Cookies, token: &str) {
+    cookies.add(session_cookie(token));
 }
 
 fn cookie_value(cookies: &Cookies) -> Option<String> {
@@ -1465,9 +1451,11 @@ mod tests {
     }
 
     #[test]
-    fn session_cookie_secure_is_off_for_both_bind_scopes() {
-        assert!(!session_cookie_secure(false));
-        assert!(!session_cookie_secure(true));
+    fn session_cookie_never_sets_secure() {
+        let cookie = session_cookie("token").to_string();
+        assert!(cookie.starts_with(SESSION_COOKIE));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(!cookie.contains("Secure"));
     }
 
     #[tokio::test]
@@ -1543,6 +1531,32 @@ mod tests {
         let session = session_from(&response);
         assert!(!session.is_empty());
         let response = with_cookie(&fixture.app, Method::GET, "/api/me", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn setup_succeeds_when_removing_the_token_file_fails() {
+        let (db, storage, auth, setup_token) = temp_state_inputs("fd-hub-http-setup-removal");
+        let db_path = db.path();
+        std::fs::create_dir(crate::auth::setup_token_path(&db_path))
+            .expect("block removal with a directory");
+        let state = AppState::with_external_access(auth, storage, false);
+        let app = router_with_web_source(state, WebSource::embedded());
+
+        let body = serde_json::json!({ "token": &setup_token, "password": "pw" }).to_string();
+        let response = send_request(&app, Method::POST, "/api/setup", &body, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = cookie_header(&response);
+        assert!(cookie.starts_with(SESSION_COOKIE));
+        assert!(!cookie.contains("Secure"));
+        let session = session_from(&response);
+        assert!(!session.is_empty());
+
+        let response = with_cookie(&app, Method::GET, "/api/me", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = serde_json::json!({ "password": "pw" }).to_string();
+        let response = send_request(&app, Method::POST, "/api/login", &body, None).await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 

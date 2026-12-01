@@ -10,6 +10,9 @@ fn main() -> std::process::ExitCode {
         }
     };
     let external_access = hub::ingress::is_externally_bound(addr);
+    if let Some(warning) = external_bind_warning(external_access) {
+        eprintln!("hub: {warning}");
+    }
     let db_path = std::env::var_os("FDHUB_DB")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -78,5 +81,31 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(()) => std::process::ExitCode::FAILURE,
+    }
+}
+
+/// Plain-text warning for an externally bound Hub. The Hub never terminates
+/// TLS itself: plain HTTP must be protected by a TLS reverse proxy.
+fn external_bind_warning(external_access: bool) -> Option<&'static str> {
+    external_access.then_some(
+        "external bind uses plain HTTP; terminate TLS at a TLS reverse proxy (Hub does not observe HTTPS)",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_bind_warning;
+
+    #[test]
+    fn external_bind_warning_reports_plain_http_and_tls_reverse_proxy() {
+        let warning = external_bind_warning(true).expect("external bind must warn");
+        assert!(warning.contains("plain HTTP"));
+        assert!(warning.contains("TLS reverse proxy"));
+        assert!(warning.contains("does not observe HTTPS"));
+    }
+
+    #[test]
+    fn loopback_bind_has_no_external_warning() {
+        assert_eq!(external_bind_warning(false), None);
     }
 }

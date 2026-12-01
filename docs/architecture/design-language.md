@@ -122,6 +122,14 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 
 四者互斥渲染（错误 → 加载中 → 空态 → 表格），同一时刻只显示一条。
 
+对外明文访问告警是常驻 `role="alert"`，源码用 `data-testid="external-access-warning"` 与
+`.external-access-warning` 定位（`App.vue`），固定文案逐字为
+「当前通过非回环地址访问且 Hub 未启用内置 TLS，请确认已由 HTTPS 反向代理保护」。
+`/api/me` 响应体不可解析时按访问方式未知处理，`external_access` 取 `true` 并显示该告警，
+不把无法判断的响应误判为本地访问。告警样式由 `App.vue` 的 scoped
+`.external-access-warning` 承担，不新增 `components.css` 类；只使用既有 token
+（`--fd-border-width`、`--fd-danger`、`--fd-surface-raised`、`--fd-space-3`、`--fd-space-4`）。
+
 接入扇区沿用同一告警语义：`.fd-banner` 是有标题的信息块，标题为「接入一台设备」；
 令牌生成是一次性成功状态，文案固定为「令牌已生成，只显示这一次」，容器带
 `role="status"`（`.fd-status-line`），不给令牌值做动画或自动消失。
@@ -305,7 +313,10 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
 1. **没有独立的「指纹」列**：`node_id` 与 `fingerprint` 恒等（`crates/identity/src/lib.rs`），
    前端合并为单列「设备 ID」，`fingerprint` 字段保留在类型里但不渲染。接口
    `DevicePayload` 仍同时返回两个字段。`components.css` 里**没有** `.fd-table__fingerprint` 选择器。
-2. **没有「警告 / 等待」色**：`--fd-warning` 已从 `tokens.css` 删除，全仓 `packages/` 零命中。
+2. **没有「警告 / 等待」色**：`--fd-warning` 已从 `tokens.css` 删除，`packages/` 中
+   `--fd-warning` 与硬编码回退色 `#f0b429` 均零命中（含构建产物 `packages/web/dist`）。
+   对外告警使用 `--fd-danger` / `--fd-surface-raised` / `--fd-border-width` 等既有 token；
+   告警容器是 `App.vue` scoped `.external-access-warning`，未新增 `.fd-banner--warn`。
 3. **没有 `--fd-space-1`（4px）**：间距 token 从 `--fd-space-2`（8px）起。
 4. **没有任何 `is-*` 状态类**：`is-hover` / `is-focus` / `is-active` / `is-disabled`
    均已在 `components.css` 中删除，`.vue` / `.ts` 零消费；hover/focus/active/disabled
@@ -329,7 +340,9 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
    把两者排成一行并允许换行。
 10. **接入扇区没有新增告警色**：`.fd-banner` 用 `--fd-border` / `--fd-surface`
     / `--fd-bg` 等既有 token，一次性成功用 `role="status"` 文字表达，错误仍用
-   `--fd-danger`；`tokens.css` 未新增 `--fd-warning`。
+   `--fd-danger`；`tokens.css` 未新增 `--fd-warning`。对外明文访问告警同样只用既有
+   token，由 `App.vue` scoped `.external-access-warning` 承担，不使用已删除的
+   `--fd-warning` 或硬编码 `#f0b429`，也不新增 `.fd-banner--warn`。
 
 ## 10. 状态
 
