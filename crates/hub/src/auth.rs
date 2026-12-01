@@ -424,6 +424,18 @@ fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
+/// SHA-256 hex digest of a raw join token. Reuses the same hash as the web
+/// auth tokens so no token ever needs to be stored in plaintext.
+pub fn token_hash(token: &str) -> String {
+    hash_token(token)
+}
+
+/// Generate a fresh raw join token: 32 random bytes encoded as lowercase hex.
+/// Reuses the auth module's single randomness source.
+pub fn generate_token() -> Result<String, AuthError> {
+    random_hex(32)
+}
+
 fn hash_password(salt: &str, password: &str) -> String {
     let output = pbkdf2_hmac_array::<Sha256, 32>(
         password.as_bytes(),
@@ -455,6 +467,36 @@ mod tests {
     use super::*;
     use std::fs::File;
     use test_support::TempDb;
+
+    #[test]
+    fn token_hash_matches_fixed_sha256_vectors() {
+        // Fixed golden values: independent of hash_token's implementation.
+        assert_eq!(
+            token_hash(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            token_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // The private helper must agree with the public wrapper.
+        assert_eq!(token_hash("join-token"), hash_token("join-token"));
+        let digest = token_hash("join-token");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn generate_token_returns_32_random_bytes_as_64_hex_chars() {
+        let first = generate_token().expect("generate first token");
+        let second = generate_token().expect("generate second token");
+        assert_eq!(first.len(), 64);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(second.len(), 64);
+        assert!(second.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second, "two random tokens must differ");
+        assert_eq!(token_hash(&first), hash_token(&first));
+    }
 
     fn test_state() -> StoredState {
         StoredState {

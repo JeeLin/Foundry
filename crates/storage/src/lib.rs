@@ -127,6 +127,26 @@ pub struct Device {
     pub created_at: i64,
 }
 
+/// A one-time token used only for a device's first admission. Only the SHA-256
+/// hash is stored; the raw token is shown to the operator once and never
+/// persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinToken {
+    pub token_id: String,
+    pub token_hash: String,
+    pub created_at: i64,
+    pub used_at: Option<i64>,
+}
+
+/// Result of trying to redeem a join token. All three states are returned as
+/// `Ok` — the caller decides what to reveal to the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumeOutcome {
+    Consumed,
+    AlreadyUsed,
+    NotFound,
+}
+
 pub struct Storage {
     conn: rusqlite::Connection,
 }
@@ -182,6 +202,12 @@ impl Storage {
                 payload_json TEXT NOT NULL,
                 fd_started_at INTEGER,
                 fd_finished_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS join_token (
+                token_id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                used_at INTEGER
              );",
             )
             .map_err(StorageError::Query)?;
@@ -294,6 +320,83 @@ impl Storage {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::Query)
     }
+
+    pub fn insert_join_token(&self, token: &JoinToken) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO join_token (token_id, token_hash, created_at, used_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                token.token_id,
+                token.token_hash,
+                token.created_at,
+                token.used_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_join_tokens(&self) -> Result<Vec<JoinToken>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT token_id, token_hash, created_at, used_at
+             FROM join_token ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(JoinToken {
+                token_id: row.get(0)?,
+                token_hash: row.get(1)?,
+                created_at: row.get(2)?,
+                used_at: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    pub fn delete_join_token(&self, token_id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "DELETE FROM join_token WHERE token_id = ?1",
+            rusqlite::params![token_id],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically redeem an unused token by hash. A single conditional UPDATE
+    /// prevents two concurrent consumers from both succeeding. When the
+    /// UPDATE changes no row, a follow-up existence check distinguishes an
+    /// already-used token from one that never existed.
+    pub fn consume_join_token(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<ConsumeOutcome, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE join_token SET used_at = ?2
+             WHERE token_hash = ?1 AND used_at IS NULL",
+            rusqlite::params![token_hash, now],
+        )?;
+        if changed > 0 {
+            return Ok(ConsumeOutcome::Consumed);
+        }
+        let exists = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM join_token WHERE token_hash = ?1)",
+            rusqlite::params![token_hash],
+            |row| row.get(0),
+        );
+        classify_join_token_existence(exists)
+    }
+}
+
+/// Pure classifier for the follow-up existence check. Extracted so the query
+/// error arm is directly testable: on a live connection the preceding UPDATE
+/// fails first when the table is gone, so this branch cannot be reached there.
+fn classify_join_token_existence(
+    exists: Result<bool, rusqlite::Error>,
+) -> Result<ConsumeOutcome, StorageError> {
+    match exists {
+        Ok(true) => Ok(ConsumeOutcome::AlreadyUsed),
+        Ok(false) => Ok(ConsumeOutcome::NotFound),
+        Err(error) => Err(StorageError::Query(error)),
+    }
 }
 
 impl From<rusqlite::Error> for StorageError {
@@ -352,6 +455,40 @@ mod tests {
                 "missing table {required}"
             );
         }
+    }
+
+    #[test]
+    fn open_creates_join_token_table() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let mut stmt = storage
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'join_token'")
+            .expect("prepare join_token lookup");
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .expect("query join_token")
+            .collect::<Result<_, _>>()
+            .expect("collect names");
+        assert_eq!(names, vec!["join_token".to_owned()]);
+        let mut stmt = storage
+            .conn
+            .prepare("PRAGMA table_info(join_token)")
+            .expect("prepare table_info");
+        let columns: Vec<(String, String, bool)> = stmt
+            .query_map([], |row| Ok((row.get(1)?, row.get(2)?, row.get(5)?)))
+            .expect("query table_info")
+            .collect::<Result<_, _>>()
+            .expect("collect columns");
+        assert_eq!(
+            columns,
+            vec![
+                ("token_id".to_owned(), "TEXT".to_owned(), true),
+                ("token_hash".to_owned(), "TEXT".to_owned(), false),
+                ("created_at".to_owned(), "INTEGER".to_owned(), false),
+                ("used_at".to_owned(), "INTEGER".to_owned(), false),
+            ]
+        );
     }
 
     #[test]
@@ -797,6 +934,146 @@ mod tests {
         ));
         assert!(matches!(
             storage.list_agent_scans().expect_err("list must fail"),
+            StorageError::Query(_)
+        ));
+    }
+
+    fn sample_join_token(id: &str, hash: &str, created_at: i64) -> JoinToken {
+        JoinToken {
+            token_id: id.to_owned(),
+            token_hash: hash.to_owned(),
+            created_at,
+            used_at: None,
+        }
+    }
+
+    #[test]
+    fn join_token_insert_list_delete_and_consume_states() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        assert!(storage.list_join_tokens().expect("list empty").is_empty());
+
+        // Insert out of created_at order; list must be ascending by created_at.
+        storage
+            .insert_join_token(&sample_join_token("id-b", "hash-b", 200))
+            .expect("insert b");
+        storage
+            .insert_join_token(&sample_join_token("id-a", "hash-a", 100))
+            .expect("insert a");
+        let tokens = storage.list_join_tokens().expect("list tokens");
+        assert_eq!(
+            tokens,
+            vec![
+                sample_join_token("id-a", "hash-a", 100),
+                sample_join_token("id-b", "hash-b", 200),
+            ]
+        );
+
+        // Consume the same token twice, then ask for one that never existed.
+        assert_eq!(
+            storage
+                .consume_join_token("hash-a", 500)
+                .expect("consume token a"),
+            ConsumeOutcome::Consumed
+        );
+        assert_eq!(
+            storage
+                .consume_join_token("hash-a", 600)
+                .expect("consume token a again"),
+            ConsumeOutcome::AlreadyUsed
+        );
+        assert_eq!(
+            storage
+                .consume_join_token("hash-missing", 700)
+                .expect("consume missing token"),
+            ConsumeOutcome::NotFound
+        );
+
+        let tokens = storage.list_join_tokens().expect("list after consume");
+        assert_eq!(tokens[0].used_at, Some(500));
+        assert_eq!(tokens[1].used_at, None);
+
+        storage
+            .delete_join_token("id-a")
+            .expect("delete consumed token");
+        let tokens = storage.list_join_tokens().expect("list after delete");
+        assert_eq!(tokens, vec![sample_join_token("id-b", "hash-b", 200)]);
+        // Deleting a consumed token now makes the hash genuinely unknown.
+        assert_eq!(
+            storage
+                .consume_join_token("hash-a", 800)
+                .expect("consume deleted token"),
+            ConsumeOutcome::NotFound
+        );
+    }
+
+    #[test]
+    fn join_token_methods_propagate_query_errors() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .conn
+            .execute_batch("DROP TABLE join_token")
+            .expect("drop join_token table");
+        assert!(matches!(
+            storage
+                .insert_join_token(&sample_join_token("id", "hash", 1))
+                .expect_err("insert must fail"),
+            StorageError::Query(_)
+        ));
+        assert!(matches!(
+            storage.list_join_tokens().expect_err("list must fail"),
+            StorageError::Query(_)
+        ));
+        assert!(matches!(
+            storage
+                .delete_join_token("id")
+                .expect_err("delete must fail"),
+            StorageError::Query(_)
+        ));
+        assert!(matches!(
+            storage
+                .consume_join_token("hash", 2)
+                .expect_err("consume must fail"),
+            StorageError::Query(_)
+        ));
+    }
+
+    #[test]
+    fn classify_join_token_existence_maps_all_three_results() {
+        assert!(matches!(
+            classify_join_token_existence(Ok(true)),
+            Ok(ConsumeOutcome::AlreadyUsed)
+        ));
+        assert!(matches!(
+            classify_join_token_existence(Ok(false)),
+            Ok(ConsumeOutcome::NotFound)
+        ));
+        let error = rusqlite::Error::ExecuteReturnedResults;
+        assert!(matches!(
+            classify_join_token_existence(Err(error)),
+            Err(StorageError::Query(_))
+        ));
+    }
+
+    #[test]
+    fn join_token_consume_propagates_existence_query_error() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_join_token(&sample_join_token("id", "hash", 1))
+            .expect("insert join token");
+        storage
+            .consume_join_token("hash", 10)
+            .expect("consume join token first");
+        storage
+            .conn
+            .execute_batch("DROP TABLE join_token")
+            .expect("drop join_token table");
+        assert!(matches!(
+            storage
+                .consume_join_token("hash", 20)
+                .expect_err("existence check must fail"),
             StorageError::Query(_)
         ));
     }

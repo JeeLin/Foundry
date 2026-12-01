@@ -11,15 +11,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::auth;
 use futures_util::{SinkExt, StreamExt};
-use protocol::{AgentScanReportPacket, Command, HeartbeatPacket, HelloAck, HelloPacket};
-use storage::{AgentScan, Device, Storage, DEVICE_STATUS_ONLINE};
+use protocol::{
+    AgentScanReportPacket, Command, HeartbeatPacket, HelloAck, HelloPacket, JoinAckPacket,
+    JoinRequest,
+};
+use storage::{AgentScan, ConsumeOutcome, Device, Storage, DEVICE_STATUS_ONLINE};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 /// Shared detail for rejected agent-scan reports.
 const AGENT_SCAN_REJECTED: &str = "agent scan identity or signature rejected";
+
+/// One shared rejection message for every failed join attempt, so an attacker
+/// cannot distinguish an unknown token from one that was already redeemed.
+const JOIN_REJECTED: &str = "invalid or used join token";
 
 /// Errors reported by the device ingress subsystem.
 #[derive(Debug)]
@@ -123,6 +131,28 @@ pub fn handle_hello(
 /// every rejection, so a successful hello always answers `ok: true`; keeping
 /// the value here prevents the sync and actor paths from drifting apart.
 const ACCEPTED_HELLO_ACK: HelloAck = HelloAck { ok: true };
+
+/// Redeem a one-time join token. The raw token is hashed with the same
+/// SHA-256 helper the web auth path uses; only the hash ever reaches storage.
+/// Every rejection returns the same public message regardless of whether the
+/// token was unknown or already consumed.
+pub fn handle_join(
+    request: &JoinRequest,
+    storage: &Storage,
+    now: i64,
+) -> Result<JoinAckPacket, IngressError> {
+    let hash = auth::token_hash(&request.token);
+    match storage.consume_join_token(&hash, now)? {
+        ConsumeOutcome::Consumed => Ok(JoinAckPacket {
+            ok: true,
+            error: None,
+        }),
+        ConsumeOutcome::AlreadyUsed | ConsumeOutcome::NotFound => Ok(JoinAckPacket {
+            ok: false,
+            error: Some(JOIN_REJECTED.to_owned()),
+        }),
+    }
+}
 
 /// Record a signed heartbeat, refreshing the device's online status and
 /// metadata. The claimed node_id/fingerprint are re-derived from the packet's
@@ -255,6 +285,7 @@ enum CommandDecision {
         packet: protocol::HelloPacket,
         timestamp: i64,
     },
+    Join(JoinRequest),
     Heartbeat(protocol::HeartbeatPacket),
     AgentScan(AgentScanReportPacket),
     Shutdown,
@@ -270,6 +301,14 @@ fn decide_command(
             packet,
             timestamp: now_millis()?,
         }),
+        Ok(Command::Join(packet)) => {
+            if registered.is_some() {
+                return Err(IngressError::Unauthorized(
+                    "join requires an unregistered connection".into(),
+                ));
+            }
+            Ok(CommandDecision::Join(packet))
+        }
         Ok(Command::Heartbeat(packet)) => {
             if registered.as_deref() != Some(packet.heartbeat.node_id.as_str()) {
                 return Err(IngressError::Unauthorized(
@@ -312,6 +351,11 @@ pub fn handle_command(
             *registered = Some(packet.hello.node_id.clone());
             Ok((Some(text), false))
         }
+        CommandDecision::Join(packet) => {
+            let ack = handle_join(&packet, storage, now_millis()?)?;
+            let text = protocol::encode(&ack)?;
+            Ok((Some(text), false))
+        }
         CommandDecision::Heartbeat(packet) => {
             handle_heartbeat(&packet, storage)?;
             Ok((None, false))
@@ -327,8 +371,9 @@ pub fn handle_command(
 
 /// rusqlite's `Connection` is `Send` but not `Sync`, so a single owning task
 /// performs all database work and spawned connections talk to it via messages.
-type StorageRequest = Box<dyn FnOnce(&mut Storage) -> Result<(), IngressError> + Send>;
-type StorageReply = oneshot::Sender<Result<(), IngressError>>;
+/// The reply string is the encoded frame to send, or empty when no frame is due.
+type StorageRequest = Box<dyn FnOnce(&mut Storage) -> Result<String, IngressError> + Send>;
+type StorageReply = oneshot::Sender<Result<String, IngressError>>;
 
 #[derive(Clone)]
 struct StorageActor {
@@ -344,20 +389,39 @@ impl StorageActor {
         match decide_command(command, registered)? {
             CommandDecision::Hello { packet, timestamp } => {
                 let node_id = packet.hello.node_id.clone();
-                self.apply(move |storage| handle_hello(&packet, storage, timestamp).map(|_| ()))
+                let text = self
+                    .apply(move |storage| {
+                        let ack = handle_hello(&packet, storage, timestamp)?;
+                        protocol::encode(&ack).map_err(IngressError::from)
+                    })
                     .await?;
-                let text = protocol::encode(&ACCEPTED_HELLO_ACK)?;
                 *registered = Some(node_id);
                 Ok((Some(text), false))
             }
-            CommandDecision::Heartbeat(packet) => {
-                self.apply(move |storage| handle_heartbeat(&packet, storage))
+            CommandDecision::Join(packet) => {
+                let timestamp = now_millis()?;
+                let text = self
+                    .apply(move |storage| {
+                        let ack = handle_join(&packet, storage, timestamp)?;
+                        protocol::encode(&ack).map_err(IngressError::from)
+                    })
                     .await?;
+                Ok((Some(text), false))
+            }
+            CommandDecision::Heartbeat(packet) => {
+                self.apply(move |storage| {
+                    handle_heartbeat(&packet, storage)?;
+                    Ok(String::new())
+                })
+                .await?;
                 Ok((None, false))
             }
             CommandDecision::AgentScan(packet) => {
-                self.apply(move |storage| handle_agent_scan(&packet, storage))
-                    .await?;
+                self.apply(move |storage| {
+                    handle_agent_scan(&packet, storage)?;
+                    Ok(String::new())
+                })
+                .await?;
                 Ok((None, false))
             }
             CommandDecision::Shutdown => Ok((None, true)),
@@ -367,13 +431,17 @@ impl StorageActor {
 
     async fn mark_disconnected(&self, node_id: &str) -> Result<(), IngressError> {
         let node_id = node_id.to_owned();
-        self.apply(move |storage| mark_disconnected(&node_id, storage))
-            .await
+        self.apply(move |storage| {
+            mark_disconnected(&node_id, storage)?;
+            Ok(String::new())
+        })
+        .await
+        .map(|_| ())
     }
 
-    async fn apply<F>(&self, work: F) -> Result<(), IngressError>
+    async fn apply<F>(&self, work: F) -> Result<String, IngressError>
     where
-        F: FnOnce(&mut Storage) -> Result<(), IngressError> + Send + 'static,
+        F: FnOnce(&mut Storage) -> Result<String, IngressError> + Send + 'static,
     {
         let (reply_tx, reply_rx) = oneshot::channel();
         let request: StorageRequest = Box::new(move |storage| work(storage));
@@ -505,6 +573,7 @@ mod tests {
     };
     use protocol::{AgentState, Heartbeat, ScanAgentsRequest};
     use std::sync::atomic::AtomicUsize;
+    use storage::JoinToken;
     use test_support::TempDb;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
@@ -618,6 +687,156 @@ mod tests {
         let (sender, requests) = mpsc::channel(16);
         let task = tokio::spawn(run_storage_actor(requests, storage));
         (StorageActor { sender }, task)
+    }
+
+    fn insert_join_token(storage: &Storage, raw: &str, created_at: i64) {
+        storage
+            .insert_join_token(&JoinToken {
+                token_id: format!("id-{raw}"),
+                token_hash: auth::token_hash(raw),
+                created_at,
+                used_at: None,
+            })
+            .expect("insert join token");
+    }
+
+    #[test]
+    fn handle_join_covers_consumed_used_and_unknown() {
+        let (_db, storage) = sample_storage();
+        insert_join_token(&storage, "raw-token", 10);
+
+        let ok = handle_join(
+            &JoinRequest {
+                token: "raw-token".to_owned(),
+            },
+            &storage,
+            100,
+        )
+        .expect("consume valid join token");
+        assert_eq!(
+            ok,
+            JoinAckPacket {
+                ok: true,
+                error: None
+            }
+        );
+        let tokens = storage.list_join_tokens().expect("list tokens");
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].token_hash, auth::token_hash("raw-token"));
+        assert_eq!(tokens[0].used_at, Some(100));
+
+        let used = handle_join(
+            &JoinRequest {
+                token: "raw-token".to_owned(),
+            },
+            &storage,
+            200,
+        )
+        .expect("join token already used");
+        assert_eq!(
+            used,
+            JoinAckPacket {
+                ok: false,
+                error: Some("invalid or used join token".to_owned()),
+            }
+        );
+        let unknown = handle_join(
+            &JoinRequest {
+                token: "never-issued".to_owned(),
+            },
+            &storage,
+            300,
+        )
+        .expect("unknown join token");
+        assert_eq!(used.error, unknown.error);
+        assert!(!unknown.ok);
+        assert_eq!(storage.list_join_tokens().expect("list tokens").len(), 1);
+    }
+
+    #[test]
+    fn join_command_replies_with_ack_and_rejects_registered_connection() {
+        let (_db, storage) = sample_storage();
+        insert_join_token(&storage, "frame-token", 1);
+
+        let mut unregistered = None;
+        let (reply, stop) = handle_command(
+            Ok(Command::Join(JoinRequest {
+                token: "frame-token".to_owned(),
+            })),
+            &storage,
+            &mut unregistered,
+        )
+        .expect("join command on unregistered connection");
+        assert!(!stop);
+        assert!(unregistered.is_none());
+        let text = reply.expect("join ack frame");
+        let ack: JoinAckPacket = protocol::decode(&text).expect("decode join ack");
+        assert_eq!(
+            ack,
+            JoinAckPacket {
+                ok: true,
+                error: None
+            }
+        );
+
+        let mut registered = Some("already-registered".to_owned());
+        let error = handle_command(
+            Ok(Command::Join(JoinRequest {
+                token: "frame-token".to_owned(),
+            })),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("join after registration rejected");
+        assert!(matches!(error, IngressError::Unauthorized(_)));
+        assert_eq!(registered.as_deref(), Some("already-registered"));
+    }
+
+    #[tokio::test]
+    async fn storage_actor_replies_with_join_ack() {
+        let db = ingress_temp_db();
+        let (actor, task) = start_actor(Storage::open(&db.path()).expect("open storage"));
+        insert_join_token(
+            &Storage::open(&db.path()).expect("open second storage"),
+            "actor-token",
+            1,
+        );
+
+        let mut registered = None;
+        let (reply, stop) = actor
+            .handle_command(
+                Ok(Command::Join(JoinRequest {
+                    token: "actor-token".to_owned(),
+                })),
+                &mut registered,
+            )
+            .await
+            .expect("join through actor");
+        assert!(!stop);
+        assert!(registered.is_none());
+        let text = reply.expect("join ack frame");
+        let ack: JoinAckPacket = protocol::decode(&text).expect("decode join ack");
+        assert_eq!(
+            ack,
+            JoinAckPacket {
+                ok: true,
+                error: None
+            }
+        );
+
+        let mut registered = Some("already-registered".to_owned());
+        let error = actor
+            .handle_command(
+                Ok(Command::Join(JoinRequest {
+                    token: "actor-token".to_owned(),
+                })),
+                &mut registered,
+            )
+            .await
+            .expect_err("join after registration rejected by actor");
+        assert!(matches!(error, IngressError::Unauthorized(_)));
+        drop(actor);
+        task.await.expect("actor task");
     }
 
     #[test]
@@ -1188,7 +1407,7 @@ mod tests {
         let (sender, requests) = mpsc::channel(1);
         let (reply_tx, reply_rx) = oneshot::channel();
         drop(reply_rx);
-        let request: StorageRequest = Box::new(|_storage| Ok(()));
+        let request: StorageRequest = Box::new(|_storage| Ok(String::new()));
         sender
             .send((request, reply_tx))
             .await

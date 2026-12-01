@@ -247,6 +247,7 @@ heartbeat { node_id, timestamp, node_version, capabilities[], load, sessions[] }
 - node 主动外联，Hub 无入站端口
 - 设备密钥对本地生成，Hub 只存指纹
 - `hello` 里报 `node_id + fingerprint + capabilities`，Hub 校验指纹后建立通道
+- join token 只管首次准入：库里只存 sha256、一次性消费；设备后续身份始终靠本地 ed25519 密钥对与指纹，不靠 token
 - 未知消息类型直接忽略、不崩
 
 ---
@@ -285,6 +286,7 @@ event(event_seq PK AUTOINCREMENT, session_id, node_id,
 
 - 首次启动：setup token（控制台打印 / 0600 文件）→ 设密码
 - 之后：密码登录 → HttpOnly + SameSite cookie
+- 设备首次接入用一次性 join token（只存 sha256、用后即废）；它不是设备身份，后续握手与心跳仍由 ed25519 密钥对签名
 - 支持：改密码 / 登出 / 会话有效期
 - 不做：注册、邀请、多账号、RBAC、找回（忘了删文件重置）
 - **两套身份互不签发**：Web 用户 = 密码 + cookie；node = 本地密钥对 + 指纹
@@ -305,4 +307,3 @@ event(event_seq PK AUTOINCREMENT, session_id, node_id,
 - 导入会话的「resume 后是否记得上下文」**暂不列入验收，标为待补验**：
   本机缺 `DEEPSEEK_API_KEY`，LLM 调用在发请求前失败；这是环境问题，不是代码问题。
 - 阶段 0 验收仍为：真实设备上选 agent → 发一句话 → 收到回复 → 轨迹里看到调用。
-

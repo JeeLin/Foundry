@@ -58,12 +58,28 @@ pub fn now_millis() -> Result<i64, ClockError> {
 pub enum Command {
     Hello(HelloPacket),
     Heartbeat(HeartbeatPacket),
+    /// node → Hub: redeem a one-time join token for first-time admission.
+    Join(JoinRequest),
     /// Hub → node: ask the node to (re)scan ACP agents, optionally testing a
     /// manually supplied binary path.
     ScanAgents(ScanAgentsRequest),
     /// node → Hub: signed scan results for one agent on one node.
     AgentScanReport(AgentScanReportPacket),
     Shutdown,
+}
+
+/// Join request carrying the raw one-time token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinRequest {
+    pub token: String,
+}
+
+/// Hub's answer to a join request. Rejections use one common message so an
+/// attacker cannot distinguish an unknown token from an already-used one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinAckPacket {
+    pub ok: bool,
+    pub error: Option<String>,
 }
 
 /// Hub → node scan request. `bin` is the手填 bin path; `None` means scan the
@@ -333,6 +349,9 @@ mod tests {
         for command in [
             Command::Hello(sample_hello_packet()),
             Command::Heartbeat(sample_heartbeat_packet()),
+            Command::Join(JoinRequest {
+                token: "join-token".to_owned(),
+            }),
             Command::ScanAgents(sample_scan_request()),
             Command::AgentScanReport(sample_scan_report()),
             Command::Shutdown,
@@ -340,6 +359,40 @@ mod tests {
             let frame = encode(&command).expect("encode command");
             let decoded: Command = decode(&frame).expect("decode command");
             assert_eq!(decoded, command);
+        }
+    }
+
+    #[test]
+    fn join_command_wire_shape_and_ack_round_trip() {
+        let frame = encode(&Command::Join(JoinRequest {
+            token: "raw-token".to_owned(),
+        }))
+        .expect("encode join command");
+        assert_eq!(
+            frame, r#"{"command":"join","token":"raw-token"}"#,
+            "Join must use snake_case tag and keep the existing wire shape"
+        );
+        let decoded: Command = decode(&frame).expect("decode join command");
+        assert_eq!(
+            decoded,
+            Command::Join(JoinRequest {
+                token: "raw-token".to_owned()
+            })
+        );
+
+        for ack in [
+            JoinAckPacket {
+                ok: true,
+                error: None,
+            },
+            JoinAckPacket {
+                ok: false,
+                error: Some("invalid or used join token".to_owned()),
+            },
+        ] {
+            let frame = encode(&ack).expect("encode join ack");
+            let decoded: JoinAckPacket = decode(&frame).expect("decode join ack");
+            assert_eq!(decoded, ack);
         }
     }
 
