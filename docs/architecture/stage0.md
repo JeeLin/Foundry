@@ -284,7 +284,11 @@ event(event_seq PK AUTOINCREMENT, session_id, node_id,
 
 登录 ≠ 多用户。单用户实例也要登录——Hub 上挂着设备指纹、API key、会话记录。
 
-- 首次启动：setup token（控制台打印 / 0600 文件）→ 设密码
+- 首次启动：`AuthState::open` 生成 setup token → 写入数据目录的 `setup-token.txt`（0600）
+  → 日志两行（文件路径 + token）→ 设密码；`setup` 成功后立即删除文件
+- 未初始化且 `setup-token.txt` 被删时重新生成新 token 并重写文件（0600），旧 token 失效；
+  已有文件时不重写，已初始化时不再生成
+- 撤销 join token 不踢已在线设备，只影响后续 `Join`
 - 之后：密码登录 → HttpOnly + SameSite cookie
 - 设备首次接入用一次性 join token（只存 sha256、用后即废）；它不是设备身份，后续握手与心跳仍由 ed25519 密钥对签名
 - 支持：改密码 / 登出 / 会话有效期

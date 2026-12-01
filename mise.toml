@@ -29,7 +29,7 @@ description = "Rust line coverage gate: 100% (line-level text report, summary co
 run = "bash scripts/cov-gate.sh"
 
 [tasks.check]
-description = "Repository policy gates C1-C6 with negative self-tests"
+description = "Repository policy gates C1-C7 with negative self-tests"
 run = "bash scripts/check.sh"
 
 [tasks.web-check]

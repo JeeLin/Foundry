@@ -52,15 +52,21 @@ fn main() -> std::process::ExitCode {
                 return Err(());
             }
         };
-        let (auth, setup_token) = match hub::auth::AuthState::open(&db_path, now) {
+        let (auth, setup_token) = match hub::auth::open_and_publish_setup_token(&db_path, now) {
             Ok(opened) => opened,
             Err(error) => {
                 eprintln!("hub: cannot open auth state: {error}");
                 return Err(());
             }
         };
-        if !setup_token.is_empty() && !auth.is_initialized() {
-            eprintln!("hub: initial setup token: {setup_token}");
+        if let Some(setup_token) = setup_token {
+            if !auth.is_initialized() {
+                eprintln!(
+                    "hub: initial setup token written to {}",
+                    hub::auth::setup_token_path(&db_path).display()
+                );
+                eprintln!("hub: initial setup token: {setup_token}");
+            }
         }
         hub::http::serve(
             addr,

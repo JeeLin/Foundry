@@ -122,6 +122,14 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 
 四者互斥渲染（错误 → 加载中 → 空态 → 表格），同一时刻只显示一条。
 
+接入扇区沿用同一告警语义：`.fd-banner` 是有标题的信息块，标题为「接入一台设备」；
+令牌生成是一次性成功状态，文案固定为「令牌已生成，只显示这一次」，容器带
+`role="status"`（`.fd-status-line`），不给令牌值做动画或自动消失。
+令牌读取/生成/撤销失败时复用 `.fd-error-block` + `.fd-error` + `role="alert"`，
+分别带「读取令牌失败：」「生成令牌失败：」「撤销令牌失败：」前缀，块内提供「重试」
+（仅读取失败时）；复制失败也是 `role="alert"`，文案固定为「复制失败，请手动选中」。
+这些状态都同时给出文字与角色语义，颜色只作冗余提示，不把告警含义只压在色值上。
+
 ## 6. 键盘与焦点
 
 - DOM 顺序即 Tab 顺序：登录页认证方式 tab 按钮（`LoginPanel.vue` 的登录 tab 与首次设置 tab，
@@ -192,6 +200,10 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 | 次要按钮 | `.fd-button--quiet` | 与 `.fd-button` 叠加使用：`background: transparent`、边框取 `--fd-border`、文字取 `--fd-text-muted`；改密 / 登出 / 取消 / 设备页刷新 / 错误态「重试」全部用它 | 共用 `.fd-button` 的盒子与 outline；hover 换 `--fd-text-muted` 边框 + `--fd-surface-raised` 底；focus-visible 把 outline 改成 `--fd-text-muted`；active 文字提亮到 `--fd-text` 并 `translateY(1px)`，**不**做反色 |
 | 错误 | `.fd-error` | `<p role="alert">`，`--fd-danger` | 仅文字 |
 | 错误区块 | `.fd-error-block` | `flex` + `flex-wrap` + `align-items: center`，包住错误文字与「重试」按钮 | 不交互，只是布局容器 |
+| 接入扇区 | `.fd-banner`，`.fd-banner__title`，`.fd-banner__body`，`.fd-banner__line` | `<section aria-labelledby="fd-access-title">`；标题「接入一台设备」，命令行由提示文字 + `.fd-command` 组成 | 不交互，只有内部按钮参与 Tab |
+| 命令块 | `.fd-command`，`.fd-command__code`，`.fd-command__copy` | `code` 可横向滚动，右侧「复制」按钮用 `.fd-button--quiet` | hover / focus-visible / active 沿用 `.fd-button` |
+| 一次性状态 | `.fd-status-line` | `<p role="status">`，固定文案「令牌已生成，只显示这一次」 | 仅文字，不自动消失 |
+| 令牌工具区 | `.fd-token-toolbar`，`.fd-token-list`，`.fd-token-row`，`.fd-token-row__id`，`.fd-token-row__time` | 「未使用 N 个」+「生成令牌」，下方逐行显示 token_id 前 8 位、创建时间与「撤销」 | 按钮 hover / focus-visible / active 沿用 `.fd-button` |
 | 表格容器 | `.fd-table-wrap` | 横向滚动 + 边框 | 不交互 |
 | 表格 | `.fd-table`，单元格，表头 | `<table>` 语义，`<th scope="col">` | 行 hover 高亮，行不当按钮 |
 | 数字列 | `.fd-table__id` / `.fd-table__time` / `.fd-table__agents` | `font-variant-numeric: tabular-nums`；只有这三个类，`fingerprint` **没有**自己的选择器；`.fd-table__agents` 额外 `white-space: nowrap`，计数行不折行 | 不交互 |
@@ -199,7 +211,7 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 | 状态 | `.fd-status`，`.fd-status-dot`，`.fd-status--online`，`.fd-status--offline` | `aria-hidden` 圆点 + 相邻状态文字 | 随 `fd-status--online/offline` 变化；不改变 Tab 顺序 |
 | 操作区 | `.fd-topbar .fd-actions` | `display: flex` + `flex-wrap: wrap` + `justify-content: flex-end` + `gap: var(--fd-space-3)`，包住刷新 / 改密 / 登出 | 不交互，只是布局容器 |
 
-`LoginPanel`、`DeviceTable`、`PasswordForm`、`PageShell`、`PagePlaceholder` 与 `.fd-topbar .fd-actions` 是上述最小集的组合，不引入额外视觉语言。
+`LoginPanel`、`AccessPanel`、`DeviceTable`、`PasswordForm`、`PageShell`、`PagePlaceholder` 与 `.fd-topbar .fd-actions` 是上述最小集的组合，不引入额外视觉语言。
 `.fd-table__fingerprint` **不存在**：设备表只有「设备」列（显示名优先，缺省为 node_id）。
 
 ## 8. 原型（结构示意）
@@ -209,11 +221,21 @@ Foundry · 阶段 0 · 接入与对话                    ← .fd-topbar
                              [刷新] [改密] [登出]    ← .fd-topbar .fd-actions
 ┌──────────┬───────────────────────────────────────────────┐
 │ 设备     │ 设备                                          │
+│         │ 接入一台设备                                   │
+│         │ 1) 在这台设备上执行（令牌只显示一次）：         │
+│         │ fdcli join --hub ws://host --token <token> [复制]│
+│         │ 2) 之后直接运行：fdcli                    [复制]│
+│         │ 令牌：<未使用 2 个>                 [生成令牌] │
+│         │ 01234567  创建 2026-11-28T01:02:03Z   [撤销]    │
 │ agent    │ 设备              状态    agent    最近心跳  │
 │ 会话     │ 3f2a…9c01（32 位） ● 在线  2 个 · 可用 1  2026…│
 │ 轨迹     │ 8b7d…41ae（32 位） ○ 离线  —        2026-…Z   │
 └──────────┴───────────────────────────────────────────────┘
   ↑ .fd-sidenav       ↑ .fd-workspace__main / .fd-page--devices
+
+接入扇区位于 `.fd-page--devices` 的标题之后、设备卡片之前；生成成功时命令块上方追加
+`role="status"` 的「令牌已生成，只显示这一次」，读取失败时改为 `.fd-error-block`
+（错误文字 + 「重试」），加载中与空列表分别显示「加载中…」与「还没有令牌…」。
 
 读取失败时，同一张卡片里只显示错误块（替换表格）：
 ┌──────────────────────────────────────────────────────────┐
@@ -269,9 +291,12 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
 - **刷新 / 改密 / 登出三个按钮同处 `PageShell` 的 `.fd-topbar .fd-actions` 内**
   （`#fd-refresh` / `#fd-change-password` / `#fd-logout`），视觉上是一行右对齐的全局操作区；
   页面切换不会改变这三个按钮的位置。三者统一 `class="fd-button fd-button--quiet"`。
-- 设备读取失败时，错误块显示 `读取设备失败：{{ error }}` 并在同一行给出
-  「重试」按钮，点击 `emit('retry')`，由 `App.vue` 的 `@retry="loadDevices"` 重新拉取——
-  组件自身不发请求。
+ - 设备读取失败时，错误块显示 `读取设备失败：{{ error }}` 并在同一行给出
+   「重试」按钮，点击 `emit('retry')`，由 `App.vue` 的 `@retry="loadDevices"` 重新拉取——
+   组件自身不发请求。
+ - 接入扇区失败时，错误块复用 `.fd-error-block` / `.fd-error` / `role="alert"`，
+   文案为 `读取令牌失败：` / `生成令牌失败：` / `撤销令牌失败：` 加原因；只有读取失败
+   提供「重试」，由 `App.vue` 的 `@retry="loadTokens"` 重新拉取。
 
 ## 9. 原型与实现差异
 
@@ -302,6 +327,9 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
    `读取设备失败：{{ error }}` 与「重试」按钮，按钮只 `emit('retry')`，
    由 `App.vue` 的 `@retry="loadDevices"` 重新拉取。`.fd-error-block`
    把两者排成一行并允许换行。
+10. **接入扇区没有新增告警色**：`.fd-banner` 用 `--fd-border` / `--fd-surface`
+    / `--fd-bg` 等既有 token，一次性成功用 `role="status"` 文字表达，错误仍用
+   `--fd-danger`；`tokens.css` 未新增 `--fd-warning`。
 
 ## 10. 状态
 

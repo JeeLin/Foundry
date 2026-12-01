@@ -16,7 +16,7 @@ use axum::extract::ws::{
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{self, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use storage::{AgentScan, Device, Storage};
@@ -284,6 +284,29 @@ struct ErrorPayload {
     error: &'static str,
 }
 
+#[derive(Serialize)]
+struct TokenListPayload {
+    tokens: Vec<TokenView>,
+}
+
+#[derive(Serialize)]
+struct TokenView {
+    token_id: String,
+    created_at: i64,
+    used_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct CreatedTokenPayload {
+    token_id: String,
+    token: String,
+}
+
+#[derive(Serialize)]
+struct RemovedTokenPayload {
+    removed: bool,
+}
+
 /// Build the complete HTTP/ingress router with the embedded web bundle.
 pub fn router(state: AppState) -> Router {
     router_with_web_source(state, WebSource::embedded())
@@ -300,6 +323,8 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         .route("/api/me", get(me))
         .route("/api/devices", get(devices))
         .route("/api/devices/{node_id}/name", post(rename_device))
+        .route("/api/tokens", get(tokens).post(create_token))
+        .route("/api/tokens/{token_id}", delete(delete_token))
         .route("/api/agents", get(agents))
         .route("/api/agents/rescan", post(rescan));
     for path in WS_PATHS {
@@ -501,6 +526,89 @@ async fn devices(
         })
         .into_response(),
         Err(response) => *response,
+    }
+}
+
+/// List token handles for the access panel. The raw token and its hash are
+/// deliberately absent from this payload; only the opaque id can be revoked.
+async fn tokens(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let stored = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.list_join_tokens(),
+        storage_error,
+    ));
+    Json(TokenListPayload {
+        tokens: stored
+            .into_iter()
+            .map(|token| TokenView {
+                token_id: token.token_id,
+                created_at: token.created_at,
+                used_at: token.used_at,
+            })
+            .collect::<Vec<_>>(),
+    })
+    .into_response()
+}
+
+/// Mint a one-time join token. The plaintext is returned exactly once here;
+/// storage receives only its SHA-256 digest. `token_id` is generated from a
+/// separate random draw so listing handles can never reconstruct a token.
+async fn create_token(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let token = http_try!(crate::auth::generate_token().map_err(auth_error));
+    let token_id = http_try!(crate::auth::generate_token().map_err(auth_error));
+    let token_hash = crate::auth::token_hash(&token);
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| {
+            storage.insert_join_token(&storage::JoinToken {
+                token_id: token_id.clone(),
+                token_hash,
+                created_at: now,
+                used_at: None,
+            })
+        },
+        storage_error,
+    );
+    match result {
+        Ok(()) => Json(CreatedTokenPayload { token_id, token }).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// Revoke a token handle. Consumed tokens are deletable too; revocation only
+/// blocks future joins and never disconnects an already admitted device.
+async fn delete_token(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(token_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let removed = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.delete_join_token(&token_id),
+        storage_error,
+    ));
+    if removed {
+        Json(RemovedTokenPayload { removed: true }).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 
@@ -2089,6 +2197,126 @@ mod tests {
         assert_eq!(devices[0]["status"], storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(devices[0]["last_heartbeat"], 1234);
         assert_eq!(devices[0]["created_at"], 5678);
+    }
+
+    #[tokio::test]
+    async fn token_endpoints_require_session_and_never_return_plaintext_in_list() {
+        let fixture = fixture();
+        for (method, uri) in [
+            (Method::GET, "/api/tokens"),
+            (Method::POST, "/api/tokens"),
+            (Method::DELETE, "/api/tokens/token-id"),
+        ] {
+            let response = fixture.request(method, uri, "", None).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+
+        let now = protocol::now_millis().expect("clock");
+        let session = session_for_at(&fixture, now).await;
+        let response = fixture
+            .request(Method::POST, "/api/tokens", "", Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("created token payload");
+        let token = created["token"].as_str().expect("plaintext token");
+        let token_id = created["token_id"].as_str().expect("token id");
+        assert_eq!(token.len(), 64);
+        assert_eq!(token_id.len(), 64);
+        assert_ne!(token_id, token, "token id must be a separate random value");
+
+        let response = fixture
+            .request(Method::GET, "/api/tokens", "", Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        assert!(!body.contains(token), "listing leaked raw token: {body}");
+        assert!(!body.contains("token_hash"), "listing leaked hash: {body}");
+        let listed: serde_json::Value = serde_json::from_str(&body).expect("token list payload");
+        let entries = listed["tokens"].as_array().expect("tokens array");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["token_id"], token_id);
+        assert!(entries[0]["used_at"].is_null());
+        assert!(entries[0]["created_at"].is_i64());
+    }
+
+    #[tokio::test]
+    async fn create_token_reports_500_when_storage_lock_is_poisoned() {
+        let mut fixture = fixture();
+        let now = protocol::now_millis().expect("clock");
+        let session = session_for_at(&fixture, now).await;
+        poison_storage(&fixture.state);
+        fixture.restate(fixture.state.clone());
+
+        let response = fixture
+            .request(Method::POST, "/api/tokens", "", Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_text(response).await,
+            "{\"error\":\"state lock poisoned\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_token_reports_404_and_allows_removing_used_tokens() {
+        let fixture = fixture();
+        let now = protocol::now_millis().expect("clock");
+        let session = session_for_at(&fixture, now).await;
+        let response = fixture
+            .request(Method::POST, "/api/tokens", "", Some(&session))
+            .await;
+        let created: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("created token");
+        let token = created["token"].as_str().expect("plaintext").to_owned();
+        let token_id = created["token_id"].as_str().expect("id").to_owned();
+
+        let consumed = fixture
+            .state
+            .storage
+            .lock()
+            .expect("lock storage")
+            .consume_join_token(&crate::auth::token_hash(&token), now + 1)
+            .expect("consume token");
+        assert_eq!(consumed, storage::ConsumeOutcome::Consumed);
+        let response = fixture
+            .request(Method::GET, "/api/tokens", "", Some(&session))
+            .await;
+        let listed: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("token list");
+        assert_eq!(listed["tokens"][0]["used_at"], serde_json::json!(now + 1));
+
+        let response = fixture
+            .request(
+                Method::DELETE,
+                &format!("/api/tokens/{token_id}"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("removed payload");
+        assert_eq!(payload["removed"], true);
+
+        let response = fixture
+            .request(
+                Method::DELETE,
+                &format!("/api/tokens/{token_id}"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = fixture
+            .request(
+                Method::DELETE,
+                "/api/tokens/never-issued",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

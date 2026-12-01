@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import AgentTable from './components/AgentTable.vue'
+import AccessPanel from './components/AccessPanel.vue'
 import DeviceTable from './components/DeviceTable.vue'
 import PageShell from './components/PageShell.vue'
 import LoginPanel from './components/LoginPanel.vue'
@@ -10,7 +11,13 @@ import PasswordForm from './components/PasswordForm.vue'
 import type { AgentView, SessionState } from './api'
 import type { DeviceView as DeviceRecord } from './device-status'
 import type { PageKey } from './page-key'
-import { EXTERNAL_ACCESS_WARNING, LOGIN_HINT, SESSION_EXPIRED_MESSAGE, SETUP_TOKEN_HINT } from './api'
+import {
+  EXTERNAL_ACCESS_WARNING,
+  LOGIN_HINT,
+  SESSION_EXPIRED_MESSAGE,
+  SETUP_TOKEN_FILE_HINT,
+  SETUP_TOKEN_HINT,
+} from './api'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 import { AGENT_STATE_MISSING, AGENT_STATE_READY } from './agent-state'
 
@@ -33,6 +40,9 @@ vi.mock('./api', async () => {
     changePassword: vi.fn(),
     fetchDevices: vi.fn(),
     fetchAgents: vi.fn(),
+    fetchTokens: vi.fn(),
+    createToken: vi.fn(),
+    revokeToken: vi.fn(),
     rescanAgents: vi.fn(),
     renameDevice: vi.fn(),
     probeInitialized: vi.fn(),
@@ -46,6 +56,9 @@ const mockedLogout = vi.mocked(api.logout)
 const mockedChangePassword = vi.mocked(api.changePassword)
 const mockedFetch = vi.mocked(api.fetchDevices)
 const mockedFetchAgents = vi.mocked(api.fetchAgents)
+const mockedFetchTokens = vi.mocked(api.fetchTokens)
+const mockedCreateToken = vi.mocked(api.createToken)
+const mockedRevokeToken = vi.mocked(api.revokeToken)
 const mockedRescanAgents = vi.mocked(api.rescanAgents)
 const mockedRenameDevice = vi.mocked(api.renameDevice)
 const mockedProbe = vi.mocked(api.probeInitialized)
@@ -114,6 +127,31 @@ async function loginToDevices(): Promise<VueWrapper> {
   return login()
 }
 
+/** Mount inside a controlled page origin so both hubUrl branches are exercised. */
+async function withPageOrigin(
+  protocol: string,
+  host: string,
+  assertion: (wrapper: VueWrapper) => Promise<void>,
+): Promise<void> {
+  const original = Object.getOwnPropertyDescriptor(window, 'location')
+  Object.defineProperty(window, 'location', {
+    configurable: true,
+    value: { protocol, host },
+  })
+  try {
+    const wrapper = await loginToDevices()
+    await flushPromises()
+    await assertion(wrapper)
+  } finally {
+    if (original) {
+      Object.defineProperty(window, 'location', original)
+    } else {
+      Reflect.deleteProperty(window, 'location')
+    }
+    document.body.innerHTML = ''
+  }
+}
+
 describe('App', () => {
   beforeEach(() => {
     document.body.innerHTML = ''
@@ -123,6 +161,9 @@ describe('App', () => {
     mockedChangePassword.mockReset()
     mockedFetch.mockReset()
     mockedFetchAgents.mockReset()
+    mockedFetchTokens.mockReset()
+    mockedCreateToken.mockReset()
+    mockedRevokeToken.mockReset()
     mockedRescanAgents.mockReset()
     mockedRenameDevice.mockReset()
     mockedProbe.mockReset()
@@ -132,6 +173,9 @@ describe('App', () => {
     mockedChangePassword.mockResolvedValue(undefined)
     mockedFetch.mockResolvedValue([])
     mockedFetchAgents.mockResolvedValue([])
+    mockedFetchTokens.mockResolvedValue([])
+    mockedCreateToken.mockResolvedValue({ token_id: 'generated-id', token: 'generated-token' })
+    mockedRevokeToken.mockResolvedValue(undefined)
     mockedRescanAgents.mockResolvedValue(undefined)
     mockedRenameDevice.mockResolvedValue(undefined)
     mockedProbe.mockResolvedValue(probe('unauthenticated'))
@@ -179,7 +223,10 @@ describe('App', () => {
     const wrapper = mount(App)
     await vi.waitFor(() => expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true'))
     expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
-    expect(wrapper.get('.fd-hint').text()).toBe(SETUP_TOKEN_HINT)
+    expect(wrapper.findAll('.fd-hint').map((hint) => hint.text())).toEqual([
+      SETUP_TOKEN_HINT,
+      SETUP_TOKEN_FILE_HINT,
+    ])
     expect(mockedLogin).not.toHaveBeenCalled()
   })
 
@@ -201,7 +248,10 @@ describe('App', () => {
     await vi.waitFor(() => {
       expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true')
     })
-    expect(wrapper.get('.fd-hint').text()).toBe(SETUP_TOKEN_HINT)
+    expect(wrapper.findAll('.fd-hint').map((hint) => hint.text())).toEqual([
+      SETUP_TOKEN_HINT,
+      SETUP_TOKEN_FILE_HINT,
+    ])
   })
 
   it('treats an authenticated probe as a session and loads devices without a login form', async () => {
@@ -219,6 +269,7 @@ describe('App', () => {
     const wrapper = mount(App)
     await flushPromises()
     expect(mockedFetch).toHaveBeenCalledTimes(1)
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(1)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
     expect(wrapper.get('tbody tr:first-child .fd-table__id').text()).toBe('node-01')
@@ -671,9 +722,11 @@ describe('App', () => {
     expect(wrapper.get('#fd-nav-agents').attributes('aria-current')).toBe('page')
 
     await wrapper.get('#fd-nav-devices').trigger('click')
+    await flushPromises()
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
     expect(wrapper.findComponent(AgentTable).exists()).toBe(false)
     expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(2)
   })
 
   it('submits a manual bin rescan, refreshes agents, and surfaces visible success', async () => {
@@ -1338,6 +1391,144 @@ describe('DeviceTable', () => {
     expect(wrapper.find('.fd-status--online .fd-status-dot').exists()).toBe(true)
     expect(wrapper.find('.fd-status--offline .fd-status-dot').exists()).toBe(true)
   })
+
+  it('loads tokens on login and mounts AccessPanel above the device table', async () => {
+    mockedFetchTokens.mockClear()
+    mockedFetchTokens.mockResolvedValue([
+      { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
+    ])
+    const wrapper = await loginToDevices()
+    await flushPromises()
+
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(1)
+    const panel = wrapper.getComponent(AccessPanel)
+    expect(panel.props('tokens')).toEqual([
+      { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
+    ])
+    expect(panel.props('loading')).toBe(false)
+    expect(panel.props('error')).toBeUndefined()
+    expect(panel.props('feedback')).toBeUndefined()
+    expect(panel.props('hubUrl')).toBe(`ws://${window.location.host}`)
+    expect(wrapper.text()).toContain('接入一台设备')
+    expect(wrapper.text()).toContain('abcdefgh')
+    expect(wrapper.text()).toContain('未使用 1 个')
+
+    const children = Array.from(wrapper.get('.fd-page--devices').element.children)
+    expect(children[1]?.classList.contains('fd-banner')).toBe(true)
+    expect(children[2]?.classList.contains('fd-card')).toBe(true)
+  })
+
+  it('forwards create, revoke and retry events and refreshes tokens', async () => {
+    mockedFetchTokens.mockClear()
+    mockedFetchTokens.mockResolvedValue([
+      { token_id: 'revokeme-1234', created_at: 1_800_000_000_000, used_at: 9 },
+    ])
+    const wrapper = await loginToDevices()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="generate-token"]').trigger('click')
+    await flushPromises()
+    expect(mockedCreateToken).toHaveBeenCalledTimes(1)
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(2)
+    expect(wrapper.getComponent(AccessPanel).props('feedback')).toBe('generated-token')
+    expect(wrapper.get('[data-testid="token-generated"]').text()).toBe('令牌已生成，只显示这一次')
+
+    await wrapper.get('[data-testid="token-revoke"]').trigger('click')
+    await flushPromises()
+    expect(mockedRevokeToken).toHaveBeenCalledWith('revokeme-1234')
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(3)
+    expect(wrapper.getComponent(AccessPanel).props('feedback')).toBeUndefined()
+
+    mockedFetchTokens.mockRejectedValueOnce(new Error('temporary failure'))
+    await wrapper.getComponent(AccessPanel).vm.$emit('retry')
+    await flushPromises()
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(4)
+    expect(wrapper.getComponent(AccessPanel).props('error')).toBe('读取令牌失败：temporary failure')
+  })
+
+  it('surfaces token create and revoke failures without leaving the device page', async () => {
+    mockedFetchTokens.mockClear()
+    mockedFetchTokens.mockResolvedValue([
+      { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
+    ])
+    const wrapper = await loginToDevices()
+    await flushPromises()
+
+    mockedCreateToken.mockRejectedValueOnce(new Error('HTTP 500'))
+    await wrapper.get('[data-testid="generate-token"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(AccessPanel).props('error')).toBe('生成令牌失败：HTTP 500')
+
+    mockedFetchTokens.mockResolvedValue([
+      { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
+    ])
+    await wrapper.get('[data-testid="access-retry"]').trigger('click')
+    await flushPromises()
+
+    mockedRevokeToken.mockRejectedValueOnce(new Error('未找到该令牌'))
+    await wrapper.get('[data-testid="token-revoke"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(AccessPanel).props('error')).toBe('撤销令牌失败：未找到该令牌')
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
+  })
+
+  it('returns to login when the initial token read reports session expiry', async () => {
+    mockedFetchTokens.mockClear()
+    mockedFetchTokens.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
+    await submitAuthCredentials({
+      fields: [{ selector: '#fd-password', value: 'secret' }],
+      expectedAlert: SESSION_EXPIRED_MESSAGE,
+    })
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns to login when create or revoke reports session expiry', async () => {
+    mockedFetchTokens.mockClear()
+    mockedFetchTokens.mockResolvedValue([
+      { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
+    ])
+    const wrapper = await loginToDevices()
+    await flushPromises()
+    mockedCreateToken.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
+    await wrapper.get('[data-testid="generate-token"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE))
+    expect(wrapper.findComponent(AccessPanel).exists()).toBe(false)
+
+    mockedFetchTokens.mockResolvedValue([
+      { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
+    ])
+    const second = await loginToDevices()
+    await flushPromises()
+    mockedRevokeToken.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
+    await second.get('[data-testid="token-revoke"]').trigger('click')
+    await vi.waitFor(() => expect(second.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE))
+    expect(second.findComponent(AccessPanel).exists()).toBe(false)
+  })
+
+  it('clears token state on logout', async () => {
+    mockedFetchTokens.mockResolvedValue([
+      { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
+    ])
+    const wrapper = await loginToDevices()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="token-row"]').exists()).toBe(true)
+
+    await wrapper.get('#fd-logout').trigger('click')
+    await vi.waitFor(() => expect(wrapper.findComponent(LoginPanel).exists()).toBe(true))
+    expect(wrapper.findComponent(AccessPanel).exists()).toBe(false)
+  })
+
+  it('builds the hub URL from a secure page origin', async () => {
+    await withPageOrigin('https:', 'hub.example:8443', async (wrapper) => {
+      expect(wrapper.getComponent(AccessPanel).props('hubUrl')).toBe('wss://hub.example:8443')
+    })
+  })
+
+  it('builds the hub URL from a plain page origin', async () => {
+    await withPageOrigin('http:', 'hub.example:8080', async (wrapper) => {
+      expect(wrapper.getComponent(AccessPanel).props('hubUrl')).toBe('ws://hub.example:8080')
+    })
+  })
 })
 
 describe('LoginPanel', () => {
@@ -1348,6 +1539,7 @@ describe('LoginPanel', () => {
     expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('false')
     // Login mode explains that the hub already has a password.
     expect(wrapper.get('.fd-hint').text()).toBe(LOGIN_HINT)
+    expect(wrapper.find('[data-testid="setup-token-file-hint"]').exists()).toBe(false)
     const input = wrapper.get('#fd-password')
     ;(input.element as HTMLInputElement).value = 'typed-secret'
     await input.trigger('input')
@@ -1359,7 +1551,11 @@ describe('LoginPanel', () => {
     const wrapper = mount(LoginPanel, { props: { initialMode: 'setup' } })
     expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
     expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true')
-    expect(wrapper.get('.fd-hint').text()).toBe(SETUP_TOKEN_HINT)
+    expect(wrapper.findAll('.fd-hint').map((hint) => hint.text())).toEqual([
+      SETUP_TOKEN_HINT,
+      SETUP_TOKEN_FILE_HINT,
+    ])
+    expect(wrapper.get('[data-testid="setup-token-file-hint"]').text()).toBe(SETUP_TOKEN_FILE_HINT)
   })
 
   it('emits setup credentials after switching tabs', async () => {
@@ -1381,6 +1577,7 @@ describe('LoginPanel', () => {
   it('clears values only when switching tabs and hides the hint when an error is shown', async () => {
     const wrapper = mount(LoginPanel, { props: { error: '密码错误' } })
     expect(wrapper.find('.fd-hint').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="setup-token-file-hint"]').exists()).toBe(false)
     await wrapper.get('#fd-setup-tab').trigger('click')
     const token = wrapper.get('#fd-setup-token')
     ;(token.element as HTMLInputElement).value = 'printed-token'

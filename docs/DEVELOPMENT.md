@@ -69,3 +69,23 @@
 - **版本类型**：minor
 - **版本号**：v0.6.0
 - **缺陷池 bug**：0 个
+
+## 发布流程
+
+- **tag 规则**：只认 `v*` 标签（如 `v0.5.0`）。本地打 tag 并推送：
+  `git tag v0.5.0 && git push origin v0.5.0`。`ci.yml` 与 `release.yml` 都
+  **只对 `v*` tag 推送触发**；普通 push 与 PR **不跑**远端全量门禁。
+- **远端门禁顺序**：`release.yml` 先跑完整的 `mise run ci`（全部门禁，红则不发布），
+  再跑 `mise run build`（`web-build` + `cargo build --release --workspace`）产出二进制。
+  门禁未过就没有产物。
+- **日常守卫**：本地 `mise run -j 1 ci` 是日常唯一守卫；提交前本地跑通即可，
+  不必等远端。
+- **产物清单**（Release 附件，4 个文件，位于 `target/release/`）：
+  - `fdhub`：Hub 二进制（设备装一次、页面对话的那个）
+  - `fdcli`：node 二进制
+  - `fdhub.sha256`：`fdhub` 的 SHA-256 校验和
+  - `fdcli.sha256`：`fdcli` 的 SHA-256 校验和
+- **校验和**：发布时用 `sha256sum` 对两个二进制分别生成同名 `.sha256` 文件并一起上传。
+  下载后把二进制与对应 `.sha256` 放同一目录，执行 `sha256sum -c fdhub.sha256` /
+  `sha256sum -c fdcli.sha256` 验证，两项都通过再部署。
+- **发布说明**：由 `generate_release_notes: true` 自动生成，不手写。

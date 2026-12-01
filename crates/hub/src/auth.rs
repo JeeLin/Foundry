@@ -10,6 +10,7 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const AUTH_FILE: &str = "auth.json";
+const SETUP_TOKEN_FILE: &str = "setup-token.txt";
 const PASSWORD_KDF_ITERATIONS: u32 = 100_000;
 const MAX_FAILED_ATTEMPTS: u32 = 5;
 /// Shared with HTTP `Retry-After`; changing this must update that value too.
@@ -80,6 +82,23 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    /// Rotate a pending setup token after its plaintext file disappeared.
+    /// A new hash invalidates the old raw token before the replacement is
+    /// published; a configured password is never changed by this path.
+    fn rotate_setup_token(&mut self) -> Result<String, AuthError> {
+        if self.state.setup_token_hash.is_none() || self.password_is_configured() {
+            return Err(AuthError::State(
+                "cannot rotate setup token without a pending token and no password".to_owned(),
+            ));
+        }
+        let raw_token = random_hex(32)?;
+        let mut next = self.state.clone();
+        next.setup_token_hash = Some(hash_token(&raw_token));
+        write_state(&self.path, &next, &self.write_sequence)?;
+        self.state = next;
+        Ok(raw_token)
+    }
+
     /// Open the auth state beside `db_path`, generating a setup token on first
     /// use. `now` is injected so expiry can be tested deterministically.
     pub fn open(db_path: &Path, now: i64) -> Result<(Self, String), AuthError> {
@@ -109,7 +128,7 @@ impl AuthState {
                 return Err(AuthError::Io(format!(
                     "cannot read {}: {error}",
                     path.display()
-                )))
+                )));
             }
         };
         // A pending setup token is never regenerated: the hash is the only
@@ -168,7 +187,9 @@ impl AuthState {
         if self.password_is_configured() {
             return Ok(None);
         }
-        self.install_password_and_issue(password, now).map(Some)
+        let session = self.install_password_and_issue(password, now)?;
+        remove_setup_token_file(&self.path)?;
+        Ok(Some(session))
     }
 
     /// Verify a password and issue a new session token. `Ok(None)` means the
@@ -302,6 +323,82 @@ impl AuthState {
         self.state = next;
         Ok(token)
     }
+}
+
+/// Path of the plaintext setup-token file beside the auth state. A database
+/// path without a parent has no directory to place the file in, so the current
+/// directory is used instead of failing before the token can be published.
+pub fn setup_token_path(db_path: &Path) -> PathBuf {
+    match db_path.parent() {
+        Some(parent) => parent.join(SETUP_TOKEN_FILE),
+        None => PathBuf::from(SETUP_TOKEN_FILE),
+    }
+}
+
+/// Check whether the plaintext setup-token file is present. Metadata failures
+/// other than "not found" are surfaced so a missing plaintext is never assumed
+/// from an error that merely made it unreadable.
+fn setup_token_file_exists(path: &Path) -> Result<bool, AuthError> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(AuthError::State(format!(
+            "cannot check setup token file {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Map one setup-token filesystem syscall to the same typed error, with the
+/// failing operation and path in the message. Extracted so both mapping arms
+/// are directly covered even when the underlying syscall cannot be forced to
+/// fail deterministically in a test.
+fn setup_token_io(step: &str, path: &Path, result: std::io::Result<()>) -> Result<(), AuthError> {
+    result.map_err(|error| AuthError::State(format!("cannot {step} {}: {error}", path.display())))
+}
+
+/// Publish a freshly minted setup token as a `0600` file beside the database.
+/// Both the write and the permission change are checked; neither is allowed to
+/// fail silently. Returns the path actually written.
+pub fn write_setup_token_file(db_path: &Path, token: &str) -> Result<PathBuf, AuthError> {
+    let path = setup_token_path(db_path);
+    setup_token_io("write", &path, fs::write(&path, token))?;
+    let chmod = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    setup_token_io("set permissions on", &path, chmod)?;
+    Ok(path)
+}
+
+/// Remove the plaintext setup token after setup succeeds. A missing file is
+/// already the desired state; every other error is reported so the HTTP layer
+/// can log it without undoing the password that is now durably installed.
+fn remove_setup_token_file(auth_path: &Path) -> Result<(), AuthError> {
+    let path = setup_token_path(auth_path);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(AuthError::State(format!(
+            "cannot remove setup token file {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Open auth state and, when a new setup token was minted, publish it to the
+/// `0600` file before returning it. Keeping this sequence out of `main` makes
+/// the startup side effect and its error propagation directly testable.
+pub fn open_and_publish_setup_token(
+    db_path: &Path,
+    now: i64,
+) -> Result<(AuthState, Option<String>), AuthError> {
+    let (mut state, mut token) = AuthState::open(db_path, now)?;
+    if token.is_empty() {
+        if state.is_initialized() || setup_token_file_exists(&setup_token_path(db_path))? {
+            return Ok((state, None));
+        }
+        token = state.rotate_setup_token()?;
+    }
+    write_setup_token_file(db_path, &token)?;
+    Ok((state, Some(token)))
 }
 
 fn prune_expired_sessions(state: &mut StoredState, now: i64) {
@@ -496,6 +593,239 @@ mod tests {
         assert!(second.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(first, second, "two random tokens must differ");
         assert_eq!(token_hash(&first), hash_token(&first));
+    }
+
+    #[test]
+    fn setup_token_path_uses_db_parent_or_current_directory_fallback() {
+        let db = temp_db();
+        assert_eq!(
+            setup_token_path(&db.path()),
+            db.path()
+                .parent()
+                .expect("db parent")
+                .join(SETUP_TOKEN_FILE)
+        );
+        assert_eq!(
+            setup_token_path(Path::new("/")),
+            PathBuf::from(SETUP_TOKEN_FILE)
+        );
+    }
+
+    #[test]
+    fn write_setup_token_file_writes_plaintext_with_0600_permissions() {
+        let db = temp_db();
+        let path = write_setup_token_file(&db.path(), "raw-token").expect("write setup token");
+        assert_eq!(path, setup_token_path(&db.path()));
+        assert_eq!(
+            fs::read_to_string(&path).expect("read setup token"),
+            "raw-token"
+        );
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn setup_token_io_reports_both_filesystem_steps() {
+        let path = Path::new("/tmp/setup-token.txt");
+        setup_token_io("write", path, Ok(())).expect("successful write");
+        let error = setup_token_io(
+            "write",
+            path,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "nope",
+            )),
+        )
+        .expect_err("write failure");
+        assert!(matches!(&error, AuthError::State(message) if message.contains("cannot write")));
+
+        setup_token_io("set permissions on", path, Ok(())).expect("successful chmod");
+        let error = setup_token_io(
+            "set permissions on",
+            path,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "nope",
+            )),
+        )
+        .expect_err("permission failure");
+        assert!(
+            matches!(&error, AuthError::State(message) if message.contains("cannot set permissions on"))
+        );
+    }
+
+    #[test]
+    fn setup_success_removes_the_published_token_file() {
+        let db = temp_db();
+        let db_path = db.path();
+        let (mut state, token) = AuthState::open(&db_path, 1000).expect("open auth state");
+        let path = write_setup_token_file(&db_path, &token).expect("publish setup token");
+        assert!(path.exists());
+
+        let session = state
+            .setup(&token, "pw", 1000)
+            .expect("setup")
+            .expect("session");
+        assert!(!path.exists(), "setup must delete the plaintext file");
+        assert!(state.validate(&session, 1001).expect("validate"));
+    }
+
+    #[test]
+    fn failed_setup_keeps_the_published_token_file() {
+        let db = temp_db();
+        let db_path = db.path();
+        let (mut state, correct) = AuthState::open(&db_path, 1000).expect("open auth state");
+        let path = write_setup_token_file(&db_path, &correct).expect("publish token");
+
+        assert!(state
+            .setup("wrong", "pw", 1000)
+            .expect("wrong-token setup")
+            .is_none());
+        assert_eq!(
+            fs::read_to_string(&path).expect("token file survives wrong token"),
+            correct
+        );
+        assert!(state
+            .setup(&correct, "", 1000)
+            .expect("empty-password setup")
+            .is_none());
+        assert_eq!(
+            fs::read_to_string(&path).expect("token file survives empty password"),
+            correct
+        );
+    }
+
+    #[test]
+    fn setup_reports_removal_failure_without_undoing_the_installed_password() {
+        let db = temp_db();
+        let db_path = db.path();
+        let (mut state, token) = AuthState::open(&db_path, 1000).expect("open auth state");
+        let path = setup_token_path(&db_path);
+        fs::create_dir(&path).expect("block removal with a directory");
+
+        let error = state
+            .setup(&token, "pw", 1000)
+            .expect_err("removal failure must be reported");
+        assert!(matches!(error, AuthError::State(_)));
+        assert!(state.is_initialized(), "the password is still installed");
+        assert!(state.login("pw", 1001).expect("login").is_some());
+    }
+
+    #[test]
+    fn open_and_publish_writes_once_then_returns_no_plaintext_on_reopen() {
+        let db = temp_db();
+        let db_path = db.path();
+        let (mut state, token) = open_and_publish_setup_token(&db_path, 1000).expect("first open");
+        let token = token.expect("fresh setup token");
+        let path = setup_token_path(&db_path);
+        assert_eq!(fs::read_to_string(&path).expect("published token"), token);
+
+        let (reopened, repeated) = open_and_publish_setup_token(&db_path, 1001).expect("reopen");
+        assert!(repeated.is_none(), "raw token is not recoverable");
+        assert_eq!(
+            fs::read_to_string(&path).expect("published token remains"),
+            token
+        );
+        assert!(state.setup(&token, "pw", 1002).expect("setup").is_some());
+        assert!(!reopened.is_initialized());
+    }
+
+    #[test]
+    fn open_and_publish_reports_publish_failure_after_open_succeeds() {
+        let db = temp_db();
+        let db_path = db.path();
+        fs::create_dir(setup_token_path(&db_path)).expect("block token file");
+
+        let error = open_and_publish_setup_token(&db_path, 1000).expect_err("publish must fail");
+        assert!(matches!(error, AuthError::State(_)));
+        assert!(
+            db_path.parent().expect("parent").join(AUTH_FILE).exists(),
+            "auth state was opened before publication failed"
+        );
+    }
+
+    #[test]
+    fn setup_token_file_exists_reports_missing_present_and_metadata_errors() {
+        let db = temp_db();
+        let path = setup_token_path(&db.path());
+        assert!(!setup_token_file_exists(&path).expect("missing token file"));
+        fs::write(&path, "pending").expect("write token file");
+        assert!(setup_token_file_exists(&path).expect("present token file"));
+
+        let blocker = db.path().parent().expect("parent").join("blocker");
+        fs::write(&blocker, "not a directory").expect("write blocker");
+        let blocked = blocker.join(SETUP_TOKEN_FILE);
+        let error = setup_token_file_exists(&blocked).expect_err("metadata failure");
+        assert!(matches!(error, AuthError::State(_)));
+    }
+
+    #[test]
+    fn rotate_setup_token_requires_a_pending_hash_and_no_password() {
+        let db = temp_db();
+        let (mut state, token) = AuthState::open(&db.path(), 1000).expect("open auth state");
+        assert!(state.setup(&token, "pw", 1000).expect("setup").is_some());
+        assert!(matches!(
+            state.rotate_setup_token(),
+            Err(AuthError::State(_))
+        ));
+
+        state.state.setup_token_hash = Some(hash_token("pending"));
+        assert!(matches!(
+            state.rotate_setup_token(),
+            Err(AuthError::State(_))
+        ));
+
+        state.state.setup_token_hash = None;
+        state.state.password_salt = None;
+        state.state.password_hash = None;
+        assert!(matches!(
+            state.rotate_setup_token(),
+            Err(AuthError::State(_))
+        ));
+    }
+
+    #[test]
+    fn deleted_setup_token_file_rotates_the_pending_token() {
+        let db = temp_db();
+        let db_path = db.path();
+        let (_, old_token) = open_and_publish_setup_token(&db_path, 1000).expect("first open");
+        let old_token = old_token.expect("first raw token");
+        let path = setup_token_path(&db_path);
+        fs::remove_file(&path).expect("delete plaintext file");
+
+        let (mut state, new_token) =
+            open_and_publish_setup_token(&db_path, 1001).expect("rotation open");
+        let new_token = new_token.expect("rotated raw token");
+        assert_ne!(new_token, old_token);
+        assert_eq!(
+            fs::read_to_string(&path).expect("rotated plaintext file"),
+            new_token
+        );
+        assert!(state
+            .setup(&old_token, "pw", 1002)
+            .expect("old token must be rejected")
+            .is_none());
+        assert!(state
+            .setup(&new_token, "pw", 1003)
+            .expect("new token must be accepted")
+            .is_some());
+        assert!(!path.exists(), "successful setup removes rotated file");
+    }
+
+    #[test]
+    fn initialized_hub_does_not_rotate_when_setup_token_file_is_missing() {
+        let db = temp_db();
+        let db_path = db.path();
+        let (mut first, token) = open_and_publish_setup_token(&db_path, 1000).expect("first open");
+        let token = token.expect("raw token");
+        let path = setup_token_path(&db_path);
+        assert!(first.setup(&token, "pw", 1001).expect("setup").is_some());
+        assert!(!path.exists());
+
+        let (second, rotated) = open_and_publish_setup_token(&db_path, 1002).expect("reopen");
+        assert!(rotated.is_none(), "initialized hub has no setup token");
+        assert!(second.is_initialized());
+        assert!(!path.exists(), "no file is written after setup");
     }
 
     fn test_state() -> StoredState {

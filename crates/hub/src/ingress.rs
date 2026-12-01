@@ -136,6 +136,8 @@ const ACCEPTED_HELLO_ACK: HelloAck = HelloAck { ok: true };
 /// SHA-256 helper the web auth path uses; only the hash ever reaches storage.
 /// Every rejection returns the same public message regardless of whether the
 /// token was unknown or already consumed.
+/// Revoking a token never disconnects an admitted device; it only affects
+/// future `Join` attempts.
 pub fn handle_join(
     request: &JoinRequest,
     storage: &Storage,

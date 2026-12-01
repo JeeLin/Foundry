@@ -1,19 +1,24 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
   changePassword,
+  createToken,
   EXTERNAL_ACCESS_WARNING,
   fetchAgents,
   fetchDevices,
+  fetchTokens,
   login,
   logout,
   probeInitialized,
   renameDevice,
   rescanAgents,
+  revokeToken,
   SESSION_EXPIRED_MESSAGE,
   setup,
   type AgentView,
+  type TokenView,
 } from './api'
+import AccessPanel from './components/AccessPanel.vue'
 import DeviceTable from './components/DeviceTable.vue'
 import AgentTable from './components/AgentTable.vue'
 import PageShell from './components/PageShell.vue'
@@ -48,6 +53,18 @@ const rescanFeedback = ref<string | undefined>(undefined)
 const renamingNodeId = ref<string | null>(null)
 const renameFeedback = ref<string | undefined>(undefined)
 
+const tokens = ref<TokenView[]>([])
+const tokensLoading = ref(false)
+const tokenError = ref<string | undefined>(undefined)
+/** One-time plaintext token; passed to AccessPanel, never persisted. */
+const generatedToken = ref<string | undefined>(undefined)
+/** Current Hub origin with the WebSocket scheme chosen by the page protocol. */
+/* global window */
+const hubUrl = computed(() => {
+  const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  return `${scheme}://${window.location.host}`
+})
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -69,6 +86,10 @@ function returnToLogin(reason: string): void {
   rescanFeedback.value = undefined
   renamingNodeId.value = null
   renameFeedback.value = undefined
+  tokens.value = []
+  tokensLoading.value = false
+  tokenError.value = undefined
+  generatedToken.value = undefined
   initialMode.value = 'login'
   loginError.value = reason
   authError.value = undefined
@@ -137,6 +158,53 @@ async function loadAgents(): Promise<void> {
   inFlightAgentLoad = undefined
 }
 
+async function loadTokens(): Promise<void> {
+  tokensLoading.value = true
+  tokenError.value = undefined
+  try {
+    tokens.value = await fetchTokens()
+  } catch (error) {
+    if (isSessionExpired(error)) {
+      returnToLogin(SESSION_EXPIRED_MESSAGE)
+      return
+    }
+    tokenError.value = `读取令牌失败：${message(error)}`
+  } finally {
+    tokensLoading.value = false
+  }
+}
+
+async function createAccessToken(): Promise<void> {
+  tokenError.value = undefined
+  generatedToken.value = undefined
+  try {
+    const created = await createToken()
+    generatedToken.value = created.token
+    await loadTokens()
+  } catch (error) {
+    if (isSessionExpired(error)) {
+      returnToLogin(SESSION_EXPIRED_MESSAGE)
+      return
+    }
+    tokenError.value = `生成令牌失败：${message(error)}`
+  }
+}
+
+async function revokeAccessToken(tokenId: string): Promise<void> {
+  tokenError.value = undefined
+  try {
+    await revokeToken(tokenId)
+    generatedToken.value = undefined
+    await loadTokens()
+  } catch (error) {
+    if (isSessionExpired(error)) {
+      returnToLogin(SESSION_EXPIRED_MESSAGE)
+      return
+    }
+    tokenError.value = `撤销令牌失败：${message(error)}`
+  }
+}
+
 async function rename(nodeId: string, displayName: string): Promise<void> {
   if (renamingNodeId.value !== null) {
     return
@@ -173,6 +241,9 @@ async function navigate(page: PageKey): Promise<void> {
   if (page === 'agents') {
     await loadAgents()
   }
+  if (page === 'devices') {
+    await loadTokens()
+  }
 }
 
 async function rescan(nodeId: string, bin?: string): Promise<void> {
@@ -205,6 +276,7 @@ async function authenticate(submit: () => Promise<void>) {
     authenticated.value = true
     activePage.value = 'devices'
     await loadDevices()
+    await loadTokens()
   } catch (error) {
     loginError.value = message(error)
   }
@@ -238,6 +310,10 @@ async function onLogout() {
     expandedNodeId.value = null
     rescanningNodeId.value = null
     rescanFeedback.value = undefined
+    tokens.value = []
+    tokensLoading.value = false
+    tokenError.value = undefined
+    generatedToken.value = undefined
     authError.value = undefined
     openPasswordForm.value = false
     passwordError.value = undefined
@@ -269,6 +345,7 @@ onMounted(async () => {
     if (state.kind === 'authenticated') {
       authenticated.value = true
       await loadDevices()
+      await loadTokens()
       return
     }
     initialMode.value = state.kind === 'uninitialized' ? 'setup' : 'login'
@@ -322,6 +399,16 @@ onMounted(async () => {
               现场清单：确认设备在线状态，再进入 agent 或会话。
             </p>
           </header>
+          <AccessPanel
+            :tokens="tokens"
+            :loading="tokensLoading"
+            :error="tokenError"
+            :feedback="generatedToken"
+            :hub-url="hubUrl"
+            @create="createAccessToken"
+            @revoke="revokeAccessToken"
+            @retry="loadTokens"
+          />
           <DeviceTable
             :devices="devices"
             :loading="loading"

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { LOGIN_HINT, SETUP_TOKEN_HINT } from '../api'
+import { LOGIN_HINT, SETUP_TOKEN_FILE_HINT, SETUP_TOKEN_HINT } from '../api'
 
 /** Auth surface the panel can open on; `setup` is the first-run form only. */
 export type AuthMode = 'login' | 'setup'
@@ -109,6 +109,13 @@ function onSetupSubmit() {
       class="fd-hint"
     >
       {{ notice }}
+    </p>
+    <p
+      v-if="isSetup"
+      class="fd-hint"
+      data-testid="setup-token-file-hint"
+    >
+      {{ SETUP_TOKEN_FILE_HINT }}
     </p>
 
     <form

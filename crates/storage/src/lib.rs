@@ -352,12 +352,12 @@ impl Storage {
             .map_err(StorageError::Query)
     }
 
-    pub fn delete_join_token(&self, token_id: &str) -> Result<(), StorageError> {
-        self.conn.execute(
+    pub fn delete_join_token(&self, token_id: &str) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
             "DELETE FROM join_token WHERE token_id = ?1",
             rusqlite::params![token_id],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Atomically redeem an unused token by hash. A single conditional UPDATE
@@ -993,9 +993,12 @@ mod tests {
         assert_eq!(tokens[0].used_at, Some(500));
         assert_eq!(tokens[1].used_at, None);
 
-        storage
+        assert!(!storage
+            .delete_join_token("id-missing")
+            .expect("delete missing token"));
+        assert!(storage
             .delete_join_token("id-a")
-            .expect("delete consumed token");
+            .expect("delete consumed token"));
         let tokens = storage.list_join_tokens().expect("list after delete");
         assert_eq!(tokens, vec![sample_join_token("id-b", "hash-b", 200)]);
         // Deleting a consumed token now makes the hash genuinely unknown.

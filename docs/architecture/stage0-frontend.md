@@ -63,6 +63,11 @@
 
 **职责**：看到哪些设备在线、上面有什么 agent。
 
+- 接入扇区固定在设备表格上方：标题「接入一台设备」，两条命令分别是 `fdcli join --hub <hubUrl> --token <token>` 与 `fdcli`，每条右侧有「复制」按钮
+- `hubUrl` 由当前页面 origin 推导：`window.location.protocol === 'https:' ? 'wss' : 'ws'` + `window.location.host`，不写死端口
+- 「生成令牌」调用 `POST /api/tokens`；明文 token 只在该次响应出现一次，页面用 `role="status"` 显示「令牌已生成，只显示这一次」，随后只展示 token_id 前 8 位、创建时间与「撤销」按钮
+- 列表用 `used_at === null` 统计「未使用 N 个」；「撤销」调用 `DELETE /api/tokens/{token_id}`，生成/撤销后重新读取列表；401 一律回登录页
+- 命令复制依赖 `navigator.clipboard.writeText`，失败显示「复制失败，请手动选中」；加载中、空列表和错误各有独立分支，错误提供「重试」
 - 每台一行：在线状态 / agent 数量 / 最后心跳时间
 - 设备详情页：扫描结果（每个 agent 三态 + 能力标签）
 - 按钮：重新扫描

@@ -200,6 +200,89 @@ body {
   gap: var(--fd-space-2) var(--fd-space-3);
 }
 
+/* Status/error banners own their title and body; colour is never the only cue. */
+.fd-banner {
+  display: grid;
+  gap: var(--fd-space-3);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface);
+  padding: var(--fd-space-4);
+}
+
+.fd-banner__title {
+  margin: 0;
+  font-size: var(--fd-font-lg);
+  line-height: var(--fd-line-lg);
+  font-weight: 600;
+}
+
+.fd-banner__body {
+  display: grid;
+  gap: var(--fd-space-3);
+}
+
+.fd-banner__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fd-space-2) var(--fd-space-3);
+}
+
+.fd-command {
+  display: flex;
+  flex: 1 1 32ch;
+  min-width: 0;
+  align-items: center;
+  gap: var(--fd-space-2);
+}
+
+.fd-command__code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-bg);
+  padding: var(--fd-space-2) var(--fd-space-3);
+  white-space: pre;
+}
+
+.fd-command__copy {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.fd-token-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fd-space-3);
+}
+
+.fd-token-list {
+  display: grid;
+  gap: var(--fd-space-2);
+}
+
+.fd-token-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fd-space-2) var(--fd-space-3);
+}
+
+.fd-token-row__id {
+  color: var(--fd-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.fd-token-row__time {
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+}
+
 .fd-table-wrap {
   overflow-x: auto;
   border: var(--fd-border-width) solid var(--fd-border);

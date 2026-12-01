@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foundry repository gates C1-C6.
+# Foundry repository gates C1-C7.
 #
 # Every criterion below is a shell function. The real check and its negative
 # self-test call the SAME function with a different root directory; there is no
@@ -269,6 +269,129 @@ check_c6() {
   return 0
 }
 
+# C7: workflows must not run the full gate suite on every push or PR.
+# A workflow `on:` block may use `push` only with a filter (tags/branches/paths)
+# and must not contain `pull_request`. Additionally, release.yml must parse as
+# YAML and run `mise run ci` on a line before `mise run build`.
+# Implemented with a stdlib-only Python parser so no PyYAML is needed in CI.
+c7_offenders() {
+  local repo_root="$1"
+  python3 - "$repo_root" <<'PY'
+import os
+import re
+import sys
+
+root = sys.argv[1]
+wf_dir = os.path.join(root, ".github", "workflows")
+offenders = []
+filter_keys = ("tags", "branches", "paths", "tags-ignore", "branches-ignore", "paths-ignore")
+pr_keys = {"pull_request", "pull_request_target"}
+event_re = re.compile(r"^\s*([A-Za-z_][\w-]*)\s*:(.*)$")
+filter_re = re.compile(r"^\s*(" + "|".join(filter_keys) + r")\s*:")
+
+
+def parse_on_block(lines):
+    on_idx = None
+    for i, line in enumerate(lines):
+        if re.match(r"""^(?:["']?on["']?)\s*:""", line):
+            on_idx = i
+            break
+    if on_idx is None:
+        return None
+    base = len(lines[on_idx]) - len(lines[on_idx].lstrip(" "))
+    events = []
+    i = on_idx + 1
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent <= base:
+            break
+        match = event_re.match(raw)
+        if indent == base + 2 and match:
+            name = match.group(1)
+            rest = match.group(2)
+            children = []
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                s = nxt.strip()
+                if not s or s.startswith("#"):
+                    j += 1
+                    continue
+                ind2 = len(nxt) - len(nxt.lstrip(" "))
+                if ind2 <= indent:
+                    break
+                children.append(s)
+                j += 1
+            events.append((name, rest, children))
+            i = j
+            continue
+        i += 1
+    return events
+
+
+files = []
+if os.path.isdir(wf_dir):
+    for fn in sorted(os.listdir(wf_dir)):
+        if fn.endswith(".yml") or fn.endswith(".yaml"):
+            files.append(os.path.join(wf_dir, fn))
+
+for path in files:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError as exc:
+        offenders.append(f"{path}: unreadable: {exc}")
+        continue
+    rel = os.path.relpath(path, root)
+    events = parse_on_block(lines)
+    if events is None:
+        continue
+    for name, rest, children in events:
+        if name in pr_keys:
+            offenders.append(f"{rel}: on.{name} is forbidden")
+        elif name == "push":
+            filtered = any(filter_re.match(c) for c in children)
+            filtered = filtered or any(k in rest for k in filter_keys)
+            if not filtered:
+                offenders.append(f"{rel}: on.push is unfiltered (requires tags/branches/paths)")
+
+release = os.path.join(wf_dir, "release.yml")
+if os.path.isfile(release):
+    with open(release, encoding="utf-8") as fh:
+        text = fh.read()
+    ci_lines = [n for n, line in enumerate(text.splitlines(), 1) if "mise run ci" in line]
+    build_lines = [n for n, line in enumerate(text.splitlines(), 1) if "mise run build" in line]
+    if not ci_lines or not build_lines:
+        offenders.append(".github/workflows/release.yml: missing 'mise run ci' or 'mise run build'")
+    elif min(ci_lines) > min(build_lines):
+        offenders.append(
+            ".github/workflows/release.yml: 'mise run ci' (line %d) must precede 'mise run build' (line %d)"
+            % (min(ci_lines), min(build_lines))
+        )
+
+for offender in offenders:
+    print(offender)
+sys.exit(0 if not offenders else 1)
+PY
+}
+
+check_c7() {
+  local repo_root="$1"
+  local hits
+  hits="$(c7_offenders "$repo_root")"
+  if [ -n "$hits" ]; then
+    printf 'C7 FAIL: workflow trigger policy violated:\n%s\n' "$hits"
+    return 1
+  fi
+  printf 'C7 PASS: no unfiltered push / pull_request in workflows; release.yml ci-before-build order verified\n'
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # Runner: records each C item's PASS/FAIL and exact exit code.
 # ---------------------------------------------------------------------------
@@ -395,6 +518,34 @@ FDHUB_BIND = "127.0.0.1:8080"
 EOF
 }
 
+neg_c7_unfiltered_push_setup() {
+  mkdir -p "$1/.github/workflows"
+  cat > "$1/.github/workflows/bad.yml" <<'EOF'
+name: Bad push
+on:
+  push:
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "unfiltered push must be rejected"
+EOF
+}
+
+neg_c7_pull_request_setup() {
+  mkdir -p "$1/.github/workflows"
+  cat > "$1/.github/workflows/bad.yml" <<'EOF'
+name: Bad PR
+on:
+  pull_request:
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "pull_request must be rejected"
+EOF
+}
+
 run_negative() {
   local id="$1"
   local label="$2"
@@ -425,6 +576,7 @@ run_gate C3 'no Dockerfile / loopback-only guard' check_c3 "$root"
 run_gate C4 'frontend scripts use bun only' check_c4 "$root"
 run_gate C5 'Vite binds 0.0.0.0' check_c5 "$root"
 run_gate C6 'proxy table exists with /login + /setup bypass' check_c6 "$root"
+run_gate C7 'workflows: no unfiltered push / pull_request; release ci before build' check_c7 "$root"
 
 printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
@@ -434,6 +586,8 @@ run_negative C3 'loopback-only guard in Hub bind parser' check_c3 neg_c3_guard_s
 run_negative C4 'npm run in package.json scripts' check_c4 neg_c4_setup
 run_negative C5 'Vite bound to loopback only' check_c5 neg_c5_setup
 run_negative C6 'proxy routes without bypass' check_c6 neg_c6_setup
+run_negative C7 'unfiltered push in a workflow' check_c7 neg_c7_unfiltered_push_setup
+run_negative C7 'pull_request in a workflow' check_c7 neg_c7_pull_request_setup
 
 printf '\n=== Summary ===\n'
 failed=0

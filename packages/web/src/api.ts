@@ -68,6 +68,9 @@ export const RESCAN_NOT_FOUND_MESSAGE = '未找到该节点，请刷新设备列
 /** Where the setup token comes from; Hub prints it once on `stderr`. */
 export const SETUP_TOKEN_HINT = '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；该 token 只在首次创建时生成，重启不会更换）'
 
+/** Second first-run hint: the same token is available from a 0600 file. */
+export const SETUP_TOKEN_FILE_HINT = '首设令牌写在服务端数据目录的 setup-token.txt（权限 0600）；设置密码成功后该文件立即删除。'
+
 export function formatDeviceTime(millis: number | null): string {
   if (millis === null) {
     return '—'
@@ -121,6 +124,13 @@ export const INITIALIZED_HEADER = 'x-foundry-initialized'
 export interface SessionState {
   kind: 'authenticated' | 'unauthenticated' | 'uninitialized'
   external_access: boolean
+}
+
+/** Join-token row returned by `GET /api/tokens` (never includes plaintext). */
+export interface TokenView {
+  token_id: string
+  created_at: number
+  used_at: number | null
 }
 
 export async function probeInitialized(): Promise<SessionState> {
@@ -292,5 +302,50 @@ export async function changePassword(currentPassword: string, newPassword: strin
   })
   if (!response.ok) {
     throw new Error(`修改密码失败：HTTP ${response.status}`)
+  }
+}
+
+export async function fetchTokens(): Promise<TokenView[]> {
+  const response = await fetch('/api/tokens', { credentials: 'same-origin' })
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`)
+  }
+  const payload: { tokens: TokenView[] } = await response.json()
+  return payload.tokens
+}
+
+/** Plaintext token is returned only here; the list endpoint never sees it. */
+export async function createToken(): Promise<{ token_id: string, token: string }> {
+  const response = await fetch('/api/tokens', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+  })
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`)
+  }
+  const payload: { token_id: string, token: string } = await response.json()
+  return { token_id: payload.token_id, token: payload.token }
+}
+
+export async function revokeToken(tokenId: string): Promise<void> {
+  const response = await fetch(`/api/tokens/${encodeURIComponent(tokenId)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  })
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (response.status === 404) {
+    throw new Error('未找到该令牌')
+  }
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`)
   }
 }

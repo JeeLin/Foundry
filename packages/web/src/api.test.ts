@@ -3,9 +3,11 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
   changePassword,
+  createToken,
   EXTERNAL_ACCESS_WARNING,
   fetchAgents,
   fetchDevices,
+  fetchTokens,
   formatDeviceTime,
   INITIALIZATION_MESSAGE,
   INITIALIZED_HEADER,
@@ -17,8 +19,10 @@ import {
   rescanAgents,
   RESCAN_CONFLICT_MESSAGE,
   RESCAN_NOT_FOUND_MESSAGE,
+  revokeToken,
   SESSION_EXPIRED_MESSAGE,
   setup,
+  SETUP_TOKEN_FILE_HINT,
   SETUP_TOKEN_HINT,
 } from './api'
 import {
@@ -59,6 +63,12 @@ describe('setup token hint', () => {
   it('names Hub stderr as the token origin', () => {
     expect(SETUP_TOKEN_HINT).toBe(
       '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；该 token 只在首次创建时生成，重启不会更换）',
+    )
+  })
+
+  it('also points to the 0600 setup-token file that setup removes', () => {
+    expect(SETUP_TOKEN_FILE_HINT).toBe(
+      '首设令牌写在服务端数据目录的 setup-token.txt（权限 0600）；设置密码成功后该文件立即删除。',
     )
   })
 
@@ -713,5 +723,77 @@ describe('real Hub HTTP contract', () => {
         created_at: '2026-11-27T01:02:03.000Z',
       },
     ])
+  })
+})
+
+describe('join token transport', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('lists token views with a same-origin read', async () => {
+    const tokens = [
+      { token_id: 'id-unused', created_at: 1000, used_at: null },
+      { token_id: 'id-used', created_at: 2000, used_at: 3000 },
+    ]
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ tokens }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchTokens()).resolves.toEqual(tokens)
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/tokens')
+    expect(fetchMock.mock.calls.at(0)?.at(1)).toEqual({ credentials: 'same-origin' })
+  })
+
+  it('posts a token creation request and returns its one-time plaintext', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ token_id: 'generated-id', token: 'plain-token' }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(createToken()).resolves.toEqual({ token_id: 'generated-id', token: 'plain-token' })
+    expectPostRequest(fetchMock, '/api/tokens')
+  })
+
+  it('deletes the encoded token id with a same-origin request', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(revokeToken('id/with slash')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/tokens/id%2Fwith%20slash')
+    expect(fetchMock.mock.calls.at(0)?.at(1)).toEqual({
+      method: 'DELETE',
+      credentials: 'same-origin',
+    })
+  })
+
+  it.each([
+    { name: 'list 401', call: () => fetchTokens(), message: SESSION_EXPIRED_MESSAGE },
+    { name: 'create 401', call: () => createToken(), message: SESSION_EXPIRED_MESSAGE },
+    { name: 'revoke 401', call: () => revokeToken('id'), message: SESSION_EXPIRED_MESSAGE },
+  ])('reports $name as session expiry', async ({ call, message }) => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(call()).rejects.toThrow(message)
+  })
+
+  it.each([
+    { name: 'list 5xx', call: () => fetchTokens(), message: 'HTTP 503' },
+    { name: 'create 5xx', call: () => createToken(), message: 'HTTP 503' },
+    { name: 'revoke 5xx', call: () => revokeToken('id'), message: 'HTTP 503' },
+  ])('reports $name with its status', async ({ call, message }) => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 503 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(call()).rejects.toThrow(message)
+  })
+
+  it('reports a missing token on revoke 404', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 404 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(revokeToken('missing')).rejects.toThrow('未找到该令牌')
   })
 })
