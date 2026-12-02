@@ -30,7 +30,6 @@ type WorkspaceProps = {
   events: ConversationEvent[]
   loading: boolean
   error?: string
-  sendable?: boolean
 }
 
 function mountWorkspace(props: Partial<WorkspaceProps> = {}): ReturnType<typeof mount> {
@@ -112,85 +111,15 @@ describe('ConversationWorkspace', () => {
     expect(events[3]!.attributes('data-kind')).toBe('plan')
   })
 
-  it('keeps the composer disabled until there is text to send', async () => {
-    const wrapper = mountWorkspace({ sessionId: 'sess-1', events: [], loading: false, sendable: true })
-    const button = wrapper.get('button[type="submit"]')
-    // Empty input is the only reason it is disabled; it is not pre-disabled.
-    expect(button.attributes('disabled')).toBeDefined()
-
-    await wrapper.get('#fd-conversation-input').setValue('你好')
-    expect(button.attributes('disabled')).toBeUndefined()
-
-    await wrapper.get('#fd-conversation-input').setValue('   ')
-    expect(button.attributes('disabled')).toBeDefined()
-  })
-
-  it('keeps the draft until the parent acknowledges with a new event', async () => {
-    const wrapper = mount(ConversationWorkspace, {
-      props: { sessionId: 'sess-1', events: [], loading: false, sendable: true },
-    })
-    const input = wrapper.get('#fd-conversation-input')
-    await input.setValue('要保住的内容')
-    await input.trigger('keydown', { key: 'Enter' })
-
-    expect(wrapper.emitted('send')).toEqual([['要保住的内容']])
-    // Nothing came back yet: the text is still there, so a failed send loses nothing.
-    expect((input.element as HTMLTextAreaElement).value).toBe('要保住的内容')
-
-    await wrapper.setProps({
-      events: [{ seq: 1, kind: 'user_message', text: '要保住的内容', tool_call: null }],
-    })
-    expect((input.element as HTMLTextAreaElement).value).toBe('')
-
-    // A second message in the same session clears it again, so a follow-up
-    // never has to be typed twice.
-    await input.setValue('第二条')
-    await wrapper.setProps({
-      events: [
-        { seq: 1, kind: 'agent_message', text: '好', tool_call: null },
-        { seq: 2, kind: 'agent_message', text: '再一条', tool_call: null },
-      ],
-    })
-    expect((input.element as HTMLTextAreaElement).value).toBe('')
-  })
-
-  it('sends with Enter, inserts a newline with Shift+Enter and keeps the draft on failure', async () => {
-    const wrapper = mountWorkspace({ sessionId: 'sess-1', events: [], loading: false, sendable: true })
-    const input = wrapper.get('#fd-conversation-input')
-
-    await input.setValue('第一行')
-    await input.trigger('keydown', { key: 'Enter', shiftKey: true })
-    expect(wrapper.emitted('send')).toBeUndefined()
-    expect((input.element as HTMLTextAreaElement).value).toBe('第一行')
-
-    await input.trigger('keydown', { key: 'Enter' })
-    expect(wrapper.emitted('send')).toEqual([['第一行']])
-    // Clearing waits for the acknowledged event, not for the keystroke.
-    expect((input.element as HTMLTextAreaElement).value).toBe('第一行')
-
-    // A composing keystroke belongs to the IME, not to us.
-    await input.setValue('にほんご')
-    await input.trigger('keydown', { key: 'Enter', isComposing: true })
-    expect(wrapper.emitted('send')).toHaveLength(1)
-    expect((input.element as HTMLTextAreaElement).value).toBe('にほんご')
-  })
-
-  it('submits the form as well, and refuses an empty draft', async () => {
-    const wrapper = mountWorkspace({ sessionId: 'sess-1', events: [], loading: false, sendable: true })
-    await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('send')).toBeUndefined()
-
-    await wrapper.get('#fd-conversation-input').setValue('从表单发送')
-    await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('send')).toEqual([['从表单发送']])
-  })
-
-  it('tells the user sending is not open yet instead of faking a transport', () => {
+  it('keeps the composer as a read-only visual placeholder until sending exists', () => {
     const wrapper = mountWorkspace({ sessionId: 'sess-1', events: [], loading: false })
+    const composer = wrapper.get('.fd-conversation__composer')
+    expect(composer.get('textarea').attributes('disabled')).toBeDefined()
+    expect(composer.get('textarea').attributes('placeholder')).toBe('会话发送暂不可用')
     expect(wrapper.get('.fd-conversation__actions .fd-state-line').text()).toBe(
       '会话发送将在后续里程碑开放',
     )
-    expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('button[type="submit"]')).toHaveLength(0)
   })
 
   it('renders a failed tool call as failed, not as a plain message', () => {

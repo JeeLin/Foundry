@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import DeviceOverview from './DeviceOverview.vue'
 import DeviceTable from './DeviceTable.vue'
-import { AGENT_STATE_MISSING, AGENT_STATE_READY, AGENT_STATE_UNAVAILABLE } from '../agent-state'
+import { AGENT_STATE_MISSING, AGENT_STATE_UNAVAILABLE } from '../agent-state'
 import { DEVICE_STATUS_ONLINE, DEVICE_STATUS_OFFLINE, type DeviceView } from '../device-status'
 import type { AgentView } from '../api'
+import { agentFixture as agent } from '../fixtures.test-helper'
 
 const devices: DeviceView[] = [
   {
@@ -24,19 +25,6 @@ const devices: DeviceView[] = [
     created_at: '2026-12-01 10:00:00',
   },
 ]
-
-const agent = (overrides: Partial<AgentView> = {}): AgentView => ({
-  scan_id: 'scan-1',
-  node_id: 'node-a',
-  agent_id: 'dsh',
-  state: AGENT_STATE_READY,
-  capabilities: ['session/list'],
-  note: null,
-  detected_bin: '/usr/local/bin/dsh',
-  is_custom: false,
-  scanned_at: '2026-12-02 10:00:00',
-  ...overrides,
-})
 
 const baseProps = { devices, loading: false }
 

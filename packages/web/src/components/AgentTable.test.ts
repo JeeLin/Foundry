@@ -187,9 +187,9 @@ describe('AgentTable', () => {
     expect(wrapper.emitted('rescan')).toEqual([[{ nodeId: 'node-a' }]])
   })
 
-  it('emits a trimmed manual-bin rescan payload and keeps typed text in sync with binInput', async () => {
+  it('emits a trimmed manual-bin rescan payload from the local bin field', async () => {
     const wrapper = mount(AgentTable, {
-      props: { agents: [], loading: false, nodeId: 'node-b', binInput: '' },
+      props: { agents: [], loading: false, nodeId: 'node-b' },
     })
     const input = wrapper.get('[data-agent-bin-input]')
     ;(input.element as HTMLInputElement).value = '  /opt/bin/custom  '
@@ -198,12 +198,6 @@ describe('AgentTable', () => {
     expect(wrapper.emitted('rescan')).toEqual([
       [{ nodeId: 'node-b', bin: '/opt/bin/custom' }],
     ])
-
-    await wrapper.setProps({ binInput: '/updated/bin' })
-    expect((wrapper.get('[data-agent-bin-input]').element as HTMLInputElement).value).toBe('/updated/bin')
-
-    await wrapper.setProps({ binInput: undefined })
-    expect((wrapper.get('[data-agent-bin-input]').element as HTMLInputElement).value).toBe('')
   })
 
   it('disables the controls while a rescan is in flight and shows visible feedback', () => {

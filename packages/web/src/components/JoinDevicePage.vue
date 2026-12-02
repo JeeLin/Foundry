@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { formatDeviceTime, type TokenView } from '../api'
+import { LOADING_TEXT } from '../text'
 
 interface Props {
   tokens: TokenView[]
@@ -34,9 +35,10 @@ const copiedTarget = ref<string | undefined>(undefined)
 /** The row awaiting a second click; revocation is destructive, so it asks. */
 const pendingRevoke = ref<string | undefined>(undefined)
 
-const cliCommand = 'fdcli'
+const CLI_BINARY = 'fdcli'
+const cliCommand = CLI_BINARY
 const joinCommand = computed(
-  () => `fdcli join --hub ${props.hubUrl} --token ${props.feedback ?? '<token>'}`,
+  () => `${CLI_BINARY} join --hub ${props.hubUrl} --token ${props.feedback ?? '<token>'}`,
 )
 const unusedCount = computed(() => props.tokens.filter((token) => token.used_at === null).length)
 const hasTokens = computed(() => props.tokens.length > 0)
@@ -80,7 +82,7 @@ function confirmRevoke(tokenId: string): void {
         接入一台设备
       </h2>
       <p class="fd-page__description">
-        在设备上装一次 <code class="fd-code">fdcli</code>，用一次性令牌完成首次准入；之后靠设备自己的密钥。
+        在设备上装一次 <code class="fd-code">{{ CLI_BINARY }}</code>，用一次性令牌完成首次准入；之后靠设备自己的密钥。
       </p>
     </header>
 
@@ -120,7 +122,7 @@ function confirmRevoke(tokenId: string): void {
       class="fd-hint"
       data-join-loading
     >
-      加载中…
+      {{ LOADING_TEXT }}
     </p>
 
     <template v-else>

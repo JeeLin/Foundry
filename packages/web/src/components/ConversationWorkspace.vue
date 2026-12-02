@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
 import type { ConversationEvent } from '../api'
 import ToolCallCard from './ToolCallCard.vue'
 
@@ -11,58 +10,19 @@ interface Props {
   events: ConversationEvent[]
   loading: boolean
   error?: string
-  /** Sending is inert until a real session transport exists (later milestone). */
-  sendable?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   sessionId: undefined,
   sessionLabel: undefined,
   error: undefined,
-  sendable: false,
 })
 
 const emit = defineEmits<{
   /** Carries the id so the owner never has to guess which session failed. */
   (event: 'retry', sessionId: string): void
   (event: 'browse-agents'): void
-  (event: 'send', text: string): void
 }>()
-
-const draft = ref('')
-
-/**
- * The parent owns the transport. It acknowledges an accepted send by growing
- * `events`, which is the only moment the draft may be dropped — a rejected
- * send keeps the text so nothing typed is ever lost.
- */
-watch(
-  () => props.events.length,
-  () => {
-    draft.value = ''
-  },
-)
-
-const canSend = computed(() => draft.value.trim() !== '' && props.sendable)
-
-function submit(): void {
-  if (!canSend.value) {
-    return
-  }
-  emit('send', draft.value)
-}
-
-/**
- * `Enter` sends and `Shift+Enter` inserts a newline. IME composition must not
- * be interrupted, so a composing keystroke is left to the input method.
- */
-function onKeydown(event: KeyboardEvent): void {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) {
-    return
-  }
-  event.preventDefault()
-  submit()
-}
 </script>
 
 <template>
@@ -150,38 +110,26 @@ function onKeydown(event: KeyboardEvent): void {
         </li>
       </ol>
 
-      <form
-        class="fd-conversation__composer"
-        @submit.prevent="submit"
-      >
+      <div class="fd-conversation__composer">
         <label
           class="fd-visually-hidden"
           for="fd-conversation-input"
         >发送给 agent 的消息</label>
         <textarea
           id="fd-conversation-input"
-          v-model="draft"
           class="fd-conversation__input"
           rows="3"
-          placeholder="Enter 发送，Shift+Enter 换行"
-          @keydown="onKeydown"
+          placeholder="会话发送暂不可用"
+          :disabled="true"
         />
         <div class="fd-conversation__actions">
           <p
-            v-if="!props.sendable"
             class="fd-state-line"
           >
             会话发送将在后续里程碑开放
           </p>
-          <button
-            class="fd-button"
-            type="submit"
-            :disabled="!canSend"
-          >
-            发送
-          </button>
         </div>
-      </form>
+      </div>
     </template>
 
     <div

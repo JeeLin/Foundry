@@ -4,6 +4,7 @@ import AgentTable from './AgentTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
 import type { AgentView } from '../api'
 import { AGENT_STATE_READY } from '../agent-state'
+import { LOADING_TEXT } from '../text'
 
 const STATUS_PRESENTATION = {
   [DEVICE_STATUS_ONLINE]: { label: '在线', className: 'fd-status--online' },
@@ -127,7 +128,7 @@ function agentSummary(nodeId: string): string {
       v-else-if="loading"
       class="fd-empty"
     >
-      加载中…
+      {{ LOADING_TEXT }}
     </p>
     <!-- 空态不是"卡片里的一句话"：没有内容时，这一屏就是引导页本身。 -->
     <div

@@ -75,7 +75,6 @@ describe('toCardModel', () => {
     expect(model.toolName).toBe(MISSING_VALUE)
     expect(model.input).toBe(MISSING_VALUE)
     expect(model.output).toBe(MISSING_VALUE)
-    expect(model.output).toBe('—')
   })
 
   it('tones failed and running calls differently from finished ones', () => {

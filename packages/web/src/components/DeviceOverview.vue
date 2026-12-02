@@ -3,6 +3,7 @@ import DeviceTable from './DeviceTable.vue'
 import type { AgentView } from '../api'
 import type { DeviceView } from '../device-status'
 import { AGENT_STATE_PRESENTATION } from '../agent-state'
+import { AGENT_LOADING_TEXT, AGENT_READ_ERROR_PREFIX } from '../text'
 
 interface Props {
   devices: DeviceView[]
@@ -81,14 +82,14 @@ function expandedAgents(): AgentView[] {
         class="fd-state-line"
         data-state="agents-loading"
       >
-        正在读取 agent…
+        {{ AGENT_LOADING_TEXT }}
       </p>
       <p
         v-else-if="props.agentsError"
         class="fd-error"
         role="alert"
       >
-        读取 agent 失败：{{ props.agentsError }}
+        {{ AGENT_READ_ERROR_PREFIX }}{{ props.agentsError }}
       </p>
       <p
         v-else-if="expandedAgents().length === 0"

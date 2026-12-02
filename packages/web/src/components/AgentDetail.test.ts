@@ -9,20 +9,7 @@ import {
   AGENT_STATE_UNKNOWN,
   type AgentState,
 } from '../agent-state'
-import type { AgentView } from '../api'
-
-const agent = (overrides: Partial<AgentView> = {}): AgentView => ({
-  scan_id: 'scan-1',
-  node_id: 'node-a',
-  agent_id: 'dsh',
-  state: AGENT_STATE_READY,
-  capabilities: ['session/list', 'session/resume'],
-  note: null,
-  detected_bin: '/usr/local/bin/dsh',
-  is_custom: false,
-  scanned_at: '2026-12-02 10:00:00',
-  ...overrides,
-})
+import { agentFixture as agent } from '../fixtures.test-helper'
 
 describe('AgentDetail', () => {
   it.each([

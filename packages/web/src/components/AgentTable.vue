@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { ref } from 'vue'
 import type { AgentView } from '../api'
 import { agentFacts } from '../agent-facts'
+import { AGENT_READ_ERROR_PREFIX, LOADING_TEXT } from '../text'
 
 const props = defineProps<{
   agents: AgentView[]
   loading: boolean
   error?: string
-  binInput?: string
   /** The scope label; per-agent rows also need the node the rescan targets. */
   nodeId: string
   /** The owner issues the POST and reports its lifecycle back through these props. */
@@ -20,14 +20,8 @@ const emit = defineEmits<{
   rescan: [{ nodeId: string, bin?: string }]
 }>()
 
-const bin = ref(props.binInput ?? '')
-
-watch(
-  () => props.binInput,
-  (value) => {
-    bin.value = value ?? ''
-  },
-)
+// The toolbar owns its own optional bin value; no caller mirrors it in.
+const bin = ref('')
 
 function targetNodeId(agent: AgentView | null): string {
   // A single-device panel rescans that device; the all-agents page has to use
@@ -91,7 +85,7 @@ function submitRescan(agent: AgentView | null = null): void {
         class="fd-error"
         role="alert"
       >
-        读取 agent 失败：{{ error }}
+        {{ AGENT_READ_ERROR_PREFIX }}{{ error }}
       </p>
       <button
         class="fd-button fd-button--quiet"
@@ -108,7 +102,7 @@ function submitRescan(agent: AgentView | null = null): void {
       v-else-if="loading"
       class="fd-empty"
     >
-      加载中…
+      {{ LOADING_TEXT }}
     </p>
     <div
       v-else-if="agents.length === 0"
