@@ -729,6 +729,35 @@ describe('App', () => {
     expect(vm.deviceLoad.current).toBeUndefined()
   })
 
+  it('does not write a stale error into the next session after logout', async () => {
+    let rejectDevices: ((reason?: unknown) => void) | undefined
+    mockedFetch.mockImplementationOnce(() => new Promise<DeviceRecord[]>((_resolve, reject) => {
+      rejectDevices = reject
+    }))
+    const wrapper = mount(App)
+    await vi.waitFor(() => expect(wrapper.find('#fd-password').exists()).toBe(true))
+    await wrapper.get('#fd-password').setValue('secret')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(1))
+    expect(rejectDevices).toBeDefined()
+
+    await wrapper.get('#fd-logout').trigger('click')
+    await vi.waitFor(() => expect(mockedLogout).toHaveBeenCalledTimes(1))
+    expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
+
+    // A fresh loader starts immediately; the old in-flight slot is gone. The
+    // old request still rejects with a plain (non-expiry) error afterwards.
+    const loader = (wrapper.vm as unknown as { loadDevices(): Promise<void> }).loadDevices
+    void loader.call(wrapper.vm)
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
+    rejectDevices?.(new Error('old session failure'))
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as { deviceError: string | undefined }
+    expect(vm.deviceError).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('returns to login when a session read reports an expired session', async () => {
     const wrapper = await login()
     mockedFetchSessions.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
@@ -771,6 +800,52 @@ describe('App', () => {
     // 列表失败只影响侧栏会话，不影响已经渲染的设备页能力。
     expect(mockedFetchSessions).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-page="conversation-workspace"]').exists()).toBe(true)
+  })
+
+  it('shares one loader lifecycle across sessions, events and tokens', async () => {
+    const wrapper = await login()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      sessionError: string | undefined
+      sessionEventsError: string | undefined
+      tokenError: string | undefined
+      sessionsLoading: boolean
+      sessionEventsLoading: boolean
+      tokensLoading: boolean
+      tokenErrorRetryable: boolean
+      loadSessions(): Promise<void>
+      loadSessionEvents(id: string): Promise<void>
+      loadTokens(): Promise<void>
+    }
+
+    // Each loader's failure goes through the same error-clear/loading/error/prefix path.
+    mockedFetchSessions.mockRejectedValueOnce(new Error('sessions down'))
+    mockedFetchSessionEvents.mockRejectedValueOnce(new Error('events down'))
+    mockedFetchTokens.mockRejectedValueOnce(new Error('tokens down'))
+    await vm.loadSessions()
+    await vm.loadSessionEvents('sess-1')
+    await vm.loadTokens()
+    expect(vm.sessionError).toBe('读取会话失败：sessions down')
+    expect(vm.sessionEventsError).toBe('读取会话事件失败：events down')
+    expect(vm.tokenError).toBe('读取令牌失败：tokens down')
+    expect(vm.tokenErrorRetryable).toBe(true)
+    expect(vm.sessionsLoading).toBe(false)
+    expect(vm.sessionEventsLoading).toBe(false)
+    expect(vm.tokensLoading).toBe(false)
+
+    // A successful re-entry clears every previous error before reading again,
+    // and the token-only retryability flag is reset by the same helper.
+    mockedFetchSessions.mockResolvedValueOnce([])
+    mockedFetchSessionEvents.mockResolvedValueOnce([])
+    mockedFetchTokens.mockResolvedValueOnce([])
+    await vm.loadSessions()
+    expect(vm.sessionError).toBeUndefined()
+    await vm.loadSessionEvents('sess-1')
+    expect(vm.sessionEventsError).toBeUndefined()
+    await vm.loadTokens()
+    expect(vm.tokenError).toBeUndefined()
+    expect(vm.tokenErrorRetryable).toBe(false)
+    wrapper.unmount()
   })
 
   it('collapses the sidebar, persists the choice and survives a reload', async () => {

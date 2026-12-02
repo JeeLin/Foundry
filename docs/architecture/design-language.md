@@ -93,7 +93,7 @@ bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边�
   块与块之间仍从 `--fd-space-3` 起，保持信息密度的层次。
 - 圆角：`--fd-radius-sm`=3px（标签、状态点外框）、`--fd-radius`=6px（默认）、
   `--fd-radius-lg`=10px（弹层、大卡片）。边框宽度 `--fd-border-width`=1px。
-- 布局宽度：`--fd-sidebar-width`=224px、`--fd-sidebar-width-collapsed`=56px。
+- 布局宽度：`--fd-sidebar-width`=240px、`--fd-sidebar-width-collapsed`=52px。
 - 动效：`--fd-duration-fast`=120ms、`--fd-duration-base`=180ms、`--fd-ease`；
   `prefers-reduced-motion: reduce` 下两个时长归零，不依赖动效也能完整理解界面。
 - 页面外壳 `.fd-shell`：登录后是**满宽 app frame**——`grid`、无内边距、无最大宽，

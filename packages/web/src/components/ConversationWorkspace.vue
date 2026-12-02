@@ -58,7 +58,7 @@ const emit = defineEmits<{
         正在读取事件…
       </p>
       <div
-        v-else-if="props.error && props.sessionId"
+        v-else-if="props.error"
         class="fd-error-block"
       >
         <span class="fd-error">{{ props.error }}</span>

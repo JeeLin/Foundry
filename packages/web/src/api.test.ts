@@ -11,6 +11,7 @@ import {
   fetchSessions,
   fetchTokens,
   formatDeviceTime,
+  HTTP_CONFLICT,
   INITIALIZATION_MESSAGE,
   INITIALIZED_HEADER,
   login,
@@ -511,6 +512,10 @@ describe('renameDevice', () => {
 describe('rescanAgents', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it('names the conflict status instead of using a bare literal', () => {
+    expect(HTTP_CONFLICT).toBe(409)
   })
 
   it('posts the exact compiled-in rescan body with the session cookie', async () => {

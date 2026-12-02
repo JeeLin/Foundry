@@ -1,4 +1,10 @@
-import { TOOL_CALL_COMPLETED, TOOL_CALL_FAILED, type ToolCallView } from './api'
+import {
+  TOOL_CALL_COMPLETED,
+  TOOL_CALL_FAILED,
+  TOOL_CALL_IN_PROGRESS,
+  TOOL_CALL_PENDING,
+  type ToolCallView,
+} from './api'
 
 /** Renders a missing field as `—`; the card never invents a value. */
 export const MISSING_VALUE = '—'
@@ -19,9 +25,9 @@ export function outcomeLabel(state: ToolCallView['state']): string {
       return '完成'
     case TOOL_CALL_FAILED:
       return '失败'
-    case 'in_progress':
+    case TOOL_CALL_IN_PROGRESS:
       return '进行中'
-    case 'pending':
+    case TOOL_CALL_PENDING:
       return '等待中'
     default:
       return state

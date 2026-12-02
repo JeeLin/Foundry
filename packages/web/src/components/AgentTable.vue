@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import type { AgentView } from '../api'
 import { agentFacts } from '../agent-facts'
-import { AGENT_READ_ERROR_PREFIX, LOADING_TEXT } from '../text'
+import { AGENT_READ_ERROR_PREFIX, LOADING_TEXT, RESCAN_LOADING_TEXT } from '../text'
 
 const props = defineProps<{
   agents: AgentView[]
@@ -32,9 +32,20 @@ function targetNodeId(agent: AgentView | null): string {
 function submitRescan(agent: AgentView | null = null): void {
   // The button is disabled while a rescan is in flight; this guard keeps a
   // programmatic emit from racing an already pending request.
+  if (props.rescanning === true) {
+    return
+  }
   const trimmed = bin.value.trim()
   const nodeId = targetNodeId(agent)
   emit('rescan', trimmed === '' ? { nodeId } : { nodeId, bin: trimmed })
+}
+
+// Each row renders the same facts in six cells; format once per agent so all
+// cells stay in sync when the presentation rules change.
+const rows = computed(() => agentsWithFacts(props.agents))
+
+function agentsWithFacts(agents: AgentView[]) {
+  return agents.map((agent) => ({ agent, facts: agentFacts(agent) }))
 }
 </script>
 
@@ -64,7 +75,7 @@ function submitRescan(agent: AgentView | null = null): void {
         data-agent-rescan-button
         @click="submitRescan()"
       >
-        {{ rescanning === true ? '重扫提交中…' : '重新扫描' }}
+        {{ rescanning === true ? RESCAN_LOADING_TEXT : '重新扫描' }}
       </button>
       <span
         v-if="rescanFeedback"
@@ -171,49 +182,49 @@ function submitRescan(agent: AgentView | null = null): void {
         </thead>
         <tbody>
           <tr
-            v-for="agent in agents"
-            :key="agent.scan_id"
+            v-for="row in rows"
+            :key="row.agent.scan_id"
           >
             <td class="fd-table__id">
-              {{ agent.node_id }}
+              {{ row.agent.node_id }}
             </td>
             <td class="fd-table__id">
-              {{ agent.agent_id }}
+              {{ row.agent.agent_id }}
             </td>
             <td>
               <span
                 class="fd-status"
-                :class="agentFacts(agent).stateClass"
+                :class="row.facts.stateClass"
               >
                 <span
                   class="fd-status-dot"
                   aria-hidden="true"
                 />
-                <span>{{ agentFacts(agent).stateLabel }}</span>
+                <span>{{ row.facts.stateLabel }}</span>
               </span>
               <span
-                v-if="agent.is_custom"
+                v-if="row.agent.is_custom"
                 class="fd-agent-panel__badge"
               >
                 手填
               </span>
             </td>
             <td class="fd-table__id">
-              {{ agentFacts(agent).detectedBin }}
+              {{ row.facts.detectedBin }}
             </td>
-            <td>{{ agentFacts(agent).note }}</td>
-            <td>{{ agentFacts(agent).capabilities }}</td>
+            <td>{{ row.facts.note }}</td>
+            <td>{{ row.facts.capabilities }}</td>
             <td class="fd-table__time">
-              {{ agentFacts(agent).scannedAt }}
+              {{ row.facts.scannedAt }}
             </td>
             <td class="fd-agent-table__actions">
               <button
                 class="fd-button fd-button--quiet"
                 type="button"
                 :disabled="rescanning === true"
-                :aria-label="`重扫 ${agent.agent_id} @ ${agent.node_id}`"
-                :data-agent-row-rescan="agent.scan_id"
-                @click="submitRescan(agent)"
+                :aria-label="`重扫 ${row.agent.agent_id} @ ${row.agent.node_id}`"
+                :data-agent-row-rescan="row.agent.scan_id"
+                @click="submitRescan(row.agent)"
               >
                 重扫
               </button>

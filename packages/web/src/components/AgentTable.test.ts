@@ -233,4 +233,17 @@ describe('AgentTable', () => {
     await button.trigger('click')
     expect(wrapper.emitted('rescan')).toEqual([[{ nodeId: 'node-a' }]])
   })
+
+  it('does not emit a rescan while one is already in flight', async () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents, loading: false, nodeId: 'node-a', rescanning: true },
+    })
+    // Dispatch on the DOM directly: Vue Test Utils skips `trigger` on a
+    // disabled element, so this proves the function guard, not the template.
+    ;(wrapper.get('[data-agent-rescan-button]').element as HTMLButtonElement).disabled = false
+    ;(wrapper.get('[data-agent-row-rescan]').element as HTMLButtonElement).disabled = false
+    await wrapper.get('[data-agent-rescan-button]').trigger('click')
+    await wrapper.get('[data-agent-row-rescan]').trigger('click')
+    expect(wrapper.emitted('rescan')).toBeUndefined()
+  })
 })

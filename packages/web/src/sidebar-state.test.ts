@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  SIDEBAR_NARROW_QUERY,
   SIDEBAR_STORAGE_KEY,
   initCollapsed,
   isNarrowViewport,
@@ -13,6 +14,10 @@ function storageWith(value: string | null): Pick<Storage, 'getItem'> {
 }
 
 describe('sidebar collapse state', () => {
+  it('uses the same narrow breakpoint as components.css (720px)', () => {
+    expect(SIDEBAR_NARROW_QUERY).toBe('(max-width: 720px)')
+  })
+
   it('prefers the stored choice and falls back to the viewport', () => {
     expect(resolveCollapsed('true', false)).toBe(true)
     expect(resolveCollapsed('false', true)).toBe(false)

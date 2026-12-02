@@ -44,6 +44,17 @@ describe('PageShell', () => {
     }
   })
 
+  it('keeps title and label semantics aligned for both nav groups', () => {
+    const shell = mountShell()
+    for (const item of shell.findAll('.fd-navitem')) {
+      const id = item.attributes('id') ?? ''
+      const key = id.replace('fd-nav-', '')
+      expect(item.attributes('title')).toBe(item.get('.fd-navitem__label').text())
+      expect(item.find('.fd-navitem__icon').exists()).toBe(true)
+      expect(key.length).toBeGreaterThan(0)
+    }
+  })
+
   it('renders one nav item for every PAGE_KEYS entry (runtime side of the exhaustive map)', () => {
     const shell = mountShell()
     // The type-level `Record<PageKey, NavConfig>` makes a missing entry a

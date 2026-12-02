@@ -115,7 +115,6 @@ describe('index.html boot theme', () => {
     expect(boot).toBeDefined()
     if (!boot) return
     expect(html.indexOf(boot)).toBeLessThan(html.indexOf('<body>'))
-    expect(boot).toContain('localStorage.getItem(\'fd-theme\')')
     expect(boot).toContain('document.documentElement.dataset.theme = fdTheme')
     // The write is guarded by explicit whitelist comparisons, never the raw string.
     const guard = boot.indexOf('fdTheme === \'dark\'')
@@ -125,6 +124,14 @@ describe('index.html boot theme', () => {
     for (const theme of THEMES) {
       expect(boot).toContain(`fdTheme === '${theme}'`)
     }
+  })
+
+  it('keeps the inline boot storage key identical to THEME_STORAGE_KEY', () => {
+    // Falsifiable guard: changing the TS constant without updating index.html
+    // makes this red, so the first frame can never read a different key.
+    expect(boot).toBeDefined()
+    if (!boot) return
+    expect(boot).toContain(`localStorage.getItem('${THEME_STORAGE_KEY}')`)
   })
 
   it('applies every stored valid theme before the first frame', () => {

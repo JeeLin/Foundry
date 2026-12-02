@@ -28,6 +28,7 @@ import AgentDetail from './components/AgentDetail.vue'
 import AgentTable from './components/AgentTable.vue'
 import PageShell from './components/PageShell.vue'
 import ConversationWorkspace from './components/ConversationWorkspace.vue'
+import { RESCAN_ERROR_PREFIX, RESCAN_LOADING_TEXT, RESCAN_SUBMITTED_TEXT } from './text'
 import type { DeviceView } from './device-status'
 import { PAGE_LABELS, PAGE_SHORTCUTS, type PageKey } from './page-key'
 import type { Theme } from './theme'
@@ -253,8 +254,40 @@ async function runAuthed<T>(
       returnToLogin(SESSION_EXPIRED_MESSAGE)
       return
     }
-    onError(caught)
+    // A reset while the request was in flight must not let a stale error
+    // land in the next session's error field.
+    if (epoch === sessionEpoch) {
+      onError(caught)
+    }
   }
+}
+
+/**
+ * Shared lifecycle for the three standalone reads (sessions, events, tokens):
+ * clear the previous error, own the loading flag while the signed-in operation
+ * runs, and prefix the failure copy. `onStart`/`onFailure` carry the token
+ * retryability flag without a separate skeleton for that one loader.
+ */
+async function withLoader<T>(
+  loading: Ref<boolean>,
+  error: Ref<string | undefined>,
+  errorPrefix: string,
+  fetch: () => Promise<T>,
+  onSuccess: (value: T) => void,
+  options: { onStart?: () => void, onFailure?: () => void } = {},
+): Promise<void> {
+  options.onStart?.()
+  loading.value = true
+  error.value = undefined
+  await runAuthed(
+    fetch,
+    (caught) => {
+      error.value = `${errorPrefix}${message(caught)}`
+      options.onFailure?.()
+    },
+    onSuccess,
+  )
+  loading.value = false
 }
 
 const deviceLoad: LoadSlot = { current: undefined }
@@ -280,34 +313,28 @@ function loadAgents(): Promise<void> {
  * say "还没有会话" instead of shipping a hardcoded empty state.
  */
 async function loadSessions(): Promise<void> {
-  sessionsLoading.value = true
-  sessionError.value = undefined
-  await runAuthed(
+  await withLoader(
+    sessionsLoading,
+    sessionError,
+    '读取会话失败：',
     fetchSessions,
-    (error) => {
-      sessionError.value = `读取会话失败：${message(error)}`
-    },
     (value) => {
       sessions.value = value
     },
   )
-  sessionsLoading.value = false
 }
 
 /** Events are per-session; `after` is the last rendered seq, so re-entry is incremental. */
 async function loadSessionEvents(sessionId: string): Promise<void> {
-  sessionEventsLoading.value = true
-  sessionEventsError.value = undefined
-  await runAuthed(
+  await withLoader(
+    sessionEventsLoading,
+    sessionEventsError,
+    '读取会话事件失败：',
     () => fetchSessionEvents(sessionId, 0),
-    (error) => {
-      sessionEventsError.value = `读取会话事件失败：${message(error)}`
-    },
     (value) => {
       selectedSessionEvents.value = value
     },
   )
-  sessionEventsLoading.value = false
 }
 
 /** `agent @ device` per session; the sidebar and the conversation header share it. */
@@ -334,20 +361,23 @@ async function openSession(sessionId: string): Promise<void> {
 }
 
 async function loadTokens(): Promise<void> {
-  tokensLoading.value = true
-  tokenError.value = undefined
-  tokenErrorRetryable.value = false
-  await runAuthed(
+  await withLoader(
+    tokensLoading,
+    tokenError,
+    '读取令牌失败：',
     fetchTokens,
-    (error) => {
-      tokenError.value = `读取令牌失败：${message(error)}`
-      tokenErrorRetryable.value = true
-    },
     (value) => {
       tokens.value = value
     },
+    {
+      onStart: () => {
+        tokenErrorRetryable.value = false
+      },
+      onFailure: () => {
+        tokenErrorRetryable.value = true
+      },
+    },
   )
-  tokensLoading.value = false
 }
 
 async function createAccessToken(): Promise<void> {
@@ -447,13 +477,13 @@ async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' =
     agentDetailFeedback.value = undefined
     agentDetailOutcome.value = undefined
   } else {
-    rescanFeedback.value = '重扫提交中…'
+    rescanFeedback.value = RESCAN_LOADING_TEXT
   }
   await runAuthed(
     () => rescanAgents(nodeId, bin),
     (error) => {
       // The bin stays in the input so the same retry can be resubmitted verbatim.
-      const text = `重扫失败：${message(error)}`
+      const text = `${RESCAN_ERROR_PREFIX}${message(error)}`
       if (target === 'agent') {
         agentDetailFeedback.value = text
         agentDetailOutcome.value = 'error'
@@ -463,10 +493,10 @@ async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' =
     },
     async () => {
       if (target === 'agent') {
-        agentDetailFeedback.value = '已提交重扫'
+        agentDetailFeedback.value = RESCAN_SUBMITTED_TEXT
         agentDetailOutcome.value = 'success'
       } else {
-        rescanFeedback.value = '已提交重扫'
+        rescanFeedback.value = RESCAN_SUBMITTED_TEXT
       }
       await loadAgents()
       if (selectedAgent.value !== null) {

@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import type { AgentView } from '../api'
 import { agentFacts } from '../agent-facts'
+import { RESCAN_LOADING_TEXT } from '../text'
 
 interface Props {
   agent: AgentView
@@ -122,7 +123,7 @@ function submit(): void {
         :aria-busy="props.rescanLoading"
         data-agent-rescan-button
       >
-        {{ props.rescanLoading ? '重扫提交中…' : '重新扫描' }}
+        {{ props.rescanLoading ? RESCAN_LOADING_TEXT : '重新扫描' }}
       </button>
       <p
         v-if="props.rescanError"

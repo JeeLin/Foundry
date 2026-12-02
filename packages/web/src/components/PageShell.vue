@@ -69,8 +69,6 @@ const NAV_CONFIG: Record<PageKey, NavConfig> = {
 }
 
 const navItems = PAGE_KEYS.map((key) => ({ key, ...NAV_CONFIG[key] }))
-const sceneItems = navItems.filter((item) => item.group === 'scenes')
-const deviceItems = navItems.filter((item) => item.group === 'devices')
 
 function navigate(page: PageKey): void {
   emit('navigate', page)
@@ -159,23 +157,27 @@ function navigate(page: PageKey): void {
           <p class="fd-sidenav__title">
             对话
           </p>
-          <button
-            v-for="item in sceneItems"
-            :id="item.id"
+          <template
+            v-for="item in navItems"
             :key="item.key"
-            class="fd-navitem"
-            type="button"
-            :class="{ 'fd-navitem--active': props.active === item.key }"
-            :aria-current="props.active === item.key ? 'page' : undefined"
-            :title="PAGE_LABELS[item.key]"
-            @click="navigate(item.key)"
           >
-            <NavIcon
-              class="fd-navitem__icon"
-              :name="item.icon"
-            />
-            <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
-          </button>
+            <button
+              v-if="item.group === 'scenes'"
+              :id="item.id"
+              class="fd-navitem"
+              type="button"
+              :class="{ 'fd-navitem--active': props.active === item.key }"
+              :aria-current="props.active === item.key ? 'page' : undefined"
+              :title="PAGE_LABELS[item.key]"
+              @click="navigate(item.key)"
+            >
+              <NavIcon
+                class="fd-navitem__icon"
+                :name="item.icon"
+              />
+              <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
+            </button>
+          </template>
           <p
             v-if="props.conversations.length === 0"
             class="fd-sidenav__empty"
@@ -210,23 +212,27 @@ function navigate(page: PageKey): void {
           <p class="fd-sidenav__title">
             设备
           </p>
-          <button
-            v-for="item in deviceItems"
-            :id="item.id"
+          <template
+            v-for="item in navItems"
             :key="item.key"
-            class="fd-navitem"
-            type="button"
-            :class="{ 'fd-navitem--active': props.active === item.key }"
-            :aria-current="props.active === item.key ? 'page' : undefined"
-            :title="PAGE_LABELS[item.key]"
-            @click="navigate(item.key)"
           >
-            <NavIcon
-              class="fd-navitem__icon"
-              :name="item.icon"
-            />
-            <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
-          </button>
+            <button
+              v-if="item.group === 'devices'"
+              :id="item.id"
+              class="fd-navitem"
+              type="button"
+              :class="{ 'fd-navitem--active': props.active === item.key }"
+              :aria-current="props.active === item.key ? 'page' : undefined"
+              :title="PAGE_LABELS[item.key]"
+              @click="navigate(item.key)"
+            >
+              <NavIcon
+                class="fd-navitem__icon"
+                :name="item.icon"
+              />
+              <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
+            </button>
+          </template>
           <div
             class="fd-themes"
             role="group"

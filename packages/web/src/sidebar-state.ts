@@ -4,8 +4,8 @@
  */
 export const SIDEBAR_STORAGE_KEY = 'fd-sidebar-collapsed'
 
-/** Narrower than this and the sidebar folds itself; the same rule is in components.css. */
-export const SIDEBAR_NARROW_QUERY = '(max-width: 899px)'
+/** Viewport fallback for the sidebar fold; components.css uses the same 720px breakpoint. */
+export const SIDEBAR_NARROW_QUERY = '(max-width: 720px)'
 
 /** Stored choice wins; without one the viewport decides. */
 export function resolveCollapsed(stored: string | null, narrow: boolean): boolean {

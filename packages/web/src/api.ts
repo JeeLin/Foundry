@@ -50,6 +50,9 @@ export const HTTP_UNAUTHORIZED = 401
 
 export const HTTP_NOT_FOUND = 404
 
+/** Status constants stay named so callers never compare against a magic number. */
+export const HTTP_CONFLICT = 409
+
 export const INITIALIZATION_MESSAGE = '无法确认 Hub 是否已完成首次设置，请检查 Hub 服务是否可达'
 
 /** Persistent plaintext-access warning when the Hub binds a non-loopback address. */
@@ -252,7 +255,7 @@ export async function rescanAgents(nodeId: string, bin?: string): Promise<void> 
   })
   ensureAuthedResponse(response, {
     notFoundMessage: RESCAN_NOT_FOUND_MESSAGE,
-    failure: (status) => (status === 409 ? RESCAN_CONFLICT_MESSAGE : `重扫失败：HTTP ${status}`),
+    failure: (status) => (status === HTTP_CONFLICT ? RESCAN_CONFLICT_MESSAGE : `重扫失败：HTTP ${status}`),
   })
 }
 

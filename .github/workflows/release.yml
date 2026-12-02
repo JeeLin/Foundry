@@ -609,9 +609,9 @@ jobs:
           echo "RELEASE_TAG=$RELEASE_TAG 稳定版=$stable"
           echo "stable=$stable" >> "$GITHUB_OUTPUT"
 
-          # 标记参数只在 `gh release create` 上有：`gh release edit` 不接受
-          # `--latest` / `--prerelease`，同一条命令同时带两者还会在「预发」分支
-          # 自相矛盾地要求「最新」。先 mount 出完整 Release 对象再按需订正。
+          # `gh release create` 与 `gh release edit` 都支持同一套 latest /
+          # prerelease 标记：稳定版标为 latest、非预发；预发版标为 prerelease
+          # 且 latest=false。create 与已存在 release 的 edit 分支语义保持一致。
           flags=()
           if [ "$stable" = true ]; then
             flags+=(--latest)
@@ -622,7 +622,13 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Release $RELEASE_TAG 已存在，改为覆盖资产"
             gh release upload "$RELEASE_TAG" out/* --clobber
-            gh release edit "$RELEASE_TAG" --notes-file release-body.md
+            if [ "$stable" = true ]; then
+              gh release edit "$RELEASE_TAG" --notes-file release-body.md \
+                --latest --prerelease=false
+            else
+              gh release edit "$RELEASE_TAG" --notes-file release-body.md \
+                --prerelease --latest=false
+            fi
           else
             gh release create "$RELEASE_TAG" out/* \
               --title "$RELEASE_TAG" \
