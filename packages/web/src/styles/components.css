@@ -131,7 +131,7 @@ body {
   margin: 0;
   font-size: var(--fd-font-xl);
   line-height: var(--fd-line-xl);
-  font-weight: 600;
+  font-weight: var(--fd-font-weight-strong);
 }
 
 .fd-label {
@@ -250,7 +250,7 @@ body {
   line-height: var(--fd-line-sm);
 }
 
-/* Error text and its 重试 button stay on one row so the failure is actionable. */
+/* Error text and its action button(s) (retry / dismiss) stay on one row so the failure is actionable. */
 .fd-error-block {
   display: flex;
   flex-wrap: wrap;
@@ -341,7 +341,7 @@ body {
   margin: 0;
   font-size: var(--fd-font-lg);
   line-height: var(--fd-line-lg);
-  font-weight: 600;
+  font-weight: var(--fd-font-weight-strong);
 }
 
 .fd-banner__body {
@@ -429,7 +429,7 @@ body {
   color: var(--fd-text-muted);
   font-size: var(--fd-font-xs);
   line-height: var(--fd-line-xs);
-  font-weight: 600;
+  font-weight: var(--fd-font-weight-strong);
 }
 
 .fd-table tbody tr:hover {
@@ -441,13 +441,13 @@ body {
 }
 
 .fd-table__id,
-.fd-table__time,
-.fd-table__agents {
+.fd-table__time {
   font-variant-numeric: tabular-nums;
 }
 
 /* Counts ("2 个 · 可用 1") must not wrap and shove the row taller. */
 .fd-table__agents {
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -978,7 +978,7 @@ body {
 .fd-empty__title {
   margin: 0 0 var(--fd-space-2);
   color: var(--fd-text);
-  font-weight: 600;
+  font-weight: var(--fd-font-weight-strong);
 }
 
 @media (max-width: 720px) {
@@ -1111,7 +1111,7 @@ body {
   color: var(--fd-text);
   font-family: var(--fd-font-mono);
   font-size: var(--fd-font-sm);
-  font-weight: 600;
+  font-weight: var(--fd-font-weight-strong);
   line-height: var(--fd-line-sm);
   overflow-wrap: anywhere;
 }

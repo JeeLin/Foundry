@@ -4,3 +4,4 @@ node_modules/
 packages/web/dist/
 
 packages/web/coverage/
+tsconfig.tsbuildinfo

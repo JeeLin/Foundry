@@ -85,6 +85,14 @@ describe('design tokens', () => {
     expect(rgba.length).toBe(0)
   })
 
+  it('uses font-weight tokens instead of bare numeric weights in components.css', () => {
+    const stripped = componentsCss.replace(/\/\*[\s\S]*?\*\//g, '')
+    // `var(--fd-font-weight-strong)` etc. are allowed; only literal numbers
+    // bypass the design token and drift away from the single source of truth.
+    const bareWeights = [...stripped.matchAll(/font-weight:\s*\d+/g)].map((match) => match[0])
+    expect(bareWeights).toEqual([])
+  })
+
   it('references every defined token with var() in a Vue component or stylesheet', () => {
     const defined = new Set(tokenNames(tokensCss))
     const referenced = new Set<string>()
