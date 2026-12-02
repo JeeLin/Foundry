@@ -306,8 +306,8 @@ export async function changePassword(currentPassword: string, newPassword: strin
   }
 }
 
-/** Shared status guard for token endpoints; `notFoundMessage` stays optional. */
-function ensureTokenResponse(response: Response, notFoundMessage?: string): void {
+/** Shared status guard for authed read/write endpoints; 404 stays optional. */
+function ensureAuthedResponse(response: Response, notFoundMessage?: string): void {
   if (response.status === HTTP_UNAUTHORIZED) {
     throw new Error(SESSION_EXPIRED_MESSAGE)
   }
@@ -321,7 +321,7 @@ function ensureTokenResponse(response: Response, notFoundMessage?: string): void
 
 export async function fetchTokens(): Promise<TokenView[]> {
   const response = await fetch('/api/tokens', { credentials: 'same-origin' })
-  ensureTokenResponse(response)
+  ensureAuthedResponse(response)
   const payload: { tokens: TokenView[] } = await response.json()
   return payload.tokens
 }
@@ -333,7 +333,7 @@ export async function createToken(): Promise<{ token_id: string, token: string }
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
   })
-  ensureTokenResponse(response)
+  ensureAuthedResponse(response)
   const payload: { token_id: string, token: string } = await response.json()
   return { token_id: payload.token_id, token: payload.token }
 }
@@ -343,5 +343,103 @@ export async function revokeToken(tokenId: string): Promise<void> {
     method: 'DELETE',
     credentials: 'same-origin',
   })
-  ensureTokenResponse(response, '未找到该令牌')
+  ensureAuthedResponse(response, '未找到该令牌')
+}
+
+/** ACP tool-call states; the card only ever moves forward through them. */
+export const TOOL_CALL_PENDING = 'pending'
+export const TOOL_CALL_IN_PROGRESS = 'in_progress'
+export const TOOL_CALL_COMPLETED = 'completed'
+export const TOOL_CALL_FAILED = 'failed'
+
+export type ToolCallState
+  = typeof TOOL_CALL_PENDING
+    | typeof TOOL_CALL_IN_PROGRESS
+    | typeof TOOL_CALL_COMPLETED
+    | typeof TOOL_CALL_FAILED
+
+/**
+ * One aggregated tool call. Field names mirror ACP; the `fd_` prefix marks the
+ * two timestamps we add because ACP has no duration field and the page must not
+ * time the call itself (see docs/architecture/stage0-frontend.md §1.2).
+ */
+export interface ToolCallView {
+  tool_call_id: string
+  title: string
+  input: string
+  output: string | null
+  state: ToolCallState
+  fd_started_at: number | null
+  fd_finished_at: number | null
+}
+
+/** Text block of a conversation event; ACP kinds we do not render keep their tag. */
+export interface ConversationEvent {
+  seq: number
+  kind: string
+  text: string
+  tool_call: ToolCallView | null
+}
+
+interface SessionPayload {
+  session_id: string
+  node_id: string
+  agent_id: string
+  created_at: number
+  updated_at: number
+}
+
+interface SessionEventPayload {
+  seq: number
+  kind: string
+  text: string | null
+  tool_call: ToolCallView | null
+}
+
+/** Session row projection shared by the transport layer and the workspace view. */
+export interface SessionView {
+  session_id: string
+  node_id: string
+  agent_id: string
+  created_at: number
+  updated_at: number
+}
+
+function normalizeSession(payload: SessionPayload): SessionView {
+  return {
+    session_id: payload.session_id,
+    node_id: payload.node_id,
+    agent_id: payload.agent_id,
+    created_at: payload.created_at,
+    updated_at: payload.updated_at,
+  }
+}
+
+export async function fetchSessions(): Promise<SessionView[]> {
+  const response = await fetch('/api/sessions', { credentials: 'same-origin' })
+  ensureAuthedResponse(response)
+  const payload: { sessions: SessionPayload[] } = await response.json()
+  return payload.sessions.map(normalizeSession)
+}
+
+/**
+ * History for one session. `after` is the last `seq` already rendered, so a
+ * reconnect refills the gap instead of replaying everything.
+ */
+export async function fetchSessionEvents(sessionId: string, after = 0): Promise<ConversationEvent[]> {
+  const response = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/events?after=${after}`,
+    { credentials: 'same-origin' },
+  )
+  ensureAuthedResponse(response, '未找到该会话')
+  const payload: { events: SessionEventPayload[] } = await response.json()
+  return payload.events.map((event) => ({
+    seq: event.seq,
+    kind: event.kind,
+    // An unknown event kind keeps its raw text instead of being dropped.
+    text: event.text ?? '',
+    // `undefined` would make "no tool call" indistinguishable from "field
+    // absent" for every consumer of ConversationEvent.
+    tool_call: event.tool_call ?? null,
+  }))
 }

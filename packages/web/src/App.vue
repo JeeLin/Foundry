@@ -22,6 +22,7 @@ import AccessPanel from './components/AccessPanel.vue'
 import DeviceTable from './components/DeviceTable.vue'
 import AgentTable from './components/AgentTable.vue'
 import PageShell from './components/PageShell.vue'
+import ConversationWorkspace from './components/ConversationWorkspace.vue'
 import PagePlaceholder from './components/PagePlaceholder.vue'
 import type { DeviceView } from './device-status'
 import type { PageKey } from './page-key'
@@ -530,12 +531,12 @@ onBeforeUnmount(() => {
           state-line="阶段 0 · 接入页骨架"
           test-id="join-placeholder"
         />
-        <PagePlaceholder
+        <ConversationWorkspace
           v-else
-          title="对话"
-          description="连续工作：查看当前会话、工具调用与失败原因。"
-          state-line="阶段 0 · 对话页骨架"
-          test-id="conversation-placeholder"
+          :session-id="undefined"
+          :events="[]"
+          :loading="false"
+          @browse-agents="void navigate('device')"
         />
         <p
           v-if="authError"

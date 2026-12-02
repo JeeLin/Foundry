@@ -708,3 +708,174 @@ body {
     overflow: visible;
   }
 }
+
+/* Conversation workspace: one event stream, tool calls as inline cards. */
+.fd-page--conversation {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fd-space-3);
+  min-height: 0;
+}
+
+.fd-conversation__session {
+  margin: 0;
+  color: var(--fd-text-muted);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+}
+
+.fd-conversation__stream {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--fd-space-3);
+}
+
+.fd-conversation__event {
+  margin: 0;
+}
+
+.fd-conversation__text {
+  margin: 0;
+  color: var(--fd-text);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+  white-space: pre-wrap;
+}
+
+/* An unrendered event keeps its kind visible; hiding it would look like data loss. */
+.fd-conversation__unknown {
+  margin: 0;
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border: var(--fd-border-width) dashed var(--fd-border);
+  border-radius: var(--fd-radius-sm);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+}
+
+.fd-toolcall {
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface);
+}
+
+/* Failures get a left rule so a scan of the stream finds them without reading. */
+.fd-toolcall[data-state='failed'] {
+  border-left: var(--fd-accent-border-width) solid var(--fd-danger);
+}
+
+.fd-toolcall__header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fd-space-3);
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border-bottom: var(--fd-border-width) solid var(--fd-border);
+}
+
+.fd-toolcall__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--fd-text);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-sm);
+  font-weight: 600;
+  line-height: var(--fd-line-sm);
+  overflow-wrap: anywhere;
+}
+
+.fd-toolcall__outcome--success {
+  color: var(--fd-success);
+}
+
+.fd-toolcall__outcome--danger {
+  color: var(--fd-danger);
+}
+
+.fd-toolcall__outcome--pending {
+  color: var(--fd-text-muted);
+}
+
+.fd-toolcall__duration {
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--fd-line-xs);
+  white-space: nowrap;
+}
+
+.fd-toolcall__body {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--fd-space-1) var(--fd-space-3);
+  margin: 0;
+  padding: var(--fd-space-3);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+}
+
+.fd-toolcall__body dt {
+  color: var(--fd-text-muted);
+}
+
+.fd-toolcall__body dd {
+  margin: 0;
+  color: var(--fd-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.fd-conversation__composer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fd-space-2);
+  padding-top: var(--fd-space-3);
+  border-top: var(--fd-border-width) solid var(--fd-border);
+}
+
+.fd-conversation__input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-bg-sunken);
+  color: var(--fd-text);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+  resize: vertical;
+}
+
+.fd-conversation__input:focus-visible {
+  outline: var(--fd-accent-border-width) solid var(--fd-focus-ring);
+  outline-offset: var(--fd-border-width);
+}
+
+.fd-conversation__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--fd-space-3);
+}
+
+/* A label only for assistive tech; the placeholder carries it visually. */
+.fd-visually-hidden {
+  position: absolute;
+  width: var(--fd-border-width);
+  height: var(--fd-border-width);
+  margin: calc(-1 * var(--fd-border-width));
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

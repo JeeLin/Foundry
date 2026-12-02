@@ -7,6 +7,8 @@ import {
   EXTERNAL_ACCESS_WARNING,
   fetchAgents,
   fetchDevices,
+  fetchSessionEvents,
+  fetchSessions,
   fetchTokens,
   formatDeviceTime,
   INITIALIZATION_MESSAGE,
@@ -819,5 +821,94 @@ describe('join token transport', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(revokeToken('missing')).rejects.toThrow('未找到该令牌')
+  })
+})
+
+describe('session transport', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const session = {
+    session_id: 'sess-1',
+    node_id: 'node-a',
+    agent_id: 'agent-a',
+    created_at: 1000,
+    updated_at: 2000,
+  }
+
+  it('lists sessions through /api/sessions with a same-origin read', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ sessions: [session] }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchSessions()).resolves.toEqual([session])
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions')
+    expect(fetchMock.mock.calls.at(0)?.at(1)).toEqual({ credentials: 'same-origin' })
+  })
+
+  it('requests events after the last rendered seq and normalises every event', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        events: [
+          { seq: 7, kind: 'agent_message', text: 'hi' },
+          {
+            seq: 8,
+            kind: 'tool_call',
+            text: null,
+            tool_call: {
+              tool_call_id: 'call-1',
+              title: 'read_file',
+              input: '{}',
+              state: 'completed',
+              fd_started_at: 10,
+            },
+          },
+        ],
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    // A finished call without timestamps must not become a fake duration.
+    const events = await fetchSessionEvents('sess/1', 6)
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions/sess%2F1/events?after=6')
+    expect(events).toEqual([
+      { seq: 7, kind: 'agent_message', text: 'hi', tool_call: null },
+      {
+        seq: 8,
+        kind: 'tool_call',
+        text: '',
+        tool_call: {
+          tool_call_id: 'call-1',
+          title: 'read_file',
+          input: '{}',
+          state: 'completed',
+          fd_started_at: 10,
+        },
+      },
+    ])
+  })
+
+  it('defaults after to zero when the caller has rendered nothing yet', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ events: [] }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchSessionEvents('sess-1')).resolves.toEqual([])
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions/sess-1/events?after=0')
+  })
+
+  it.each([
+    { name: 'events 401', call: () => fetchSessionEvents('sess-1'), message: SESSION_EXPIRED_MESSAGE },
+    { name: 'events 404', call: () => fetchSessionEvents('missing'), message: '未找到该会话' },
+    { name: 'events 5xx', call: () => fetchSessionEvents('sess-1'), message: 'HTTP 500' },
+    { name: 'sessions 401', call: () => fetchSessions(), message: SESSION_EXPIRED_MESSAGE },
+    { name: 'sessions 5xx', call: () => fetchSessions(), message: 'HTTP 500' },
+  ])('reports $name with its own message', async ({ call, message }) => {
+    const status = message === '未找到该会话' ? 404 : message === SESSION_EXPIRED_MESSAGE ? 401 : 500
+    const fetchMock = vi.fn(async () => ({ ok: false, status }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(call()).rejects.toThrow(message)
   })
 })

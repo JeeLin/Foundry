@@ -611,7 +611,7 @@ describe('App', () => {
     await press('g')
     await press('c')
     expect(wrapper.get('#fd-nav-conversation').attributes('aria-current')).toBe('page')
-    expect(wrapper.find('[data-page="conversation-placeholder"]').exists()).toBe(true)
+    expect(wrapper.find('[data-page="conversation-workspace"]').exists()).toBe(true)
 
     await press('g')
     await press('j')
@@ -776,15 +776,23 @@ describe('App', () => {
     expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
   })
 
-  it('shows the conversation and join skeleton pages through the page navigation', async () => {
+  it('shows the conversation workspace and join skeleton pages through the page navigation', async () => {
     const wrapper = await loginToDevices()
-    expect(wrapper.find('[data-page="conversation-placeholder"]').exists()).toBe(false)
+    expect(wrapper.find('[data-page="conversation-workspace"]').exists()).toBe(false)
 
     await wrapper.get('#fd-nav-conversation').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-page="conversation-placeholder"]').text()).toContain('对话页面骨架')
+    expect(wrapper.get('[data-page="conversation-workspace"]').text()).toContain('还没有会话')
     expect(wrapper.get('#fd-nav-conversation').attributes('aria-current')).toBe('page')
 
+    // The empty-state guide is the only route from the conversation scene to the devices.
+    await wrapper.get('[data-state="no-session"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#fd-nav-device').attributes('aria-current')).toBe('page')
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
+
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
     await wrapper.get('#fd-nav-join').trigger('click')
     await flushPromises()
     expect(wrapper.find('.fd-page--placeholder').exists()).toBe(true)
@@ -794,7 +802,7 @@ describe('App', () => {
 
     await wrapper.get('#fd-nav-conversation').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-page="conversation-placeholder"]').text()).toContain('对话页面骨架')
+    expect(wrapper.get('[data-page="conversation-workspace"]').text()).toContain('还没有会话')
     expect(wrapper.get('#fd-nav-conversation').attributes('aria-current')).toBe('page')
     expect(wrapper.find('[data-page="join-placeholder"]').exists()).toBe(false)
   })
