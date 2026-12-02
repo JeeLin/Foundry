@@ -1,11 +1,12 @@
 # 设计语言与组件样式
 
-> Foundry Web 的设计语言最小集。本文是可执行规范：`packages/web/src/styles/tokens.css`
-> 是颜色/间距/字体的唯一前端真相源，`packages/web/src/styles/components.css` 是本文定义的
-> 基础组件的唯一样式真相源。页面不得写死颜色、字号或间距数值。
+> Foundry Web 的设计语言（**v2 全量集**，v0.6.0 起）。本文是可执行规范：
+> `packages/web/src/styles/tokens.css` 是颜色 / 字体 / 间距 / 圆角 / 动效的唯一前端真相源，
+> `packages/web/src/styles/components.css` 是本文定义的基础组件的唯一样式真相源。
+> 页面不得写死颜色、字号或间距数值。
 >
-> 适用范围：登录面板、设备列表、在线设备下的 agent 面板。阶段 0 的会话列表 / 对话页沿用本文，
-> 但具体复合组件在对应里程碑扩展。
+> 适用范围：登录与首次设置、设备概览、agent 详情、接入设备、对话工作区。
+> 三套主题（黑暗 / 护眼 / 明亮）都必须满足本文的全部要求。
 >
 > **引用约定**：本文一律用「文件 + 符号 / 选择器 / 文案」定位源码，不写 `文件:行号`。
 > 行号会随无关编辑漂移，符号与选择器不会。若某处确实无法用符号定位（例如一段模板结构），
@@ -26,24 +27,36 @@
 
 ## 2. 颜色（`--fd-*` token）
 
-`tokens.css` 中实际定义的 10 个颜色 token 全表如下，没有其他颜色变量：
+颜色 token 全部定义在 `packages/web/src/styles/tokens.css`，按「深色为 `:root` 默认、
+另两套主题覆盖同名变量」组织。组件只引用 token，不写色值。
+
+**基础色板（`:root`，即黑暗主题）**
 
 | 语义 | token | 色值 | 用途 |
 |---|---|---|---|
-| 页面底色 | `--fd-bg` | `#11151b` | 全局背景；也用作输入框底色 |
+| 页面底色 | `--fd-bg` | `#11151b` | 全局背景；输入框底色 |
+| 下沉底色 | `--fd-bg-sunken` | `#0b0e13` | 侧栏、代码块、事件流等「凹进去」的区域 |
 | 卡片 / 表格底色 | `--fd-surface` | `#171c24` | 面板、表格容器 |
-| 悬浮底色 | `--fd-surface-raised` | `#1d2530` | 输入 hover 底色、表格行 hover 底色 |
+| 悬浮底色 | `--fd-surface-raised` | `#1d2530` | 输入 hover、表格行 hover、弹出层 |
 | 边框 | `--fd-border` | `#303b49` | 面板、输入框、表格分隔线 |
+| 强边框 | `--fd-border-strong` | `#46566a` | 需要更强分隔时（侧栏右缘、分组标题下沿） |
 | 主文本 | `--fd-text` | `#e6edf3` | 标题、正文、输入值 |
-| 次文本 | `--fd-text-muted` | `#9aa8b8` | 表头、标签、辅助说明、空态、离线状态点 |
-| 焦点强调 | `--fd-accent` | `#64d8cb` | focus outline、按钮主色 |
-| 焦点底色 | `--fd-accent-soft` | `rgba(100, 216, 203, 0.12)` | 输入聚焦底色、按钮 hover 底色 |
-| 危险 / 错误 | `--fd-danger` | `#ff8a80` | 错误文字 |
-| 成功 / 在线 | `--fd-success` | `#7ee0a8` | 在线状态点 |
+| 次文本 | `--fd-text-muted` | `#9aa8b8` | 表头、标签、辅助说明、空态 |
+| 强调 | `--fd-accent` | `#64d8cb` | 主按钮、focus、当前项 |
+| 强调底色 | `--fd-accent-soft` | `rgba(100, 216, 203, 0.12)` | 输入聚焦底色、按钮 hover 底色 |
+| 危险 / 错误 | `--fd-danger` | `#ff8a80` | 错误文字、失败状态 |
+| 成功 / 在线 | `--fd-success` | `#7ee0a8` | 在线状态点、成功文案 |
+| 焦点环 | `--fd-focus-ring` | `rgba(100, 216, 203, 0.55)` | `outline` 颜色，统一焦点可见性 |
+| 遮罩 | `--fd-overlay` | `rgba(6, 9, 13, 0.72)` | 模态层背景 |
+| 浮起阴影 | `--fd-shadow-raised` | `0 1px 0 rgba(255,255,255,0.04), 0 8px 24px rgba(0,0,0,0.35)` | 弹出层、悬浮卡片 |
 
-- 只有 `online` / `offline` 两种设备状态，因此没有任何 token 代表「警告 / 等待」。
-  需要新语义色时先在 `tokens.css` 加 token，再回来改本表，不要在本表中预列。
+**主题覆盖**：`:root[data-theme='eye']`（护眼，暖灰低蓝光）与 `:root[data-theme='light']`
+（明亮，纸白）各覆盖上表全部颜色 token，**变量名完全一致**。组件不得判断当前主题，
+也不得写 `[data-theme=...]` 选择器。三套主题的取值只在 `tokens.css` 出现。
+
 - 文字与背景对比度不低于 4.5:1；状态点必须搭配中文文案，颜色仅是第二通道。
+- 需要新语义色时先在 `tokens.css` 加 token，再回来改本表，不要在本表中预列。
+- 三主题的验收要求：每个页面在黑暗 / 护眼 / 明亮下都必须可读，不能只验默认主题。
 
 ## 3. 字体与字号
 
@@ -58,17 +71,22 @@
 | `--fd-font-md` | `--fd-line-md` | 13px / 20px | 正文、输入、按钮、表格 |
 | `--fd-font-lg` | `--fd-line-lg` | 15px / 22px | 卡片标题 |
 | `--fd-font-xl` | `--fd-line-xl` | 20px / 28px | 页面标题 |
+| `--fd-font-2xl` | `--fd-line-2xl` | 26px / 34px | 登录页 / 空态大标题 |
 
-- 字重只用到 `600`（`.fd-card__title`、`.fd-page-title`、`.fd-button`、`.fd-table th`、`.fd-page__title`、`.fd-empty__title`）；
+- 字重只用到 `--fd-font-weight-strong`（`600`，`.fd-card__title`、`.fd-page-title`、`.fd-button`、`.fd-table th`、`.fd-page__title`、`.fd-empty__title`）；
   其余文字沿用浏览器默认字重。不靠大写字母做层级。
 
 ## 4. 间距与布局
 
-- 基准单位 4px，但 `tokens.css` **没有** `--fd-space-1`。实际定义从 `--fd-space-2` 起：
-  `--fd-space-2`=8、`--fd-space-3`=12、`--fd-space-4`=16、`--fd-space-5`=24、
-  `--fd-space-6`=32。最小间距是 8px，需要 4px 间隔时不要凭空引入新 token，
-  优先改用更大的间距。
-- 圆角 `--fd-radius`=4px；边框宽度 `--fd-border-width`=1px。
+- 基准单位 4px，`tokens.css` 定义 `--fd-space-1`=4、`--fd-space-2`=8、`--fd-space-3`=12、
+  `--fd-space-4`=16、`--fd-space-5`=24、`--fd-space-6`=32、`--fd-space-7`=48。
+  `--fd-space-1` 只用于图标与文字、状态点与文字这类「同一行内的紧贴间距」；
+  块与块之间仍从 `--fd-space-3` 起，保持信息密度的层次。
+- 圆角：`--fd-radius-sm`=2px（标签、状态点外框）、`--fd-radius`=4px（默认）、
+  `--fd-radius-lg`=8px（弹层、大卡片）。边框宽度 `--fd-border-width`=1px。
+- 布局宽度：`--fd-sidebar-width`=224px、`--fd-sidebar-width-collapsed`=56px。
+- 动效：`--fd-duration-fast`=120ms、`--fd-duration-base`=180ms、`--fd-ease`；
+  `prefers-reduced-motion: reduce` 下两个时长归零，不依赖动效也能完整理解界面。
 - 页面外壳 `.fd-shell`：登录后是**满宽 app frame**——`grid`、无内边距、无最大宽，
   把视口高度整块交给 `.fd-workspace`（`grid-template-rows: auto minmax(0, 1fr)`、
   `height: 100vh`），顶栏贴顶、主区自己滚动。**不要**给已登录态重新加 `max-width`
@@ -313,11 +331,13 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
 1. **没有独立的「指纹」列**：`node_id` 与 `fingerprint` 恒等（`crates/identity/src/lib.rs`），
    前端合并为单列「设备 ID」，`fingerprint` 字段保留在类型里但不渲染。接口
    `DevicePayload` 仍同时返回两个字段。`components.css` 里**没有** `.fd-table__fingerprint` 选择器。
-2. **没有「警告 / 等待」色**：`--fd-warning` 已从 `tokens.css` 删除，`packages/` 中
-   `--fd-warning` 与硬编码回退色 `#f0b429` 均零命中（含构建产物 `packages/web/dist`）。
-   对外告警使用 `--fd-danger` / `--fd-surface-raised` / `--fd-border-width` 等既有 token；
-   告警容器是 `App.vue` scoped `.external-access-warning`，未新增 `.fd-banner--warn`。
-3. **没有 `--fd-space-1`（4px）**：间距 token 从 `--fd-space-2`（8px）起。
+2. **没有「警告 / 等待」色**：`tokens.css` 不定义警告色 token，`components.css` 也不写
+   任何裸色值（判据：`packages/web/src/styles/tokens.test.ts` 扫 `components.css` 的十六进制与
+   `rgb()` 字面量，必须为空）。对外告警使用 `--fd-danger` / `--fd-surface-raised`
+   / `--fd-border-width` 等既有 token；告警容器是 `App.vue` scoped `.external-access-warning`，
+   未新增 `.fd-banner--warn`。需要警告语义时先在第 2 节加 token 再实现。
+3. **`--fd-space-1`（4px）已存在**（v0.6.0 起）：间距 token 从 `--fd-space-1` 到
+   `--fd-space-7` 连续定义，用法见第 4 节。旧版本本文曾写「没有 `--fd-space-1`」，**已作废**。
 4. **没有任何 `is-*` 状态类**：`is-hover` / `is-focus` / `is-active` / `is-disabled`
    均已在 `components.css` 中删除，`.vue` / `.ts` 零消费；hover/focus/active/disabled
    一律用原生伪类，见第 6、7 节。
@@ -340,9 +360,8 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
    把两者排成一行并允许换行。
 10. **接入扇区没有新增告警色**：`.fd-banner` 用 `--fd-border` / `--fd-surface`
     / `--fd-bg` 等既有 token，一次性成功用 `role="status"` 文字表达，错误仍用
-   `--fd-danger`；`tokens.css` 未新增 `--fd-warning`。对外明文访问告警同样只用既有
-   token，由 `App.vue` scoped `.external-access-warning` 承担，不使用已删除的
-   `--fd-warning` 或硬编码 `#f0b429`，也不新增 `.fd-banner--warn`。
+    `--fd-danger`。对外明文访问告警同样只用既有 token，由 `App.vue` scoped
+    `.external-access-warning` 承担，不新增 `.fd-banner--warn`，也不引入警告色 token。
 
 ## 10. 状态
 
