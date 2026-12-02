@@ -21,7 +21,7 @@ import {
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 import { THEME_STORAGE_KEY } from './theme'
 import { SHORTCUT_SEQUENCE_TIMEOUT_MS } from './shortcuts'
-import { AGENT_STATE_MISSING, AGENT_STATE_READY } from './agent-state'
+import { AGENT_STATE_MISSING, AGENT_STATE_READY, AGENT_STATE_UNAVAILABLE } from './agent-state'
 
 const probe = (kind: SessionState['kind'], externalAccess = false): SessionState => ({
   kind,
@@ -843,15 +843,170 @@ describe('App', () => {
     expect(panel.props('agents')).toEqual(agents)
     expect(panel.text()).toContain('agent-a')
     expect(panel.text()).toContain('agent-b')
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    expect(wrapper.find('[data-page="device-overview"]').exists()).toBe(false)
     expect(wrapper.get('#fd-nav-agent').attributes('aria-current')).toBe('page')
 
     await wrapper.get('#fd-nav-device').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-page="device-overview"]').exists()).toBe(true)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
     expect(wrapper.findComponent(AgentTable).exists()).toBe(false)
     expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
     expect(mockedFetchTokens).toHaveBeenCalledTimes(2)
+  })
+
+  describe('agent detail page', () => {
+    const oneDevice: DeviceRecord[] = [
+      {
+        node_id: 'node-a',
+        fingerprint: 'aa:bb',
+        display_name: '',
+        status: DEVICE_STATUS_ONLINE,
+        last_heartbeat: '刚刚',
+        created_at: '2026-11-27',
+      },
+    ]
+    const oneAgent: AgentView = {
+      scan_id: 'scan-a',
+      node_id: 'node-a',
+      agent_id: 'agent-a',
+      state: AGENT_STATE_READY,
+      capabilities: ['session/list'],
+      note: null,
+      detected_bin: '/opt/bin/agent-a',
+      is_custom: false,
+      scanned_at: '2026-11-28T01:02:03.000Z',
+    }
+
+    async function openDetail(): Promise<VueWrapper> {
+      mockedFetch.mockResolvedValue(oneDevice)
+      mockedFetchAgents.mockResolvedValue([oneAgent])
+      const wrapper = await loginToDevices()
+      await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+      await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
+      await wrapper.get('[data-agent-id="agent-a"]').trigger('click')
+      await flushPromises()
+      return wrapper
+    }
+
+    it('opens from the device overview and returns without losing the device list', async () => {
+      const wrapper = await openDetail()
+      expect(wrapper.find('[data-page="agent-detail"]').exists()).toBe(true)
+      expect(wrapper.find('[data-page="device-overview"]').exists()).toBe(false)
+      expect(wrapper.get('[data-field="node-id"]').text()).toBe('node-a')
+
+      await wrapper.get('[data-action="back"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-page="agent-detail"]').exists()).toBe(false)
+      expect(wrapper.find('[data-page="device-overview"]').exists()).toBe(true)
+      // The detail view is a view switch, not a reload.
+      expect(mockedFetch).toHaveBeenCalledTimes(1)
+    })
+
+    it('rescans the selected agent with the edited bin and re-reads the fresh row', async () => {
+      const wrapper = await openDetail()
+      await wrapper.get('[data-agent-bin-input]').setValue('/opt/bin/new')
+      await wrapper.get('[data-agent-bin-input]').trigger('input')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      expect(mockedRescanAgents).toHaveBeenCalledWith('node-a', '/opt/bin/new')
+      // Success is reported on the detail page, not on the device table behind it.
+      expect(wrapper.get('[data-agent-rescan-feedback]').text()).toBe('已提交重扫')
+      expect(wrapper.find('[data-agent-rescan-error]').exists()).toBe(false)
+      expect(mockedFetchAgents).toHaveBeenCalledTimes(2)
+    })
+
+    it('keeps the edited bin and shows the failure when a rescan is rejected', async () => {
+      mockedRescanAgents.mockRejectedValue(new Error('该节点当前不能重扫，请确认设备在线后重试'))
+      const wrapper = await openDetail()
+      await wrapper.get('[data-agent-bin-input]').setValue('/opt/bin/broken')
+      await wrapper.get('[data-agent-bin-input]').trigger('input')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      expect(wrapper.get('[data-agent-rescan-error]').text()).toBe(
+        '重扫失败：该节点当前不能重扫，请确认设备在线后重试',
+      )
+      expect((wrapper.get('[data-agent-bin-input]').element as HTMLInputElement).value).toBe(
+        '/opt/bin/broken',
+      )
+      // A failure must not refresh as if it had worked.
+      expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
+    })
+
+    it('refreshes the selected row from the rescan result instead of keeping a stale copy', async () => {
+      const wrapper = await openDetail()
+      expect(wrapper.get('[data-field="state"]').text()).toBe('可用')
+
+      mockedFetchAgents.mockResolvedValue([{ ...oneAgent, state: AGENT_STATE_UNAVAILABLE }])
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      // The detail page shows the new state, not the snapshot it opened with.
+      expect(wrapper.get('[data-field="state"]').text()).toBe('不可用')
+    })
+
+    it('keeps the current row when the rescan drops it from the list', async () => {
+      const wrapper = await openDetail()
+      mockedFetchAgents.mockResolvedValue([])
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      // An agent that disappeared from the scan must not blank the page.
+      expect(wrapper.find('[data-page="agent-detail"]').exists()).toBe(true)
+      expect(wrapper.get('[data-field="state"]').text()).toBe('可用')
+    })
+
+    it('opens an agent without a detected bin with an empty, submittable field', async () => {
+      mockedFetch.mockResolvedValue(oneDevice)
+      mockedFetchAgents.mockResolvedValue([{ ...oneAgent, detected_bin: null }])
+      const wrapper = await loginToDevices()
+      await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+      await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
+      await wrapper.get('[data-agent-id="agent-a"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.get('[data-field="detected-bin"]').text()).toBe('—')
+      expect((wrapper.get('[data-agent-bin-input]').element as HTMLInputElement).value).toBe('')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(mockedRescanAgents).toHaveBeenCalledWith('node-a', '')
+    })
+
+    it('drops back to the login page when the rescan finds an expired session', async () => {
+      mockedRescanAgents.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
+      const wrapper = await openDetail()
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      expect(wrapper.find('[data-page="agent-detail"]').exists()).toBe(false)
+      expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
+    })
+  })
+
+  it('rescans from the all-agents page, whose rows have no default bin', async () => {
+    mockedFetchAgents.mockResolvedValue([
+      {
+        scan_id: 'scan-a',
+        node_id: 'node-a',
+        agent_id: 'agent-a',
+        state: AGENT_STATE_READY,
+        capabilities: [],
+        note: null,
+        detected_bin: null,
+        is_custom: false,
+        scanned_at: '2026-11-28T01:02:03.000Z',
+      },
+    ])
+    const wrapper = await loginToDevices()
+    await wrapper.get('#fd-nav-agent').trigger('click')
+    await vi.waitFor(() => expect(mockedFetchAgents).toHaveBeenCalledTimes(1))
+
+    await wrapper.get('[data-agent-row-rescan]').trigger('click')
+    await flushPromises()
+    // A blank bin means "use the compiled-in scan", and the row supplies its own node.
+    expect(mockedRescanAgents).toHaveBeenCalledWith('node-a', undefined)
   })
 
   it('submits a manual bin rescan, refreshes agents, and surfaces visible success', async () => {
@@ -1538,9 +1693,15 @@ describe('DeviceTable', () => {
     expect(wrapper.text()).toContain('abcdefgh')
     expect(wrapper.text()).toContain('未使用 1 个')
 
-    const children = Array.from(wrapper.get('.fd-page--devices').element.children)
-    expect(children[1]?.classList.contains('fd-banner')).toBe(true)
-    expect(children[2]?.classList.contains('fd-card')).toBe(true)
+    // AccessPanel still sits above the device card; the card now comes from
+    // DeviceOverview, which wraps the shared DeviceTable.
+    const overview = wrapper.get('[data-page="device-overview"]')
+    expect(Array.from(overview.element.children)[0]?.classList.contains('fd-card')).toBe(true)
+    const banner = wrapper.get('.fd-page--devices').find('.fd-banner')
+    expect(banner.exists()).toBe(true)
+    expect(
+      (banner.element.compareDocumentPosition(overview.element) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+    ).toBe(true)
   })
 
   it('forwards create, revoke and retry events and refreshes tokens', async () => {

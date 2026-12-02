@@ -19,7 +19,8 @@ import {
   type TokenView,
 } from './api'
 import AccessPanel from './components/AccessPanel.vue'
-import DeviceTable from './components/DeviceTable.vue'
+import DeviceOverview from './components/DeviceOverview.vue'
+import AgentDetail from './components/AgentDetail.vue'
 import AgentTable from './components/AgentTable.vue'
 import PageShell from './components/PageShell.vue'
 import ConversationWorkspace from './components/ConversationWorkspace.vue'
@@ -66,6 +67,10 @@ const rescanningNodeId = ref<string | null>(null)
 const rescanFeedback = ref<string | undefined>(undefined)
 const renamingNodeId = ref<string | null>(null)
 const renameFeedback = ref<string | undefined>(undefined)
+/** null = the device overview; the detail page needs a concrete agent. */
+const selectedAgent = ref<AgentView | null>(null)
+const agentDetailBin = ref<string | undefined>(undefined)
+const agentDetailFeedback = ref<string | undefined>(undefined)
 
 const tokens = ref<TokenView[]>([])
 const tokensLoading = ref(false)
@@ -271,25 +276,69 @@ function setTheme(next: Theme): void {
   saveTheme(next, window.localStorage)
 }
 
-async function rescan(nodeId: string, bin?: string): Promise<void> {
+async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' = 'device'): Promise<void> {
   if (rescanningNodeId.value !== null) {
     return
   }
   rescanningNodeId.value = nodeId
-  rescanFeedback.value = '重扫提交中…'
+  if (target === 'agent') {
+    agentDetailBin.value = bin
+    agentDetailFeedback.value = undefined
+  } else {
+    rescanFeedback.value = '重扫提交中…'
+  }
   try {
     await rescanAgents(nodeId, bin)
-    rescanFeedback.value = '已提交重扫'
+    if (target === 'agent') {
+      agentDetailFeedback.value = '已提交重扫'
+    } else {
+      rescanFeedback.value = '已提交重扫'
+    }
     await loadAgents()
+    if (selectedAgent.value !== null) {
+      refreshSelectedAgent(selectedAgent.value)
+    }
   } catch (error) {
     if (isSessionExpired(error)) {
       returnToLogin(SESSION_EXPIRED_MESSAGE)
       return
     }
-    rescanFeedback.value = `重扫失败：${message(error)}`
+    // The bin stays in the input so the same retry can be resubmitted verbatim.
+    const text = `重扫失败：${message(error)}`
+    if (target === 'agent') {
+      agentDetailFeedback.value = text
+    } else {
+      rescanFeedback.value = text
+    }
   } finally {
     rescanningNodeId.value = null
   }
+}
+
+/**
+ * The rescan replaces rows, so the detail page re-reads its agent from the
+ * fresh list instead of keeping a stale snapshot on screen.
+ */
+function refreshSelectedAgent(current: AgentView): void {
+  // A rescan issues new scan ids, so the identity fields are the stable link.
+  const fresh = agents.value.find(
+    (agent) => agent.node_id === current.node_id && agent.agent_id === current.agent_id,
+  )
+  if (fresh !== undefined) {
+    selectedAgent.value = fresh
+  }
+}
+
+function openAgent(agent: AgentView): void {
+  selectedAgent.value = agent
+  agentDetailBin.value = agent.detected_bin ?? undefined
+  agentDetailFeedback.value = undefined
+}
+
+function backToOverview(): void {
+  selectedAgent.value = null
+  agentDetailBin.value = undefined
+  agentDetailFeedback.value = undefined
 }
 
 /** Shared auth flow: clear previous error, submit, adopt the session, load devices. */
@@ -484,14 +533,26 @@ onBeforeUnmount(() => {
             @revoke="revokeAccessToken"
             @retry="loadTokens"
           />
-          <DeviceTable
+          <AgentDetail
+            v-if="selectedAgent !== null"
+            :agent="selectedAgent"
+            :bin-input="agentDetailBin"
+            :rescan-loading="rescanningNodeId === selectedAgent.node_id"
+            :rescan-feedback="agentDetailFeedback?.startsWith('已提交') === true ? agentDetailFeedback : undefined"
+            :rescan-error="agentDetailFeedback?.startsWith('重扫失败') === true ? agentDetailFeedback : undefined"
+            @rescan="rescan(selectedAgent.node_id, $event, 'agent')"
+            @rescan-input="agentDetailBin = $event"
+            @back="backToOverview"
+          />
+          <DeviceOverview
+            v-else
             :devices="devices"
             :loading="loading"
             :error="deviceError"
             :agents="agents"
             :agents-loading="agentsLoading"
             :agents-error="agentsError"
-            :expanded-node-id="expandedNodeId"
+            :expanded-node-id="expandedNodeId ?? undefined"
             :rescanning-node-id="rescanningNodeId"
             :rescan-feedback="rescanFeedback"
             :renaming-node-id="renamingNodeId"
@@ -501,6 +562,7 @@ onBeforeUnmount(() => {
             @refresh-agents="loadAgents"
             @rescan="rescan($event.nodeId, $event.bin)"
             @rename="rename($event.nodeId, $event.displayName)"
+            @open-agent="openAgent"
           />
         </div>
         <div
@@ -522,6 +584,7 @@ onBeforeUnmount(() => {
             :error="agentsError"
             node-id="所有设备"
             @retry="loadAgents"
+            @rescan="rescan($event.nodeId, $event.bin)"
           />
         </div>
         <PagePlaceholder

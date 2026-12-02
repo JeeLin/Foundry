@@ -96,6 +96,7 @@ describe('AgentTable', () => {
       '—',
       'session/list、session/resume',
       '2026-11-28T01:02:03.000Z',
+      '重扫',
     ])
     expect(rows[1]?.text()).toContain('编译内扫描未命中')
     expect(rows[1]?.text()).toContain('手填')
@@ -120,11 +121,37 @@ describe('AgentTable', () => {
       '备注',
       '能力',
       '扫描时间',
+      '操作',
     ])
     expect(wrapper.findAll('.fd-agent-table tbody tr').map((row) => row.findAll('td')[0]?.text())).toEqual([
       'node-a',
       'node-b',
     ])
+  })
+
+  it('rescans the row own node on the all-agents page', async () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents: [agents[0]!], loading: false, nodeId: '所有设备' },
+    })
+    await wrapper.get('[data-agent-row-rescan]').trigger('click')
+    // The scope label is not a device; the row is.
+    expect(wrapper.emitted('rescan')).toEqual([[{ nodeId: 'node-a' }]])
+  })
+
+  it('rescans the panel node from the toolbar, which has no row to borrow from', async () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents: [], loading: false, nodeId: 'node-a' },
+    })
+    await wrapper.get('[data-agent-rescan-button]').trigger('click')
+    expect(wrapper.emitted('rescan')).toEqual([[{ nodeId: 'node-a' }]])
+  })
+
+  it('keeps the row action disabled while a rescan is in flight', () => {
+    const wrapper = mount(AgentTable, {
+      props: { agents: [agents[0]!], loading: false, nodeId: 'node-a', rescanning: true },
+    })
+    expect(wrapper.get('[data-agent-row-rescan]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-agent-row-rescan]').attributes('aria-label')).toBe('重扫 agent-ready @ node-a')
   })
 
   it('shows an empty state and a loading state without a table', () => {

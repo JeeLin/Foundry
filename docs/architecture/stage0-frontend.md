@@ -83,6 +83,13 @@
 - 设备详情页：扫描结果（每个 agent 三态 + 能力标签）
 - 按钮：重新扫描
 
+**v0.6.0 已落地的结构**：
+
+- `packages/web/src/components/DeviceOverview.vue` 是设备页容器，内部仍用 `DeviceTable.vue` 渲染表格（表格只有一份实现），展开行下方多一条 agent 条带：每个 agent 一个按钮（状态点 + agent_id + 状态文字），点进详情
+- `packages/web/src/components/AgentDetail.vue` 是 agent 详情页：`归属设备 / 状态 / 检测到的 bin / 来源（手填 bin 或自动扫描）/ 能力 / 备注 / 扫描时间` 七项事实表 + 一个「指定 bin」输入框和「重新扫描」按钮 + 「返回设备概览」
+- 详情页的重扫回调按 `node_id` 定位设备，不按 `scan_id`：重扫会换新的 `scan_id`，详情页从重扫后的列表里按 `node_id + agent_id` 重新取行，取不到就保留当前快照（agent 从扫描结果里消失时不能把页面变空）
+- 空值一律显示 `—`，不显示 `undefined`；状态始终是「颜色 + 文字」双通道
+
 ### 2.3 agent 页
 
 **职责**：管理这台设备上的 agent。
@@ -96,6 +103,7 @@
 | 能用 | initialize 成功，能力已探测 | 显示能力标签（list/resume/image…） |
 
 - 手工指定 bin：用户自填路径，标记「自定义」，加完立刻握手验证，不通过不保存为可用
+- 全量 agent 页（`AgentTable.vue` 在 `所有设备` 作用域下）每行带一个「重扫」按钮：重扫的目标设备取该行的 `node_id`，不取作用域标签 `所有设备`（那不是设备）；顶部工具栏的重扫才是「对当前作用域」重扫
 - 不支持 ACP 的 agent 不出现在支持清单里
 - 参数失败提示必须写「可能参数已变」，不写「安装失败」
 

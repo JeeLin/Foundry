@@ -8,6 +8,7 @@ const props = defineProps<{
   loading: boolean
   error?: string
   binInput?: string
+  /** The scope label; per-agent rows also need the node the rescan targets. */
   nodeId: string
   /** The owner issues the POST and reports its lifecycle back through these props. */
   rescanning?: boolean
@@ -36,11 +37,18 @@ function stateLabel(state: AgentState): string {
   return AGENT_STATE_PRESENTATION[state].label
 }
 
-function submitRescan(): void {
+function targetNodeId(agent: AgentView | null): string {
+  // A single-device panel rescans that device; the all-agents page has to use
+  // the row's own node, or the Hub would be asked to rescan a label.
+  return agent === null ? props.nodeId : agent.node_id
+}
+
+function submitRescan(agent: AgentView | null = null): void {
   // The button is disabled while a rescan is in flight; this guard keeps a
   // programmatic emit from racing an already pending request.
   const trimmed = bin.value.trim()
-  emit('rescan', trimmed === '' ? { nodeId: props.nodeId } : { nodeId: props.nodeId, bin: trimmed })
+  const nodeId = targetNodeId(agent)
+  emit('rescan', trimmed === '' ? { nodeId } : { nodeId, bin: trimmed })
 }
 </script>
 
@@ -68,7 +76,7 @@ function submitRescan(): void {
         :disabled="rescanning === true"
         :aria-busy="rescanning === true"
         data-agent-rescan-button
-        @click="submitRescan"
+        @click="submitRescan()"
       >
         {{ rescanning === true ? '重扫提交中…' : '重新扫描' }}
       </button>
@@ -144,6 +152,9 @@ function submitRescan(): void {
             <th scope="col">
               扫描时间
             </th>
+            <th scope="col">
+              <span class="fd-visually-hidden">操作</span>
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -182,6 +193,18 @@ function submitRescan(): void {
             <td>{{ agent.capabilities.length === 0 ? '—' : agent.capabilities.join('、') }}</td>
             <td class="fd-table__time">
               {{ agent.scanned_at }}
+            </td>
+            <td class="fd-agent-table__actions">
+              <button
+                class="fd-button fd-button--quiet"
+                type="button"
+                :disabled="rescanning === true"
+                :aria-label="`重扫 ${agent.agent_id} @ ${agent.node_id}`"
+                :data-agent-row-rescan="agent.scan_id"
+                @click="submitRescan(agent)"
+              >
+                重扫
+              </button>
             </td>
           </tr>
         </tbody>
