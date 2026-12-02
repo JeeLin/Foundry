@@ -858,6 +858,33 @@ mod tests {
     #[cfg(not(unix))]
     fn make_script_executable(_path: &std::path::Path) {}
 
+    /// Name used for a runnable agent fixture. Only Windows needs the suffix:
+    /// `CreateProcess` resolves the executable by extension, so a suffix-less
+    /// file is rejected with `%1 is not a valid Win32 application` (os error
+    /// 193) no matter which permissions it has.
+    #[cfg(windows)]
+    fn script_name(name: &str) -> String {
+        format!("{name}.cmd")
+    }
+
+    #[cfg(not(windows))]
+    fn script_name(name: &str) -> String {
+        name.to_owned()
+    }
+
+    /// Fixture body for a runnable agent. POSIX shells read the body directly;
+    /// `cmd.exe` needs `@echo off` plus `type con` to swallow the initialize
+    /// request the probe writes to the child's stdin.
+    #[cfg(windows)]
+    fn script_body(body: &str) -> String {
+        format!("@echo off\r\ntype con >nul\r\n{body}\r\n")
+    }
+
+    #[cfg(not(windows))]
+    fn script_body(body: &str) -> String {
+        format!("#!/bin/sh\n{body}\n")
+    }
+
     #[test]
     fn join_frame_uses_exact_wire_shape() {
         assert_eq!(
@@ -1657,8 +1684,8 @@ mod tests {
         }
 
         fn write_script(&self, name: &str, body: &str) -> String {
-            let path = self.dir.join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+            let path = self.dir.join(script_name(name));
+            fs::write(&path, script_body(body)).expect("write script");
             make_script_executable(&path);
             path.to_string_lossy().into_owned()
         }
@@ -1727,7 +1754,7 @@ mod tests {
     #[test]
     fn find_bin_handles_search_path_manual_path_and_missing() {
         let tmp = ScanTmp::new();
-        let explicit = tmp.write_script("manual", "exit 0\n");
+        let explicit = tmp.write_script("manual", "exit 0");
         assert_eq!(
             find_bin("manual", &tmp.path()),
             Some(PathBuf::from(&explicit))
@@ -1770,6 +1797,31 @@ mod tests {
         );
         let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
         assert_eq!(result.state, AgentState::Unavailable);
+        // Without this the test proves nothing: a fixture the platform loader
+        // refuses to start also reports Unavailable, so Windows would pass here
+        // while every real handshake is broken.
+        assert!(
+            result
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("did not exit successfully"),
+            "fixture never reached the agent: {:?}",
+            result.note
+        );
+    }
+
+    #[test]
+    fn script_fixture_is_runnable_by_the_platform_loader() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script("loader", "cat >/dev/null; exit 0");
+        let status = std::process::Command::new(&bin)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap_or_else(|error| panic!("fixture {bin} is not runnable: {error}"));
+        assert!(status.success(), "fixture {bin} exited with {status}");
     }
 
     #[test]
@@ -1832,23 +1884,35 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    /// Spawn a child that exits with `code` using a command the platform loader
+    /// can actually run — `/bin/sh` on Windows fails to start at all, which would
+    /// turn this test into a fixture failure instead of a status assertion.
+    fn spawn_exit_with(code: u8) -> std::process::Child {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", &format!("exit {code}")])
+                .spawn()
+                .expect("spawn exit child")
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .expect("spawn exit child")
+        }
+    }
+
     #[test]
     fn wait_with_timeout_reports_readiness_and_timeout() {
         let init = acp::decode_initialize_result(READY_RESPONSE).expect("initialize result");
-        let mut quick = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("exit 0")
-            .spawn()
-            .expect("spawn quick child");
+        let mut quick = spawn_exit_with(0);
         let status = wait_with_timeout(&mut quick, Duration::from_secs(1)).expect("quick status");
         assert!(status.success());
         let ready = ready_or_unavailable(&init, status);
         assert_eq!(ready.state, AgentState::Ready);
-        let mut failed = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("exit 7")
-            .spawn()
-            .expect("spawn nonzero child");
+        let mut failed = spawn_exit_with(7);
         let status = wait_with_timeout(&mut failed, Duration::from_secs(1)).expect("failed status");
         let unavailable = ready_or_unavailable(&init, status);
         assert_eq!(unavailable.state, AgentState::Unavailable);
