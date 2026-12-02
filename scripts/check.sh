@@ -604,15 +604,39 @@ if workflow is not None:
                 checkout_steps.append(step)
     if not checkout_steps:
         offenders.append("%s: at least one actions/checkout step is required" % rel_wf)
+    # The ref may be spelled inline or deferred to one workflow-level env var;
+    # what must hold is that every checkout resolves to the release tag instead
+    # of the default branch. Accepting an env indirection only when that env is
+    # itself pinned keeps the criterion falsifiable (a missing env entry fails
+    # below, and an unpinned env value fails the lookup).
+    dispatch_ref = "github.event.inputs.tag || github.ref"
+    dispatch_ref_name = "github.event.inputs.tag || github.ref_name"
+    pinned_envs = {}
+    workflow_env = workflow.get("env")
+    workflow_env = workflow_env if isinstance(workflow_env, dict) else {}
+    for name, value in workflow_env.items():
+        flat = str(value).replace(" ", "")
+        if dispatch_ref.replace(" ", "") in flat or dispatch_ref_name.replace(" ", "") in flat:
+            pinned_envs[name] = value
     expected_checkout_ref = "${{ github.event.inputs.tag || github.ref }}"
     for step in checkout_steps:
         with_block = step.get("with")
         ref = with_block.get("ref") if isinstance(with_block, dict) else None
-        if str(ref).replace(" ", "") != expected_checkout_ref.replace(" ", ""):
+        flat_ref = str(ref).replace(" ", "")
+        pinned = flat_ref == expected_checkout_ref.replace(" ", "")
+        env_name = None
+        match = re.fullmatch(r"\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", str(ref))
+        if match:
+            env_name = match.group(1)
+            pinned = env_name in pinned_envs
+        if not pinned:
+            reason = ""
+            if env_name is not None:
+                reason = " (env.%s must itself resolve to the release tag)" % env_name
             offenders.append(
-                "%s: actions/checkout must pin ref to %s; found %r"
-                % (rel_wf, expected_checkout_ref, ref)
+                "%s: actions/checkout must pin ref to %s; found %r%s" % (rel_wf, expected_checkout_ref, ref, reason)
             )
+            continue
 
     # Rust toolchain steps must read the pinned version from mise.toml.
     expected_toolchain = "${{ steps.tools.outputs.rust }}"
@@ -948,6 +972,8 @@ cargo llvm-cov --workspace --all-targets --text --fail-under-lines 0
 EOF
   cat > "$1/.github/workflows/release.yml" <<'EOF'
 name: Release
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 on:
   push:
     tags: ['v*']
@@ -962,7 +988,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
       - name: check（mise run check）
         run: bash scripts/check.sh
       - name: fmt（mise run fmt）
@@ -1075,11 +1101,27 @@ import sys
 path = sys.argv[1]
 with open(path, encoding="utf-8") as fh:
     text = fh.read()
-block = "      - uses: actions/checkout@v5\n        with:\n          ref: ${{ github.event.inputs.tag || github.ref }}\n"
+block = "      - uses: actions/checkout@v5\n        with:\n          ref: ${{ env.RELEASE_TAG }}\n"
 if block not in text:
     raise SystemExit("fixture checkout ref anchor missing")
 with open(path, "w", encoding="utf-8") as fh:
     fh.write(text.replace(block, "      - uses: actions/checkout@v5\n", 1))
+PY
+}
+
+neg_c7_checkout_env_not_release_tag_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = "  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}"
+new = "  RELEASE_TAG: ${{ github.ref_name }}"
+if old not in text:
+    raise SystemExit("fixture RELEASE_TAG anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, new, 1))
 PY
 }
 
@@ -1216,7 +1258,7 @@ run_negative() {
   setup_rc=0
   "$setup" "$tmp" || setup_rc=$?
   if [ "$setup_rc" -ne 0 ]; then
-    printf '[%s-negative] FAIL rc=%d — negative fixture setup failed\n' "$id" "$setup_rc"
+    printf '[%s-negative] FAIL rc=%d — negative fixture setup failed: %s\n' "$id" "$setup_rc" "$label"
     negative_fail=1
     rm -rf -- "$tmp"
     return
@@ -1224,10 +1266,10 @@ run_negative() {
   "$fn" "$tmp" >/dev/null 2>&1
   rc=$?
   if [ "$rc" -eq 0 ]; then
-    printf '[%s-negative] FAIL rc=%d — violation NOT detected (expected non-zero)\n' "$id" "$rc"
+    printf '[%s-negative] FAIL rc=%d — violation NOT detected (expected non-zero): %s\n' "$id" "$rc" "$label"
     negative_fail=1
   else
-    printf '[%s-negative] PASS rc=%d — violation correctly rejected\n' "$id" "$rc"
+    printf '[%s-negative] PASS rc=%d — violation correctly rejected: %s\n' "$id" "$rc" "$label"
   fi
   rm -rf -- "$tmp"
 }
@@ -1259,6 +1301,7 @@ run_negative C6 'global wildcard FDHUB_BIND only' check_c6 neg_c6_global_wildcar
 run_negative C7 'unfiltered push in release.yml' check_c7 neg_c7_unfiltered_push_setup
 run_negative C7 'pull_request in release.yml' check_c7 neg_c7_pull_request_setup
 run_negative C7 'checkout without input tag ref in release.yml' check_c7 neg_c7_checkout_missing_ref_setup
+run_negative C7 'checkout env indirection not pinned to input tag' check_c7 neg_c7_checkout_env_not_release_tag_setup
 run_negative C7 'stable rust toolchain in release.yml' check_c7 neg_c7_stable_toolchain_setup
 run_negative C7 'hardcoded rust version in tools step' check_c7 neg_c7_tools_rust_hardcoded_setup
 run_negative C7 'mise invocation in workflow run step' check_c7 neg_c7_workflow_invokes_mise_setup

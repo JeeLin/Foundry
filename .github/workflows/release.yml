@@ -12,7 +12,9 @@ on:
   push:
     tags: ['v*']
   # 手动补发（tag 已存在但某一步失败时用，不必删 tag 重打）：
-  # 输入一个已存在的 tag 名即可。
+  # 输入一个已存在的 tag 名即可。`ref` 不再作为输入项——它由 `RELEASE_TAG`
+  # 传给本仓自己的 `resolve-release-ref` action（见下），单个真相源，避免
+  # 8 处 checkout 各写一份表达式而漏改。
   workflow_dispatch:
     inputs:
       tag:
@@ -32,6 +34,7 @@ concurrency:
 
 env:
   # 由 `on.push.tags` 或 `workflow_dispatch` 二选一而来，下游一律读它。
+  # 发布 ref 的唯一真相源：tag 推送用 ref_name，手动补发用输入的 tag。
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
@@ -46,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
@@ -91,7 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
 
       # 覆盖率门禁与本地同态：复用 gate-web 唯一一次构建的 dist，不重复编前端。
       - name: 取回前端产物
@@ -145,7 +148,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
@@ -222,7 +225,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
 
       # dist 由 gate-web 编好；这里只取回并校验，绝不重复编译。
       - name: 取回前端产物
@@ -261,7 +264,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
@@ -404,7 +407,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
@@ -476,7 +479,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
@@ -517,7 +520,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: 取回全部二进制
         uses: actions/download-artifact@v7
@@ -606,22 +609,21 @@ jobs:
           echo "RELEASE_TAG=$RELEASE_TAG 稳定版=$stable"
           echo "stable=$stable" >> "$GITHUB_OUTPUT"
 
+          # 标记参数只在 `gh release create` 上有：`gh release edit` 不接受
+          # `--latest` / `--prerelease`，同一条命令同时带两者还会在「预发」分支
+          # 自相矛盾地要求「最新」。先 mount 出完整 Release 对象再按需订正。
+          flags=()
+          if [ "$stable" = true ]; then
+            flags+=(--latest)
+          else
+            flags+=(--prerelease --latest=false)
+          fi
+
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release $RELEASE_TAG 已存在，改为覆盖资产并订正标记"
+            echo "Release $RELEASE_TAG 已存在，改为覆盖资产"
             gh release upload "$RELEASE_TAG" out/* --clobber
             gh release edit "$RELEASE_TAG" --notes-file release-body.md
-            if [ "$stable" = true ]; then
-              gh release edit "$RELEASE_TAG" --latest
-            else
-              gh release edit "$RELEASE_TAG" --prerelease --latest=false
-            fi
           else
-            flags=()
-            if [ "$stable" = true ]; then
-              flags+=(--latest)
-            else
-              flags+=(--prerelease --latest=false)
-            fi
             gh release create "$RELEASE_TAG" out/* \
               --title "$RELEASE_TAG" \
               --notes-file release-body.md \
