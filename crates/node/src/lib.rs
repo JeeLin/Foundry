@@ -874,15 +874,68 @@ mod tests {
 
     /// Fixture body for a runnable agent. POSIX shells read the body directly;
     /// `cmd.exe` needs `@echo off` plus `type con` to swallow the initialize
-    /// request the probe writes to the child's stdin.
+    /// request the probe writes to the child's stdin, and the POSIX-only body
+    /// commands are translated first (see [`cmd_fixture_body`]).
     #[cfg(windows)]
     fn script_body(body: &str) -> String {
-        format!("@echo off\r\ntype con >nul\r\n{body}\r\n")
+        format!(
+            "@echo off\r\ntype con >nul\r\n{}\r\n",
+            cmd_fixture_body(body)
+        )
     }
 
     #[cfg(not(windows))]
     fn script_body(body: &str) -> String {
         format!("#!/bin/sh\n{body}\n")
+    }
+
+    /// Translate a POSIX-authored fixture body into equivalent `cmd.exe`
+    /// commands. Fixtures are written once in shell syntax and shared by both
+    /// platforms; four constructs do not carry over to `cmd.exe`:
+    ///   * `cat >/dev/null; ` drains stdin — the Windows wrapper already does
+    ///     that with `type con >nul`, so drop it.
+    ///
+    ///   * `; ` is not a command separator in `cmd.exe` — use a newline.
+    ///
+    ///   * `echo 'x'` prints the quotes literally — strip them.
+    ///
+    ///   * `sleep 30` does not exist — `ping` is a portable delay.
+    ///
+    /// Pure string substitution so the rendering is unit-testable on any host;
+    /// the Windows runner still executes the generated script for real.
+    fn cmd_fixture_body(body: &str) -> String {
+        body.replace("cat >/dev/null; ", "")
+            .replace("; ", "\r\n")
+            .replace('\'', "")
+            .replace("sleep 30", "ping -n 31 127.0.0.1 >nul")
+    }
+
+    #[test]
+    fn cmd_fixture_body_translates_posix_fixtures() {
+        // ready response: drop the stdin drain and the single quotes
+        assert_eq!(
+            cmd_fixture_body("cat >/dev/null; echo '{\"ok\":true}'"),
+            "echo {\"ok\":true}"
+        );
+        // nonzero exit: `;` becomes a real command separator
+        assert_eq!(
+            cmd_fixture_body("cat >/dev/null; echo '{\"ok\":true}'; exit 7"),
+            "echo {\"ok\":true}\r\nexit 7"
+        );
+        // malformed json fixture
+        assert_eq!(
+            cmd_fixture_body("cat >/dev/null; echo 'not json'"),
+            "echo not json"
+        );
+        // exit-only fixture: nothing to translate but the drain
+        assert_eq!(cmd_fixture_body("cat >/dev/null; exit 0"), "exit 0");
+        // hung/timeout fixtures: sleep has a portable replacement
+        assert_eq!(
+            cmd_fixture_body("cat >/dev/null; sleep 30"),
+            "ping -n 31 127.0.0.1 >nul"
+        );
+        // stdin-closed fixture: passes through unchanged
+        assert_eq!(cmd_fixture_body("echo never-runs"), "echo never-runs");
     }
 
     #[test]
