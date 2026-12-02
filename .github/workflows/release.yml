@@ -1,8 +1,8 @@
 # Foundry v0.5.0 发布通路：打 tag（`v*`）或手动 `workflow_dispatch` 即产出二进制与 GitHub Release。
 #
 # **这是本仓唯一的 workflow**（`ci.yml` 已删除）：门禁就在产线里，`gate-static` /
-# `gate-coverage` / `gate-web` 三个 job 的步骤合起来就是 `mise run ci` 的全部 depends，
-# 任何一条红，下游所有产物与 Release 全部 skip，没有例外。
+# `gate-coverage` / `gate-web` 三个 job 的步骤名逐项映射到 `mise run ci` 的 depends；
+# CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise。任何一条红，下游全部 skip。
 #
 # 覆盖率门槛是 **100% 行级**（Rust 与前端都适用）：Rust 走 `bash scripts/cov-gate.sh`，
 # 前端走 `bun run test:coverage`。工具链版本只从 `mise.toml [tools]` 读，不在此写死。
@@ -37,7 +37,7 @@ env:
 jobs:
   # ---------------------------------------------------------------------------
   # 0. 门禁：产线自己等门禁，不靠「tag 只在本地全绿后才打」这条人工纪律。
-  #    三个 gate job 逐项对应 `mise run ci` 的 depends；失败即阻断发布。
+  #    三个 gate job 的步骤名逐项映射到 mise.toml [tasks.ci].depends；CI 不调用 mise。
   # ---------------------------------------------------------------------------
   gate-static:
     runs-on: ubuntu-24.04
@@ -62,8 +62,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.tools.outputs.rust }}
-          # 显式列全组件：本地 mise 会自动补装，CI 里 cargo 来自这个 action，
-          # 缺组件就是真的没有。
+          # 显式列全组件：本地 mise 会自动补装；CI 只信这个 action 装的组件。
           components: rustfmt, clippy
 
       - name: 装工具链版本缓存（cargo 编译产物按 Cargo.lock 键控）
@@ -135,7 +134,7 @@ jobs:
         with:
           prefix-key: v1-gate-coverage
 
-      # 行覆盖率 100% 硬判据：与本地 `mise run cov-gate` 同一条命令，不是两套判据。
+      # 行覆盖率 100% 硬判据：与本地 `mise run cov-gate` 同一条脚本；CI 直接跑脚本，不调用 mise。
       - name: cov-gate（mise run cov-gate）
         run: bash scripts/cov-gate.sh
 

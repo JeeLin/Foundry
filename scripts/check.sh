@@ -712,6 +712,27 @@ if workflow_text is not None:
         if token not in workflow_text:
             offenders.append("%s: missing expected token %r" % (rel_wf, token))
 
+    # (n) GitHub CI must not depend on mise at runtime. Step names may map to
+    # local mise tasks, but no action or run body may invoke mise.
+    if "jdx/mise-action" in workflow_text:
+        offenders.append("%s: jdx/mise-action is forbidden (CI must not install mise)" % rel_wf)
+    mise_cmd_re = re.compile(r"(?:^|[\n;&|]\s*)mise\s+(?:run|exec|install|use|activate|env|which|self-update)\b")
+    for job_name, job in jobs.items():
+        for step in steps_of(job):
+            run = str(step.get("run", "")) if isinstance(step, dict) else ""
+            if mise_cmd_re.search(run):
+                offenders.append("%s: job %s invokes mise in a run step" % (rel_wf, job_name))
+
+cov_gate_path = os.path.join(root, "scripts", "cov-gate.sh")
+if os.path.isfile(cov_gate_path):
+    try:
+        with open(cov_gate_path, encoding="utf-8") as fh:
+            cov_gate_text = fh.read()
+        if re.search(r"(?:^|[\n;&|]\s*)mise\s+(?:exec|run)\b", cov_gate_text):
+            offenders.append("scripts/cov-gate.sh must not call mise; CI runs it directly")
+    except OSError as exc:
+        offenders.append("scripts/cov-gate.sh: unreadable: %s" % exc)
+
 for offender in offenders:
     print(offender)
 sys.exit(0 if not offenders else 1)
@@ -726,7 +747,7 @@ check_c7() {
     printf 'C7 FAIL: single release workflow gate policy violated:\n%s\n' "$hits"
     return 1
   fi
-  printf 'C7 PASS: single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean\n'
+  printf 'C7 PASS: single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean; CI runtime independent of mise\n'
   return 0
 }
 
@@ -919,6 +940,12 @@ EOF
 # breaks exactly one property so the failure is isolated and falsifiable.
 c7_valid_fixture_setup() {
   mkdir -p "$1/.github/workflows"
+  mkdir -p "$1/scripts"
+  cat > "$1/scripts/cov-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+cargo llvm-cov clean --workspace
+cargo llvm-cov --workspace --all-targets --text --fail-under-lines 0
+EOF
   cat > "$1/.github/workflows/release.yml" <<'EOF'
 name: Release
 on:
@@ -1107,6 +1134,30 @@ with open(path, "w", encoding="utf-8") as fh:
 PY
 }
 
+neg_c7_workflow_invokes_mise_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = "        run: bash scripts/cov-gate.sh\n"
+new = "        run: mise exec -- bash scripts/cov-gate.sh\n"
+if old not in text:
+    raise SystemExit("fixture cov-gate run anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, new, 1))
+PY
+}
+
+neg_c7_cov_gate_script_uses_mise_setup() {
+  c7_valid_fixture_setup "$1"
+  cat > "$1/scripts/cov-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+mise exec -- cargo llvm-cov clean --workspace
+EOF
+}
+
 neg_c7_pull_request_setup() {
   c7_valid_fixture_setup "$1"
   python3 - "$1/.github/workflows/release.yml" <<'PY'
@@ -1192,7 +1243,7 @@ run_gate C3 'no Dockerfile / non-loopback switch / loopback-only guard; external
 run_gate C4 'frontend scripts use bun only' check_c4 "$root"
 run_gate C5 'Vite binds 0.0.0.0' check_c5 "$root"
 run_gate C6 'bypass routes; dev bind derives solely from JSON (no global/wildcard FDHUB_BIND)' check_c6 "$root"
-run_gate C7 'single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean' check_c7 "$root"
+run_gate C7 'single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean; CI runtime independent of mise' check_c7 "$root"
 
 printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
@@ -1210,6 +1261,8 @@ run_negative C7 'pull_request in release.yml' check_c7 neg_c7_pull_request_setup
 run_negative C7 'checkout without input tag ref in release.yml' check_c7 neg_c7_checkout_missing_ref_setup
 run_negative C7 'stable rust toolchain in release.yml' check_c7 neg_c7_stable_toolchain_setup
 run_negative C7 'hardcoded rust version in tools step' check_c7 neg_c7_tools_rust_hardcoded_setup
+run_negative C7 'mise invocation in workflow run step' check_c7 neg_c7_workflow_invokes_mise_setup
+run_negative C7 'mise exec in cov-gate script' check_c7 neg_c7_cov_gate_script_uses_mise_setup
 run_negative C7 'existing release body not updated in release.yml' check_c7 neg_c7_existing_release_body_not_updated_setup
 run_negative C7 'missing gate task in release.yml' check_c7 neg_c7_missing_gate_task_setup
 run_negative C7 'downstream missing gate dependency in release.yml' check_c7 neg_c7_downstream_missing_gate_setup

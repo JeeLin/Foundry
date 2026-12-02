@@ -80,7 +80,8 @@
   `workflow_dispatch` 手动补发已存在的 tag。本地打 tag 并推送：
   `git tag v0.5.0 && git push origin v0.5.0`。
 - **远端门禁**：同一个 workflow 中的 `gate-static` / `gate-coverage` / `gate-web`
-  三个 job，步骤合集逐项对应 `mise run ci` 的门禁；任一项失败，所有构建与
+三个 job 的步骤名逐项映射本地 `mise run ci` 的门禁项；CI 直接调用 cargo / bun / 脚本，
+不安装也不调用 mise。任一项失败，所有构建与
   Release 跳过。
 - **覆盖率与前端门禁**：`gate-coverage` 运行 `bash scripts/cov-gate.sh`，行覆盖率
   硬门槛为 **100%**（Rust 与前端一致）；`gate-web` 依次运行 `web-check`、

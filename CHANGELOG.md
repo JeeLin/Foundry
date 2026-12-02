@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- GitHub Actions 不再依赖 `mise`：覆盖率门禁直接调用 CI 安装的 `cargo llvm-cov`；C7 校验 workflow run step 与 cov-gate 脚本都不调用 mise。
+
 ## [0.5.0] - 2026-12-02
 
 ### Added
