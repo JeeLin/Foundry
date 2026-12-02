@@ -25,6 +25,8 @@ const emit = defineEmits<{
   create: []
   revoke: [tokenId: string]
   retry: []
+  /** Leaving a non-retryable error is navigation, not a retry of the failed read. */
+  dismiss: []
 }>()
 
 const copyError = ref<string | undefined>(undefined)
@@ -116,7 +118,7 @@ function confirmRevoke(tokenId: string): void {
         type="button"
         class="fd-button fd-button--quiet"
         data-join-dismiss-error
-        @click="emit('retry')"
+        @click="emit('dismiss')"
       >
         返回
       </button>

@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import type { PageKey } from '../page-key'
 import { PAGE_LABELS } from '../page-key'
+import type { NavIconName } from './NavIcon.vue'
+import NavIcon from './NavIcon.vue'
+import BrandMark from './BrandMark.vue'
 import type { Theme } from '../theme'
 import { THEMES, themeLabel } from '../theme'
 
@@ -36,6 +39,7 @@ const emit = defineEmits<{
   (event: 'logout'): void
   (event: 'set-theme', theme: Theme): void
   (event: 'toggle-sidebar'): void
+  (event: 'open-session', sessionId: string): void
 }>()
 
 /**
@@ -44,14 +48,14 @@ const emit = defineEmits<{
  * switch are pinned to the bottom. Work enters through scenes, management enters
  * through devices - the order of these groups is that rule, not styling.
  */
-const sceneItems: Array<{ key: PageKey, id: string, icon: string }> = [
-  { key: 'conversation', id: 'fd-nav-conversation', icon: 'C' },
-  { key: 'agent', id: 'fd-nav-agent', icon: 'A' },
+const sceneItems: Array<{ key: PageKey, id: string, icon: NavIconName }> = [
+  { key: 'conversation', id: 'fd-nav-conversation', icon: 'conversation' },
+  { key: 'agent', id: 'fd-nav-agent', icon: 'agent' },
 ]
 
-const deviceItems: Array<{ key: PageKey, id: string, icon: string }> = [
-  { key: 'device', id: 'fd-nav-device', icon: 'D' },
-  { key: 'join', id: 'fd-nav-join', icon: 'J' },
+const deviceItems: Array<{ key: PageKey, id: string, icon: NavIconName }> = [
+  { key: 'device', id: 'fd-nav-device', icon: 'device' },
+  { key: 'join', id: 'fd-nav-join', icon: 'join' },
 ]
 
 function navigate(page: PageKey): void {
@@ -66,7 +70,8 @@ function navigate(page: PageKey): void {
   >
     <header class="fd-topbar">
       <div class="fd-brand">
-        <strong>Foundry</strong>
+        <BrandMark :size="20" />
+        <strong class="fd-brand__name">Foundry</strong>
         <span class="fd-stage">阶段 0 · 接入与对话</span>
       </div>
       <div class="fd-actions">
@@ -151,10 +156,10 @@ function navigate(page: PageKey): void {
             :title="PAGE_LABELS[item.key]"
             @click="navigate(item.key)"
           >
-            <span
+            <NavIcon
               class="fd-navitem__icon"
-              aria-hidden="true"
-            >{{ item.icon }}</span>
+              :name="item.icon"
+            />
             <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
           </button>
           <p
@@ -172,10 +177,15 @@ function navigate(page: PageKey): void {
             <li
               v-for="row in props.conversations"
               :key="row.session_id"
-              class="fd-sidenav__conversation"
-              :data-session-id="row.session_id"
             >
-              {{ row.label }}
+              <button
+                class="fd-sidenav__conversation"
+                type="button"
+                :data-session-id="row.session_id"
+                @click="emit('open-session', row.session_id)"
+              >
+                {{ row.label }}
+              </button>
             </li>
           </ul>
         </div>
@@ -197,10 +207,10 @@ function navigate(page: PageKey): void {
             :title="PAGE_LABELS[item.key]"
             @click="navigate(item.key)"
           >
-            <span
+            <NavIcon
               class="fd-navitem__icon"
-              aria-hidden="true"
-            >{{ item.icon }}</span>
+              :name="item.icon"
+            />
             <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
           </button>
           <div

@@ -34,21 +34,26 @@
 
 | 语义 | token | 色值 | 用途 |
 |---|---|---|---|
-| 页面底色 | `--fd-bg` | `#11151b` | 全局背景；输入框底色 |
-| 下沉底色 | `--fd-bg-sunken` | `#0b0e13` | 侧栏、代码块、事件流等「凹进去」的区域 |
-| 卡片 / 表格底色 | `--fd-surface` | `#171c24` | 面板、表格容器 |
-| 悬浮底色 | `--fd-surface-raised` | `#1d2530` | 输入 hover、表格行 hover、弹出层 |
-| 边框 | `--fd-border` | `#303b49` | 面板、输入框、表格分隔线 |
-| 强边框 | `--fd-border-strong` | `#46566a` | 需要更强分隔时（侧栏右缘、分组标题下沿） |
-| 主文本 | `--fd-text` | `#e6edf3` | 标题、正文、输入值 |
-| 次文本 | `--fd-text-muted` | `#9aa8b8` | 表头、标签、辅助说明、空态 |
-| 强调 | `--fd-accent` | `#64d8cb` | 主按钮、focus、当前项 |
-| 强调底色 | `--fd-accent-soft` | `rgba(100, 216, 203, 0.12)` | 输入聚焦底色、按钮 hover 底色 |
-| 危险 / 错误 | `--fd-danger` | `#ff8a80` | 错误文字、失败状态 |
-| 成功 / 在线 | `--fd-success` | `#7ee0a8` | 在线状态点、成功文案 |
-| 焦点环 | `--fd-focus-ring` | `rgba(100, 216, 203, 0.55)` | `outline` 颜色，统一焦点可见性 |
-| 遮罩 | `--fd-overlay` | `rgba(6, 9, 13, 0.72)` | 模态层背景 |
-| 浮起阴影 | `--fd-shadow-raised` | `0 1px 0 rgba(255,255,255,0.04), 0 8px 24px rgba(0,0,0,0.35)` | 弹出层、悬浮卡片 |
+| 页面底色 | `--fd-bg` | `#08090a` | 全局背景；主工作台底色 |
+| 下沉底色 | `--fd-bg-sunken` | `#050506` | 侧栏、引导区等「凹进去」的区域 |
+| 卡片 / 表格底色 | `--fd-surface` | `#101112` | 面板、表格容器 |
+| 悬浮底色 | `--fd-surface-raised` | `#16181a` | 输入 hover、表格行 hover、当前导航项、弹出层 |
+| 边框 | `--fd-border` | `#23262a` | 面板、输入框、表格分隔线 |
+| 强边框 | `--fd-border-strong` | `#34383d` | 引导区虚线框 |
+| 主文本 | `--fd-text` | `#f7f8f8` | 标题、正文、输入值 |
+| 正文 | `--fd-text-body` | `#e2e4e7` | 段落正文 |
+| 次文本 | `--fd-text-muted` | `#8a8f98` | 表头、标签、辅助说明 |
+| 弱文本 | `--fd-text-faint` | `#62666d` | 侧栏分组标题、空态提示 |
+| 强调 | `--fd-accent` | `#6ee7d0` | 主按钮、focus、当前项、品牌标记 |
+| 强调底色 | `--fd-accent-soft` | `rgba(110, 231, 208, 0.12)` | 输入聚焦底色、按钮 hover 底色 |
+| 危险 / 错误 | `--fd-danger` | `#ff7b72` | 错误文字、失败状态 |
+| 成功 / 在线 | `--fd-success` | `#56d364` | 在线状态点、成功文案 |
+| 焦点环 | `--fd-focus-ring` | `rgba(110, 231, 208, 0.6)` | `outline` 颜色，统一焦点可见性 |
+| 遮罩 | `--fd-overlay` | `rgba(3, 4, 5, 0.72)` | 模态层背景 |
+| 浮起阴影 | `--fd-shadow-raised` | `0 1px 0 rgba(255,255,255,0.03), 0 12px 32px rgba(0,0,0,0.48)` | 弹出层、悬浮卡片 |
+
+色值取自 Linear 实测（页面 `#08090a`、面板 `#101112`），刻意做成「近黑、几乎中性」：
+bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边框区分卡片。
 
 **主题覆盖**：`:root[data-theme='eye']`（护眼，暖灰低蓝光）与 `:root[data-theme='light']`
 （明亮，纸白）各覆盖上表全部颜色 token，**变量名完全一致**。组件不得判断当前主题，
@@ -57,6 +62,11 @@
 - 文字与背景对比度不低于 4.5:1；状态点必须搭配中文文案，颜色仅是第二通道。
 - 需要新语义色时先在 `tokens.css` 加 token，再回来改本表，不要在本表中预列。
 - 三主题的验收要求：每个页面在黑暗 / 护眼 / 明亮下都必须可读，不能只验默认主题。
+- **默认固定深色，不跟随系统**：`resolveTheme(stored)` 只认 `localStorage` 的
+  `fd-theme`（`dark` / `light` / `eye`），未存或非法值一律回落到 `dark`；
+  用户在顶栏的三个 `aria-pressed` 分段按钮切换并写回。`initTheme` 在挂载前
+  写 `document.documentElement.dataset.theme`，避免首帧闪色。深色是产品基调，
+  系统浅色偏好不能决定首屏（用户裁定，2026-12-02）。
 
 ## 3. 字体与字号
 
@@ -82,8 +92,8 @@
   `--fd-space-4`=16、`--fd-space-5`=24、`--fd-space-6`=32、`--fd-space-7`=48。
   `--fd-space-1` 只用于图标与文字、状态点与文字这类「同一行内的紧贴间距」；
   块与块之间仍从 `--fd-space-3` 起，保持信息密度的层次。
-- 圆角：`--fd-radius-sm`=2px（标签、状态点外框）、`--fd-radius`=4px（默认）、
-  `--fd-radius-lg`=8px（弹层、大卡片）。边框宽度 `--fd-border-width`=1px。
+- 圆角：`--fd-radius-sm`=3px（标签、状态点外框）、`--fd-radius`=6px（默认）、
+  `--fd-radius-lg`=10px（弹层、大卡片）。边框宽度 `--fd-border-width`=1px。
 - 布局宽度：`--fd-sidebar-width`=224px、`--fd-sidebar-width-collapsed`=56px。
 - 动效：`--fd-duration-fast`=120ms、`--fd-duration-base`=180ms、`--fd-ease`；
   `prefers-reduced-motion: reduce` 下两个时长归零，不依赖动效也能完整理解界面。
@@ -95,9 +105,12 @@
   `padding-top: --fd-space-6`，**只水平居中、不垂直居中**。
 - 登录后的工作区 `.fd-workspace` 由顶栏、左侧 `nav.fd-sidenav` 与主区
   `section.fd-workspace__main` 组成：顶栏放品牌、阶段文案与全局动作；
-  左侧导航固定四个页面入口（设备 / agent / 会话 / 轨迹），主区一次只显示一个页面。
+  左侧导航按场景分三段：项目（阶段 1 接入前的占位）、对话与 agent、设备与接入；主区一次只显示一个场景页。
+  顶栏品牌标记 `BrandMark.vue` 是「agent 代工厂」的图解：一个派工口 → 分派节点 →
+  三个并行生产单元，对应「一个 Hub 派活给多台设备」。它是纯几何 SVG（`aria-hidden`），
+  同时用于登录卡片与 `public/favicon.svg`；不在组件里写色值，统一取 `--fd-accent`。
   窄屏下导航转为横向，仍保持同样顺序。
-- 登录面板 `.fd-card--login`：单列、宽 `min(360px, 100%)`；
+- 登录面板 `.fd-card--login`：单列、宽 `min(380px, 100%)`；
   标签在输入上方（`.fd-label`），提交按钮紧随输入下方（`.fd-field` 下外边距
   `--fd-space-4`）。
 - 设备页：页面标题之下是设备表；操作区 `.fd-topbar .fd-actions` 在顶栏内（不在页面内），
@@ -129,7 +142,7 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 颜色仅作冗余提示。加载、空态、错误态也使用明确文案，不只用图标：
 
 - 加载中：`加载中…`（`DeviceTable.vue`，`.fd-empty` 样式）
-- 空态：`还没有设备接入。装好 fdcli 后运行 mise run cli，设备会主动连上来。`（`DeviceTable.vue`）
+- 空态：`还没有设备接入` + 三步引导（在「接入设备」生成令牌 → 设备上执行 `fdcli join --hub … --token …` → 回来确认在线），见 `DeviceTable.vue` 的 `.fd-blank`。对话页与 agent 页空态沿用同一引导框。
 - 错误：`读取设备失败：{{ error }}`（`DeviceTable.vue` 的 `.fd-error-block`；
   文案用 `读取设备失败：` 前缀，`role="alert"`，`.fd-error` 样式；
   原因来自服务端或网络错误，不自行编造）——**同一块内紧随「重试」按钮**

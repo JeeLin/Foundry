@@ -81,7 +81,8 @@ describe('ConversationWorkspace', () => {
     })
     expect(wrapper.get('.fd-error').text()).toBe('读取事件失败：HTTP 500')
     await wrapper.get('.fd-error-block button').trigger('click')
-    expect(wrapper.emitted('retry')).toHaveLength(1)
+    // 带上 sessionId：父层不该去猜「刚失败的是哪一个会话」。
+    expect(wrapper.emitted('retry')).toEqual([['sess-1']])
   })
 
   it('shows the empty-events guide for a session with no events', () => {

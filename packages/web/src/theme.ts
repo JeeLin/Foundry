@@ -27,15 +27,17 @@ function isTheme(value: string): value is Theme {
 }
 
 /**
- * Stored choice wins; otherwise follow the OS. Unknown stored values are
- * treated as "no choice" rather than an error — a stale or hand-edited key must
- * not leave the page unstyled.
+ * Stored choice wins; otherwise dark. Dark is the product default, not an OS
+ * preference: the design language is dark-first and a light-mode OS must not
+ * decide what this tool looks like (AGENTS.md 设计基调). Unknown stored values
+ * are treated as "no choice" rather than an error — a stale or hand-edited key
+ * must not leave the page unstyled.
  */
-export function resolveTheme(stored: string | null, prefersLight: boolean): Theme {
+export function resolveTheme(stored: string | null): Theme {
   if (stored !== null && isTheme(stored)) {
     return stored
   }
-  return prefersLight ? 'light' : 'dark'
+  return 'dark'
 }
 
 /** Writes only the `data-theme` attribute; layout stays in tokens.css. */
@@ -65,16 +67,9 @@ export function loadTheme(storage: Pick<Storage, 'getItem'>): string | null {
   }
 }
 
-export function prefersLightScheme(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return false
-  }
-  return window.matchMedia('(prefers-color-scheme: light)').matches
-}
-
 /** Boot-time helper: read the stored choice, resolve it and apply it. */
 export function initTheme(root: HTMLElement, storage: Storage): Theme {
-  const theme = resolveTheme(loadTheme(storage), prefersLightScheme())
+  const theme = resolveTheme(loadTheme(storage))
   applyTheme(theme, root)
   return theme
 }

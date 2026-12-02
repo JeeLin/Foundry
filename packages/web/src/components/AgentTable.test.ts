@@ -158,7 +158,7 @@ describe('AgentTable', () => {
     const empty = mount(AgentTable, {
       props: { agents: [], loading: false, nodeId: 'node-a' },
     })
-    expect(empty.get('.fd-empty').text()).toBe('还没有发现 agent')
+    expect(empty.get('[data-state="agent-list-empty"]').text()).toContain('还没有发现 agent')
     expect(empty.find('table').exists()).toBe(false)
 
     const loading = mount(AgentTable, {

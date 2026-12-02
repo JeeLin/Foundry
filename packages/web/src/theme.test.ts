@@ -1,11 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   THEMES,
   THEME_STORAGE_KEY,
   applyTheme,
   initTheme,
   loadTheme,
-  prefersLightScheme,
   resolveTheme,
   saveTheme,
   themeLabel,
@@ -14,20 +13,18 @@ import {
 describe('resolveTheme', () => {
   it('returns the stored theme for every valid value', () => {
     for (const theme of THEMES) {
-      expect(resolveTheme(theme, false)).toBe(theme)
-      expect(resolveTheme(theme, true)).toBe(theme)
+      expect(resolveTheme(theme)).toBe(theme)
     }
   })
 
-  it('follows the OS preference when nothing is stored', () => {
-    expect(resolveTheme(null, true)).toBe('light')
-    expect(resolveTheme(null, false)).toBe('dark')
+  it('defaults to dark when nothing is stored', () => {
+    // 深色优先是产品基调：系统是浅色也不改变首屏主题。
+    expect(resolveTheme(null)).toBe('dark')
   })
 
-  it('falls back to the OS preference for unknown stored values', () => {
-    expect(resolveTheme('solarized', true)).toBe('light')
-    expect(resolveTheme('solarized', false)).toBe('dark')
-    expect(resolveTheme('', false)).toBe('dark')
+  it('falls back to dark for unknown stored values', () => {
+    expect(resolveTheme('solarized')).toBe('dark')
+    expect(resolveTheme('')).toBe('dark')
   })
 })
 
@@ -80,37 +77,6 @@ describe('themeLabel', () => {
   })
 })
 
-describe('prefersLightScheme', () => {
-  it('reads matchMedia when the platform provides it', () => {
-    const matchMedia = vi.fn(() => ({ matches: true }))
-    vi.stubGlobal('matchMedia', matchMedia)
-    try {
-      expect(prefersLightScheme()).toBe(true)
-      expect(matchMedia).toHaveBeenCalledWith('(prefers-color-scheme: light)')
-    } finally {
-      vi.unstubAllGlobals()
-    }
-  })
-
-  it('defaults to dark when matchMedia reports light is off', () => {
-    vi.stubGlobal('matchMedia', () => ({ matches: false }))
-    try {
-      expect(prefersLightScheme()).toBe(false)
-    } finally {
-      vi.unstubAllGlobals()
-    }
-  })
-
-  it('defaults to dark when the platform has no matchMedia', () => {
-    vi.stubGlobal('matchMedia', undefined)
-    try {
-      expect(prefersLightScheme()).toBe(false)
-    } finally {
-      vi.unstubAllGlobals()
-    }
-  })
-})
-
 describe('initTheme', () => {
   it('applies the stored choice and returns it', () => {
     const root = document.createElement('div')
@@ -119,15 +85,10 @@ describe('initTheme', () => {
     expect(root.dataset.theme).toBe('eye')
   })
 
-  it('applies the OS preference when nothing is stored', () => {
+  it('falls back to dark when nothing is stored', () => {
     const root = document.createElement('div')
     const storage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined, clear: () => undefined, key: () => null, length: 0 } as unknown as Storage
-    vi.stubGlobal('matchMedia', () => ({ matches: true }))
-    try {
-      expect(initTheme(root, storage)).toBe('light')
-      expect(root.dataset.theme).toBe('light')
-    } finally {
-      vi.unstubAllGlobals()
-    }
+    expect(initTheme(root, storage)).toBe('dark')
+    expect(root.dataset.theme).toBe('dark')
   })
 })

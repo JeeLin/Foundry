@@ -38,6 +38,7 @@ const emit = defineEmits<{
   (event: 'rescan', payload: { nodeId: string, bin?: string }): void
   (event: 'rename', payload: { nodeId: string, displayName: string }): void
   (event: 'open-agent', agent: AgentView): void
+  (event: 'open-join'): void
 }>()
 
 /** The expanded device's agents, filtered here once so the strip has one shape. */
@@ -69,6 +70,7 @@ function expandedAgents(): AgentView[] {
       @refresh-agents="emit('refresh-agents', $event)"
       @rescan="emit('rescan', $event)"
       @rename="emit('rename', $event)"
+      @open-join="emit('open-join')"
     />
 
     <nav

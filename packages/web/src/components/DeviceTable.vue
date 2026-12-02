@@ -32,6 +32,8 @@ const emit = defineEmits<{
   'refresh-agents': [nodeId: string]
   'rescan': [{ nodeId: string, bin?: string }]
   'rename': [{ nodeId: string, displayName: string }]
+  /** The empty state needs a way out; leaving it to the sidebar would be a dead end. */
+  'open-join': []
 }>()
 
 const editingNodeId = ref<string | null>(null)
@@ -84,12 +86,21 @@ function agentSummary(nodeId: string): string {
     class="fd-card"
     aria-labelledby="fd-device-title"
   >
-    <h2
-      id="fd-device-title"
-      class="fd-card__title"
-    >
-      设备
-    </h2>
+    <div class="fd-card__head">
+      <h2
+        id="fd-device-title"
+        class="fd-card__title"
+      >
+        设备清单
+      </h2>
+      <p
+        v-if="!error && !loading"
+        class="fd-card__meta"
+        data-device-count
+      >
+        {{ devices.length }} 台
+      </p>
+    </div>
 
     <div
       v-if="error"
@@ -118,12 +129,54 @@ function agentSummary(nodeId: string): string {
     >
       加载中…
     </p>
-    <p
+    <!-- 空态不是"卡片里的一句话"：没有内容时，这一屏就是引导页本身。 -->
+    <div
       v-else-if="devices.length === 0"
-      class="fd-empty"
+      class="fd-blank"
+      data-state="devices-empty"
     >
-      还没有设备接入。装好 fdcli 后运行 mise run cli，设备会主动连上来。
-    </p>
+      <div
+        class="fd-blank__mark"
+        aria-hidden="true"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect
+            x="2.5"
+            y="4.5"
+            width="19"
+            height="12"
+            rx="2"
+          />
+          <path d="M8 20h8" />
+        </svg>
+      </div>
+      <h3 class="fd-blank__title">
+        还没有设备接入
+      </h3>
+      <p class="fd-blank__body">
+        设备端装好 fdcli，用它换一枚一次性令牌连上来。连上之后这里会显示在线状态、agent 列表和最近心跳。
+      </p>
+      <ol class="fd-blank__steps">
+        <li>在「接入设备」生成一枚令牌</li>
+        <li>在设备上执行 <code>fdcli join --hub … --token …</code></li>
+        <li>回到这里确认设备已在线</li>
+      </ol>
+      <button
+        class="fd-button fd-button--primary"
+        type="button"
+        data-empty-join
+        @click="emit('open-join')"
+      >
+        去接入设备
+      </button>
+    </div>
     <p
       v-if="renameFeedback"
       class="fd-hint"

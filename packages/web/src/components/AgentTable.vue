@@ -118,12 +118,38 @@ function submitRescan(agent: AgentView | null = null): void {
     >
       加载中…
     </p>
-    <p
+    <div
       v-else-if="agents.length === 0"
-      class="fd-empty"
+      class="fd-blank"
+      data-state="agent-list-empty"
     >
-      还没有发现 agent
-    </p>
+      <div
+        class="fd-blank__mark"
+        aria-hidden="true"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" />
+          <circle
+            cx="12"
+            cy="12"
+            r="3.5"
+          />
+        </svg>
+      </div>
+      <h3 class="fd-blank__title">
+        还没有发现 agent
+      </h3>
+      <p class="fd-blank__body">
+        agent 由设备扫描得出。接入设备后用上方的「重新扫描」，或在「指定 bin」里填一个可执行文件的路径手动扫。
+      </p>
+    </div>
     <div
       v-else
       class="fd-table-wrap"

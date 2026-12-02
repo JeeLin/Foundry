@@ -23,7 +23,8 @@ const props = withDefaults(defineProps<Props>(), {
 })
 
 const emit = defineEmits<{
-  (event: 'retry'): void
+  /** Carries the id so the owner never has to guess which session failed. */
+  (event: 'retry', sessionId: string): void
   (event: 'browse-agents'): void
   (event: 'send', text: string): void
 }>()
@@ -97,14 +98,14 @@ function onKeydown(event: KeyboardEvent): void {
         正在读取事件…
       </p>
       <div
-        v-else-if="props.error"
+        v-else-if="props.error && props.sessionId"
         class="fd-error-block"
       >
         <span class="fd-error">{{ props.error }}</span>
         <button
           class="fd-button fd-button--quiet"
           type="button"
-          @click="emit('retry')"
+          @click="emit('retry', props.sessionId)"
         >
           重试
         </button>
@@ -185,16 +186,39 @@ function onKeydown(event: KeyboardEvent): void {
 
     <div
       v-else
-      class="fd-empty"
+      class="fd-blank"
       data-state="no-session"
     >
-      <p class="fd-empty__title">
+      <div
+        class="fd-blank__mark"
+        aria-hidden="true"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M4 5h16v11H9l-5 4V5Z" />
+        </svg>
+      </div>
+      <h3 class="fd-blank__title">
         还没有会话
+      </h3>
+      <p class="fd-blank__body">
+        会话由设备上的 agent 产生。接入一台设备、确认 agent 可用后，就能在这里看到对话并接着聊。
       </p>
-      <p>先去设备概览选一个能用的 agent，再进入对话。</p>
+      <ol class="fd-blank__steps">
+        <li>接入一台装好 fdcli 的设备</li>
+        <li>在设备概览确认有一个可用的 agent</li>
+        <li>回到这里选择会话开始对话</li>
+      </ol>
       <button
-        class="fd-button"
+        class="fd-button fd-button--primary"
         type="button"
+        data-empty-browse
         @click="emit('browse-agents')"
       >
         去设备概览

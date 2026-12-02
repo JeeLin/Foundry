@@ -117,6 +117,7 @@ describe('DeviceOverview', () => {
     table.vm.$emit('rescan', { nodeId: 'node-a', bin: '/opt/dsh' })
     table.vm.$emit('rename', { nodeId: 'node-a', displayName: 'mac' })
     table.vm.$emit('retry')
+    table.vm.$emit('open-join')
     await wrapper.vm.$nextTick()
 
     expect(wrapper.emitted('toggle-agents')).toEqual([['node-a']])
@@ -124,5 +125,6 @@ describe('DeviceOverview', () => {
     expect(wrapper.emitted('rescan')).toEqual([[{ nodeId: 'node-a', bin: '/opt/dsh' }]])
     expect(wrapper.emitted('rename')).toEqual([[{ nodeId: 'node-a', displayName: 'mac' }]])
     expect(wrapper.emitted('retry')).toHaveLength(1)
+    expect(wrapper.emitted('open-join')).toHaveLength(1)
   })
 })

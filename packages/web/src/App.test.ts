@@ -42,6 +42,8 @@ vi.mock('./api', async () => {
     fetchDevices: vi.fn(),
     fetchAgents: vi.fn(),
     fetchTokens: vi.fn(),
+    fetchSessions: vi.fn(),
+    fetchSessionEvents: vi.fn(),
     createToken: vi.fn(),
     revokeToken: vi.fn(),
     rescanAgents: vi.fn(),
@@ -58,6 +60,8 @@ const mockedChangePassword = vi.mocked(api.changePassword)
 const mockedFetch = vi.mocked(api.fetchDevices)
 const mockedFetchAgents = vi.mocked(api.fetchAgents)
 const mockedFetchTokens = vi.mocked(api.fetchTokens)
+const mockedFetchSessions = vi.mocked(api.fetchSessions)
+const mockedFetchSessionEvents = vi.mocked(api.fetchSessionEvents)
 const mockedCreateToken = vi.mocked(api.createToken)
 const mockedRevokeToken = vi.mocked(api.revokeToken)
 const mockedRescanAgents = vi.mocked(api.rescanAgents)
@@ -104,6 +108,9 @@ async function submitAuthCredentials(options: SubmitOptions): Promise<VueWrapper
   } else {
     await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).exists()).toBe(true))
   }
+  // DeviceTable paints before the session list lands; assertions on sidebar
+  // conversations need the trailing read to settle.
+  await flushPromises()
   return wrapper
 }
 
@@ -163,6 +170,8 @@ describe('App', () => {
     mockedFetch.mockReset()
     mockedFetchAgents.mockReset()
     mockedFetchTokens.mockReset()
+    mockedFetchSessions.mockReset()
+    mockedFetchSessionEvents.mockReset()
     mockedCreateToken.mockReset()
     mockedRevokeToken.mockReset()
     mockedRescanAgents.mockReset()
@@ -175,6 +184,8 @@ describe('App', () => {
     mockedFetch.mockResolvedValue([])
     mockedFetchAgents.mockResolvedValue([])
     mockedFetchTokens.mockResolvedValue([])
+    mockedFetchSessions.mockResolvedValue([])
+    mockedFetchSessionEvents.mockResolvedValue([])
     mockedCreateToken.mockResolvedValue({ token_id: 'generated-id', token: 'generated-token' })
     mockedRevokeToken.mockResolvedValue(undefined)
     mockedRescanAgents.mockResolvedValue(undefined)
@@ -599,6 +610,92 @@ describe('App', () => {
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('eye')
     expect(wrapper.get('#fd-theme-eye').attributes('aria-pressed')).toBe('true')
     expect(wrapper.get('#fd-theme-dark').attributes('aria-pressed')).toBe('false')
+  })
+
+  it('lists sessions from the Hub and opens one on click', async () => {
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-1', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockResolvedValue([
+      { seq: 1, kind: 'agent_message', text: '你好', tool_call: null },
+    ])
+    const wrapper = await loginToDevices()
+
+    // 登录后侧栏就有会话：`agent @ device` 是唯一标签形状。
+    const row = wrapper.get('[data-session-id="sess-1"]')
+    expect(row.text()).toBe('dsh @ mac-mini')
+
+    await row.trigger('click')
+    await flushPromises()
+
+    expect(mockedFetchSessionEvents).toHaveBeenCalledWith('sess-1', 0)
+    const workspace = wrapper.get('[data-page="conversation-workspace"]')
+    expect(workspace.text()).toContain('dsh @ mac-mini')
+    expect(workspace.text()).toContain('你好')
+  })
+
+  it('explains a session read failure and retries it', async () => {
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-1', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockRejectedValueOnce(new Error('连接中断'))
+    const wrapper = await loginToDevices()
+
+    await wrapper.get('[data-session-id="sess-1"]').trigger('click')
+    await flushPromises()
+
+    const workspace = wrapper.get('[data-page="conversation-workspace"]')
+    expect(workspace.text()).toContain('读取会话事件失败：连接中断')
+
+    mockedFetchSessionEvents.mockResolvedValueOnce([])
+    await workspace.get('.fd-error-block button').trigger('click')
+    await flushPromises()
+    expect(mockedFetchSessionEvents).toHaveBeenCalledTimes(2)
+    expect(workspace.text()).toContain('还没有事件')
+  })
+
+  it('returns to login when a session read reports an expired session', async () => {
+    const wrapper = await loginToDevices()
+    mockedFetchSessions.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
+
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('#fd-login-form').exists()).toBe(true)
+  })
+
+  it('returns to login when session events report an expired session', async () => {
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-1', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
+    const wrapper = await loginToDevices()
+
+    await wrapper.get('[data-session-id="sess-1"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('#fd-login-form').exists()).toBe(true)
+  })
+
+  it('leads from the empty device list to the join page', async () => {
+    const wrapper = await loginToDevices()
+
+    await wrapper.get('[data-empty-join]').trigger('click')
+    await flushPromises()
+
+    expect(mockedFetchTokens).toHaveBeenCalled()
+    expect(wrapper.find('[data-page="join-device"]').exists()).toBe(true)
+  })
+
+  it('reports a session list failure without losing the page', async () => {
+    const wrapper = await loginToDevices()
+    mockedFetchSessions.mockRejectedValueOnce(new Error('网络不可达'))
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+
+    // 列表失败只影响侧栏会话，不影响已经渲染的设备页能力。
+    expect(mockedFetchSessions).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-page="conversation-workspace"]').exists()).toBe(true)
   })
 
   it('collapses the sidebar, persists the choice and survives a reload', async () => {
@@ -1525,10 +1622,18 @@ describe('DeviceTable', () => {
     expect(withoutAgents.findAll('[data-device-agents]').map((cell) => cell.text())).toEqual(['—'])
   })
 
-  it('shows a readable empty state', () => {
+  it('shows a readable empty state that leads somewhere', async () => {
     const wrapper = mount(DeviceTable, { props: { devices: [], loading: false } })
-    expect(wrapper.get('.fd-empty').text()).toBe('还没有设备接入。装好 fdcli 后运行 mise run cli，设备会主动连上来。')
+    const empty = wrapper.get('[data-state="devices-empty"]')
+    expect(empty.get('.fd-blank__title').text()).toBe('还没有设备接入')
+    // 空态必须给出下一步与真实命令，而不是让用户自己猜。
+    expect(empty.get('.fd-blank__body').text()).toContain('一次性令牌')
+    expect(empty.findAll('.fd-blank__steps li')).toHaveLength(3)
+    expect(empty.text()).toContain('fdcli join')
     expect(wrapper.find('table').exists()).toBe(false)
+
+    await empty.get('[data-empty-join]').trigger('click')
+    expect(wrapper.emitted('open-join')).toHaveLength(1)
   })
 
   it('shows a loading state instead of the empty state', () => {

@@ -128,7 +128,9 @@ describe('JoinDevicePage', () => {
     })
     expect(dismissed.find('[data-join-retry]').exists()).toBe(false)
     await dismissed.get('[data-join-dismiss-error]').trigger('click')
-    expect(dismissed.emitted('retry')).toHaveLength(1)
+    // 「返回」是离开错误，不是重试：重试会再打同一个必然失败的请求。
+    expect(dismissed.emitted('dismiss')).toHaveLength(1)
+    expect(dismissed.emitted('retry')).toBeUndefined()
   })
 
   it('repeats the external-access warning where the token is shown', () => {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BrandMark from './BrandMark.vue'
 import { computed, ref, watch } from 'vue'
 import { LOGIN_HINT, SETUP_TOKEN_FILE_HINT, SETUP_TOKEN_HINT } from '../api'
 
@@ -69,12 +70,15 @@ function onSetupSubmit() {
     class="fd-card fd-card--login"
     aria-labelledby="fd-login-title"
   >
-    <h2
-      id="fd-login-title"
-      class="fd-card__title"
-    >
-      {{ title }}
-    </h2>
+    <div class="fd-card__brand">
+      <BrandMark :size="28" />
+      <h2
+        id="fd-login-title"
+        class="fd-card__title"
+      >
+        {{ title }}
+      </h2>
+    </div>
     <div
       class="fd-tabs"
       role="tablist"

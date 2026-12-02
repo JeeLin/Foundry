@@ -6,6 +6,8 @@ import {
   EXTERNAL_ACCESS_WARNING,
   fetchAgents,
   fetchDevices,
+  fetchSessionEvents,
+  fetchSessions,
   fetchTokens,
   login,
   logout,
@@ -16,6 +18,8 @@ import {
   SESSION_EXPIRED_MESSAGE,
   setup,
   type AgentView,
+  type ConversationEvent,
+  type SessionView,
   type TokenView,
 } from './api'
 import JoinDevicePage from './components/JoinDevicePage.vue'
@@ -29,6 +33,7 @@ import type { PageKey } from './page-key'
 import type { Theme } from './theme'
 import { applyTheme, initTheme, saveTheme } from './theme'
 import { initCollapsed, saveCollapsed } from './sidebar-state'
+import type { SidebarConversation } from './components/PageShell.vue'
 import {
   SHORTCUT_SEQUENCE_TIMEOUT_MS,
   initialShortcutState,
@@ -73,6 +78,19 @@ const sidebarCollapsed = ref(initCollapsed(window.localStorage))
 const selectedAgent = ref<AgentView | null>(null)
 const agentDetailBin = ref<string | undefined>(undefined)
 const agentDetailFeedback = ref<string | undefined>(undefined)
+
+/**
+ * Sessions come from `GET /api/sessions`. The Hub does not serve that route yet,
+ * so the read resolves to an empty list (api.ts) and the workspace legitimately
+ * shows its guide — the state is reported, not hardcoded in the template.
+ */
+const sessions = ref<SessionView[]>([])
+const sessionsLoading = ref(false)
+const sessionError = ref<string | undefined>(undefined)
+const selectedSessionId = ref<string | undefined>(undefined)
+const selectedSessionEvents = ref<ConversationEvent[]>([])
+const sessionEventsLoading = ref(false)
+const sessionEventsError = ref<string | undefined>(undefined)
 
 const tokens = ref<TokenView[]>([])
 const tokensLoading = ref(false)
@@ -203,6 +221,68 @@ async function loadAgents(): Promise<void> {
   inFlightAgentLoad = undefined
 }
 
+/**
+ * Sessions are read lazily: the Hub has no session store yet, so this is the
+ * one call that tells us whether a conversation exists at all. A 404 resolves
+ * to an empty list inside `fetchSessions`, which is how the page can honestly
+ * say "还没有会话" instead of shipping a hardcoded empty state.
+ */
+async function loadSessions(): Promise<void> {
+  sessionsLoading.value = true
+  sessionError.value = undefined
+  try {
+    sessions.value = await fetchSessions()
+  } catch (error) {
+    if (isSessionExpired(error)) {
+      returnToLogin(SESSION_EXPIRED_MESSAGE)
+      return
+    }
+    sessionError.value = `读取会话失败：${message(error)}`
+  } finally {
+    sessionsLoading.value = false
+  }
+}
+
+/** Events are per-session; `after` is the last rendered seq, so re-entry is incremental. */
+async function loadSessionEvents(sessionId: string): Promise<void> {
+  sessionEventsLoading.value = true
+  sessionEventsError.value = undefined
+  try {
+    selectedSessionEvents.value = await fetchSessionEvents(sessionId, 0)
+  } catch (error) {
+    if (isSessionExpired(error)) {
+      returnToLogin(SESSION_EXPIRED_MESSAGE)
+      return
+    }
+    sessionEventsError.value = `读取会话事件失败：${message(error)}`
+  } finally {
+    sessionEventsLoading.value = false
+  }
+}
+
+/** `agent @ device` per session; the sidebar and the conversation header share it. */
+const sidebarConversations = computed<SidebarConversation[]>(() =>
+  sessions.value.map((session) => ({
+    session_id: session.session_id,
+    label: `${session.agent_id} @ ${session.node_id}`,
+  })),
+)
+
+const selectedSessionLabel = computed<string | undefined>(() =>
+  sidebarConversations.value.find((row) => row.session_id === selectedSessionId.value)?.label,
+)
+
+async function retrySelectedSession(sessionId: string): Promise<void> {
+  await loadSessionEvents(sessionId)
+}
+
+async function openSession(sessionId: string): Promise<void> {
+  selectedSessionId.value = sessionId
+  activePage.value = 'conversation'
+  selectedSessionEvents.value = []
+  await loadSessionEvents(sessionId)
+}
+
 async function loadTokens(): Promise<void> {
   tokensLoading.value = true
   tokenError.value = undefined
@@ -233,6 +313,11 @@ async function createAccessToken(): Promise<void> {
     }
     tokenError.value = `生成令牌失败：${message(error)}`
   }
+}
+
+/** Dismissing a non-retryable token error must not silently re-read and re-fail. */
+function dismissTokenError(): void {
+  tokenError.value = undefined
 }
 
 async function revokeAccessToken(tokenId: string): Promise<void> {
@@ -283,6 +368,9 @@ async function toggleAgents(nodeId: string): Promise<void> {
 
 async function navigate(page: PageKey): Promise<void> {
   activePage.value = page
+  if (page === 'conversation') {
+    await loadSessions()
+  }
   if (page === 'agent') {
     await loadAgents()
   }
@@ -374,6 +462,8 @@ async function authenticate(submit: () => Promise<void>) {
     activePage.value = 'device'
     await loadDevices()
     await loadTokens()
+    // 侧栏的会话列表要跟上登录态；Hub 暂不提供时这里是空列表。
+    await loadSessions()
   } catch (error) {
     loginError.value = message(error)
   }
@@ -511,7 +601,9 @@ onBeforeUnmount(() => {
       :refresh-disabled="loading"
       :refresh-busy="loading"
       :collapsed="sidebarCollapsed"
+      :conversations="sidebarConversations"
       @toggle-sidebar="toggleSidebar"
+      @open-session="openSession($event)"
       @navigate="navigate($event)"
       @refresh="loadDevices"
       @change-password="openPasswordForm = true"
@@ -568,6 +660,7 @@ onBeforeUnmount(() => {
             @rescan="rescan($event.nodeId, $event.bin)"
             @rename="rename($event.nodeId, $event.displayName)"
             @open-agent="openAgent"
+            @open-join="void navigate('join')"
           />
         </div>
         <div
@@ -604,12 +697,16 @@ onBeforeUnmount(() => {
           @create="createAccessToken"
           @revoke="revokeAccessToken"
           @retry="loadTokens"
+          @dismiss="dismissTokenError"
         />
         <ConversationWorkspace
           v-else
-          :session-id="undefined"
-          :events="[]"
-          :loading="false"
+          :session-id="selectedSessionId"
+          :session-label="selectedSessionLabel"
+          :events="selectedSessionEvents"
+          :loading="sessionEventsLoading"
+          :error="sessionEventsError"
+          @retry="retrySelectedSession($event)"
           @browse-agents="void navigate('device')"
         />
         <p

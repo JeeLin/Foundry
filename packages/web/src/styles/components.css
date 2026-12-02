@@ -13,7 +13,7 @@ body,
 
 body {
   background: var(--fd-bg);
-  color: var(--fd-text);
+  color: var(--fd-text-body);
   font-family: var(--fd-font-mono);
   font-size: var(--fd-font-md);
   line-height: var(--fd-line-md);
@@ -39,22 +39,64 @@ body {
   padding-top: var(--fd-space-6);
 }
 
+/* 登录面只有一张卡：在版心里居中。用 margin 而非 flex，避免 align-items:stretch 把卡片拉到整屏高。 */
+.fd-shell--login .fd-card--login {
+  margin-inline: auto;
+}
+
 .fd-card {
   border: var(--fd-border-width) solid var(--fd-border);
-  border-radius: var(--fd-radius);
+  border-radius: var(--fd-radius-lg);
   background: var(--fd-surface);
+  box-shadow: var(--fd-shadow-raised);
   padding: var(--fd-space-5);
 }
 
+/* Header rule: the title stops floating and the table gets a clear start. */
 .fd-card--login {
-  width: min(360px, 100%);
+  width: min(380px, 100%);
+}
+
+/* 登录面是产品第一次露面：标记与标题同一行，卡片正文保持左对齐。 */
+.fd-card__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--fd-space-3);
+  margin-bottom: var(--fd-space-4);
+  padding-bottom: var(--fd-space-3);
+  border-bottom: var(--fd-border-width) solid var(--fd-border);
+}
+
+.fd-card__brand .fd-card__title {
+  margin: 0;
+}
+
+/* Header rule: the title stops floating and the table gets a clear start. */
+.fd-card__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--fd-space-3);
+  margin-bottom: var(--fd-space-4);
+  padding-bottom: var(--fd-space-3);
+  border-bottom: var(--fd-border-width) solid var(--fd-border);
 }
 
 .fd-card__title {
-  margin: 0 0 var(--fd-space-4);
+  margin: 0;
   font-size: var(--fd-font-lg);
   line-height: var(--fd-line-lg);
-  font-weight: 600;
+  font-weight: var(--fd-font-weight-strong);
+}
+
+/* Counts belong beside the title, not in a footer: it is the first thing a
+   glance at the list needs. */
+.fd-card__meta {
+  margin: 0;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .fd-tabs {
@@ -137,13 +179,29 @@ body {
   background: transparent;
   color: var(--fd-accent);
   font: inherit;
-  font-weight: 600;
-  padding: var(--fd-space-2) var(--fd-space-4);
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
+  font-weight: var(--fd-font-weight-medium);
+  padding: 6px var(--fd-space-3);
   cursor: pointer;
+  transition: background var(--fd-duration-fast) var(--fd-ease), border-color var(--fd-duration-fast) var(--fd-ease);
 }
 
 .fd-button:hover {
   background: var(--fd-accent-soft);
+}
+
+/* Primary action: filled. One per view at most — the thing the page is for. */
+.fd-button--primary {
+  border-color: var(--fd-accent);
+  background: var(--fd-accent);
+  color: var(--fd-bg);
+  font-weight: var(--fd-font-weight-strong);
+}
+
+.fd-button--primary:hover {
+  background: var(--fd-accent);
+  filter: brightness(1.08);
 }
 
 .fd-button:focus-visible {
@@ -402,11 +460,77 @@ body {
 
 .fd-empty {
   margin: 0;
-  padding: var(--fd-space-5);
+  padding: var(--fd-space-4) 0;
   color: var(--fd-text-muted);
   font-size: var(--fd-font-sm);
   line-height: var(--fd-line-sm);
-  text-align: center;
+}
+
+/* 空页面的引导区：虚线框把"这里本该有东西"讲清楚，并撑住版面高度，
+   避免一屏只剩左上角一小块内容。 */
+/* 引导区：左对齐、撑满卡片内容宽度。居中的空态在小屏上是"礼貌"，
+   在宽屏上只会在四周再留一圈空白，反而更空。 */
+.fd-blank {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: var(--fd-space-3);
+  padding: var(--fd-space-6);
+  border: var(--fd-border-width) dashed var(--fd-border-strong);
+  border-radius: var(--fd-radius);
+  background: var(--fd-bg-sunken);
+  text-align: left;
+}
+
+.fd-blank__mark {
+  color: var(--fd-text-faint);
+}
+
+.fd-blank__mark svg {
+  width: 28px;
+  height: 28px;
+}
+
+.fd-blank__title {
+  margin: 0;
+  color: var(--fd-text);
+  font-size: var(--fd-font-lg);
+  line-height: var(--fd-line-lg);
+  font-weight: var(--fd-font-weight-strong);
+}
+
+.fd-blank__body {
+  margin: 0;
+  max-width: 46ch;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
+}
+
+.fd-blank__steps {
+  display: grid;
+  gap: var(--fd-space-1);
+  margin-top: var(--fd-space-2);
+  margin: 0;
+  padding: 0;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+  list-style: none;
+  counter-reset: fd-blank-step;
+}
+
+.fd-blank__steps li {
+  counter-increment: fd-blank-step;
+}
+
+.fd-blank__steps li::before {
+  content: counter(fd-blank-step) '. ';
+  color: var(--fd-text-faint);
+}
+
+.fd-blank__steps code {
+  color: var(--fd-text-body);
 }
 
 .fd-status {
@@ -538,8 +662,28 @@ body {
 
 .fd-brand {
   display: flex;
-  align-items: baseline;
-  gap: var(--fd-space-3);
+  align-items: center;
+  gap: var(--fd-space-2);
+  color: var(--fd-text);
+}
+
+.fd-brand__mark {
+  flex: none;
+  color: var(--fd-accent);
+}
+
+.fd-brand__name {
+  font-size: var(--fd-font-lg);
+  line-height: var(--fd-line-lg);
+  font-weight: var(--fd-font-weight-strong);
+  letter-spacing: -0.01em;
+}
+
+/* The stage label is a subtitle, not a peer of the product name. */
+.fd-brand .fd-stage {
+  margin-left: var(--fd-space-1);
+  padding-left: var(--fd-space-3);
+  border-left: var(--fd-border-width) solid var(--fd-border);
 }
 
 .fd-stage {
@@ -598,8 +742,8 @@ body {
 
 .fd-sidenav__empty {
   margin: 0;
-  padding: 0 var(--fd-space-3);
-  color: var(--fd-text-muted);
+  padding: 0 var(--fd-space-2);
+  color: var(--fd-text-faint);
   font-size: var(--fd-font-xs);
   line-height: var(--fd-line-xs);
 }
@@ -615,13 +759,31 @@ body {
 /* `agent @ device` rows are dense one-liners; the ellipsis keeps a long node
    name from widening the whole column. */
 .fd-sidenav__conversation {
-  padding: 0 var(--fd-space-3);
+  display: block;
+  width: 100%;
+  padding: var(--fd-space-1) var(--fd-space-3);
+  border: 0;
+  border-left: var(--fd-accent-border-width) solid transparent;
+  background: transparent;
   color: var(--fd-text-muted);
+  font: inherit;
   font-size: var(--fd-font-xs);
   line-height: var(--fd-line-xs);
+  text-align: left;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.fd-sidenav__conversation:hover {
+  color: var(--fd-text);
+  background: var(--fd-surface-raised);
+}
+
+.fd-sidenav__conversation:focus-visible {
+  outline: 2px solid var(--fd-focus-ring);
+  outline-offset: -2px;
 }
 
 .fd-sidenav__group {
@@ -646,29 +808,35 @@ body {
   text-transform: uppercase;
 }
 
+/* 32px rows with a 16px glyph: the rail reads as a list of destinations, not as
+   a column of letters. Radius + colour carry the active state, so the accent
+   rule on the left edge is gone (it stacked with the card border as two lines). */
 .fd-navitem {
   display: flex;
   align-items: center;
   gap: var(--fd-space-2);
+  width: 100%;
+  min-height: var(--fd-row-height);
   border: 0;
-  border-left: var(--fd-accent-border-width) solid transparent;
+  border-radius: var(--fd-radius);
   background: transparent;
   color: var(--fd-text-muted);
   font: inherit;
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
   text-align: left;
-  padding: var(--fd-space-2) var(--fd-space-3);
+  padding: 0 var(--fd-space-2);
   cursor: pointer;
+  transition: background var(--fd-duration-fast) var(--fd-ease), color var(--fd-duration-fast) var(--fd-ease);
 }
 
 /* Collapsed rail: the icon stays, every label and title goes. Text is removed
    from layout rather than made transparent so the rail keeps its width. */
 .fd-navitem__icon {
   flex: none;
-  width: 1.2em;
+  width: var(--fd-icon-size);
+  height: var(--fd-icon-size);
   color: inherit;
-  font-size: var(--fd-font-xs);
-  line-height: var(--fd-line-xs);
-  text-align: center;
 }
 
 .fd-workspace[data-collapsed='true'] .fd-workspace__body {
@@ -705,9 +873,9 @@ body {
 }
 
 .fd-navitem--active {
-  border-left-color: var(--fd-accent);
-  color: var(--fd-accent);
-  background: var(--fd-accent-soft);
+  color: var(--fd-text);
+  background: var(--fd-surface-raised);
+  font-weight: var(--fd-font-weight-medium);
 }
 
 /* Segmented theme switch. Each option is a real button with aria-pressed, so the
@@ -755,36 +923,44 @@ body {
 .fd-workspace__main {
   min-width: 0;
   overflow-y: auto;
+  /* 主区比侧栏亮一档：读内容的地方是"工作台"，导航是"墙"。 */
+  background: var(--fd-bg);
 }
 
 .fd-workspace > .fd-workspace__main {
-  padding: var(--fd-space-4);
+  padding: var(--fd-space-5) var(--fd-space-5) var(--fd-space-6);
 }
 
+/* 版心：内容在一列里读，不随显示器横向拉伸到 4K 宽。
+   margin-inline:auto 让宽屏下左右留白对称，窄屏下自动退化成全宽。 */
 .fd-page {
   display: grid;
-  gap: var(--fd-space-4);
+  gap: var(--fd-space-5);
+  width: 100%;
+  max-width: var(--fd-content-max);
+  margin-inline: auto;
 }
 
 .fd-page__header {
   display: grid;
-  gap: var(--fd-space-2);
-  padding-bottom: var(--fd-space-3);
+  gap: var(--fd-space-1);
+  padding-bottom: var(--fd-space-4);
   border-bottom: var(--fd-border-width) solid var(--fd-border);
 }
 
 .fd-page__title {
   margin: 0;
-  font-size: var(--fd-font-xl);
-  line-height: var(--fd-line-xl);
-  font-weight: 600;
+  font-size: var(--fd-font-2xl);
+  line-height: var(--fd-line-2xl);
+  font-weight: var(--fd-font-weight-strong);
+  letter-spacing: -0.02em;
 }
 
 .fd-page__description {
   margin: 0;
   color: var(--fd-text-muted);
-  font-size: var(--fd-font-sm);
-  line-height: var(--fd-line-sm);
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
 }
 
 .fd-state-line {
@@ -794,14 +970,11 @@ body {
   line-height: var(--fd-line-sm);
 }
 
-.fd-page--devices {
-  border-left: var(--fd-accent-border-width) solid var(--fd-success);
-  padding-left: var(--fd-space-4);
-}
-
+.fd-page--devices,
 .fd-page--agents {
-  border-left: var(--fd-accent-border-width) solid var(--fd-danger);
-  padding-left: var(--fd-space-4);
+  /* The card already carries its own border; a page-level accent rule next to it
+     reads as two stray vertical lines, not as hierarchy. */
+  padding-left: 0;
 }
 
 .fd-page--placeholder {
