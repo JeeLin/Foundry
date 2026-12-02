@@ -1,15 +1,28 @@
+/*
+ * Design tokens (design-language v2). This file is the single source of truth
+ * for every `--fd-*` value: components must not hard-code colours, sizes or
+ * durations. The `:root` block carries the dark theme so the page stays
+ * readable when scripts are blocked; the two `[data-theme]` blocks override the
+ * *same* variable names, so a component never has to know which theme is live.
+ */
+
 :root {
-  /* colour semantics */
+  /* colour semantics — dark (default) */
   --fd-bg: #11151b;
+  --fd-bg-sunken: #0b0e13;
   --fd-surface: #171c24;
   --fd-surface-raised: #1d2530;
   --fd-border: #303b49;
+  --fd-border-strong: #46566a;
   --fd-text: #e6edf3;
   --fd-text-muted: #9aa8b8;
   --fd-accent: #64d8cb;
   --fd-accent-soft: rgba(100, 216, 203, 0.12);
   --fd-danger: #ff8a80;
   --fd-success: #7ee0a8;
+  --fd-focus-ring: rgba(100, 216, 203, 0.55);
+  --fd-overlay: rgba(6, 9, 13, 0.72);
+  --fd-shadow-raised: 0 1px 0 rgba(255, 255, 255, 0.04), 0 8px 24px rgba(0, 0, 0, 0.35);
 
   /* typography */
   --fd-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
@@ -23,15 +36,77 @@
   --fd-line-lg: 22px;
   --fd-font-xl: 20px;
   --fd-line-xl: 28px;
+  --fd-font-2xl: 26px;
+  --fd-line-2xl: 34px;
+  --fd-font-weight-strong: 600;
 
   /* spacing: 4px rhythm */
+  --fd-space-1: 4px;
   --fd-space-2: 8px;
   --fd-space-3: 12px;
   --fd-space-4: 16px;
   --fd-space-5: 24px;
   --fd-space-6: 32px;
+  --fd-space-7: 48px;
 
+  /* shape */
+  --fd-radius-sm: 2px;
   --fd-radius: 4px;
+  --fd-radius-lg: 8px;
   --fd-border-width: 1px;
   --fd-accent-border-width: 2px;
+
+  /* layout */
+  --fd-sidebar-width: 224px;
+  --fd-sidebar-width-collapsed: 56px;
+
+  /* motion — zeroed under prefers-reduced-motion below */
+  --fd-duration-fast: 120ms;
+  --fd-duration-base: 180ms;
+  --fd-ease: cubic-bezier(0.2, 0, 0.2, 1);
+}
+
+/* Eye-care theme: warm low-blue greys, lower contrast than pure dark. */
+:root[data-theme='eye'] {
+  --fd-bg: #1b1c17;
+  --fd-bg-sunken: #15160f;
+  --fd-surface: #232420;
+  --fd-surface-raised: #2b2c26;
+  --fd-border: #3d3f36;
+  --fd-border-strong: #55584b;
+  --fd-text: #e7e4d6;
+  --fd-text-muted: #a3a08d;
+  --fd-accent: #a8c08a;
+  --fd-accent-soft: rgba(168, 192, 138, 0.14);
+  --fd-danger: #e59a86;
+  --fd-success: #9ec98a;
+  --fd-focus-ring: rgba(168, 192, 138, 0.55);
+  --fd-overlay: rgba(12, 13, 9, 0.72);
+  --fd-shadow-raised: 0 1px 0 rgba(255, 255, 255, 0.04), 0 8px 24px rgba(0, 0, 0, 0.32);
+}
+
+/* Light theme: paper-like, same semantics. */
+:root[data-theme='light'] {
+  --fd-bg: #f4f6f8;
+  --fd-bg-sunken: #e8ecf0;
+  --fd-surface: #ffffff;
+  --fd-surface-raised: #eef2f6;
+  --fd-border: #cdd6e0;
+  --fd-border-strong: #a9b6c4;
+  --fd-text: #16202b;
+  --fd-text-muted: #5b6875;
+  --fd-accent: #16727a;
+  --fd-accent-soft: rgba(22, 114, 122, 0.10);
+  --fd-danger: #b3261e;
+  --fd-success: #1f7a44;
+  --fd-focus-ring: rgba(22, 114, 122, 0.45);
+  --fd-overlay: rgba(22, 32, 43, 0.28);
+  --fd-shadow-raised: 0 1px 2px rgba(22, 32, 43, 0.08), 0 8px 24px rgba(22, 32, 43, 0.10);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --fd-duration-fast: 0ms;
+    --fd-duration-base: 0ms;
+  }
 }
