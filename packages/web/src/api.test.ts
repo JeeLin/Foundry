@@ -911,4 +911,14 @@ describe('session transport', () => {
 
     await expect(call()).rejects.toThrow(message)
   })
+
+  // The Hub has no /api/sessions route yet, so its API fallback answers 404.
+  // That must read as "no sessions", not as an error the page has to explain.
+  it('treats a missing sessions route as an empty list', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 404 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchSessions()).resolves.toEqual([])
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions')
+  })
 })

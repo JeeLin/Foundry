@@ -3,12 +3,21 @@ import { mount } from '@vue/test-utils'
 import PageShell from './PageShell.vue'
 import type { Theme } from '../theme'
 
-function mountShell(overrides: { active?: 'device' | 'conversation', theme?: Theme } = {}): ReturnType<typeof mount> {
+function mountShell(
+  overrides: {
+    active?: 'device' | 'conversation'
+    theme?: Theme
+    collapsed?: boolean
+    conversations?: Array<{ session_id: string, label: string }>
+  } = {},
+): ReturnType<typeof mount> {
   return mount(PageShell, {
     props: {
       active: overrides.active ?? 'device',
       authenticated: true,
       theme: overrides.theme ?? 'dark',
+      collapsed: overrides.collapsed ?? false,
+      conversations: overrides.conversations ?? [],
     },
     slots: { default: '<p data-testid="slot-body">页面内容</p>' },
   })
@@ -75,5 +84,44 @@ describe('PageShell', () => {
     const authenticated = mountShell()
     expect(authenticated.find('#fd-refresh').exists()).toBe(true)
     expect(authenticated.get('[data-testid="slot-body"]').text()).toBe('页面内容')
+  })
+
+  it('puts a project group above the scenes and pins the device group last', async () => {
+    const shell = mountShell()
+    const groups = shell.findAll('.fd-sidenav__group').map((group) => group.attributes('data-group'))
+    expect(groups).toEqual(['projects', 'scenes', 'devices'])
+    // 项目段只是占位：阶段 1 才有项目，现在必须说明而不是留一个空壳。
+    expect(shell.get('[data-state="projects-unavailable"]').text()).toBe('阶段 1 接入')
+
+    await shell.get('#fd-sidebar-toggle').trigger('click')
+    expect(shell.emitted('toggle-sidebar')).toHaveLength(1)
+  })
+
+  it('renders the conversation list only when the Hub reported sessions', () => {
+    expect(mountShell().get('[data-state="conversations-empty"]').text()).toBe('还没有会话')
+
+    const shell = mountShell({
+      conversations: [{ session_id: 'sess-1', label: 'dsh @ mac-mini' }],
+    })
+    expect(shell.find('[data-state="conversations-empty"]').exists()).toBe(false)
+    const rows = shell.findAll('[data-session-id]')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.attributes('data-session-id')).toBe('sess-1')
+    expect(rows[0]?.text()).toBe('dsh @ mac-mini')
+  })
+
+  it('exposes the collapse state on the toggle and the frame', async () => {
+    const expanded = mountShell({ collapsed: false })
+    expect(expanded.get('#fd-sidebar-toggle').attributes('aria-expanded')).toBe('true')
+    expect(expanded.get('#fd-sidebar-toggle').attributes('aria-label')).toBe('收起侧栏')
+    expect(expanded.get('.fd-workspace').attributes('data-collapsed')).toBe('false')
+
+    const collapsed = mountShell({ collapsed: true })
+    expect(collapsed.get('#fd-sidebar-toggle').attributes('aria-expanded')).toBe('false')
+    expect(collapsed.get('#fd-sidebar-toggle').attributes('aria-label')).toBe('展开侧栏')
+    expect(collapsed.get('.fd-workspace').attributes('data-collapsed')).toBe('true')
+    // 折叠后导航仍然可用，只是标签交给 CSS 隐藏。
+    await collapsed.get('#fd-nav-device').trigger('click')
+    expect(collapsed.emitted('navigate')).toEqual([['device']])
   })
 })

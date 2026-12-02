@@ -48,6 +48,8 @@ export interface AgentView {
 /** Distinguishes Hub answers the UI turns into user-facing wording. */
 export const HTTP_UNAUTHORIZED = 401
 
+export const HTTP_NOT_FOUND = 404
+
 export const INITIALIZATION_MESSAGE = '无法确认 Hub 是否已完成首次设置，请检查 Hub 服务是否可达'
 
 /** Persistent plaintext-access warning when the Hub binds a non-loopback address. */
@@ -167,12 +169,7 @@ export async function probeInitialized(): Promise<SessionState> {
 
 export async function fetchDevices(): Promise<DeviceView[]> {
   const response = await fetch('/api/devices', { credentials: 'same-origin' })
-  if (response.status === HTTP_UNAUTHORIZED) {
-    throw new Error(SESSION_EXPIRED_MESSAGE)
-  }
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`)
-  }
+  ensureAuthedResponse(response)
   const payload: { devices: DevicePayload[] } = await response.json()
   return payload.devices.map((device) => ({
     node_id: device.node_id,
@@ -226,12 +223,7 @@ function normalizeAgent(agent: AgentPayload): AgentView {
 
 export async function fetchAgents(): Promise<AgentView[]> {
   const response = await fetch('/api/agents', { credentials: 'same-origin' })
-  if (response.status === HTTP_UNAUTHORIZED) {
-    throw new Error(SESSION_EXPIRED_MESSAGE)
-  }
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`)
-  }
+  ensureAuthedResponse(response)
   const payload: { agents: AgentPayload[] } = await response.json()
   return payload.agents.map(normalizeAgent)
 }
@@ -244,16 +236,10 @@ export async function renameDevice(nodeId: string, displayName: string): Promise
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ display_name: displayName }),
   })
-  if (response.ok) {
-    return
-  }
-  if (response.status === HTTP_UNAUTHORIZED) {
-    throw new Error(SESSION_EXPIRED_MESSAGE)
-  }
-  if (response.status === 404) {
-    throw new Error('未找到该设备')
-  }
-  throw new Error(`改名失败：HTTP ${response.status}`)
+  ensureAuthedResponse(response, {
+    notFoundMessage: '未找到该设备',
+    failure: (status) => `改名失败：HTTP ${status}`,
+  })
 }
 
 export async function rescanAgents(nodeId: string, bin?: string): Promise<void> {
@@ -264,19 +250,10 @@ export async function rescanAgents(nodeId: string, bin?: string): Promise<void> 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (response.ok) {
-    return
-  }
-  if (response.status === HTTP_UNAUTHORIZED) {
-    throw new Error(SESSION_EXPIRED_MESSAGE)
-  }
-  if (response.status === 404) {
-    throw new Error(RESCAN_NOT_FOUND_MESSAGE)
-  }
-  if (response.status === 409) {
-    throw new Error(RESCAN_CONFLICT_MESSAGE)
-  }
-  throw new Error(`重扫失败：HTTP ${response.status}`)
+  ensureAuthedResponse(response, {
+    notFoundMessage: RESCAN_NOT_FOUND_MESSAGE,
+    failure: (status) => (status === 409 ? RESCAN_CONFLICT_MESSAGE : `重扫失败：HTTP ${status}`),
+  })
 }
 
 export async function logout(): Promise<void> {
@@ -306,16 +283,26 @@ export async function changePassword(currentPassword: string, newPassword: strin
   }
 }
 
-/** Shared status guard for authed read/write endpoints; 404 stays optional. */
-function ensureAuthedResponse(response: Response, notFoundMessage?: string): void {
+/**
+ * Shared status guard for authed endpoints. This is the only place that decides
+ * what a 401 means, so a new endpoint cannot forget the session-expired path
+ * (AGENTS.md: no second source for one rule).
+ *
+ * `failure` maps any remaining non-2xx status to the readable message the caller
+ * wants; without it the message is a bare `HTTP <status>`.
+ */
+function ensureAuthedResponse(
+  response: Response,
+  options: { notFoundMessage?: string, failure?: (status: number) => string } = {},
+): void {
   if (response.status === HTTP_UNAUTHORIZED) {
     throw new Error(SESSION_EXPIRED_MESSAGE)
   }
-  if (notFoundMessage !== undefined && response.status === 404) {
-    throw new Error(notFoundMessage)
+  if (options.notFoundMessage !== undefined && response.status === HTTP_NOT_FOUND) {
+    throw new Error(options.notFoundMessage)
   }
   if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`)
+    throw new Error(options.failure === undefined ? `HTTP ${response.status}` : options.failure(response.status))
   }
 }
 
@@ -343,7 +330,7 @@ export async function revokeToken(tokenId: string): Promise<void> {
     method: 'DELETE',
     credentials: 'same-origin',
   })
-  ensureAuthedResponse(response, '未找到该令牌')
+  ensureAuthedResponse(response, { notFoundMessage: '未找到该令牌' })
 }
 
 /** ACP tool-call states; the card only ever moves forward through them. */
@@ -381,14 +368,7 @@ export interface ConversationEvent {
   tool_call: ToolCallView | null
 }
 
-interface SessionPayload {
-  session_id: string
-  node_id: string
-  agent_id: string
-  created_at: number
-  updated_at: number
-}
-
+/** Wire shape of one event; `text` is nullable on the wire but never in the view. */
 interface SessionEventPayload {
   seq: number
   kind: string
@@ -405,21 +385,20 @@ export interface SessionView {
   updated_at: number
 }
 
-function normalizeSession(payload: SessionPayload): SessionView {
-  return {
-    session_id: payload.session_id,
-    node_id: payload.node_id,
-    agent_id: payload.agent_id,
-    created_at: payload.created_at,
-    updated_at: payload.updated_at,
-  }
-}
-
+/**
+ * Session list. The Hub does not serve `/api/sessions` yet, so the only
+ * reachable answer today is the API fallback's 404; callers must render the
+ * empty state rather than pretending a list exists (see
+ * docs/architecture/stage0-frontend.md §2.5).
+ */
 export async function fetchSessions(): Promise<SessionView[]> {
   const response = await fetch('/api/sessions', { credentials: 'same-origin' })
+  if (response.status === HTTP_NOT_FOUND) {
+    return []
+  }
   ensureAuthedResponse(response)
-  const payload: { sessions: SessionPayload[] } = await response.json()
-  return payload.sessions.map(normalizeSession)
+  const payload: { sessions: SessionView[] } = await response.json()
+  return payload.sessions
 }
 
 /**
@@ -431,7 +410,7 @@ export async function fetchSessionEvents(sessionId: string, after = 0): Promise<
     `/api/sessions/${encodeURIComponent(sessionId)}/events?after=${after}`,
     { credentials: 'same-origin' },
   )
-  ensureAuthedResponse(response, '未找到该会话')
+  ensureAuthedResponse(response, { notFoundMessage: '未找到该会话' })
   const payload: { events: SessionEventPayload[] } = await response.json()
   return payload.events.map((event) => ({
     seq: event.seq,

@@ -28,6 +28,7 @@ import type { DeviceView } from './device-status'
 import type { PageKey } from './page-key'
 import type { Theme } from './theme'
 import { applyTheme, initTheme, saveTheme } from './theme'
+import { initCollapsed, saveCollapsed } from './sidebar-state'
 import {
   SHORTCUT_SEQUENCE_TIMEOUT_MS,
   initialShortcutState,
@@ -66,6 +67,8 @@ const rescanningNodeId = ref<string | null>(null)
 const rescanFeedback = ref<string | undefined>(undefined)
 const renamingNodeId = ref<string | null>(null)
 const renameFeedback = ref<string | undefined>(undefined)
+/** Sidebar collapsed state; a browser preference, so it outlives login like theme. */
+const sidebarCollapsed = ref(initCollapsed(window.localStorage))
 /** null = the device overview; the detail page needs a concrete agent. */
 const selectedAgent = ref<AgentView | null>(null)
 const agentDetailBin = ref<string | undefined>(undefined)
@@ -86,6 +89,11 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function toggleSidebar(): void {
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  saveCollapsed(sidebarCollapsed.value, window.localStorage)
+}
+
 /** Token state is session-scoped and must never survive a login-surface reset. */
 function resetTokenState(): void {
   tokens.value = []
@@ -95,23 +103,38 @@ function resetTokenState(): void {
 }
 
 /**
- * Centralised so device, agent, and rescan reads share the same mid-session
- * expiry behaviour instead of each reinventing the login fallback.
+ * Every piece of signed-in state, cleared in one place. Logout and mid-session
+ * expiry must not drift apart: a missed field leaks the previous session's
+ * agent detail into the next login (v0.6.0 bug #2). Theme is deliberately not
+ * here - it is a device preference, not session state.
  */
-function returnToLogin(reason: string): void {
+function clearSessionState(): void {
   authenticated.value = false
   devices.value = []
   deviceError.value = undefined
+  loading.value = false
   agents.value = []
   agentsError.value = undefined
   agentsLoading.value = false
-  activePage.value = 'device'
   expandedNodeId.value = null
   rescanningNodeId.value = null
   rescanFeedback.value = undefined
   renamingNodeId.value = null
   renameFeedback.value = undefined
+  selectedAgent.value = null
+  agentDetailBin.value = undefined
+  agentDetailFeedback.value = undefined
+  externalAccess.value = false
+  activePage.value = 'device'
   resetTokenState()
+}
+
+/**
+ * Centralised so device, agent, and rescan reads share the same mid-session
+ * expiry behaviour instead of each reinventing the login fallback.
+ */
+function returnToLogin(reason: string): void {
+  clearSessionState()
   initialMode.value = 'login'
   loginError.value = reason
   authError.value = undefined
@@ -375,16 +398,7 @@ async function onSetup(token: string, password: string) {
 async function onLogout() {
   try {
     await logout()
-    authenticated.value = false
-    devices.value = []
-    deviceError.value = undefined
-    agents.value = []
-    agentsError.value = undefined
-    activePage.value = 'device'
-    expandedNodeId.value = null
-    rescanningNodeId.value = null
-    rescanFeedback.value = undefined
-    resetTokenState()
+    clearSessionState()
     authError.value = undefined
     openPasswordForm.value = false
     passwordError.value = undefined
@@ -496,6 +510,8 @@ onBeforeUnmount(() => {
       :theme="theme"
       :refresh-disabled="loading"
       :refresh-busy="loading"
+      :collapsed="sidebarCollapsed"
+      @toggle-sidebar="toggleSidebar"
       @navigate="navigate($event)"
       @refresh="loadDevices"
       @change-password="openPasswordForm = true"

@@ -557,9 +557,10 @@ body {
   overflow: hidden;
 }
 
-/* Sidebar: three stacked regions — work scenes on top, device management and
-   settings pinned to the bottom via margin-top:auto. The bar owns its own scroll
-   so a long conversation list never pushes the theme switcher off-screen. */
+/* Sidebar: three stacked regions — projects, work scenes with their conversation
+   list, then device management and settings pinned to the bottom via
+   margin-top:auto. The bar owns its own scroll so a long conversation list never
+   pushes the theme switcher off-screen. */
 .fd-sidenav {
   display: flex;
   flex-direction: column;
@@ -569,6 +570,58 @@ body {
   border-right: var(--fd-border-width) solid var(--fd-border);
   background: var(--fd-bg-sunken);
   overflow-y: auto;
+}
+
+.fd-sidenav__toggle {
+  align-self: flex-end;
+  margin: 0 var(--fd-space-2);
+  padding: 0 var(--fd-space-1);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius-sm);
+  background: transparent;
+  color: var(--fd-text-muted);
+  font: inherit;
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  cursor: pointer;
+}
+
+.fd-sidenav__toggle:hover {
+  color: var(--fd-text);
+  background: var(--fd-surface-raised);
+}
+
+.fd-sidenav__toggle:focus-visible {
+  outline: 2px solid var(--fd-focus-ring);
+  outline-offset: 2px;
+}
+
+.fd-sidenav__empty {
+  margin: 0;
+  padding: 0 var(--fd-space-3);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+}
+
+.fd-sidenav__conversations {
+  display: grid;
+  gap: var(--fd-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* `agent @ device` rows are dense one-liners; the ellipsis keeps a long node
+   name from widening the whole column. */
+.fd-sidenav__conversation {
+  padding: 0 var(--fd-space-3);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fd-sidenav__group {
@@ -594,6 +647,9 @@ body {
 }
 
 .fd-navitem {
+  display: flex;
+  align-items: center;
+  gap: var(--fd-space-2);
   border: 0;
   border-left: var(--fd-accent-border-width) solid transparent;
   background: transparent;
@@ -602,6 +658,40 @@ body {
   text-align: left;
   padding: var(--fd-space-2) var(--fd-space-3);
   cursor: pointer;
+}
+
+/* Collapsed rail: the icon stays, every label and title goes. Text is removed
+   from layout rather than made transparent so the rail keeps its width. */
+.fd-navitem__icon {
+  flex: none;
+  width: 1.2em;
+  color: inherit;
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  text-align: center;
+}
+
+.fd-workspace[data-collapsed='true'] .fd-workspace__body {
+  grid-template-columns: var(--fd-sidebar-width-collapsed) minmax(0, 1fr);
+  gap: 0;
+}
+
+.fd-workspace[data-collapsed='true'] .fd-sidenav__title,
+.fd-workspace[data-collapsed='true'] .fd-sidenav__empty,
+.fd-workspace[data-collapsed='true'] .fd-sidenav__conversations,
+.fd-workspace[data-collapsed='true'] .fd-navitem__label,
+.fd-workspace[data-collapsed='true'] .fd-themes {
+  display: none;
+}
+
+.fd-workspace[data-collapsed='true'] .fd-navitem {
+  justify-content: center;
+  padding-inline: 0;
+}
+
+.fd-workspace[data-collapsed='true'] .fd-sidenav__toggle {
+  align-self: center;
+  margin-inline: 0;
 }
 
 .fd-navitem:hover {

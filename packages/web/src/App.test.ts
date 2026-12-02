@@ -20,6 +20,7 @@ import {
 } from './api'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 import { THEME_STORAGE_KEY } from './theme'
+import { SIDEBAR_STORAGE_KEY } from './sidebar-state'
 import { SHORTCUT_SEQUENCE_TIMEOUT_MS } from './shortcuts'
 import { AGENT_STATE_MISSING, AGENT_STATE_READY, AGENT_STATE_UNAVAILABLE } from './agent-state'
 
@@ -598,6 +599,25 @@ describe('App', () => {
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('eye')
     expect(wrapper.get('#fd-theme-eye').attributes('aria-pressed')).toBe('true')
     expect(wrapper.get('#fd-theme-dark').attributes('aria-pressed')).toBe('false')
+  })
+
+  it('collapses the sidebar, persists the choice and survives a reload', async () => {
+    window.localStorage.clear()
+    const wrapper = await loginToDevices()
+    expect(wrapper.get('#fd-sidebar-toggle').attributes('aria-expanded')).toBe('true')
+
+    await wrapper.get('#fd-sidebar-toggle').trigger('click')
+    expect(wrapper.get('#fd-sidebar-toggle').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('.fd-workspace').attributes('data-collapsed')).toBe('true')
+    expect(window.localStorage.getItem(SIDEBAR_STORAGE_KEY)).toBe('true')
+
+    // 刷新后仍是收起状态：这份偏好不属于会话，登出也不能丢。
+    const reloaded = await loginToDevices()
+    expect(reloaded.get('.fd-workspace').attributes('data-collapsed')).toBe('true')
+
+    await reloaded.get('#fd-sidebar-toggle').trigger('click')
+    expect(window.localStorage.getItem(SIDEBAR_STORAGE_KEY)).toBe('false')
+    expect(reloaded.get('#fd-sidebar-toggle').attributes('aria-expanded')).toBe('true')
   })
 
   it('moves between scenes with g-prefixed keys and opens help with ?', async () => {

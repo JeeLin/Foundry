@@ -4,15 +4,30 @@ import { PAGE_LABELS } from '../page-key'
 import type { Theme } from '../theme'
 import { THEMES, themeLabel } from '../theme'
 
+/** One conversation row: `label` is the `agent @ device` shape the spec asks for. */
+export interface SidebarConversation {
+  session_id: string
+  label: string
+}
+
 interface Props {
   active: PageKey
   authenticated: boolean
   theme: Theme
   refreshDisabled?: boolean
   refreshBusy?: boolean
+  /** Collapsed sidebar keeps only the icon strip; owned by App so it survives navigation. */
+  collapsed?: boolean
+  /** Read-only conversation list; empty means the Hub has not reported any yet. */
+  conversations?: SidebarConversation[]
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  refreshDisabled: false,
+  refreshBusy: false,
+  collapsed: false,
+  conversations: () => [],
+})
 
 const emit = defineEmits<{
   (event: 'navigate', page: PageKey): void
@@ -20,22 +35,23 @@ const emit = defineEmits<{
   (event: 'change-password'): void
   (event: 'logout'): void
   (event: 'set-theme', theme: Theme): void
+  (event: 'toggle-sidebar'): void
 }>()
 
 /**
- * Sidebar groups, top to bottom: projects (v0.7+) are out of scope for now, so
- * the scene list itself sits in the "conversation" slot; device management is
- * pinned to the bottom with settings, matching the rule that work enters through
- * scenes and management enters through devices.
+ * Sidebar groups, top to bottom: projects (stage 1) are placeholders, the scene
+ * list and conversation rows sit in the middle, device management and the theme
+ * switch are pinned to the bottom. Work enters through scenes, management enters
+ * through devices - the order of these groups is that rule, not styling.
  */
-const conversationItems: Array<{ key: PageKey, id: string }> = [
-  { key: 'conversation', id: 'fd-nav-conversation' },
-  { key: 'agent', id: 'fd-nav-agent' },
+const sceneItems: Array<{ key: PageKey, id: string, icon: string }> = [
+  { key: 'conversation', id: 'fd-nav-conversation', icon: 'C' },
+  { key: 'agent', id: 'fd-nav-agent', icon: 'A' },
 ]
 
-const deviceItems: Array<{ key: PageKey, id: string }> = [
-  { key: 'device', id: 'fd-nav-device' },
-  { key: 'join', id: 'fd-nav-join' },
+const deviceItems: Array<{ key: PageKey, id: string, icon: string }> = [
+  { key: 'device', id: 'fd-nav-device', icon: 'D' },
+  { key: 'join', id: 'fd-nav-join', icon: 'J' },
 ]
 
 function navigate(page: PageKey): void {
@@ -44,7 +60,10 @@ function navigate(page: PageKey): void {
 </script>
 
 <template>
-  <div class="fd-workspace">
+  <div
+    class="fd-workspace"
+    :data-collapsed="props.collapsed ? 'true' : 'false'"
+  >
     <header class="fd-topbar">
       <div class="fd-brand">
         <strong>Foundry</strong>
@@ -90,6 +109,30 @@ function navigate(page: PageKey): void {
         class="fd-sidenav"
         aria-label="页面导航"
       >
+        <button
+          id="fd-sidebar-toggle"
+          class="fd-sidenav__toggle"
+          type="button"
+          :aria-expanded="props.collapsed ? 'false' : 'true'"
+          :aria-label="props.collapsed ? '展开侧栏' : '收起侧栏'"
+          @click="emit('toggle-sidebar')"
+        >
+          <span aria-hidden="true">{{ props.collapsed ? '»' : '«' }}</span>
+        </button>
+        <div
+          class="fd-sidenav__group"
+          data-group="projects"
+        >
+          <p class="fd-sidenav__title">
+            项目
+          </p>
+          <p
+            class="fd-sidenav__empty"
+            data-state="projects-unavailable"
+          >
+            阶段 1 接入
+          </p>
+        </div>
         <div
           class="fd-sidenav__group"
           data-group="scenes"
@@ -98,17 +141,43 @@ function navigate(page: PageKey): void {
             对话
           </p>
           <button
-            v-for="item in conversationItems"
+            v-for="item in sceneItems"
             :id="item.id"
             :key="item.key"
             class="fd-navitem"
             type="button"
             :class="{ 'fd-navitem--active': props.active === item.key }"
             :aria-current="props.active === item.key ? 'page' : undefined"
+            :title="PAGE_LABELS[item.key]"
             @click="navigate(item.key)"
           >
-            {{ PAGE_LABELS[item.key] }}
+            <span
+              class="fd-navitem__icon"
+              aria-hidden="true"
+            >{{ item.icon }}</span>
+            <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
           </button>
+          <p
+            v-if="props.conversations.length === 0"
+            class="fd-sidenav__empty"
+            data-state="conversations-empty"
+          >
+            还没有会话
+          </p>
+          <ul
+            v-else
+            class="fd-sidenav__conversations"
+            data-group="conversations"
+          >
+            <li
+              v-for="row in props.conversations"
+              :key="row.session_id"
+              class="fd-sidenav__conversation"
+              :data-session-id="row.session_id"
+            >
+              {{ row.label }}
+            </li>
+          </ul>
         </div>
         <div
           class="fd-sidenav__group fd-sidenav__group--bottom"
@@ -125,9 +194,14 @@ function navigate(page: PageKey): void {
             type="button"
             :class="{ 'fd-navitem--active': props.active === item.key }"
             :aria-current="props.active === item.key ? 'page' : undefined"
+            :title="PAGE_LABELS[item.key]"
             @click="navigate(item.key)"
           >
-            {{ PAGE_LABELS[item.key] }}
+            <span
+              class="fd-navitem__icon"
+              aria-hidden="true"
+            >{{ item.icon }}</span>
+            <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
           </button>
           <div
             class="fd-themes"
@@ -141,6 +215,7 @@ function navigate(page: PageKey): void {
               class="fd-themes__option"
               type="button"
               :aria-pressed="props.theme === candidate ? 'true' : 'false'"
+              :title="themeLabel(candidate)"
               @click="emit('set-theme', candidate)"
             >
               {{ themeLabel(candidate) }}
