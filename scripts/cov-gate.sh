@@ -19,6 +19,17 @@ cd "$root" || exit 1
 # CARGO is an optional override for unusual environments.
 cargo_bin="${CARGO:-cargo}"
 
+# cargo-llvm-cov 0.9.1 + Rust 1.99.0: reusing a dirty `target/llvm-cov-target`
+# makes the merged --text report emit phantom zero-count lines (closing `);` /
+# `?` continuation lines) even when every binary's own export is 100%. Wiping
+# the instrumented target first makes the gate deterministic: the same commit
+# must give the same answer twice in a row. `llvm-cov clean` alone only drops
+# profraw counters, not the stale instrumented artifacts, so it is not enough.
+cov_target="${CARGO_TARGET_DIR:-target}/llvm-cov-target"
+if [ -d "$cov_target" ]; then
+  rm -rf "$cov_target"
+fi
+
 "$cargo_bin" llvm-cov clean --workspace >/dev/null 2>&1
 clean_rc=$?
 if [ "$clean_rc" -ne 0 ]; then

@@ -604,11 +604,12 @@ if workflow is not None:
                 checkout_steps.append(step)
     if not checkout_steps:
         offenders.append("%s: at least one actions/checkout step is required" % rel_wf)
-    # The ref may be spelled inline or deferred to one workflow-level env var;
-    # what must hold is that every checkout resolves to the release tag instead
-    # of the default branch. Accepting an env indirection only when that env is
-    # itself pinned keeps the criterion falsifiable (a missing env entry fails
-    # below, and an unpinned env value fails the lookup).
+    # Every checkout must defer its ref to one workflow-level env var (never an
+    # inline expression): eight copies of an inline tag expression drift
+    # independently — that is exactly how the original workflow regressed. We
+    # require the `${{ env.X }}` spelling and require X itself to resolve to the
+    # release tag, so both a missing env indirection and an unpinned env value
+    # fail below. This keeps the single-source rule falsifiable.
     dispatch_ref = "github.event.inputs.tag || github.ref"
     dispatch_ref_name = "github.event.inputs.tag || github.ref_name"
     pinned_envs = {}
@@ -618,23 +619,20 @@ if workflow is not None:
         flat = str(value).replace(" ", "")
         if dispatch_ref.replace(" ", "") in flat or dispatch_ref_name.replace(" ", "") in flat:
             pinned_envs[name] = value
-    expected_checkout_ref = "${{ github.event.inputs.tag || github.ref }}"
     for step in checkout_steps:
         with_block = step.get("with")
         ref = with_block.get("ref") if isinstance(with_block, dict) else None
-        flat_ref = str(ref).replace(" ", "")
-        pinned = flat_ref == expected_checkout_ref.replace(" ", "")
-        env_name = None
         match = re.fullmatch(r"\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", str(ref))
-        if match:
-            env_name = match.group(1)
-            pinned = env_name in pinned_envs
-        if not pinned:
-            reason = ""
-            if env_name is not None:
-                reason = " (env.%s must itself resolve to the release tag)" % env_name
+        if not match:
             offenders.append(
-                "%s: actions/checkout must pin ref to %s; found %r%s" % (rel_wf, expected_checkout_ref, ref, reason)
+                "%s: actions/checkout ref must be one workflow env (e.g. ${{ env.RELEASE_TAG }}), not inline; found %r"
+                % (rel_wf, ref)
+            )
+            continue
+        env_name = match.group(1)
+        if env_name not in pinned_envs:
+            offenders.append(
+                "%s: actions/checkout env.%s must itself resolve to the release tag" % (rel_wf, env_name)
             )
             continue
 
@@ -1125,6 +1123,22 @@ with open(path, "w", encoding="utf-8") as fh:
 PY
 }
 
+neg_c7_checkout_inline_ref_setup() {
+  c7_valid_fixture_setup "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = "          ref: ${{ env.RELEASE_TAG }}"
+new = "          ref: ${{ github.event.inputs.tag || github.ref }}"
+if old not in text:
+    raise SystemExit("fixture checkout env ref anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, new, 1))
+PY
+}
+
 neg_c7_stable_toolchain_setup() {
   c7_valid_fixture_setup "$1"
   python3 - "$1/.github/workflows/release.yml" <<'PY'
@@ -1302,6 +1316,7 @@ run_negative C7 'unfiltered push in release.yml' check_c7 neg_c7_unfiltered_push
 run_negative C7 'pull_request in release.yml' check_c7 neg_c7_pull_request_setup
 run_negative C7 'checkout without input tag ref in release.yml' check_c7 neg_c7_checkout_missing_ref_setup
 run_negative C7 'checkout env indirection not pinned to input tag' check_c7 neg_c7_checkout_env_not_release_tag_setup
+run_negative C7 'checkout ref spelled inline instead of one workflow env' check_c7 neg_c7_checkout_inline_ref_setup
 run_negative C7 'stable rust toolchain in release.yml' check_c7 neg_c7_stable_toolchain_setup
 run_negative C7 'hardcoded rust version in tools step' check_c7 neg_c7_tools_rust_hardcoded_setup
 run_negative C7 'mise invocation in workflow run step' check_c7 neg_c7_workflow_invokes_mise_setup

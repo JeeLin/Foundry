@@ -12,9 +12,9 @@ on:
   push:
     tags: ['v*']
   # 手动补发（tag 已存在但某一步失败时用，不必删 tag 重打）：
-  # 输入一个已存在的 tag 名即可。`ref` 不再作为输入项——它由 `RELEASE_TAG`
-  # 传给本仓自己的 `resolve-release-ref` action（见下），单个真相源，避免
-  # 8 处 checkout 各写一份表达式而漏改。
+  # 输入一个已存在的 tag 名即可。`ref` 不再作为输入项——它由 workflow 级
+  # env `RELEASE_TAG`（见下）统一提供，8 处 checkout 都写
+  # `ref: ${{ env.RELEASE_TAG }}`，单个真相源，避免各写一份表达式而漏改。
   workflow_dispatch:
     inputs:
       tag:
