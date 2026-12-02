@@ -49,7 +49,6 @@
 | 危险 / 错误 | `--fd-danger` | `#ff7b72` | 错误文字、失败状态 |
 | 成功 / 在线 | `--fd-success` | `#56d364` | 在线状态点、成功文案 |
 | 焦点环 | `--fd-focus-ring` | `rgba(110, 231, 208, 0.6)` | `outline` 颜色，统一焦点可见性 |
-| 遮罩 | `--fd-overlay` | `rgba(3, 4, 5, 0.72)` | 模态层背景 |
 | 浮起阴影 | `--fd-shadow-raised` | `0 1px 0 rgba(255,255,255,0.03), 0 12px 32px rgba(0,0,0,0.48)` | 弹出层、悬浮卡片 |
 
 色值取自 Linear 实测（页面 `#08090a`、面板 `#101112`），刻意做成「近黑、几乎中性」：
@@ -121,8 +120,8 @@ bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边�
   故表格首列固定为「归属设备」（`agent.node_id`）：没有这一列，跨设备列表分不清
   某个 agent 装在哪台机器上。设备页里同名的 `agent` 列给出 `<N> 个 · 可用 <R>`
   摘要，用户不必展开面板就能判断该设备有没有可用 agent；无 agent 时渲染 `—`。
-- 会话 / 轨迹骨架页：`.fd-page--placeholder` 左侧强调色用 `--fd-accent`，
-  只确认入口与文案，不伪造会话数据或事件流。
+- 对话 / 接入页：`.fd-page--conversation` 承载会话事件流，
+  `.fd-page--join` 呈现编号接入步骤，不伪造会话数据或事件流。
 - 信息密度优先：单元格上下内边距 `--fd-space-2`，无卡片阴影、无渐变。
 
 ## 5. 状态与层级
@@ -176,8 +175,8 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
   提交按钮。认证方式 tab 由 `role="tablist"` 容器组织，按钮带显式 `id` 与 `aria-selected`；
   原生 `<button>` 本身可键盘聚焦，不依赖 `tabindex`。
 - 登录后的页面导航在 `PageShell` 的 `nav.fd-sidenav` 内，按
-  **设备**（`#fd-nav-devices`）→ **agent**（`#fd-nav-agents`）→
-  **会话**（`#fd-nav-sessions`）→ **轨迹**（`#fd-nav-trace`）顺序排列；
+  **对话**（`#fd-nav-conversation`）→ **agent**（`#fd-nav-agent`）→
+  **设备**（`#fd-nav-device`）→ **接入设备**（`#fd-nav-join`）顺序排列；
   当前页带 `aria-current="page"`。顶栏全局动作位于 `.fd-topbar .fd-actions`：
   **刷新**（`#fd-refresh`）→ **改密**（`#fd-change-password`）→
   **登出**（`#fd-logout`）。Tab 顺序始终以 DOM 为准。
@@ -225,7 +224,7 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 | 页面外壳 | `.fd-shell`，`.fd-shell--login` | `<main>` | 不交互 |
 | 工作区 | `.fd-workspace`，`.fd-workspace__body`，`.fd-workspace__main` | 顶栏 + 左导航 + 主区 | 不交互，只负责布局 |
 | 页面导航 | `.fd-sidenav`，`.fd-navitem`，`.fd-navitem--active` | 四个 `<button>`，当前页 `aria-current="page"` | hover / focus-visible / 当前页强调 |
-| 页面容器 | `.fd-page`，`.fd-page--devices`，`.fd-page--agents`，`.fd-page--placeholder` | 页面标题、说明与内容 | 不交互；左侧强调色区分页面 |
+| 页面容器 | `.fd-page`，`.fd-page--devices`，`.fd-page--agents`，`.fd-page--conversation`，`.fd-page--join` | 页面标题、说明与内容 | 不交互；按页面用途取布局变体 |
 | 阶段标签 | `.fd-stage` | 顶栏品牌旁文字 | 不交互 |
 | 卡片 | `.fd-card`，`.fd-card--login` | 单边框容器 | 不参与 Tab |
 | 卡片标题 | `.fd-card__title` | `<h2>` | 不交互 |
@@ -244,7 +243,7 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 | 接入页 | `.fd-page--join`，`.fd-join__steps`，`.fd-join__step`，`.fd-join__step-label`，`.fd-join__tokens`，`.fd-join__toolbar` | `<section data-page="join-device">`；编号步骤（`<ol>` 去掉列表样式），每步一行说明 + `.fd-command`；令牌区用 `.fd-join__tokens` 与命令行之间加顶部分隔线 | 不交互，只有内部按钮参与 Tab |
 | 命令块 | `.fd-command`，`.fd-command__code`，`.fd-command__copy` | `code` 可横向滚动，右侧「复制」按钮用 `.fd-button--quiet` | hover / focus-visible / active 沿用 `.fd-button` |
 | 一次性状态 | `.fd-status-line` | `<p role="status">`，固定文案「令牌已生成，只显示这一次」 | 仅文字，不自动消失 |
-| 令牌工具区 | `.fd-token-toolbar`，`.fd-token-list`，`.fd-token-row`，`.fd-token-row__id`，`.fd-token-row__time` | 「未使用 N 个」+「生成令牌」，下方逐行显示 token_id 前 8 位、创建时间与「撤销」 | 按钮 hover / focus-visible / active 沿用 `.fd-button` |
+| 令牌工具区 | `.fd-join__toolbar`，`.fd-token-list`，`.fd-token-row`，`.fd-token-row__id`，`.fd-token-row__time` | 「未使用 N 个」+「生成令牌」，下方逐行显示 token_id 前 8 位、创建时间与「撤销」 | 按钮 hover / focus-visible / active 沿用 `.fd-button` |
 | 表格容器 | `.fd-table-wrap` | 横向滚动 + 边框 | 不交互 |
 | 表格 | `.fd-table`，单元格，表头 | `<table>` 语义，`<th scope="col">` | 行 hover 高亮，行不当按钮 |
 | 数字列 | `.fd-table__id` / `.fd-table__time` / `.fd-table__agents` | `font-variant-numeric: tabular-nums`；只有这三个类，`fingerprint` **没有**自己的选择器；`.fd-table__agents` 额外 `white-space: nowrap`，计数行不折行 | 不交互 |
@@ -252,7 +251,7 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 | 状态 | `.fd-status`，`.fd-status-dot`，`.fd-status--online`，`.fd-status--offline` | `aria-hidden` 圆点 + 相邻状态文字 | 随 `fd-status--online/offline` 变化；不改变 Tab 顺序 |
 | 操作区 | `.fd-topbar .fd-actions` | `display: flex` + `flex-wrap: wrap` + `justify-content: flex-end` + `gap: var(--fd-space-3)`，包住刷新 / 改密 / 登出 | 不交互，只是布局容器 |
 
-`LoginPanel`、`DeviceTable`、`PasswordForm`、`PageShell`、`PagePlaceholder`、`DeviceOverview`、`AgentDetail`、`JoinDevicePage` 与 `.fd-topbar .fd-actions` 是上述最小集的组合，不引入额外视觉语言。
+`LoginPanel`、`DeviceTable`、`PasswordForm`、`PageShell`、`ConversationWorkspace`、`DeviceOverview`、`AgentDetail`、`JoinDevicePage` 与 `.fd-topbar .fd-actions` 是上述最小集的组合，不引入额外视觉语言。
 `.fd-table__fingerprint` **不存在**：设备表只有「设备」列（显示名优先，缺省为 node_id）。
 
 ## 8. 原型（结构示意）
@@ -269,8 +268,8 @@ Foundry · 阶段 0 · 接入与对话                    ← .fd-topbar
 │         │ 令牌：<未使用 2 个>                 [生成令牌] │
 │         │ 01234567  创建 2026-11-28T01:02:03Z   [撤销]    │
 │ agent    │ 设备              状态    agent    最近心跳  │
-│ 会话     │ 3f2a…9c01（32 位） ● 在线  2 个 · 可用 1  2026…│
-│ 轨迹     │ 8b7d…41ae（32 位） ○ 离线  —        2026-…Z   │
+│ 对话     │ 3f2a…9c01（32 位） ● 在线  2 个 · 可用 1  2026…│
+│ 接入     │ 8b7d…41ae（32 位） ○ 离线  —        2026-…Z   │
 └──────────┴───────────────────────────────────────────────┘
   ↑ .fd-sidenav       ↑ .fd-workspace__main / .fd-page--devices
 

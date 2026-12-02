@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 import {
   changePassword,
   createToken,
@@ -78,6 +78,8 @@ const sidebarCollapsed = ref(initCollapsed(window.localStorage))
 const selectedAgent = ref<AgentView | null>(null)
 const agentDetailBin = ref<string | undefined>(undefined)
 const agentDetailFeedback = ref<string | undefined>(undefined)
+/** Structured rescan result; the feedback copy is display-only, never a state signal. */
+const agentDetailOutcome = ref<'success' | 'error' | undefined>(undefined)
 
 /**
  * Sessions come from `GET /api/sessions`. The Hub does not serve that route yet,
@@ -95,6 +97,8 @@ const sessionEventsError = ref<string | undefined>(undefined)
 const tokens = ref<TokenView[]>([])
 const tokensLoading = ref(false)
 const tokenError = ref<string | undefined>(undefined)
+/** Read failures are retryable; create/revoke failures are not. Never derived from copy. */
+const tokenErrorRetryable = ref(false)
 /** One-time plaintext token; passed to the join page, never persisted. */
 const generatedToken = ref<string | undefined>(undefined)
 /** Current Hub origin with the WebSocket scheme chosen by the page protocol. */
@@ -117,6 +121,7 @@ function resetTokenState(): void {
   tokens.value = []
   tokensLoading.value = false
   tokenError.value = undefined
+  tokenErrorRetryable.value = false
   generatedToken.value = undefined
 }
 
@@ -142,6 +147,7 @@ function clearSessionState(): void {
   selectedAgent.value = null
   agentDetailBin.value = undefined
   agentDetailFeedback.value = undefined
+  agentDetailOutcome.value = undefined
   externalAccess.value = false
   activePage.value = 'device'
   resetTokenState()
@@ -164,61 +170,63 @@ function isSessionExpired(error: unknown): boolean {
   return message(error) === SESSION_EXPIRED_MESSAGE
 }
 
-type DeviceLoad = Promise<void> | undefined
-let inFlightLoad: DeviceLoad
+/** A mutable slot for the in-flight promise, so each loader owns its own guard. */
+interface LoadSlot {
+  current: Promise<void> | undefined
+}
 
-async function loadDevices(): Promise<void> {
-  if (inFlightLoad) {
-    await inFlightLoad
+/**
+ * One skeleton for the Hub reads that dedupe overlapping calls: skip a second
+ * request while one is in flight, own the loading flag, write failures to that
+ * loader's error field, and route session expiry through the single central
+ * handler. Both the finally reset and the expiry branch reset `loading` — a fix
+ * to the expiry path now applies to devices and agents at once (bug 267).
+ */
+async function withInFlight<T>(
+  slot: LoadSlot,
+  loading: Ref<boolean>,
+  error: Ref<string | undefined>,
+  fetch: () => Promise<T>,
+  onSuccess: (value: T) => void,
+): Promise<void> {
+  if (slot.current) {
+    await slot.current
     return
   }
   loading.value = true
-  deviceError.value = undefined
+  error.value = undefined
   const pending = (async () => {
     try {
-      devices.value = await fetchDevices()
-    } catch (error) {
-      if (isSessionExpired(error)) {
+      onSuccess(await fetch())
+    } catch (caught) {
+      if (isSessionExpired(caught)) {
         returnToLogin(SESSION_EXPIRED_MESSAGE)
         return
       }
-      deviceError.value = message(error)
+      error.value = message(caught)
     } finally {
       loading.value = false
     }
   })()
-  inFlightLoad = pending
+  slot.current = pending
   await pending
-  inFlightLoad = undefined
+  slot.current = undefined
 }
 
-type AgentLoad = Promise<void> | undefined
-let inFlightAgentLoad: AgentLoad
+const deviceLoad: LoadSlot = { current: undefined }
+const agentLoad: LoadSlot = { current: undefined }
+
+function loadDevices(): Promise<void> {
+  return withInFlight(deviceLoad, loading, deviceError, fetchDevices, (value) => {
+    devices.value = value
+  })
+}
 
 /** One Hub-wide request; each expanded device filters locally by node_id. */
-async function loadAgents(): Promise<void> {
-  if (inFlightAgentLoad) {
-    await inFlightAgentLoad
-    return
-  }
-  agentsLoading.value = true
-  agentsError.value = undefined
-  const pending = (async () => {
-    try {
-      agents.value = await fetchAgents()
-    } catch (error) {
-      if (isSessionExpired(error)) {
-        returnToLogin(SESSION_EXPIRED_MESSAGE)
-        return
-      }
-      agentsError.value = message(error)
-    } finally {
-      agentsLoading.value = false
-    }
-  })()
-  inFlightAgentLoad = pending
-  await pending
-  inFlightAgentLoad = undefined
+function loadAgents(): Promise<void> {
+  return withInFlight(agentLoad, agentsLoading, agentsError, fetchAgents, (value) => {
+    agents.value = value
+  })
 }
 
 /**
@@ -286,6 +294,7 @@ async function openSession(sessionId: string): Promise<void> {
 async function loadTokens(): Promise<void> {
   tokensLoading.value = true
   tokenError.value = undefined
+  tokenErrorRetryable.value = false
   try {
     tokens.value = await fetchTokens()
   } catch (error) {
@@ -294,6 +303,7 @@ async function loadTokens(): Promise<void> {
       return
     }
     tokenError.value = `读取令牌失败：${message(error)}`
+    tokenErrorRetryable.value = true
   } finally {
     tokensLoading.value = false
   }
@@ -301,6 +311,7 @@ async function loadTokens(): Promise<void> {
 
 async function createAccessToken(): Promise<void> {
   tokenError.value = undefined
+  tokenErrorRetryable.value = false
   generatedToken.value = undefined
   try {
     const created = await createToken()
@@ -318,10 +329,12 @@ async function createAccessToken(): Promise<void> {
 /** Dismissing a non-retryable token error must not silently re-read and re-fail. */
 function dismissTokenError(): void {
   tokenError.value = undefined
+  tokenErrorRetryable.value = false
 }
 
 async function revokeAccessToken(tokenId: string): Promise<void> {
   tokenError.value = undefined
+  tokenErrorRetryable.value = false
   try {
     await revokeToken(tokenId)
     generatedToken.value = undefined
@@ -395,6 +408,7 @@ async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' =
   if (target === 'agent') {
     agentDetailBin.value = bin
     agentDetailFeedback.value = undefined
+    agentDetailOutcome.value = undefined
   } else {
     rescanFeedback.value = '重扫提交中…'
   }
@@ -402,6 +416,7 @@ async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' =
     await rescanAgents(nodeId, bin)
     if (target === 'agent') {
       agentDetailFeedback.value = '已提交重扫'
+      agentDetailOutcome.value = 'success'
     } else {
       rescanFeedback.value = '已提交重扫'
     }
@@ -418,6 +433,7 @@ async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' =
     const text = `重扫失败：${message(error)}`
     if (target === 'agent') {
       agentDetailFeedback.value = text
+      agentDetailOutcome.value = 'error'
     } else {
       rescanFeedback.value = text
     }
@@ -444,12 +460,14 @@ function openAgent(agent: AgentView): void {
   selectedAgent.value = agent
   agentDetailBin.value = agent.detected_bin ?? undefined
   agentDetailFeedback.value = undefined
+  agentDetailOutcome.value = undefined
 }
 
 function backToOverview(): void {
   selectedAgent.value = null
   agentDetailBin.value = undefined
   agentDetailFeedback.value = undefined
+  agentDetailOutcome.value = undefined
 }
 
 /** Shared auth flow: clear previous error, submit, adopt the session, load devices. */
@@ -516,6 +534,21 @@ async function onChangePassword(currentPassword: string, newPassword: string) {
 const shortcutState = ref(initialShortcutState())
 const helpOpen = ref(false)
 let shortcutTimer: ReturnType<typeof setTimeout> | undefined
+/** The element to refocus when the help dialog closes; a DOM ref, not view state. */
+let helpTrigger: HTMLElement = document.body
+
+function openHelp(): void {
+  helpTrigger = document.activeElement as HTMLElement
+  helpOpen.value = true
+  void nextTick(() => {
+    document.getElementById('fd-help-close')?.focus()
+  })
+}
+
+function closeHelp(): void {
+  helpOpen.value = false
+  helpTrigger.focus()
+}
 
 function clearShortcutTimer(): void {
   if (shortcutTimer !== undefined) {
@@ -532,7 +565,7 @@ function resetShortcutSequence(): void {
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && helpOpen.value) {
-    helpOpen.value = false
+    closeHelp()
     return
   }
   // Typing must always reach the field: the shortcuts never steal keystrokes
@@ -553,7 +586,7 @@ function onKeydown(event: KeyboardEvent): void {
   }
   if (step.action.kind === 'help') {
     event.preventDefault()
-    helpOpen.value = true
+    openHelp()
   }
 }
 
@@ -635,8 +668,8 @@ onBeforeUnmount(() => {
             :agent="selectedAgent"
             :bin-input="agentDetailBin"
             :rescan-loading="rescanningNodeId === selectedAgent.node_id"
-            :rescan-feedback="agentDetailFeedback?.startsWith('已提交') === true ? agentDetailFeedback : undefined"
-            :rescan-error="agentDetailFeedback?.startsWith('重扫失败') === true ? agentDetailFeedback : undefined"
+            :rescan-feedback="agentDetailOutcome === 'success' ? agentDetailFeedback : undefined"
+            :rescan-error="agentDetailOutcome === 'error' ? agentDetailFeedback : undefined"
             @rescan="rescan(selectedAgent.node_id, $event, 'agent')"
             @rescan-input="agentDetailBin = $event"
             @back="backToOverview"
@@ -690,7 +723,7 @@ onBeforeUnmount(() => {
           :tokens="tokens"
           :loading="tokensLoading"
           :error="tokenError"
-          :retryable="tokenError?.startsWith('读取令牌失败')"
+          :retryable="tokenErrorRetryable"
           :feedback="generatedToken"
           :hub-url="hubUrl"
           :external-access="externalAccess"
@@ -738,7 +771,7 @@ onBeforeUnmount(() => {
               id="fd-help-close"
               class="fd-button fd-button--quiet"
               type="button"
-              @click="helpOpen = false"
+              @click="closeHelp()"
             >
               关闭
             </button>

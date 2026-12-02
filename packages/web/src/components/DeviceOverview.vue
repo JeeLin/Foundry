@@ -41,7 +41,14 @@ const emit = defineEmits<{
   (event: 'open-join'): void
 }>()
 
-/** The expanded device's agents, filtered here once so the strip has one shape. */
+/**
+ * Responsibility boundary (bug 265): this is NOT a pure forwarding shell. The
+ * device table owns the device rows; this component owns the agent strip of the
+ * expanded row — filtering, loading/error/empty states and the open-agent
+ * handoff. Table props are forwarded with one `v-bind="$props"` (the two prop
+ * shapes are identical) instead of a hand-maintained duplicate list, so the
+ * only logic unique to this shell is the strip orchestration below.
+ */
 function expandedAgents(): AgentView[] {
   return props.agents.filter((agent) => agent.node_id === props.expandedNodeId)
 }
@@ -54,17 +61,7 @@ function expandedAgents(): AgentView[] {
   >
     <!-- The table stays the single implementation of the device rows. -->
     <DeviceTable
-      :devices="props.devices"
-      :loading="props.loading"
-      :error="props.error"
-      :renaming-node-id="props.renamingNodeId"
-      :rename-feedback="props.renameFeedback"
-      :agents="props.agents"
-      :agents-loading="props.agentsLoading"
-      :agents-error="props.agentsError"
-      :expanded-node-id="props.expandedNodeId"
-      :rescanning-node-id="props.rescanningNodeId"
-      :rescan-feedback="props.rescanFeedback"
+      v-bind="$props"
       @retry="emit('retry')"
       @toggle-agents="emit('toggle-agents', $event)"
       @refresh-agents="emit('refresh-agents', $event)"

@@ -2,6 +2,14 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      try {
+        var fdTheme = localStorage.getItem('fd-theme')
+        if (fdTheme === 'dark' || fdTheme === 'light' || fdTheme === 'eye') {
+          document.documentElement.dataset.theme = fdTheme
+        }
+      } catch (e) {}
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="theme-color" content="#08090a" />

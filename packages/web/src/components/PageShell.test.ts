@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import PageShell from './PageShell.vue'
+import { PAGE_KEYS } from '../page-key'
 import type { Theme } from '../theme'
 
 function mountShell(
@@ -40,6 +41,18 @@ describe('PageShell', () => {
     // 每个场景项都要有可见文案，否则侧栏只剩 id。
     for (const item of shell.findAll('.fd-navitem')) {
       expect(item.text().length).toBeGreaterThan(0)
+    }
+  })
+
+  it('renders one nav item for every PAGE_KEYS entry (runtime side of the exhaustive map)', () => {
+    const shell = mountShell()
+    // The type-level `Record<PageKey, NavConfig>` makes a missing entry a
+    // type-check error; this runtime check catches a config that compiles but
+    // renders under the wrong id/group. Adding a key must fail type-check first,
+    // then this test must be updated with the new nav entry.
+    expect(shell.findAll('.fd-navitem')).toHaveLength(PAGE_KEYS.length)
+    for (const key of PAGE_KEYS) {
+      expect(shell.find(`#fd-nav-${key}`).exists()).toBe(true)
     }
   })
 

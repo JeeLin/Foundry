@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { AGENT_STATE_PRESENTATION, type AgentState } from '../agent-state'
 import type { AgentView } from '../api'
+import { agentFacts } from '../agent-facts'
 
 const props = defineProps<{
   agents: AgentView[]
@@ -28,14 +28,6 @@ watch(
     bin.value = value ?? ''
   },
 )
-
-function stateClass(state: AgentState): string {
-  return AGENT_STATE_PRESENTATION[state].className
-}
-
-function stateLabel(state: AgentState): string {
-  return AGENT_STATE_PRESENTATION[state].label
-}
 
 function targetNodeId(agent: AgentView | null): string {
   // A single-device panel rescans that device; the all-agents page has to use
@@ -197,13 +189,13 @@ function submitRescan(agent: AgentView | null = null): void {
             <td>
               <span
                 class="fd-status"
-                :class="stateClass(agent.state)"
+                :class="agentFacts(agent).stateClass"
               >
                 <span
                   class="fd-status-dot"
                   aria-hidden="true"
                 />
-                <span>{{ stateLabel(agent.state) }}</span>
+                <span>{{ agentFacts(agent).stateLabel }}</span>
               </span>
               <span
                 v-if="agent.is_custom"
@@ -213,12 +205,12 @@ function submitRescan(agent: AgentView | null = null): void {
               </span>
             </td>
             <td class="fd-table__id">
-              {{ agent.detected_bin ?? '—' }}
+              {{ agentFacts(agent).detectedBin }}
             </td>
-            <td>{{ agent.note ?? '—' }}</td>
-            <td>{{ agent.capabilities.length === 0 ? '—' : agent.capabilities.join('、') }}</td>
+            <td>{{ agentFacts(agent).note }}</td>
+            <td>{{ agentFacts(agent).capabilities }}</td>
             <td class="fd-table__time">
-              {{ agent.scanned_at }}
+              {{ agentFacts(agent).scannedAt }}
             </td>
             <td class="fd-agent-table__actions">
               <button

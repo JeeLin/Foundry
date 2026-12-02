@@ -133,11 +133,21 @@ describe('JoinDevicePage', () => {
     expect(dismissed.emitted('retry')).toBeUndefined()
   })
 
-  it('repeats the external-access warning where the token is shown', () => {
+  it('places the external-access warning beside the token generator, not at page top', () => {
     const plain = mount(JoinDevicePage, { props: baseProps })
     expect(plain.find('[data-join-external-warning]').exists()).toBe(false)
 
     const exposed = mount(JoinDevicePage, { props: { ...baseProps, externalAccess: true } })
-    expect(exposed.get('[data-join-external-warning]').text()).toContain('HTTPS')
+    const warning = exposed.get('[data-join-external-warning]')
+    const tokens = exposed.get('[data-join-tokens]')
+    const toolbar = exposed.get('[data-join-generate]').element.parentElement
+
+    expect(warning.text()).toContain('HTTPS')
+    // The warning must live inside the token generation area, immediately
+    // before the row holding the generate button. Moving it back to the page
+    // header breaks the parent assertion; parking it far away breaks adjacency.
+    expect(warning.element.parentElement).toBe(tokens.element)
+    expect(toolbar?.parentElement).toBe(tokens.element)
+    expect(warning.element.nextElementSibling).toBe(toolbar)
   })
 })

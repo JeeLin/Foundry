@@ -380,13 +380,6 @@ body {
   white-space: nowrap;
 }
 
-.fd-token-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--fd-space-3);
-}
-
 .fd-token-list {
   display: grid;
   gap: var(--fd-space-2);
@@ -475,7 +468,7 @@ body {
   align-content: start;
   justify-items: start;
   gap: var(--fd-space-3);
-  padding: var(--fd-space-6);
+  padding: var(--fd-space-7);
   border: var(--fd-border-width) dashed var(--fd-border-strong);
   border-radius: var(--fd-radius);
   background: var(--fd-bg-sunken);
@@ -827,7 +820,7 @@ body {
   text-align: left;
   padding: 0 var(--fd-space-2);
   cursor: pointer;
-  transition: background var(--fd-duration-fast) var(--fd-ease), color var(--fd-duration-fast) var(--fd-ease);
+  transition: background var(--fd-duration-base) var(--fd-ease), color var(--fd-duration-base) var(--fd-ease);
 }
 
 /* Collapsed rail: the icon stays, every label and title goes. Text is removed

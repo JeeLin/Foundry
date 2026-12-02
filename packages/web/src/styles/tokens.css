@@ -28,7 +28,6 @@
   --fd-danger: #ff7b72;
   --fd-success: #56d364;
   --fd-focus-ring: rgba(110, 231, 208, 0.6);
-  --fd-overlay: rgba(3, 4, 5, 0.72);
   --fd-shadow-raised: 0 1px 0 rgba(255, 255, 255, 0.03), 0 12px 32px rgba(0, 0, 0, 0.48);
 
   /* typography */
@@ -97,7 +96,6 @@
   --fd-danger: #e59a86;
   --fd-success: #9ec98a;
   --fd-focus-ring: rgba(168, 192, 138, 0.55);
-  --fd-overlay: rgba(12, 13, 9, 0.72);
   --fd-shadow-raised: 0 1px 0 rgba(255, 255, 255, 0.04), 0 8px 24px rgba(0, 0, 0, 0.32);
 }
 
@@ -118,7 +116,6 @@
   --fd-danger: #b3261e;
   --fd-success: #1f7a44;
   --fd-focus-ring: rgba(22, 114, 122, 0.45);
-  --fd-overlay: rgba(22, 32, 43, 0.28);
   --fd-shadow-raised: 0 1px 2px rgba(22, 32, 43, 0.08), 0 8px 24px rgba(22, 32, 43, 0.10);
 }
 

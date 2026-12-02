@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { PageKey } from '../page-key'
-import { PAGE_LABELS } from '../page-key'
+import { PAGE_KEYS, PAGE_LABELS } from '../page-key'
 import type { NavIconName } from './NavIcon.vue'
 import NavIcon from './NavIcon.vue'
 import BrandMark from './BrandMark.vue'
@@ -42,21 +42,35 @@ const emit = defineEmits<{
   (event: 'open-session', sessionId: string): void
 }>()
 
+type NavGroup = 'scenes' | 'devices'
+
+interface NavConfig {
+  id: string
+  icon: NavIconName
+  group: NavGroup
+}
+
 /**
  * Sidebar groups, top to bottom: projects (stage 1) are placeholders, the scene
  * list and conversation rows sit in the middle, device management and the theme
  * switch are pinned to the bottom. Work enters through scenes, management enters
  * through devices - the order of these groups is that rule, not styling.
+ *
+ * `Record<PageKey, NavConfig>` is the compile-time exhaustiveness gate: adding a
+ * key to `page-key.ts` without configuring its nav entry here fails type-check
+ * instead of silently dropping the item at runtime. Iterating `PAGE_KEYS` keeps
+ * the single source of truth for ordering as well.
  */
-const sceneItems: Array<{ key: PageKey, id: string, icon: NavIconName }> = [
-  { key: 'conversation', id: 'fd-nav-conversation', icon: 'conversation' },
-  { key: 'agent', id: 'fd-nav-agent', icon: 'agent' },
-]
+const NAV_CONFIG: Record<PageKey, NavConfig> = {
+  conversation: { id: 'fd-nav-conversation', icon: 'conversation', group: 'scenes' },
+  device: { id: 'fd-nav-device', icon: 'device', group: 'devices' },
+  agent: { id: 'fd-nav-agent', icon: 'agent', group: 'scenes' },
+  join: { id: 'fd-nav-join', icon: 'join', group: 'devices' },
+}
 
-const deviceItems: Array<{ key: PageKey, id: string, icon: NavIconName }> = [
-  { key: 'device', id: 'fd-nav-device', icon: 'device' },
-  { key: 'join', id: 'fd-nav-join', icon: 'join' },
-]
+const navItems = PAGE_KEYS.map((key) => ({ key, ...NAV_CONFIG[key] }))
+const sceneItems = navItems.filter((item) => item.group === 'scenes')
+const deviceItems = navItems.filter((item) => item.group === 'devices')
 
 function navigate(page: PageKey): void {
   emit('navigate', page)

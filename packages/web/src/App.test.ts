@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import AgentTable from './components/AgentTable.vue'
+import AgentDetail from './components/AgentDetail.vue'
 import JoinDevicePage from './components/JoinDevicePage.vue'
 import DeviceTable from './components/DeviceTable.vue'
 import PageShell from './components/PageShell.vue'
@@ -388,6 +389,9 @@ describe('App', () => {
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true')
     expect(wrapper.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE)
+    // Both loaders share one withInFlight helper; its finally must reset this
+    // flag on the expiry path, not only on the success/error paths (bug 267).
+    expect((wrapper.vm as unknown as { loading: boolean }).loading).toBe(false)
   })
 
   it('shows a non-Error login failure as a string', async () => {
@@ -783,12 +787,55 @@ describe('App', () => {
 
   it('stops listening for keys after unmount', async () => {
     const wrapper = await loginToDevices()
+    // Capture this instance's view state before unmount: other specs leave
+    // their own listeners on window, so window-level side effects cannot prove
+    // *this* component stopped listening.
+    const vm = wrapper.vm as unknown as { helpOpen: boolean, activePage: string }
+    expect(vm.helpOpen).toBe(false)
+    const pageBefore = vm.activePage
     wrapper.unmount()
-    // A detached listener would throw on the unmounted refs it touches; the
-    // observable proof is that nothing about the page changes any more.
-    expect(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }))
-    }).not.toThrow()
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(vm.helpOpen).toBe(false)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true }))
+    await flushPromises()
+    expect(vm.activePage).toBe(pageBefore)
+  })
+
+  it('moves focus into the help dialog and restores it on close', async () => {
+    const wrapper = mount(App, { attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.find('#fd-login-tab').exists()).toBe(true))
+    await flushPromises()
+    await wrapper.get('#fd-password').setValue('secret')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).exists()).toBe(true))
+    await flushPromises()
+
+    const trigger = wrapper.get('#fd-nav-device').element as HTMLElement
+    trigger.focus()
+    expect(document.activeElement).toBe(trigger)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="shortcut-help"]').exists()).toBe(true)
+    expect(document.activeElement).toBe(wrapper.get('#fd-help-close').element)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="shortcut-help"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(trigger)
+
+    // The close button follows the same restore path.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
+    await flushPromises()
+    await wrapper.get('#fd-help-close').trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(trigger)
+
+    wrapper.unmount()
   })
 
   it('does not render the refresh button before authentication', async () => {
@@ -1051,6 +1098,103 @@ describe('App', () => {
       )
       // A failure must not refresh as if it had worked.
       expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
+    })
+
+    it('routes rescan feedback by outcome, not by the Chinese copy', async () => {
+      const wrapper = await openDetail()
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      expect(wrapper.getComponent(AgentDetail).props('rescanFeedback')).toBe('已提交重扫')
+      expect(wrapper.getComponent(AgentDetail).props('rescanError')).toBeUndefined()
+
+      // Rewriting the displayed text must not move it between the two slots.
+      ;(wrapper.vm as unknown as { agentDetailFeedback: string }).agentDetailFeedback = '文案已改'
+      await flushPromises()
+      expect(wrapper.getComponent(AgentDetail).props('rescanFeedback')).toBe('文案已改')
+      expect(wrapper.getComponent(AgentDetail).props('rescanError')).toBeUndefined()
+    })
+
+    it('routes rescan errors by outcome, not by the Chinese copy', async () => {
+      mockedRescanAgents.mockRejectedValue(new Error('boom'))
+      const wrapper = await openDetail()
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      expect(wrapper.getComponent(AgentDetail).props('rescanError')).toBe('重扫失败：boom')
+      expect(wrapper.getComponent(AgentDetail).props('rescanFeedback')).toBeUndefined()
+
+      ;(wrapper.vm as unknown as { agentDetailFeedback: string }).agentDetailFeedback = '改过的文案'
+      await flushPromises()
+      expect(wrapper.getComponent(AgentDetail).props('rescanError')).toBe('改过的文案')
+      expect(wrapper.getComponent(AgentDetail).props('rescanFeedback')).toBeUndefined()
+    })
+
+    it('re-reads the selected row by node_id and agent_id when two devices share an agent_id', async () => {
+      const twoDevices: DeviceRecord[] = [
+        {
+          node_id: 'node-a',
+          fingerprint: 'aa:bb',
+          display_name: '',
+          status: DEVICE_STATUS_ONLINE,
+          last_heartbeat: '刚刚',
+          created_at: '2026-11-27',
+        },
+        {
+          node_id: 'node-b',
+          fingerprint: 'cc:dd',
+          display_name: '',
+          status: DEVICE_STATUS_ONLINE,
+          last_heartbeat: '刚刚',
+          created_at: '2026-11-27',
+        },
+      ]
+      const agentA: AgentView = {
+        scan_id: 'scan-a',
+        node_id: 'node-a',
+        agent_id: 'shared-agent',
+        state: AGENT_STATE_READY,
+        capabilities: [],
+        note: 'node-a',
+        detected_bin: '/opt/bin/a',
+        is_custom: false,
+        scanned_at: '2026-11-28T01:02:03.000Z',
+      }
+      const agentB: AgentView = {
+        scan_id: 'scan-b',
+        node_id: 'node-b',
+        agent_id: 'shared-agent',
+        state: AGENT_STATE_READY,
+        capabilities: [],
+        note: 'node-b',
+        detected_bin: '/opt/bin/b',
+        is_custom: false,
+        scanned_at: '2026-11-28T01:02:04.000Z',
+      }
+      mockedFetch.mockResolvedValue(twoDevices)
+      mockedFetchAgents.mockResolvedValue([agentA, agentB])
+
+      const wrapper = await loginToDevices()
+      await wrapper.get('button[aria-controls="fd-agents-node-b"]').trigger('click')
+      await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
+      await wrapper.get('[data-agent-id="shared-agent"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.get('[data-field="node-id"]').text()).toBe('node-b')
+      expect(wrapper.get('[data-field="note"]').text()).toBe('node-b')
+
+      // The refreshed list puts node-a first with a different state and note.
+      // Matching on agent_id alone would adopt that row and fail these checks.
+      mockedFetchAgents.mockResolvedValue([
+        { ...agentA, state: AGENT_STATE_UNAVAILABLE },
+        { ...agentB, state: AGENT_STATE_MISSING },
+      ])
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      expect(wrapper.get('[data-field="node-id"]').text()).toBe('node-b')
+      expect(wrapper.get('[data-field="note"]').text()).toBe('node-b')
+      expect(wrapper.get('[data-field="state"]').text()).toBe('未找到')
     })
 
     it('refreshes the selected row from the rescan result instead of keeping a stale copy', async () => {
@@ -1387,6 +1531,9 @@ describe('App', () => {
     expect(wrapper.find('#fd-refresh').exists()).toBe(false)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
     expect(wrapper.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE)
+    // Same shared helper as devices: the agent loader must also clear its flag
+    // on expiry. A helper that special-cased only devices would fail here.
+    expect((wrapper.vm as unknown as { agentsLoading: boolean }).agentsLoading).toBe(false)
   })
 
   it('coalesces overlapping agent loads into a single Hub request', async () => {
@@ -1863,6 +2010,27 @@ describe('DeviceTable', () => {
     await flushPromises()
     expect(mockedFetchTokens).toHaveBeenCalledTimes(5)
     expect(wrapper.getComponent(JoinDevicePage).props('error')).toBe('读取令牌失败：temporary failure')
+  })
+
+  it('binds token retryability to the read-failure outcome, not to Chinese copy', async () => {
+    mockedFetchTokens.mockClear()
+    const wrapper = await loginToDevices()
+    await flushPromises()
+    await wrapper.get('#fd-nav-join').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(JoinDevicePage).props('error')).toBeUndefined()
+
+    mockedFetchTokens.mockRejectedValueOnce(new Error('temporary failure'))
+    await wrapper.getComponent(JoinDevicePage).vm.$emit('retry')
+    await flushPromises()
+
+    const page = wrapper.getComponent(JoinDevicePage)
+    expect(page.props('error')).toBe('读取令牌失败：temporary failure')
+    expect(page.props('retryable')).toBe(true)
+
+    ;(wrapper.vm as unknown as { tokenError: string }).tokenError = '改过的文案'
+    await flushPromises()
+    expect(wrapper.getComponent(JoinDevicePage).props('retryable')).toBe(true)
   })
 
   it('surfaces token create and revoke failures without leaving the device page', async () => {

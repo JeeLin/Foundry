@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { AgentView } from '../api'
-import { AGENT_STATE_PRESENTATION } from '../agent-state'
+import { agentFacts } from '../agent-facts'
 
 interface Props {
   agent: AgentView
@@ -24,6 +25,9 @@ const emit = defineEmits<{
   (event: 'rescan-input', value: string): void
   (event: 'back'): void
 }>()
+
+/** One fact formatter for both the detail view and the table (bug 265). */
+const facts = computed(() => agentFacts(props.agent))
 
 // The owner holds the value (one-way `:value`), so resubmitting always sends
 // exactly what the input shows — including after a failure.
@@ -61,7 +65,7 @@ function submit(): void {
       <dd>
         <span
           class="fd-status"
-          :class="AGENT_STATE_PRESENTATION[props.agent.state].className"
+          :class="facts.stateClass"
           data-field="state"
         >
           <span
@@ -69,28 +73,28 @@ function submit(): void {
             aria-hidden="true"
           />
           <!-- colour plus text: the state must survive greyscale. -->
-          <span>{{ AGENT_STATE_PRESENTATION[props.agent.state].label }}</span>
+          <span>{{ facts.stateLabel }}</span>
         </span>
       </dd>
       <dt>检测到的 bin</dt>
       <dd data-field="detected-bin">
-        {{ props.agent.detected_bin ?? '—' }}
+        {{ facts.detectedBin }}
       </dd>
       <dt>来源</dt>
       <dd data-field="origin">
-        {{ props.agent.is_custom ? '手填 bin' : '自动扫描' }}
+        {{ facts.origin }}
       </dd>
       <dt>能力</dt>
       <dd data-field="capabilities">
-        {{ props.agent.capabilities.length === 0 ? '—' : props.agent.capabilities.join('、') }}
+        {{ facts.capabilities }}
       </dd>
       <dt>备注</dt>
       <dd data-field="note">
-        {{ props.agent.note ?? '—' }}
+        {{ facts.note }}
       </dd>
       <dt>扫描时间</dt>
       <dd data-field="scanned-at">
-        {{ props.agent.scanned_at }}
+        {{ facts.scannedAt }}
       </dd>
     </dl>
 

@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
@@ -19,6 +20,19 @@ function tokenNames(css: string): string[] {
     }
   }
   return [...new Set(names)]
+}
+
+function sourceFiles(directory: string): string[] {
+  const paths: string[] = []
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name)
+    if (entry.isDirectory()) {
+      paths.push(...sourceFiles(path))
+    } else if (entry.name.endsWith('.vue') || entry.name.endsWith('.css')) {
+      paths.push(path)
+    }
+  }
+  return paths
 }
 
 describe('design tokens', () => {
@@ -69,5 +83,22 @@ describe('design tokens', () => {
     // hues would drift away from the palette, so require the token form instead.
     const rgba = [...stripped.matchAll(/rgba?\(\s*\d/g)]
     expect(rgba.length).toBe(0)
+  })
+
+  it('references every defined token with var() in a Vue component or stylesheet', () => {
+    const defined = new Set(tokenNames(tokensCss))
+    const referenced = new Set<string>()
+    const src = join(fileURLToPath(import.meta.url), '..', '..')
+    for (const path of sourceFiles(src)) {
+      const source = readFileSync(path, 'utf8')
+      for (const match of source.matchAll(/var\(\s*(--fd-[a-z0-9-]+)/g)) {
+        const name = match[1]
+        if (name !== undefined) {
+          referenced.add(name)
+        }
+      }
+    }
+    const unreferenced = [...defined].filter((name) => !referenced.has(name))
+    expect(unreferenced, 'tokens defined but never used with var()').toEqual([])
   })
 })

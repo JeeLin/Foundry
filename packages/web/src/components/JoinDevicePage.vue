@@ -84,15 +84,6 @@ function confirmRevoke(tokenId: string): void {
       </p>
     </header>
 
-    <section
-      v-if="props.externalAccess"
-      class="fd-banner fd-banner--danger"
-      role="alert"
-      data-join-external-warning
-    >
-      Hub 不在回环地址上，请确认前面有 HTTPS 反向代理；否则令牌会以明文经过网络。
-    </section>
-
     <div
       v-if="props.error"
       class="fd-error-block"
@@ -213,7 +204,19 @@ function confirmRevoke(tokenId: string): void {
         设备密钥在设备本地生成，Hub 只存指纹；令牌只用于首次准入，接入后可随时撤销。
       </p>
 
-      <div class="fd-join__tokens">
+      <div
+        class="fd-join__tokens"
+        data-join-tokens
+      >
+        <section
+          v-if="props.externalAccess"
+          class="fd-banner fd-banner--danger"
+          role="alert"
+          data-join-external-warning
+        >
+          Hub 不在回环地址上，请确认前面有 HTTPS 反向代理；否则令牌会以明文经过网络。
+        </section>
+
         <div class="fd-join__toolbar">
           <span class="fd-hint">未使用的令牌 {{ unusedCount }} 个</span>
           <button

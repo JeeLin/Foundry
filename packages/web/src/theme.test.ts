@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   THEMES,
@@ -90,5 +91,59 @@ describe('initTheme', () => {
     const storage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined, clear: () => undefined, key: () => null, length: 0 } as unknown as Storage
     expect(initTheme(root, storage)).toBe('dark')
     expect(root.dataset.theme).toBe('dark')
+  })
+})
+
+describe('index.html boot theme', () => {
+  const html = readFileSync('index.html', 'utf8')
+  const head = html.slice(html.indexOf('<head>'), html.indexOf('</head>'))
+  const boot = [...head.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map((match) => match[1] ?? '')
+    .find((script) => script.includes('fd-theme'))
+
+  function runBoot(stored: string | null | (() => never)): string | undefined {
+    if (!boot) throw new Error('index.html 缺少首帧主题内联脚本')
+    const root = { dataset: {} as Record<string, string> }
+    const storage = {
+      getItem: typeof stored === 'function' ? stored : () => stored,
+    }
+    new Function('localStorage', 'document', boot)(storage, { documentElement: root })
+    return root.dataset.theme
+  }
+
+  it('runs a whitelist-only boot script in <head> before the body', () => {
+    expect(boot).toBeDefined()
+    if (!boot) return
+    expect(html.indexOf(boot)).toBeLessThan(html.indexOf('<body>'))
+    expect(boot).toContain('localStorage.getItem(\'fd-theme\')')
+    expect(boot).toContain('document.documentElement.dataset.theme = fdTheme')
+    // The write is guarded by explicit whitelist comparisons, never the raw string.
+    const guard = boot.indexOf('fdTheme === \'dark\'')
+    const write = boot.indexOf('document.documentElement.dataset.theme')
+    expect(guard).toBeGreaterThan(-1)
+    expect(guard).toBeLessThan(write)
+    for (const theme of THEMES) {
+      expect(boot).toContain(`fdTheme === '${theme}'`)
+    }
+  })
+
+  it('applies every stored valid theme before the first frame', () => {
+    for (const theme of THEMES) {
+      expect(runBoot(theme)).toBe(theme)
+    }
+  })
+
+  it('writes nothing for unknown or missing values so CSS defaults stay dark', () => {
+    expect(runBoot('solarized')).toBeUndefined()
+    expect(runBoot('')).toBeUndefined()
+    expect(runBoot(null)).toBeUndefined()
+  })
+
+  it('does not crash when localStorage is unreadable', () => {
+    const unreadable = () => {
+      throw new Error('SecurityError')
+    }
+    expect(() => runBoot(unreadable)).not.toThrow()
+    expect(runBoot(unreadable)).toBeUndefined()
   })
 })
