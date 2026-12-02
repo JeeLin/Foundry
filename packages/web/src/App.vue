@@ -196,11 +196,10 @@ function resetSlot(slot: LoadSlot): void {
 }
 
 /**
- * One skeleton for the Hub reads that dedupe overlapping calls: skip a second
- * request while one is in flight, own the loading flag, write failures to that
- * loader's error field, and route session expiry through the single central
- * handler. Both the finally reset and the expiry branch reset `loading` — a fix
- * to the expiry path now applies to devices and agents at once (bug 267).
+ * Dedupe wrapper for the Hub reads that share a slot (devices/agents): skip a
+ * second request while one is in flight, then hand off to the single shared
+ * loader lifecycle. Error copy, expiry routing and loading reset all live in
+ * `withLoader` + `runAuthed`, so a fix applies to every loader at once (bug 267).
  */
 async function withInFlight<T>(
   slot: LoadSlot,
@@ -213,18 +212,7 @@ async function withInFlight<T>(
     await slot.current
     return
   }
-  loading.value = true
-  error.value = undefined
-  const pending = (async () => {
-    await runAuthed(
-      fetch,
-      (caught) => {
-        error.value = message(caught)
-      },
-      onSuccess,
-    )
-    loading.value = false
-  })()
+  const pending = withLoader(loading, error, '', fetch, onSuccess)
   slot.current = pending
   await pending
   if (slot.current === pending) {
@@ -263,10 +251,11 @@ async function runAuthed<T>(
 }
 
 /**
- * Shared lifecycle for the three standalone reads (sessions, events, tokens):
- * clear the previous error, own the loading flag while the signed-in operation
- * runs, and prefix the failure copy. `onStart`/`onFailure` carry the token
- * retryability flag without a separate skeleton for that one loader.
+ * The single shared lifecycle for all Hub reads: clear the previous error, own
+ * the loading flag while the signed-in operation runs, and prefix the failure
+ * copy (`errorPrefix=''` yields the raw message for devices/agents).
+ * `onStart`/`onFailure` carry per-loader differences (token retryability)
+ * without a second skeleton.
  */
 async function withLoader<T>(
   loading: Ref<boolean>,
@@ -472,32 +461,30 @@ async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' =
     return
   }
   rescanningNodeId.value = nodeId
+
+  // One dispatch point for the feedback refs: the two targets differ only in
+  // which refs they write, not in when (start/error/success) they write them.
+  const setRescanFeedback = (text: string | undefined, outcome?: 'error' | 'success'): void => {
+    if (target === 'agent') {
+      agentDetailFeedback.value = text
+      agentDetailOutcome.value = outcome
+    } else {
+      rescanFeedback.value = text
+    }
+  }
+
   if (target === 'agent') {
     agentDetailBin.value = bin
-    agentDetailFeedback.value = undefined
-    agentDetailOutcome.value = undefined
-  } else {
-    rescanFeedback.value = RESCAN_LOADING_TEXT
   }
+  setRescanFeedback(target === 'agent' ? undefined : RESCAN_LOADING_TEXT)
   await runAuthed(
     () => rescanAgents(nodeId, bin),
     (error) => {
       // The bin stays in the input so the same retry can be resubmitted verbatim.
-      const text = `${RESCAN_ERROR_PREFIX}${message(error)}`
-      if (target === 'agent') {
-        agentDetailFeedback.value = text
-        agentDetailOutcome.value = 'error'
-      } else {
-        rescanFeedback.value = text
-      }
+      setRescanFeedback(`${RESCAN_ERROR_PREFIX}${message(error)}`, 'error')
     },
     async () => {
-      if (target === 'agent') {
-        agentDetailFeedback.value = RESCAN_SUBMITTED_TEXT
-        agentDetailOutcome.value = 'success'
-      } else {
-        rescanFeedback.value = RESCAN_SUBMITTED_TEXT
-      }
+      setRescanFeedback(RESCAN_SUBMITTED_TEXT, 'success')
       await loadAgents()
       if (selectedAgent.value !== null) {
         refreshSelectedAgent(selectedAgent.value)
