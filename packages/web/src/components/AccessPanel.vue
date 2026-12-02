@@ -1,5 +1,4 @@
 <script setup lang="ts">
-/* global navigator */
 import { computed, ref } from 'vue'
 import { formatDeviceTime, type TokenView } from '../api'
 

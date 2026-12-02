@@ -312,8 +312,20 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
   登录分支的标签为 `密码`。两个提交按钮都在各自表单末尾。
 - 时间列原样显示服务端毫秒时间戳转成的 ISO 字符串，空心跳显示 `—`（`packages/web/src/api.ts`）。
 - 设备页从 `App.vue` 的已登录模板渲染，DOM 顺序为：
-  `PageShell` 顶栏与左侧导航 → `.fd-page--devices` → `DeviceTable` → `role="alert"` 的顶部错误段落 →
-  改密表单 `PasswordForm`。
+  `PageShell` 顶栏与左侧导航 → `.fd-page--devices`（内含接入扇区 `AccessPanel` + `DeviceTable`）
+  → `role="alert"` 的顶部错误段落 → 改密表单 `PasswordForm` → 快捷键面板 `data-testid="shortcut-help"`。
+- **侧栏分两组，管理项钉在底部**（`PageShell.vue`）：上组 `data-group="scenes"`
+  依次是 `#fd-nav-conversation` / `#fd-nav-agent`；下组
+  `data-group="devices"` 带 `fd-sidenav__group--bottom`（靠 `margin-top: auto` 贴底），
+  依次是 `#fd-nav-device` / `#fd-nav-join`，其后是主题分段按钮
+  `#fd-theme-dark` / `#fd-theme-light` / `#fd-theme-eye`（`role="group"` +
+  `aria-pressed`，选中态反色）。
+- **登录后落在设备页**：`App.vue` 的 `activePage` 初值为 `'device'`，
+  `onMounted` 探到已认证会话、登录成功、登出、回登录四处都复位为 `'device'`。
+  对话 / agent / 接入设备三个页面均由侧栏导航或快捷键进入。
+- 快捷键面板是 `App.vue` 内的 `position: fixed` 卡片（右下角），
+  由 `?` 打开、`Esc` 或 `#fd-help-close` 关闭；表格为 `dt`（按键，等宽、`--fd-accent`）
+  + `dd`（说明，`--fd-text-muted`）两列。
 - **刷新 / 改密 / 登出三个按钮同处 `PageShell` 的 `.fd-topbar .fd-actions` 内**
   （`#fd-refresh` / `#fd-change-password` / `#fd-logout`），视觉上是一行右对齐的全局操作区；
   页面切换不会改变这三个按钮的位置。三者统一 `class="fd-button fd-button--quiet"`。

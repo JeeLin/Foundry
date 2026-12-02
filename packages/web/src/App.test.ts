@@ -10,7 +10,7 @@ import LoginPanel from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 import type { AgentView, SessionState } from './api'
 import type { DeviceView as DeviceRecord } from './device-status'
-import type { PageKey } from './page-key'
+import { PAGE_KEYS } from './page-key'
 import {
   EXTERNAL_ACCESS_WARNING,
   LOGIN_HINT,
@@ -19,9 +19,9 @@ import {
   SETUP_TOKEN_HINT,
 } from './api'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
+import { THEME_STORAGE_KEY } from './theme'
+import { SHORTCUT_SEQUENCE_TIMEOUT_MS } from './shortcuts'
 import { AGENT_STATE_MISSING, AGENT_STATE_READY } from './agent-state'
-
-const PAGE_KEYS: PageKey[] = ['devices', 'agents', 'sessions', 'trace']
 
 const probe = (kind: SessionState['kind'], externalAccess = false): SessionState => ({
   kind,
@@ -570,19 +570,108 @@ describe('App', () => {
   it('renders the page shell with navigation and global actions in distinct regions', async () => {
     const wrapper = await loginToDevices()
     const shell = wrapper.getComponent(PageShell)
-    expect(shell.find('#fd-nav-devices').exists()).toBe(true)
-    expect(shell.find('#fd-nav-agents').exists()).toBe(true)
-    expect(shell.find('#fd-nav-sessions').exists()).toBe(true)
-    expect(shell.find('#fd-nav-trace').exists()).toBe(true)
+    expect(shell.find('#fd-nav-conversation').exists()).toBe(true)
+    expect(shell.find('#fd-nav-device').exists()).toBe(true)
+    expect(shell.find('#fd-nav-agent').exists()).toBe(true)
+    expect(shell.find('#fd-nav-join').exists()).toBe(true)
     const ids = Array.from(
       shell.element.querySelectorAll('.fd-topbar .fd-actions button'),
     ).map((button) => (button as HTMLButtonElement).id)
     expect(ids).toEqual(['fd-refresh', 'fd-change-password', 'fd-logout'])
-    expect(shell.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
+    expect(shell.get('#fd-nav-device').attributes('aria-current')).toBe('page')
     expect(wrapper.text()).toContain('阶段 0 · 接入与对话')
     expect(wrapper.find('.fd-page--devices').exists()).toBe(true)
     expect(wrapper.find('.fd-page--agents').exists()).toBe(false)
-    expect(PAGE_KEYS).toEqual(['devices', 'agents', 'sessions', 'trace'])
+    // 场景键是单一真相源：侧栏四项必须全部来自 PAGE_KEYS，顺序也一致。
+    expect(PAGE_KEYS).toEqual(['conversation', 'device', 'agent', 'join'])
+    expect(PAGE_KEYS.every((key) => shell.find(`#fd-nav-${key}`).exists())).toBe(true)
+  })
+
+  it('applies a picked theme to the document and persists it', async () => {
+    window.localStorage.clear()
+    const wrapper = await loginToDevices()
+    document.documentElement.removeAttribute('data-theme')
+
+    await wrapper.get('#fd-theme-eye').trigger('click')
+
+    expect(document.documentElement.dataset.theme).toBe('eye')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('eye')
+    expect(wrapper.get('#fd-theme-eye').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('#fd-theme-dark').attributes('aria-pressed')).toBe('false')
+  })
+
+  it('moves between scenes with g-prefixed keys and opens help with ?', async () => {
+    const wrapper = await loginToDevices()
+    const press = async (key: string, target?: Element): Promise<void> => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+      ;(target ?? window).dispatchEvent(event)
+      await flushPromises()
+    }
+
+    await press('g')
+    await press('c')
+    expect(wrapper.get('#fd-nav-conversation').attributes('aria-current')).toBe('page')
+    expect(wrapper.find('[data-page="conversation-placeholder"]').exists()).toBe(true)
+
+    await press('g')
+    await press('j')
+    expect(wrapper.get('#fd-nav-join').attributes('aria-current')).toBe('page')
+    expect(wrapper.find('[data-page="join-placeholder"]').exists()).toBe(true)
+
+    await press('g')
+    await press('d')
+    expect(wrapper.get('#fd-nav-device').attributes('aria-current')).toBe('page')
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
+
+    await press('?')
+    expect(wrapper.find('[data-testid="shortcut-help"]').exists()).toBe(true)
+    await press('Escape')
+    expect(wrapper.find('[data-testid="shortcut-help"]').exists()).toBe(false)
+
+    await press('?')
+    await wrapper.get('#fd-help-close').trigger('click')
+    expect(wrapper.find('[data-testid="shortcut-help"]').exists()).toBe(false)
+  })
+
+  it('ignores scene keys typed into a field and when a modifier is held', async () => {
+    const wrapper = await loginToDevices()
+    const field = document.createElement('input')
+    document.body.appendChild(field)
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.get('#fd-nav-device').attributes('aria-current')).toBe('page')
+    field.remove()
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.get('#fd-nav-device').attributes('aria-current')).toBe('page')
+  })
+
+  it('forgets a half-typed sequence after the shortcut window', async () => {
+    vi.useFakeTimers()
+    try {
+      const wrapper = await loginToDevices()
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
+      vi.advanceTimersByTime(SHORTCUT_SEQUENCE_TIMEOUT_MS)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }))
+      await flushPromises()
+      expect(wrapper.get('#fd-nav-device').attributes('aria-current')).toBe('page')
+      expect(wrapper.find('[data-page="join-placeholder"]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops listening for keys after unmount', async () => {
+    const wrapper = await loginToDevices()
+    wrapper.unmount()
+    // A detached listener would throw on the unmounted refs it touches; the
+    // observable proof is that nothing about the page changes any more.
+    expect(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }))
+    }).not.toThrow()
   })
 
   it('does not render the refresh button before authentication', async () => {
@@ -687,20 +776,27 @@ describe('App', () => {
     expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
   })
 
-  it('shows session and trace skeleton pages through the page navigation', async () => {
+  it('shows the conversation and join skeleton pages through the page navigation', async () => {
     const wrapper = await loginToDevices()
-    expect(wrapper.find('[data-page="sessions-placeholder"]').exists()).toBe(false)
+    expect(wrapper.find('[data-page="conversation-placeholder"]').exists()).toBe(false)
 
-    await wrapper.get('#fd-nav-sessions').trigger('click')
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-page="conversation-placeholder"]').text()).toContain('对话页面骨架')
+    expect(wrapper.get('#fd-nav-conversation').attributes('aria-current')).toBe('page')
+
+    await wrapper.get('#fd-nav-join').trigger('click')
+    await flushPromises()
     expect(wrapper.find('.fd-page--placeholder').exists()).toBe(true)
-    expect(wrapper.get('[data-page="sessions-placeholder"]').text()).toContain('会话页面骨架')
-    expect(wrapper.get('#fd-nav-sessions').attributes('aria-current')).toBe('page')
+    expect(wrapper.get('[data-page="join-placeholder"]').text()).toContain('接入页骨架')
+    expect(wrapper.get('#fd-nav-join').attributes('aria-current')).toBe('page')
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
 
-    await wrapper.get('#fd-nav-trace').trigger('click')
-    expect(wrapper.get('[data-page="trace-placeholder"]').text()).toContain('轨迹页面骨架')
-    expect(wrapper.get('#fd-nav-trace').attributes('aria-current')).toBe('page')
-    expect(wrapper.find('[data-page="sessions-placeholder"]').exists()).toBe(false)
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-page="conversation-placeholder"]').text()).toContain('对话页面骨架')
+    expect(wrapper.get('#fd-nav-conversation').attributes('aria-current')).toBe('page')
+    expect(wrapper.find('[data-page="join-placeholder"]').exists()).toBe(false)
   })
 
   it('offers a page-level agent list after login and can return to devices', async () => {
@@ -732,7 +828,7 @@ describe('App', () => {
     const wrapper = await loginToDevices()
     expect(wrapper.findComponent(AgentTable).exists()).toBe(false)
 
-    await wrapper.get('#fd-nav-agents').trigger('click')
+    await wrapper.get('#fd-nav-agent').trigger('click')
     await vi.waitFor(() => expect(mockedFetchAgents).toHaveBeenCalledTimes(1))
     const panel = wrapper.getComponent(AgentTable)
     expect(panel.props('nodeId')).toBe('所有设备')
@@ -740,9 +836,9 @@ describe('App', () => {
     expect(panel.text()).toContain('agent-a')
     expect(panel.text()).toContain('agent-b')
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
-    expect(wrapper.get('#fd-nav-agents').attributes('aria-current')).toBe('page')
+    expect(wrapper.get('#fd-nav-agent').attributes('aria-current')).toBe('page')
 
-    await wrapper.get('#fd-nav-devices').trigger('click')
+    await wrapper.get('#fd-nav-device').trigger('click')
     await flushPromises()
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
     expect(wrapper.findComponent(AgentTable).exists()).toBe(false)

@@ -21,6 +21,9 @@ export default tseslint.config(
   {
     files: ['**/*.vue'],
     languageOptions: {
+      // `.vue` scripts run in the browser too; without this, `document` and
+      // friends are reported as undefined only in components.
+      globals: globals.browser,
       parserOptions: {
         parser: tseslint.parser,
         extraFileExtensions: ['.vue'],

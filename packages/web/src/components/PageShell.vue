@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import type { PageKey } from '../page-key'
+import { PAGE_LABELS } from '../page-key'
+import type { Theme } from '../theme'
+import { THEMES, themeLabel } from '../theme'
 
 interface Props {
   active: PageKey
   authenticated: boolean
+  theme: Theme
   refreshDisabled?: boolean
   refreshBusy?: boolean
 }
@@ -15,13 +19,23 @@ const emit = defineEmits<{
   (event: 'refresh'): void
   (event: 'change-password'): void
   (event: 'logout'): void
+  (event: 'set-theme', theme: Theme): void
 }>()
 
-const pages: Array<{ key: PageKey, label: string, id: string }> = [
-  { key: 'devices', label: '设备', id: 'fd-nav-devices' },
-  { key: 'agents', label: 'agent', id: 'fd-nav-agents' },
-  { key: 'sessions', label: '会话', id: 'fd-nav-sessions' },
-  { key: 'trace', label: '轨迹', id: 'fd-nav-trace' },
+/**
+ * Sidebar groups, top to bottom: projects (v0.7+) are out of scope for now, so
+ * the scene list itself sits in the "conversation" slot; device management is
+ * pinned to the bottom with settings, matching the rule that work enters through
+ * scenes and management enters through devices.
+ */
+const conversationItems: Array<{ key: PageKey, id: string }> = [
+  { key: 'conversation', id: 'fd-nav-conversation' },
+  { key: 'agent', id: 'fd-nav-agent' },
+]
+
+const deviceItems: Array<{ key: PageKey, id: string }> = [
+  { key: 'device', id: 'fd-nav-device' },
+  { key: 'join', id: 'fd-nav-join' },
 ]
 
 function navigate(page: PageKey): void {
@@ -76,18 +90,63 @@ function navigate(page: PageKey): void {
         class="fd-sidenav"
         aria-label="页面导航"
       >
-        <button
-          v-for="page in pages"
-          :id="page.id"
-          :key="page.key"
-          class="fd-navitem"
-          type="button"
-          :class="{ 'fd-navitem--active': props.active === page.key }"
-          :aria-current="props.active === page.key ? 'page' : undefined"
-          @click="navigate(page.key)"
+        <div
+          class="fd-sidenav__group"
+          data-group="scenes"
         >
-          {{ page.label }}
-        </button>
+          <p class="fd-sidenav__title">
+            对话
+          </p>
+          <button
+            v-for="item in conversationItems"
+            :id="item.id"
+            :key="item.key"
+            class="fd-navitem"
+            type="button"
+            :class="{ 'fd-navitem--active': props.active === item.key }"
+            :aria-current="props.active === item.key ? 'page' : undefined"
+            @click="navigate(item.key)"
+          >
+            {{ PAGE_LABELS[item.key] }}
+          </button>
+        </div>
+        <div
+          class="fd-sidenav__group fd-sidenav__group--bottom"
+          data-group="devices"
+        >
+          <p class="fd-sidenav__title">
+            设备
+          </p>
+          <button
+            v-for="item in deviceItems"
+            :id="item.id"
+            :key="item.key"
+            class="fd-navitem"
+            type="button"
+            :class="{ 'fd-navitem--active': props.active === item.key }"
+            :aria-current="props.active === item.key ? 'page' : undefined"
+            @click="navigate(item.key)"
+          >
+            {{ PAGE_LABELS[item.key] }}
+          </button>
+          <div
+            class="fd-themes"
+            role="group"
+            aria-label="主题"
+          >
+            <button
+              v-for="candidate in THEMES"
+              :id="`fd-theme-${candidate}`"
+              :key="candidate"
+              class="fd-themes__option"
+              type="button"
+              :aria-pressed="props.theme === candidate ? 'true' : 'false'"
+              @click="emit('set-theme', candidate)"
+            >
+              {{ themeLabel(candidate) }}
+            </button>
+          </div>
+        </div>
       </nav>
       <section class="fd-workspace__main">
         <slot />

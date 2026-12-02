@@ -481,19 +481,47 @@ body {
 
 .fd-workspace__body {
   display: grid;
-  grid-template-columns: 12ch minmax(0, 1fr);
-  gap: var(--fd-space-5);
+  grid-template-columns: var(--fd-sidebar-width) minmax(0, 1fr);
+  gap: var(--fd-space-4);
   min-height: 0;
-  padding: var(--fd-space-4);
+  padding: 0;
   overflow: hidden;
 }
 
+/* Sidebar: three stacked regions — work scenes on top, device management and
+   settings pinned to the bottom via margin-top:auto. The bar owns its own scroll
+   so a long conversation list never pushes the theme switcher off-screen. */
 .fd-sidenav {
   display: flex;
   flex-direction: column;
-  gap: var(--fd-space-2);
-  border-left: var(--fd-border-width) solid var(--fd-border);
+  gap: var(--fd-space-4);
+  min-height: 0;
+  padding: var(--fd-space-3) 0;
+  border-right: var(--fd-border-width) solid var(--fd-border);
+  background: var(--fd-bg-sunken);
   overflow-y: auto;
+}
+
+.fd-sidenav__group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fd-space-1);
+}
+
+.fd-sidenav__group--bottom {
+  margin-top: auto;
+  padding-top: var(--fd-space-3);
+  border-top: var(--fd-border-width) solid var(--fd-border);
+}
+
+.fd-sidenav__title {
+  margin: 0;
+  padding: 0 var(--fd-space-3);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .fd-navitem {
@@ -521,6 +549,47 @@ body {
   border-left-color: var(--fd-accent);
   color: var(--fd-accent);
   background: var(--fd-accent-soft);
+}
+
+/* Segmented theme switch. Each option is a real button with aria-pressed, so the
+   active theme is exposed to assistive tech, not only by colour. */
+.fd-themes {
+  display: grid;
+  grid-auto-flow: column;
+  gap: var(--fd-border-width);
+  margin: var(--fd-space-2) var(--fd-space-3) 0;
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-border);
+  overflow: hidden;
+}
+
+.fd-themes__option {
+  border: 0;
+  background: var(--fd-surface);
+  color: var(--fd-text-muted);
+  font: inherit;
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  padding: var(--fd-space-1) 0;
+  cursor: pointer;
+  transition: background var(--fd-duration-fast) var(--fd-ease);
+}
+
+.fd-themes__option:hover {
+  color: var(--fd-text);
+  background: var(--fd-surface-raised);
+}
+
+.fd-themes__option:focus-visible {
+  outline: 2px solid var(--fd-focus-ring);
+  outline-offset: -2px;
+}
+
+.fd-themes__option[aria-pressed='true'] {
+  color: var(--fd-bg);
+  background: var(--fd-accent);
+  font-weight: var(--fd-font-weight-strong);
 }
 
 /* Login has no nav column, so it keeps the shared slot with its own padding. */
@@ -595,8 +664,34 @@ body {
   .fd-sidenav {
     flex-direction: row;
     flex-wrap: wrap;
-    border-left: 0;
+    align-items: center;
+    gap: var(--fd-space-3);
+    padding: 0 0 var(--fd-space-3);
+    border-right: 0;
     border-bottom: var(--fd-border-width) solid var(--fd-border);
+    background: transparent;
+  }
+
+  .fd-sidenav__group {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--fd-space-1);
+  }
+
+  /* Nothing is "pinned to the bottom" once the bar is horizontal. */
+  .fd-sidenav__group--bottom {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .fd-sidenav__title {
+    padding: 0;
+  }
+
+  .fd-themes {
+    margin: 0;
   }
 
   /* A 100vh frame with a wrapped nav leaves almost no room for the page. */

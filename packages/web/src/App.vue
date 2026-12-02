@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   changePassword,
   createToken,
@@ -25,6 +25,14 @@ import PageShell from './components/PageShell.vue'
 import PagePlaceholder from './components/PagePlaceholder.vue'
 import type { DeviceView } from './device-status'
 import type { PageKey } from './page-key'
+import type { Theme } from './theme'
+import { applyTheme, initTheme, saveTheme } from './theme'
+import {
+  SHORTCUT_SEQUENCE_TIMEOUT_MS,
+  initialShortcutState,
+  isTypingTarget,
+  nextShortcut,
+} from './shortcuts'
 import LoginPanel, { type AuthMode } from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 
@@ -46,7 +54,12 @@ const passwordError = ref<string | undefined>(undefined)
 const agents = ref<AgentView[]>([])
 const agentsLoading = ref(false)
 const agentsError = ref<string | undefined>(undefined)
-const activePage = ref<PageKey>('devices')
+const activePage = ref<PageKey>('device')
+/**
+ * Theme is app-wide state, not shell-local: the shell only renders the switch
+ * and the choice must survive a logout, which unmounts every page.
+ */
+const theme = ref<Theme>(initTheme(document.documentElement, window.localStorage))
 const expandedNodeId = ref<string | null>(null)
 const rescanningNodeId = ref<string | null>(null)
 const rescanFeedback = ref<string | undefined>(undefined)
@@ -59,7 +72,6 @@ const tokenError = ref<string | undefined>(undefined)
 /** One-time plaintext token; passed to AccessPanel, never persisted. */
 const generatedToken = ref<string | undefined>(undefined)
 /** Current Hub origin with the WebSocket scheme chosen by the page protocol. */
-/* global window */
 const hubUrl = computed(() => {
   const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
   return `${scheme}://${window.location.host}`
@@ -88,7 +100,7 @@ function returnToLogin(reason: string): void {
   agents.value = []
   agentsError.value = undefined
   agentsLoading.value = false
-  activePage.value = 'devices'
+  activePage.value = 'device'
   expandedNodeId.value = null
   rescanningNodeId.value = null
   rescanFeedback.value = undefined
@@ -243,12 +255,19 @@ async function toggleAgents(nodeId: string): Promise<void> {
 
 async function navigate(page: PageKey): Promise<void> {
   activePage.value = page
-  if (page === 'agents') {
+  if (page === 'agent') {
     await loadAgents()
   }
-  if (page === 'devices') {
+  if (page === 'device' || page === 'join') {
     await loadTokens()
   }
+}
+
+/** Persists the pick, applies it and keeps the ref in sync (storage may fail). */
+function setTheme(next: Theme): void {
+  theme.value = next
+  applyTheme(next, document.documentElement)
+  saveTheme(next, window.localStorage)
 }
 
 async function rescan(nodeId: string, bin?: string): Promise<void> {
@@ -279,7 +298,7 @@ async function authenticate(submit: () => Promise<void>) {
   try {
     await submit()
     authenticated.value = true
-    activePage.value = 'devices'
+    activePage.value = 'device'
     await loadDevices()
     await loadTokens()
   } catch (error) {
@@ -311,7 +330,7 @@ async function onLogout() {
     deviceError.value = undefined
     agents.value = []
     agentsError.value = undefined
-    activePage.value = 'devices'
+    activePage.value = 'device'
     expandedNodeId.value = null
     rescanningNodeId.value = null
     rescanFeedback.value = undefined
@@ -340,7 +359,52 @@ async function onChangePassword(currentPassword: string, newPassword: string) {
   }
 }
 
+const shortcutState = ref(initialShortcutState())
+const helpOpen = ref(false)
+let shortcutTimer: ReturnType<typeof setTimeout> | undefined
+
+function clearShortcutTimer(): void {
+  if (shortcutTimer !== undefined) {
+    clearTimeout(shortcutTimer)
+    shortcutTimer = undefined
+  }
+}
+
+/** Drops a half-typed sequence so `g` cannot linger past its window. */
+function resetShortcutSequence(): void {
+  clearShortcutTimer()
+  shortcutState.value = initialShortcutState()
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && helpOpen.value) {
+    helpOpen.value = false
+    return
+  }
+  // Typing must always reach the field: the shortcuts never steal keystrokes
+  // from an input, a textarea or a contenteditable surface.
+  if (event.ctrlKey || event.metaKey || event.altKey || isTypingTarget(event.target)) {
+    return
+  }
+  const step = nextShortcut(shortcutState.value, event.key, Date.now(), authenticated.value)
+  shortcutState.value = step.state
+  clearShortcutTimer()
+  if (step.state.pending) {
+    shortcutTimer = setTimeout(resetShortcutSequence, SHORTCUT_SEQUENCE_TIMEOUT_MS)
+  }
+  if (step.action.kind === 'navigate') {
+    event.preventDefault()
+    void navigate(step.action.page)
+    return
+  }
+  if (step.action.kind === 'help') {
+    event.preventDefault()
+    helpOpen.value = true
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onKeydown)
   try {
     const state = await probeInitialized()
     externalAccess.value = state.external_access
@@ -354,6 +418,11 @@ onMounted(async () => {
   } catch (error) {
     loginError.value = message(error)
   }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  clearShortcutTimer()
 })
 </script>
 
@@ -374,12 +443,14 @@ onMounted(async () => {
     <PageShell
       :authenticated="authenticated"
       :active="activePage"
+      :theme="theme"
       :refresh-disabled="loading"
       :refresh-busy="loading"
       @navigate="navigate($event)"
       @refresh="loadDevices"
       @change-password="openPasswordForm = true"
       @logout="onLogout"
+      @set-theme="setTheme"
     >
       <LoginPanel
         v-if="!authenticated"
@@ -390,7 +461,7 @@ onMounted(async () => {
       />
       <template v-else>
         <div
-          v-if="activePage === 'devices'"
+          v-if="activePage === 'device'"
           class="fd-page fd-page--devices"
         >
           <header class="fd-page__header">
@@ -432,7 +503,7 @@ onMounted(async () => {
           />
         </div>
         <div
-          v-else-if="activePage === 'agents'"
+          v-else-if="activePage === 'agent'"
           class="fd-page fd-page--agents"
         >
           <header class="fd-page__header">
@@ -453,18 +524,18 @@ onMounted(async () => {
           />
         </div>
         <PagePlaceholder
-          v-else-if="activePage === 'sessions'"
-          title="会话"
-          description="连续工作：从这里继续 Foundry 发起的会话，或导入 agent 原生会话。"
-          state-line="阶段 0 · 会话页骨架"
-          test-id="sessions-placeholder"
+          v-else-if="activePage === 'join'"
+          title="接入设备"
+          description="生成一次性令牌，在设备上运行 fdcli join --hub <ws-url> --token <token> 完成首次接入。"
+          state-line="阶段 0 · 接入页骨架"
+          test-id="join-placeholder"
         />
         <PagePlaceholder
           v-else
-          title="轨迹"
-          description="查看事件流、工具调用卡片与失败原因。"
-          state-line="阶段 0 · 轨迹页骨架"
-          test-id="trace-placeholder"
+          title="对话"
+          description="连续工作：查看当前会话、工具调用与失败原因。"
+          state-line="阶段 0 · 对话页骨架"
+          test-id="conversation-placeholder"
         />
         <p
           v-if="authError"
@@ -479,12 +550,93 @@ onMounted(async () => {
           @submit="onChangePassword"
           @cancel="openPasswordForm = false"
         />
+        <section
+          v-if="helpOpen"
+          class="fd-help"
+          data-testid="shortcut-help"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="fd-help-title"
+        >
+          <header class="fd-help__header">
+            <h2 id="fd-help-title">
+              键盘快捷键
+            </h2>
+            <button
+              id="fd-help-close"
+              class="fd-button fd-button--quiet"
+              type="button"
+              @click="helpOpen = false"
+            >
+              关闭
+            </button>
+          </header>
+          <dl class="fd-help__list">
+            <dt>g d</dt>
+            <dd>设备</dd>
+            <dt>g c</dt>
+            <dd>对话</dd>
+            <dt>g a</dt>
+            <dd>agent</dd>
+            <dt>g j</dt>
+            <dd>接入设备</dd>
+            <dt>?</dt>
+            <dd>打开本面板</dd>
+            <dt>Esc</dt>
+            <dd>关闭本面板</dd>
+          </dl>
+        </section>
       </template>
     </PageShell>
   </main>
 </template>
 
 <style scoped>
+.fd-help {
+  position: fixed;
+  right: var(--fd-space-5);
+  bottom: var(--fd-space-5);
+  z-index: 10;
+  min-width: 20rem;
+  padding: var(--fd-space-4);
+  border: var(--fd-border-width) solid var(--fd-border-strong);
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface-raised);
+  box-shadow: var(--fd-shadow-raised);
+  color: var(--fd-text);
+}
+
+.fd-help__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fd-space-4);
+  margin-bottom: var(--fd-space-3);
+}
+
+.fd-help__header h2 {
+  margin: 0;
+  font-size: var(--fd-font-lg);
+  line-height: var(--fd-line-lg);
+}
+
+.fd-help__list {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--fd-space-2) var(--fd-space-4);
+  margin: 0;
+}
+
+.fd-help__list dt {
+  font-family: var(--fd-font-mono);
+  color: var(--fd-accent);
+}
+
+.fd-help__list dd {
+  margin: 0;
+  color: var(--fd-text-muted);
+}
+
 .external-access-warning {
   border: var(--fd-border-width) solid var(--fd-danger);
   background: var(--fd-surface-raised);
