@@ -1,9 +1,9 @@
 /**
  * Theme selection for the whole app.
  *
- * Three themes are offered; "dark" is the product default. Until the user picks
- * one explicitly the effective theme follows the OS preference, and an explicit
- * pick wins from then on (persisted under `THEME_STORAGE_KEY`).
+ * Three themes are offered; "dark" is the product default. Dark is fixed
+ * first and never follows the OS preference; only a valid stored pick overrides
+ * it (persisted under `THEME_STORAGE_KEY`).
  */
 
 export type Theme = 'dark' | 'light' | 'eye'

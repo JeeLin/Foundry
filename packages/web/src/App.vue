@@ -29,9 +29,9 @@ import AgentTable from './components/AgentTable.vue'
 import PageShell from './components/PageShell.vue'
 import ConversationWorkspace from './components/ConversationWorkspace.vue'
 import type { DeviceView } from './device-status'
-import type { PageKey } from './page-key'
+import { PAGE_LABELS, PAGE_SHORTCUTS, type PageKey } from './page-key'
 import type { Theme } from './theme'
-import { applyTheme, initTheme, saveTheme } from './theme'
+import { applyTheme, loadTheme, resolveTheme, saveTheme } from './theme'
 import { initCollapsed, saveCollapsed } from './sidebar-state'
 import type { SidebarConversation } from './components/PageShell.vue'
 import {
@@ -66,7 +66,7 @@ const activePage = ref<PageKey>('device')
  * Theme is app-wide state, not shell-local: the shell only renders the switch
  * and the choice must survive a logout, which unmounts every page.
  */
-const theme = ref<Theme>(initTheme(document.documentElement, window.localStorage))
+const theme = ref<Theme>(resolveTheme(loadTheme(window.localStorage)))
 const expandedNodeId = ref<string | null>(null)
 const rescanningNodeId = ref<string | null>(null)
 const rescanFeedback = ref<string | undefined>(undefined)
@@ -125,6 +125,9 @@ function resetTokenState(): void {
   generatedToken.value = undefined
 }
 
+/** Incremented on every session reset so stale in-flight reads cannot write back. */
+let sessionEpoch = 0
+
 /**
  * Every piece of signed-in state, cleared in one place. Logout and mid-session
  * expiry must not drift apart: a missed field leaks the previous session's
@@ -132,6 +135,8 @@ function resetTokenState(): void {
  * here - it is a device preference, not session state.
  */
 function clearSessionState(): void {
+  // Any Hub read that resolves after this reset must not rehydrate the old session.
+  sessionEpoch += 1
   authenticated.value = false
   devices.value = []
   deviceError.value = undefined
@@ -148,6 +153,15 @@ function clearSessionState(): void {
   agentDetailBin.value = undefined
   agentDetailFeedback.value = undefined
   agentDetailOutcome.value = undefined
+  sessions.value = []
+  sessionsLoading.value = false
+  sessionError.value = undefined
+  selectedSessionId.value = undefined
+  selectedSessionEvents.value = []
+  sessionEventsLoading.value = false
+  sessionEventsError.value = undefined
+  resetSlot(deviceLoad)
+  resetSlot(agentLoad)
   externalAccess.value = false
   activePage.value = 'device'
   resetTokenState()
@@ -175,6 +189,11 @@ interface LoadSlot {
   current: Promise<void> | undefined
 }
 
+/** Drops the dedupe guard; the pending promise's success callback is epoch-checked. */
+function resetSlot(slot: LoadSlot): void {
+  slot.current = undefined
+}
+
 /**
  * One skeleton for the Hub reads that dedupe overlapping calls: skip a second
  * request while one is in flight, own the loading flag, write failures to that
@@ -196,21 +215,46 @@ async function withInFlight<T>(
   loading.value = true
   error.value = undefined
   const pending = (async () => {
-    try {
-      onSuccess(await fetch())
-    } catch (caught) {
-      if (isSessionExpired(caught)) {
-        returnToLogin(SESSION_EXPIRED_MESSAGE)
-        return
-      }
-      error.value = message(caught)
-    } finally {
-      loading.value = false
-    }
+    await runAuthed(
+      fetch,
+      (caught) => {
+        error.value = message(caught)
+      },
+      onSuccess,
+    )
+    loading.value = false
   })()
   slot.current = pending
   await pending
-  slot.current = undefined
+  if (slot.current === pending) {
+    slot.current = undefined
+  }
+}
+
+/**
+ * One entry point for signed-in Hub operations: expiry always goes back to the
+ * login surface, while each caller owns its error copy and success callback.
+ * No optional success branch: a read must say what it does with its result.
+ */
+async function runAuthed<T>(
+  op: () => Promise<T>,
+  onError: (caught: unknown) => void,
+  onSuccess: (value: T) => void | Promise<void>,
+): Promise<void> {
+  const epoch = sessionEpoch
+  try {
+    const value = await op()
+    // A reset while the request was in flight must not rehydrate the old session.
+    if (epoch === sessionEpoch) {
+      await onSuccess(value)
+    }
+  } catch (caught) {
+    if (isSessionExpired(caught)) {
+      returnToLogin(SESSION_EXPIRED_MESSAGE)
+      return
+    }
+    onError(caught)
+  }
 }
 
 const deviceLoad: LoadSlot = { current: undefined }
@@ -238,34 +282,32 @@ function loadAgents(): Promise<void> {
 async function loadSessions(): Promise<void> {
   sessionsLoading.value = true
   sessionError.value = undefined
-  try {
-    sessions.value = await fetchSessions()
-  } catch (error) {
-    if (isSessionExpired(error)) {
-      returnToLogin(SESSION_EXPIRED_MESSAGE)
-      return
-    }
-    sessionError.value = `读取会话失败：${message(error)}`
-  } finally {
-    sessionsLoading.value = false
-  }
+  await runAuthed(
+    fetchSessions,
+    (error) => {
+      sessionError.value = `读取会话失败：${message(error)}`
+    },
+    (value) => {
+      sessions.value = value
+    },
+  )
+  sessionsLoading.value = false
 }
 
 /** Events are per-session; `after` is the last rendered seq, so re-entry is incremental. */
 async function loadSessionEvents(sessionId: string): Promise<void> {
   sessionEventsLoading.value = true
   sessionEventsError.value = undefined
-  try {
-    selectedSessionEvents.value = await fetchSessionEvents(sessionId, 0)
-  } catch (error) {
-    if (isSessionExpired(error)) {
-      returnToLogin(SESSION_EXPIRED_MESSAGE)
-      return
-    }
-    sessionEventsError.value = `读取会话事件失败：${message(error)}`
-  } finally {
-    sessionEventsLoading.value = false
-  }
+  await runAuthed(
+    () => fetchSessionEvents(sessionId, 0),
+    (error) => {
+      sessionEventsError.value = `读取会话事件失败：${message(error)}`
+    },
+    (value) => {
+      selectedSessionEvents.value = value
+    },
+  )
+  sessionEventsLoading.value = false
 }
 
 /** `agent @ device` per session; the sidebar and the conversation header share it. */
@@ -295,35 +337,33 @@ async function loadTokens(): Promise<void> {
   tokensLoading.value = true
   tokenError.value = undefined
   tokenErrorRetryable.value = false
-  try {
-    tokens.value = await fetchTokens()
-  } catch (error) {
-    if (isSessionExpired(error)) {
-      returnToLogin(SESSION_EXPIRED_MESSAGE)
-      return
-    }
-    tokenError.value = `读取令牌失败：${message(error)}`
-    tokenErrorRetryable.value = true
-  } finally {
-    tokensLoading.value = false
-  }
+  await runAuthed(
+    fetchTokens,
+    (error) => {
+      tokenError.value = `读取令牌失败：${message(error)}`
+      tokenErrorRetryable.value = true
+    },
+    (value) => {
+      tokens.value = value
+    },
+  )
+  tokensLoading.value = false
 }
 
 async function createAccessToken(): Promise<void> {
   tokenError.value = undefined
   tokenErrorRetryable.value = false
   generatedToken.value = undefined
-  try {
-    const created = await createToken()
-    generatedToken.value = created.token
-    await loadTokens()
-  } catch (error) {
-    if (isSessionExpired(error)) {
-      returnToLogin(SESSION_EXPIRED_MESSAGE)
-      return
-    }
-    tokenError.value = `生成令牌失败：${message(error)}`
-  }
+  await runAuthed(
+    createToken,
+    (error) => {
+      tokenError.value = `生成令牌失败：${message(error)}`
+    },
+    async (created) => {
+      generatedToken.value = created.token
+      await loadTokens()
+    },
+  )
 }
 
 /** Dismissing a non-retryable token error must not silently re-read and re-fail. */
@@ -335,17 +375,16 @@ function dismissTokenError(): void {
 async function revokeAccessToken(tokenId: string): Promise<void> {
   tokenError.value = undefined
   tokenErrorRetryable.value = false
-  try {
-    await revokeToken(tokenId)
-    generatedToken.value = undefined
-    await loadTokens()
-  } catch (error) {
-    if (isSessionExpired(error)) {
-      returnToLogin(SESSION_EXPIRED_MESSAGE)
-      return
-    }
-    tokenError.value = `撤销令牌失败：${message(error)}`
-  }
+  await runAuthed(
+    () => revokeToken(tokenId),
+    (error) => {
+      tokenError.value = `撤销令牌失败：${message(error)}`
+    },
+    async () => {
+      generatedToken.value = undefined
+      await loadTokens()
+    },
+  )
 }
 
 async function rename(nodeId: string, displayName: string): Promise<void> {
@@ -354,19 +393,17 @@ async function rename(nodeId: string, displayName: string): Promise<void> {
   }
   renamingNodeId.value = nodeId
   renameFeedback.value = undefined
-  try {
-    await renameDevice(nodeId, displayName)
-    await loadDevices()
-    renameFeedback.value = '设备改名成功'
-  } catch (error) {
-    if (isSessionExpired(error)) {
-      returnToLogin(SESSION_EXPIRED_MESSAGE)
-      return
-    }
-    renameFeedback.value = `改名失败：${message(error)}`
-  } finally {
-    renamingNodeId.value = null
-  }
+  await runAuthed(
+    () => renameDevice(nodeId, displayName),
+    (error) => {
+      renameFeedback.value = `改名失败：${message(error)}`
+    },
+    async () => {
+      await loadDevices()
+      renameFeedback.value = '设备改名成功'
+    },
+  )
+  renamingNodeId.value = null
 }
 
 async function toggleAgents(nodeId: string): Promise<void> {
@@ -412,34 +449,32 @@ async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' =
   } else {
     rescanFeedback.value = '重扫提交中…'
   }
-  try {
-    await rescanAgents(nodeId, bin)
-    if (target === 'agent') {
-      agentDetailFeedback.value = '已提交重扫'
-      agentDetailOutcome.value = 'success'
-    } else {
-      rescanFeedback.value = '已提交重扫'
-    }
-    await loadAgents()
-    if (selectedAgent.value !== null) {
-      refreshSelectedAgent(selectedAgent.value)
-    }
-  } catch (error) {
-    if (isSessionExpired(error)) {
-      returnToLogin(SESSION_EXPIRED_MESSAGE)
-      return
-    }
-    // The bin stays in the input so the same retry can be resubmitted verbatim.
-    const text = `重扫失败：${message(error)}`
-    if (target === 'agent') {
-      agentDetailFeedback.value = text
-      agentDetailOutcome.value = 'error'
-    } else {
-      rescanFeedback.value = text
-    }
-  } finally {
-    rescanningNodeId.value = null
-  }
+  await runAuthed(
+    () => rescanAgents(nodeId, bin),
+    (error) => {
+      // The bin stays in the input so the same retry can be resubmitted verbatim.
+      const text = `重扫失败：${message(error)}`
+      if (target === 'agent') {
+        agentDetailFeedback.value = text
+        agentDetailOutcome.value = 'error'
+      } else {
+        rescanFeedback.value = text
+      }
+    },
+    async () => {
+      if (target === 'agent') {
+        agentDetailFeedback.value = '已提交重扫'
+        agentDetailOutcome.value = 'success'
+      } else {
+        rescanFeedback.value = '已提交重扫'
+      }
+      await loadAgents()
+      if (selectedAgent.value !== null) {
+        refreshSelectedAgent(selectedAgent.value)
+      }
+    },
+  )
+  rescanningNodeId.value = null
 }
 
 /**
@@ -533,9 +568,38 @@ async function onChangePassword(currentPassword: string, newPassword: string) {
 
 const shortcutState = ref(initialShortcutState())
 const helpOpen = ref(false)
+const helpDialog = ref<HTMLElement | null>(null)
 let shortcutTimer: ReturnType<typeof setTimeout> | undefined
 /** The element to refocus when the help dialog closes; a DOM ref, not view state. */
 let helpTrigger: HTMLElement = document.body
+
+const helpShortcuts = Object.entries(PAGE_SHORTCUTS).map(([key, page]) => ({
+  keys: `g ${key}`,
+  label: PAGE_LABELS[page],
+}))
+
+/** Keeps Tab inside the modal; the only destination is its own close button. */
+function onHelpKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Tab' || helpDialog.value === null) {
+    return
+  }
+  const focusable = helpDialog.value.querySelectorAll<HTMLElement>(
+    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+  )
+  const first = focusable[0]
+  const last = focusable[focusable.length - 1]
+  if (first === undefined || last === undefined) {
+    return
+  }
+  const active = document.activeElement
+  if (event.shiftKey && active === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
 
 function openHelp(): void {
   helpTrigger = document.activeElement as HTMLElement
@@ -547,7 +611,11 @@ function openHelp(): void {
 
 function closeHelp(): void {
   helpOpen.value = false
-  helpTrigger.focus()
+  // The workspace is inert while the dialog is open; restore focus only after
+  // Vue has removed that attribute, otherwise the browser refuses the focus.
+  void nextTick(() => {
+    helpTrigger.focus()
+  })
 }
 
 function clearShortcutTimer(): void {
@@ -628,6 +696,8 @@ onBeforeUnmount(() => {
       {{ EXTERNAL_ACCESS_WARNING }}
     </div>
     <PageShell
+      :inert="helpOpen ? '' : undefined"
+      :aria-hidden="helpOpen ? 'true' : undefined"
       :authenticated="authenticated"
       :active="activePage"
       :theme="theme"
@@ -755,44 +825,45 @@ onBeforeUnmount(() => {
           @submit="onChangePassword"
           @cancel="openPasswordForm = false"
         />
-        <section
-          v-if="helpOpen"
-          class="fd-help"
-          data-testid="shortcut-help"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="fd-help-title"
-        >
-          <header class="fd-help__header">
-            <h2 id="fd-help-title">
-              键盘快捷键
-            </h2>
-            <button
-              id="fd-help-close"
-              class="fd-button fd-button--quiet"
-              type="button"
-              @click="closeHelp()"
-            >
-              关闭
-            </button>
-          </header>
-          <dl class="fd-help__list">
-            <dt>g d</dt>
-            <dd>设备</dd>
-            <dt>g c</dt>
-            <dd>对话</dd>
-            <dt>g a</dt>
-            <dd>agent</dd>
-            <dt>g j</dt>
-            <dd>接入设备</dd>
-            <dt>?</dt>
-            <dd>打开本面板</dd>
-            <dt>Esc</dt>
-            <dd>关闭本面板</dd>
-          </dl>
-        </section>
       </template>
     </PageShell>
+    <section
+      v-if="helpOpen"
+      ref="helpDialog"
+      class="fd-help"
+      data-testid="shortcut-help"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="fd-help-title"
+      @keydown="onHelpKeydown"
+    >
+      <header class="fd-help__header">
+        <h2 id="fd-help-title">
+          键盘快捷键
+        </h2>
+        <button
+          id="fd-help-close"
+          class="fd-button fd-button--quiet"
+          type="button"
+          @click="closeHelp()"
+        >
+          关闭
+        </button>
+      </header>
+      <dl class="fd-help__list">
+        <template
+          v-for="shortcut in helpShortcuts"
+          :key="shortcut.keys"
+        >
+          <dt>{{ shortcut.keys }}</dt>
+          <dd>{{ shortcut.label }}</dd>
+        </template>
+        <dt>?</dt>
+        <dd>打开本面板</dd>
+        <dt>Esc</dt>
+        <dd>关闭本面板</dd>
+      </dl>
+    </section>
   </main>
 </template>
 

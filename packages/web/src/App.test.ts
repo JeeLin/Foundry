@@ -1,5 +1,4 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import AgentTable from './components/AgentTable.vue'
@@ -11,7 +10,7 @@ import LoginPanel from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 import type { AgentView, SessionState } from './api'
 import type { DeviceView as DeviceRecord } from './device-status'
-import { PAGE_KEYS } from './page-key'
+import { PAGE_KEYS, PAGE_LABELS, PAGE_SHORTCUTS } from './page-key'
 import {
   EXTERNAL_ACCESS_WARNING,
   LOGIN_HINT,
@@ -132,10 +131,6 @@ const setup = (expectedAlert?: string) =>
     expectedAlert,
   })
 
-async function loginToDevices(): Promise<VueWrapper> {
-  return login()
-}
-
 /** Mount inside a controlled page origin so both hubUrl branches are exercised. */
 async function withPageOrigin(
   protocol: string,
@@ -148,7 +143,7 @@ async function withPageOrigin(
     value: { protocol, host },
   })
   try {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await flushPromises()
     await assertion(wrapper)
   } finally {
@@ -223,17 +218,15 @@ describe('App', () => {
     expect(wrapper.get('[data-testid="external-access-warning"]').text()).toBe(EXTERNAL_ACCESS_WARNING)
   })
 
-  it('styles the external warning with existing design tokens only', () => {
-    const source = readFileSync('src/App.vue', 'utf8')
-    const removedToken = `--fd-${'warning'}`
-    const removedColor = `#${'f0b429'}`
-    expect(source).not.toContain(removedToken)
-    expect(source).not.toContain(removedColor)
-    const style = source.match(/\.external-access-warning\s*\{([^}]*)\}/)?.[1]
-    expect(style).toBeDefined()
-    expect(style).toContain('var(--fd-danger)')
-    expect(style).toContain('background: var(--fd-surface-raised);')
-    expect(style).toContain('color: var(--fd-danger);')
+  it('renders the external warning as an alert before the shell', async () => {
+    mockedProbe.mockResolvedValue(probe('authenticated', true))
+    const wrapper = mount(App)
+    await flushPromises()
+    const warning = wrapper.get('[data-testid="external-access-warning"]')
+    expect(warning.attributes('role')).toBe('alert')
+    expect(warning.text()).toBe(EXTERNAL_ACCESS_WARNING)
+    expect(warning.element.compareDocumentPosition(wrapper.get('.fd-workspace').element)
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
   it('opens a configured hub without a session on the login form, not first-time setup', async () => {
@@ -336,7 +329,7 @@ describe('App', () => {
   })
 
   it('switches from login to the device list and fetches devices on submit', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(mockedLogin).toHaveBeenCalledWith('secret')
     expect(mockedFetch).toHaveBeenCalledTimes(1)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
@@ -364,7 +357,7 @@ describe('App', () => {
       },
     ]
     mockedFetch.mockResolvedValue(devices)
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const headers = wrapper.findAll('th').map((header) => header.text())
     expect(headers).toEqual(['设备', '状态', 'agent', '最近心跳', '首次接入', '操作'])
     expect(wrapper.get('tbody tr:first-child .fd-table__id').text()).toBe('node-01')
@@ -375,7 +368,7 @@ describe('App', () => {
 
   it('shows the device read error after a successful login', async () => {
     mockedFetch.mockRejectedValue(new Error('HTTP 500'))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：HTTP 500')
   })
 
@@ -455,7 +448,7 @@ describe('App', () => {
 
   it('shows a non-Error device failure as a string', async () => {
     mockedFetch.mockRejectedValue('plain device failure')
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：plain device failure')
   })
 
@@ -489,7 +482,7 @@ describe('App', () => {
   })
 
   it('re-fetches devices when the refresh button is clicked after loading', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(mockedFetch).toHaveBeenCalledTimes(1)
     await wrapper.get('#fd-refresh').trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
@@ -497,7 +490,7 @@ describe('App', () => {
 
   it('offers a 重试 button in the device error state that clears the error on success', async () => {
     mockedFetch.mockRejectedValueOnce(new Error('网络不可达'))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：网络不可达')
     // The failure must be actionable in place, not only via 刷新 above.
     const retry = wrapper.get('.fd-error-block button')
@@ -515,7 +508,7 @@ describe('App', () => {
 
   it('keeps the 重试 button while the retry keeps failing', async () => {
     mockedFetch.mockRejectedValue(new Error('仍然失败'))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('.fd-error-block button').trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
     expect(wrapper.get('.fd-error-block button').text()).toBe('重试')
@@ -530,7 +523,7 @@ describe('App', () => {
           resolveRetry = resolve
         }),
     )
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(wrapper.get('[role="alert"]').text()).toBe('读取设备失败：网络不可达')
     await wrapper.get('.fd-error-block button').trigger('click')
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
@@ -584,7 +577,7 @@ describe('App', () => {
   })
 
   it('renders the page shell with navigation and global actions in distinct regions', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const shell = wrapper.getComponent(PageShell)
     expect(shell.find('#fd-nav-conversation').exists()).toBe(true)
     expect(shell.find('#fd-nav-device').exists()).toBe(true)
@@ -605,7 +598,7 @@ describe('App', () => {
 
   it('applies a picked theme to the document and persists it', async () => {
     window.localStorage.clear()
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     document.documentElement.removeAttribute('data-theme')
 
     await wrapper.get('#fd-theme-eye').trigger('click')
@@ -623,7 +616,7 @@ describe('App', () => {
     mockedFetchSessionEvents.mockResolvedValue([
       { seq: 1, kind: 'agent_message', text: '你好', tool_call: null },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
 
     // 登录后侧栏就有会话：`agent @ device` 是唯一标签形状。
     const row = wrapper.get('[data-session-id="sess-1"]')
@@ -643,7 +636,7 @@ describe('App', () => {
       { session_id: 'sess-1', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
     ])
     mockedFetchSessionEvents.mockRejectedValueOnce(new Error('连接中断'))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
 
     await wrapper.get('[data-session-id="sess-1"]').trigger('click')
     await flushPromises()
@@ -658,8 +651,86 @@ describe('App', () => {
     expect(workspace.text()).toContain('还没有事件')
   })
 
+  it('clears session data on logout and does not show it after the next login', async () => {
+    const session = { session_id: 'sess-leak', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 }
+    mockedFetchSessions.mockResolvedValue([session])
+    mockedFetchSessionEvents.mockResolvedValue([
+      { seq: 1, kind: 'agent_message', text: '不该出现的旧消息', tool_call: null },
+    ])
+    const wrapper = await login()
+
+    await wrapper.get('[data-session-id="sess-leak"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-page="conversation-workspace"]').text()).toContain('不该出现的旧消息')
+
+    await wrapper.get('#fd-logout').trigger('click')
+    await vi.waitFor(() => expect(mockedLogout).toHaveBeenCalledTimes(1))
+    const vm = wrapper.vm as unknown as {
+      sessions: unknown[]
+      sessionError: string | undefined
+      selectedSessionId: string | undefined
+      selectedSessionEvents: unknown[]
+      sessionEventsLoading: boolean
+      sessionEventsError: string | undefined
+      deviceLoad: { current: Promise<void> | undefined }
+      agentLoad: { current: Promise<void> | undefined }
+    }
+    expect(vm.sessions).toEqual([])
+    expect(vm.sessionError).toBeUndefined()
+    expect(vm.selectedSessionId).toBeUndefined()
+    expect(vm.selectedSessionEvents).toEqual([])
+    expect(vm.sessionEventsLoading).toBe(false)
+    expect(vm.sessionEventsError).toBeUndefined()
+    expect(vm.deviceLoad.current).toBeUndefined()
+    expect(vm.agentLoad.current).toBeUndefined()
+
+    mockedFetchSessions.mockResolvedValue([])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    const next = await submitAuthCredentials({
+      fields: [{ selector: '#fd-password', value: 'secret' }],
+    })
+    expect(next.find('[data-session-id="sess-leak"]').exists()).toBe(false)
+    await next.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+    const workspace = next.get('[data-page="conversation-workspace"]')
+    expect(workspace.find('[data-state="no-session"]').exists()).toBe(true)
+    expect(workspace.text()).toContain('还没有会话')
+    expect(workspace.text()).not.toContain('不该出现的旧消息')
+    next.unmount()
+  })
+
+  it('does not rehydrate devices when a read resolves after logout', async () => {
+    let resolveDevices: ((value: DeviceRecord[]) => void) | undefined
+    mockedFetch.mockImplementationOnce(() => new Promise<DeviceRecord[]>((resolve) => {
+      resolveDevices = resolve
+    }))
+    const wrapper = mount(App)
+    await vi.waitFor(() => expect(wrapper.find('#fd-password').exists()).toBe(true))
+    await wrapper.get('#fd-password').setValue('secret')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(1))
+    expect(resolveDevices).toBeDefined()
+
+    await wrapper.get('#fd-logout').trigger('click')
+    await vi.waitFor(() => expect(mockedLogout).toHaveBeenCalledTimes(1))
+    expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
+    // A fresh loader must start immediately; the old in-flight slot is gone.
+    const loader = (wrapper.vm as unknown as { loadDevices(): Promise<void> }).loadDevices
+    void loader.call(wrapper.vm)
+    await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2))
+
+    resolveDevices?.([])
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      devices: unknown[]
+      deviceLoad: { current: Promise<void> | undefined }
+    }
+    expect(vm.devices).toEqual([])
+    expect(vm.deviceLoad.current).toBeUndefined()
+  })
+
   it('returns to login when a session read reports an expired session', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     mockedFetchSessions.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
 
     await wrapper.get('#fd-nav-conversation').trigger('click')
@@ -673,7 +744,7 @@ describe('App', () => {
       { session_id: 'sess-1', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
     ])
     mockedFetchSessionEvents.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
 
     await wrapper.get('[data-session-id="sess-1"]').trigger('click')
     await flushPromises()
@@ -682,7 +753,7 @@ describe('App', () => {
   })
 
   it('leads from the empty device list to the join page', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
 
     await wrapper.get('[data-empty-join]').trigger('click')
     await flushPromises()
@@ -692,7 +763,7 @@ describe('App', () => {
   })
 
   it('reports a session list failure without losing the page', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     mockedFetchSessions.mockRejectedValueOnce(new Error('网络不可达'))
     await wrapper.get('#fd-nav-conversation').trigger('click')
     await flushPromises()
@@ -704,7 +775,7 @@ describe('App', () => {
 
   it('collapses the sidebar, persists the choice and survives a reload', async () => {
     window.localStorage.clear()
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(wrapper.get('#fd-sidebar-toggle').attributes('aria-expanded')).toBe('true')
 
     await wrapper.get('#fd-sidebar-toggle').trigger('click')
@@ -713,7 +784,7 @@ describe('App', () => {
     expect(window.localStorage.getItem(SIDEBAR_STORAGE_KEY)).toBe('true')
 
     // 刷新后仍是收起状态：这份偏好不属于会话，登出也不能丢。
-    const reloaded = await loginToDevices()
+    const reloaded = await login()
     expect(reloaded.get('.fd-workspace').attributes('data-collapsed')).toBe('true')
 
     await reloaded.get('#fd-sidebar-toggle').trigger('click')
@@ -722,7 +793,7 @@ describe('App', () => {
   })
 
   it('moves between scenes with g-prefixed keys and opens help with ?', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const press = async (key: string, target?: Element): Promise<void> => {
       const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
       ;(target ?? window).dispatchEvent(event)
@@ -755,7 +826,7 @@ describe('App', () => {
   })
 
   it('ignores scene keys typed into a field and when a modifier is held', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const field = document.createElement('input')
     document.body.appendChild(field)
     field.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
@@ -773,7 +844,7 @@ describe('App', () => {
   it('forgets a half-typed sequence after the shortcut window', async () => {
     vi.useFakeTimers()
     try {
-      const wrapper = await loginToDevices()
+      const wrapper = await login()
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
       vi.advanceTimersByTime(SHORTCUT_SEQUENCE_TIMEOUT_MS)
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }))
@@ -786,7 +857,7 @@ describe('App', () => {
   })
 
   it('stops listening for keys after unmount', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     // Capture this instance's view state before unmount: other specs leave
     // their own listeners on window, so window-level side effects cannot prove
     // *this* component stopped listening.
@@ -838,6 +909,108 @@ describe('App', () => {
     wrapper.unmount()
   })
 
+  it('traps Tab inside the help dialog and isolates the background', async () => {
+    const wrapper = mount(App, { attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.find('#fd-login-tab').exists()).toBe(true))
+    await flushPromises()
+    await wrapper.get('#fd-password').setValue('secret')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).exists()).toBe(true))
+    await flushPromises()
+    const trigger = wrapper.get('#fd-nav-device').element as HTMLElement
+    trigger.focus()
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
+    await flushPromises()
+    const close = wrapper.get('#fd-help-close').element as HTMLButtonElement
+    expect(document.activeElement).toBe(close)
+    expect(wrapper.get('.fd-workspace').attributes('inert')).toBe('')
+    expect(wrapper.get('.fd-workspace').attributes('aria-hidden')).toBe('true')
+    // The modal's only focusable element must cycle onto itself in both directions.
+    const shiftTab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
+    close.dispatchEvent(shiftTab)
+    expect(shiftTab.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(close)
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    close.dispatchEvent(tab)
+    expect(tab.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(close)
+    // A non-Tab key reaches the handler without moving focus.
+    close.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }))
+    expect(document.activeElement).toBe(close)
+    // A modal without focusable targets must not throw or steal focus.
+    close.remove()
+    wrapper.get('[data-testid="shortcut-help"]').element.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }),
+    )
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="shortcut-help"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(trigger)
+    expect(wrapper.get('.fd-workspace').attributes('inert')).toBeUndefined()
+    expect(wrapper.get('.fd-workspace').attributes('aria-hidden')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('cycles Tab between the first and last focusable help controls', async () => {
+    const wrapper = mount(App, { attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.find('#fd-login-tab').exists()).toBe(true))
+    await flushPromises()
+    await wrapper.get('#fd-password').setValue('secret')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).exists()).toBe(true))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
+    await flushPromises()
+    const dialog = wrapper.get('[data-testid="shortcut-help"]').element as HTMLElement
+    const first = wrapper.get('#fd-help-close').element as HTMLButtonElement
+    const extra = document.createElement('a')
+    extra.href = '#fd-help-title'
+    dialog.appendChild(extra)
+    extra.focus()
+    const tabFromLast = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    extra.dispatchEvent(tabFromLast)
+    expect(tabFromLast.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(first)
+    const shiftFromFirst = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
+    first.dispatchEvent(shiftFromFirst)
+    expect(shiftFromFirst.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(extra)
+    first.focus()
+    const tabFromFirst = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    first.dispatchEvent(tabFromFirst)
+    expect(tabFromFirst.defaultPrevented).toBe(false)
+    extra.remove()
+    wrapper.unmount()
+  })
+
+  it('derives the help shortcut labels from the page shortcut table', async () => {
+    const wrapper = mount(App, { attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.find('#fd-login-tab').exists()).toBe(true))
+    await flushPromises()
+    await wrapper.get('#fd-password').setValue('secret')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.findComponent(DeviceTable).exists()).toBe(true))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
+    await flushPromises()
+    const dialog = wrapper.get('[data-testid="shortcut-help"]')
+    for (const [key, page] of Object.entries(PAGE_SHORTCUTS)) {
+      expect(dialog.text()).toContain(`g ${key}`)
+      expect(dialog.text()).toContain(PAGE_LABELS[page])
+    }
+    wrapper.unmount()
+  })
+
+  it('ignores help keydown when no dialog is mounted', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { onHelpKeydown(event: KeyboardEvent): void }
+    const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    expect(() => vm.onHelpKeydown(event)).not.toThrow()
+    expect(event.defaultPrevented).toBe(false)
+    expect(wrapper.find('[data-testid="shortcut-help"]').exists()).toBe(false)
+  })
+
   it('does not render the refresh button before authentication', async () => {
     const wrapper = mount(App)
     expect(wrapper.find('#fd-refresh').exists()).toBe(false)
@@ -861,14 +1034,14 @@ describe('App', () => {
   })
 
   it('logs out back to the login panel and reports a failed logout', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(mockedLogout).toHaveBeenCalledTimes(1))
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
 
     mockedLogout.mockRejectedValue(new Error('退出登录失败：HTTP 500'))
-    const second = await loginToDevices()
+    const second = await login()
     await second.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(second.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
     expect(second.get('[role="alert"]').text()).not.toContain('读取设备失败')
@@ -919,7 +1092,7 @@ describe('App', () => {
       },
     ])
     mockedFetchAgents.mockResolvedValue(agents)
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(mockedFetchAgents).not.toHaveBeenCalled()
 
     const toggle = wrapper.get('button[aria-controls="fd-agents-node-a"]')
@@ -941,7 +1114,7 @@ describe('App', () => {
   })
 
   it('shows the conversation workspace and join skeleton pages through the page navigation', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(wrapper.find('[data-page="conversation-workspace"]').exists()).toBe(false)
 
     await wrapper.get('#fd-nav-conversation').trigger('click')
@@ -997,7 +1170,7 @@ describe('App', () => {
       },
     ]
     mockedFetchAgents.mockResolvedValue(agents)
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     expect(wrapper.findComponent(AgentTable).exists()).toBe(false)
 
     await wrapper.get('#fd-nav-agent').trigger('click')
@@ -1046,7 +1219,7 @@ describe('App', () => {
     async function openDetail(): Promise<VueWrapper> {
       mockedFetch.mockResolvedValue(oneDevice)
       mockedFetchAgents.mockResolvedValue([oneAgent])
-      const wrapper = await loginToDevices()
+      const wrapper = await login()
       await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
       await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
       await wrapper.get('[data-agent-id="agent-a"]').trigger('click')
@@ -1174,7 +1347,7 @@ describe('App', () => {
       mockedFetch.mockResolvedValue(twoDevices)
       mockedFetchAgents.mockResolvedValue([agentA, agentB])
 
-      const wrapper = await loginToDevices()
+      const wrapper = await login()
       await wrapper.get('button[aria-controls="fd-agents-node-b"]').trigger('click')
       await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
       await wrapper.get('[data-agent-id="shared-agent"]').trigger('click')
@@ -1223,7 +1396,7 @@ describe('App', () => {
     it('opens an agent without a detected bin with an empty, submittable field', async () => {
       mockedFetch.mockResolvedValue(oneDevice)
       mockedFetchAgents.mockResolvedValue([{ ...oneAgent, detected_bin: null }])
-      const wrapper = await loginToDevices()
+      const wrapper = await login()
       await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
       await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
       await wrapper.get('[data-agent-id="agent-a"]').trigger('click')
@@ -1261,7 +1434,7 @@ describe('App', () => {
         scanned_at: '2026-11-28T01:02:03.000Z',
       },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('#fd-nav-agent').trigger('click')
     await vi.waitFor(() => expect(mockedFetchAgents).toHaveBeenCalledTimes(1))
 
@@ -1289,7 +1462,7 @@ describe('App', () => {
           resolveRescan = resolve
         }),
     )
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
     await vi.waitFor(() => expect(mockedFetchAgents).toHaveBeenCalledTimes(1))
 
@@ -1325,7 +1498,7 @@ describe('App', () => {
       },
     ])
     mockedRescanAgents.mockRejectedValue(new Error('该节点当前不能重扫，请确认设备在线后重试'))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-agent-rescan-button]').trigger('click')
@@ -1356,7 +1529,7 @@ describe('App', () => {
           release = resolve
         }),
     )
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
     if (!renameButton) {
       throw new Error('rename button missing')
@@ -1388,7 +1561,7 @@ describe('App', () => {
         created_at: '2026-11-27',
       },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const callCountBeforeRename = mockedFetch.mock.calls.length
     const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
     expect(renameButton).toBeDefined()
@@ -1417,7 +1590,7 @@ describe('App', () => {
       },
     ])
     mockedRenameDevice.mockRejectedValue(new Error('改名失败：HTTP 500'))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
     if (!renameButton) {
       throw new Error('rename button missing')
@@ -1442,7 +1615,7 @@ describe('App', () => {
       },
     ])
     mockedRenameDevice.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
     if (!renameButton) {
       throw new Error('rename button missing')
@@ -1473,7 +1646,7 @@ describe('App', () => {
           resolveRename = resolve
         }),
     )
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
     if (!renameButton) {
       throw new Error('rename button missing')
@@ -1503,7 +1676,7 @@ describe('App', () => {
       },
     ])
     mockedFetchAgents.mockRejectedValueOnce(new Error('HTTP 500')).mockResolvedValue([])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
     await vi.waitFor(() =>
       expect(wrapper.get('[role="alert"]').text()).toBe('读取 agent 失败：HTTP 500'),
@@ -1525,7 +1698,7 @@ describe('App', () => {
       },
     ])
     mockedFetchAgents.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
     await vi.waitFor(() => expect(wrapper.findComponent(LoginPanel).exists()).toBe(true))
     expect(wrapper.find('#fd-refresh').exists()).toBe(false)
@@ -1554,7 +1727,7 @@ describe('App', () => {
         created_at: '2026-11-27',
       },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     const refreshAgents = (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents
     void refreshAgents.call(wrapper.vm)
     await vi.waitFor(() => expect(mockedFetchAgents).toHaveBeenCalledTimes(1))
@@ -1583,7 +1756,7 @@ describe('App', () => {
           resolveRescan = resolve
         }),
     )
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
     await flushPromises()
     const table = wrapper.getComponent(DeviceTable)
@@ -1608,7 +1781,7 @@ describe('App', () => {
       },
     ])
     mockedRescanAgents.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-agent-rescan-button]').trigger('click')
@@ -1618,7 +1791,7 @@ describe('App', () => {
 
   it('shows a failed logout without a duplicate device error', async () => {
     mockedLogout.mockRejectedValue(new Error('退出登录失败：HTTP 500'))
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
     expect(wrapper.findAll('[role="alert"]')).toHaveLength(1)
@@ -1627,7 +1800,7 @@ describe('App', () => {
   })
 
   it('closes the password form from its cancel button without calling the API', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('#fd-change-password').trigger('click')
     expect(wrapper.findComponent(PasswordForm).exists()).toBe(true)
     const buttons = wrapper.findAllComponents(PasswordForm)[0]?.findAll('button.fd-button--quiet') ?? []
@@ -1639,7 +1812,7 @@ describe('App', () => {
   })
 
   it('opens the password form, posts both fields, and reports failures', async () => {
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await wrapper.get('#fd-change-password').trigger('click')
     expect(wrapper.findComponent(PasswordForm).exists()).toBe(true)
     await wrapper.get('form').trigger('submit')
@@ -1894,44 +2067,9 @@ describe('DeviceTable', () => {
     expect(wrapper.text()).toContain('离线')
   })
 
-  it('contains literal .fd-button--quiet CSS declarations in components.css', () => {
-    // The quiet variant is used by 刷新 / 改密 / 登出 / 重试 / 取消, so a missing
-    // rule silently falls back to the accent-filled primary button.
-    const css = readFileSync('src/styles/components.css', 'utf8')
-    const base = css.match(/^\.fd-button\s*\{([^}]*)\}/m)?.[1]
-    const quiet = css.match(/^\.fd-button--quiet\s*\{([^}]*)\}/m)?.[1]
-    expect(base).toBeDefined()
-    expect(quiet).toBeDefined()
-    expect(quiet).not.toBe(base)
-    expect(quiet).toContain('background: transparent;')
-    expect(quiet).toContain('border-color: var(--fd-border);')
-    expect(quiet).toContain('color: var(--fd-text-muted);')
-    // Same focus/hover affordances as the base rule, not a bare colour swap.
-    expect(css).toMatch(/^\.fd-button--quiet:hover\s*\{/m)
-    expect(css).toMatch(/^\.fd-button--quiet:focus-visible\s*\{/m)
-    expect(css).toMatch(/^\.fd-button--quiet:active\s*\{/m)
-  })
-
-  it('contains literal distinct CSS backgrounds for online and offline dots in components.css', () => {
-    // Source text proves the distinct declarations exist; rendering and
-    // cascade are covered by the class assertions in DeviceTable tests.
-    const css = readFileSync('src/styles/components.css', 'utf8')
-    const online = css.match(/\.fd-status--online \.fd-status-dot\s*\{([^}]*)\}/)?.[1]
-    const offline = css.match(/\.fd-status--offline \.fd-status-dot\s*\{([^}]*)\}/)?.[1]
-    expect(online).toBeDefined()
-    expect(offline).toBeDefined()
-    expect(online).toContain('background:')
-    expect(offline).toContain('background:')
-    expect(online?.match(/background:\s*([^;]+);/)?.[1]).not.toBe(
-      offline?.match(/background:\s*([^;]+);/)?.[1],
-    )
-  })
-
   it('renders distinct status classes for online and offline devices', () => {
-    // Visual styling is pinned to the real components.css source by the test
-    // above; this test only proves the component applies the two class names
-    // that source expects. No local <style> is injected — injecting one would
-    // assert a stylesheet the test itself wrote rather than the product's.
+    // This proves the component applies the two class names the shared
+    // stylesheet expects. Styling itself is covered in the CSS module's tests.
     const wrapper = mount(DeviceTable, {
       props: {
         devices: [
@@ -1957,7 +2095,7 @@ describe('DeviceTable', () => {
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await flushPromises()
 
     expect(mockedFetchTokens).toHaveBeenCalledTimes(1)
@@ -1985,7 +2123,7 @@ describe('DeviceTable', () => {
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'revokeme-1234', created_at: 1_800_000_000_000, used_at: 9 },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await flushPromises()
 
     await wrapper.get('#fd-nav-join').trigger('click')
@@ -2014,7 +2152,7 @@ describe('DeviceTable', () => {
 
   it('binds token retryability to the read-failure outcome, not to Chinese copy', async () => {
     mockedFetchTokens.mockClear()
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await flushPromises()
     await wrapper.get('#fd-nav-join').trigger('click')
     await flushPromises()
@@ -2038,7 +2176,7 @@ describe('DeviceTable', () => {
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await flushPromises()
 
     await wrapper.get('#fd-nav-join').trigger('click')
@@ -2078,7 +2216,7 @@ describe('DeviceTable', () => {
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await flushPromises()
     mockedCreateToken.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
     await wrapper.get('#fd-nav-join').trigger('click')
@@ -2090,7 +2228,7 @@ describe('DeviceTable', () => {
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
     ])
-    const second = await loginToDevices()
+    const second = await login()
     await flushPromises()
     mockedRevokeToken.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
     await second.get('#fd-nav-join').trigger('click')
@@ -2106,7 +2244,7 @@ describe('DeviceTable', () => {
       { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
     ]
     mockedFetchTokens.mockResolvedValue(tokenRows)
-    const first = await loginToDevices()
+    const first = await login()
     await flushPromises()
     await first.get('#fd-nav-join').trigger('click')
     await flushPromises()
@@ -2118,7 +2256,7 @@ describe('DeviceTable', () => {
     await first.get('[data-join-generate]').trigger('click')
     await vi.waitFor(() => expect(first.findComponent(LoginPanel).exists()).toBe(true))
 
-    const second = await loginToDevices()
+    const second = await login()
     await flushPromises()
     const page = await openJoinPage(second)
     expect(page.props('feedback')).toBeUndefined()
@@ -2130,7 +2268,7 @@ describe('DeviceTable', () => {
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
     ])
-    const wrapper = await loginToDevices()
+    const wrapper = await login()
     await flushPromises()
     await wrapper.get('#fd-nav-join').trigger('click')
     await flushPromises()
@@ -2144,7 +2282,7 @@ describe('DeviceTable', () => {
     await vi.waitFor(() => expect(wrapper.findComponent(LoginPanel).exists()).toBe(true))
     expect(wrapper.findComponent(JoinDevicePage).exists()).toBe(false)
 
-    const next = await loginToDevices()
+    const next = await login()
     await flushPromises()
     const page = await openJoinPage(next)
     expect(page.props('feedback')).toBeUndefined()
