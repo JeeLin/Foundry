@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import AgentTable from './components/AgentTable.vue'
-import AccessPanel from './components/AccessPanel.vue'
+import JoinDevicePage from './components/JoinDevicePage.vue'
 import DeviceTable from './components/DeviceTable.vue'
 import PageShell from './components/PageShell.vue'
 import LoginPanel from './components/LoginPanel.vue'
@@ -616,7 +616,7 @@ describe('App', () => {
     await press('g')
     await press('j')
     expect(wrapper.get('#fd-nav-join').attributes('aria-current')).toBe('page')
-    expect(wrapper.find('[data-page="join-placeholder"]').exists()).toBe(true)
+    expect(wrapper.find('[data-page="join-device"]').exists()).toBe(true)
 
     await press('g')
     await press('d')
@@ -795,8 +795,8 @@ describe('App', () => {
     await flushPromises()
     await wrapper.get('#fd-nav-join').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.fd-page--placeholder').exists()).toBe(true)
-    expect(wrapper.get('[data-page="join-placeholder"]').text()).toContain('接入页骨架')
+    expect(wrapper.find('.fd-page--placeholder').exists()).toBe(false)
+    expect(wrapper.get('[data-page="join-device"]').text()).toContain('接入一台设备')
     expect(wrapper.get('#fd-nav-join').attributes('aria-current')).toBe('page')
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
 
@@ -852,7 +852,8 @@ describe('App', () => {
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
     expect(wrapper.findComponent(AgentTable).exists()).toBe(false)
     expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
-    expect(mockedFetchTokens).toHaveBeenCalledTimes(2)
+    // Tokens are read where they are shown (the join page), not on every page.
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(1)
   })
 
   describe('agent detail page', () => {
@@ -1672,7 +1673,14 @@ describe('DeviceTable', () => {
     expect(wrapper.find('.fd-status--offline .fd-status-dot').exists()).toBe(true)
   })
 
-  it('loads tokens on login and mounts AccessPanel above the device table', async () => {
+  /** Token views live on the join page now, so switching there is part of the fixture. */
+  async function openJoinPage(wrapper: VueWrapper) {
+    await wrapper.get('#fd-nav-join').trigger('click')
+    await flushPromises()
+    return wrapper.getComponent(JoinDevicePage)
+  }
+
+  it('reads tokens on login and shows them on the join page, not the device page', async () => {
     mockedFetchTokens.mockClear()
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
@@ -1681,27 +1689,23 @@ describe('DeviceTable', () => {
     await flushPromises()
 
     expect(mockedFetchTokens).toHaveBeenCalledTimes(1)
-    const panel = wrapper.getComponent(AccessPanel)
-    expect(panel.props('tokens')).toEqual([
+    // The device page no longer carries the access section.
+    expect(wrapper.find('[data-page="join-device"]').exists()).toBe(false)
+    expect(wrapper.find('[data-page="device-overview"]').exists()).toBe(true)
+
+    await wrapper.get('#fd-nav-join').trigger('click')
+    await flushPromises()
+    const page = wrapper.getComponent(JoinDevicePage)
+    expect(page.props('tokens')).toEqual([
       { token_id: 'abcdefgh-1234', created_at: 1_800_000_000_000, used_at: null },
     ])
-    expect(panel.props('loading')).toBe(false)
-    expect(panel.props('error')).toBeUndefined()
-    expect(panel.props('feedback')).toBeUndefined()
-    expect(panel.props('hubUrl')).toBe(`ws://${window.location.host}`)
+    expect(page.props('loading')).toBe(false)
+    expect(page.props('error')).toBeUndefined()
+    expect(page.props('feedback')).toBeUndefined()
+    expect(page.props('hubUrl')).toBe(`ws://${window.location.host}`)
     expect(wrapper.text()).toContain('接入一台设备')
     expect(wrapper.text()).toContain('abcdefgh')
-    expect(wrapper.text()).toContain('未使用 1 个')
-
-    // AccessPanel still sits above the device card; the card now comes from
-    // DeviceOverview, which wraps the shared DeviceTable.
-    const overview = wrapper.get('[data-page="device-overview"]')
-    expect(Array.from(overview.element.children)[0]?.classList.contains('fd-card')).toBe(true)
-    const banner = wrapper.get('.fd-page--devices').find('.fd-banner')
-    expect(banner.exists()).toBe(true)
-    expect(
-      (banner.element.compareDocumentPosition(overview.element) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
-    ).toBe(true)
+    expect(wrapper.text()).toContain('未使用的令牌 1 个')
   })
 
   it('forwards create, revoke and retry events and refreshes tokens', async () => {
@@ -1712,24 +1716,28 @@ describe('DeviceTable', () => {
     const wrapper = await loginToDevices()
     await flushPromises()
 
-    await wrapper.get('[data-testid="generate-token"]').trigger('click')
+    await wrapper.get('#fd-nav-join').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-join-generate]').trigger('click')
     await flushPromises()
     expect(mockedCreateToken).toHaveBeenCalledTimes(1)
-    expect(mockedFetchTokens).toHaveBeenCalledTimes(2)
-    expect(wrapper.getComponent(AccessPanel).props('feedback')).toBe('generated-token')
-    expect(wrapper.get('[data-testid="token-generated"]').text()).toBe('令牌已生成，只显示这一次')
+    // Login read (1) + join page entry (2) + post-create refresh (3).
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(3)
+    expect(wrapper.getComponent(JoinDevicePage).props('feedback')).toBe('generated-token')
+    expect(wrapper.get('[data-join-token-generated]').text()).toContain('令牌已生成，只显示这一次')
 
-    await wrapper.get('[data-testid="token-revoke"]').trigger('click')
+    await wrapper.get('[data-join-revoke]').trigger('click')
+    await wrapper.get('[data-join-revoke-confirm]').trigger('click')
     await flushPromises()
     expect(mockedRevokeToken).toHaveBeenCalledWith('revokeme-1234')
-    expect(mockedFetchTokens).toHaveBeenCalledTimes(3)
-    expect(wrapper.getComponent(AccessPanel).props('feedback')).toBeUndefined()
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(4)
+    expect(wrapper.getComponent(JoinDevicePage).props('feedback')).toBeUndefined()
 
     mockedFetchTokens.mockRejectedValueOnce(new Error('temporary failure'))
-    await wrapper.getComponent(AccessPanel).vm.$emit('retry')
+    await wrapper.getComponent(JoinDevicePage).vm.$emit('retry')
     await flushPromises()
-    expect(mockedFetchTokens).toHaveBeenCalledTimes(4)
-    expect(wrapper.getComponent(AccessPanel).props('error')).toBe('读取令牌失败：temporary failure')
+    expect(mockedFetchTokens).toHaveBeenCalledTimes(5)
+    expect(wrapper.getComponent(JoinDevicePage).props('error')).toBe('读取令牌失败：temporary failure')
   })
 
   it('surfaces token create and revoke failures without leaving the device page', async () => {
@@ -1740,22 +1748,26 @@ describe('DeviceTable', () => {
     const wrapper = await loginToDevices()
     await flushPromises()
 
-    mockedCreateToken.mockRejectedValueOnce(new Error('HTTP 500'))
-    await wrapper.get('[data-testid="generate-token"]').trigger('click')
+    await wrapper.get('#fd-nav-join').trigger('click')
     await flushPromises()
-    expect(wrapper.getComponent(AccessPanel).props('error')).toBe('生成令牌失败：HTTP 500')
+    mockedCreateToken.mockRejectedValueOnce(new Error('HTTP 500'))
+    await wrapper.get('[data-join-generate]').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(JoinDevicePage).props('error')).toBe('生成令牌失败：HTTP 500')
 
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
     ])
-    await wrapper.get('[data-testid="access-dismiss-error"]').trigger('click')
+    await wrapper.get('[data-join-dismiss-error]').trigger('click')
     await flushPromises()
 
     mockedRevokeToken.mockRejectedValueOnce(new Error('未找到该令牌'))
-    await wrapper.get('[data-testid="token-revoke"]').trigger('click')
+    await wrapper.get('[data-join-revoke]').trigger('click')
+    await wrapper.get('[data-join-revoke-confirm]').trigger('click')
     await flushPromises()
-    expect(wrapper.getComponent(AccessPanel).props('error')).toBe('撤销令牌失败：未找到该令牌')
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
+    expect(wrapper.getComponent(JoinDevicePage).props('error')).toBe('撤销令牌失败：未找到该令牌')
+    // A failure keeps the operator on the join page, not back on the device list.
+    expect(wrapper.find('[data-page="join-device"]').exists()).toBe(true)
   })
 
   it('returns to login when the initial token read reports session expiry', async () => {
@@ -1776,9 +1788,11 @@ describe('DeviceTable', () => {
     const wrapper = await loginToDevices()
     await flushPromises()
     mockedCreateToken.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
-    await wrapper.get('[data-testid="generate-token"]').trigger('click')
+    await wrapper.get('#fd-nav-join').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-join-generate]').trigger('click')
     await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE))
-    expect(wrapper.findComponent(AccessPanel).exists()).toBe(false)
+    expect(wrapper.findComponent(JoinDevicePage).exists()).toBe(false)
 
     mockedFetchTokens.mockResolvedValue([
       { token_id: 'token-id-1234', created_at: 1_800_000_000_000, used_at: null },
@@ -1786,9 +1800,12 @@ describe('DeviceTable', () => {
     const second = await loginToDevices()
     await flushPromises()
     mockedRevokeToken.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
-    await second.get('[data-testid="token-revoke"]').trigger('click')
+    await second.get('#fd-nav-join').trigger('click')
+    await flushPromises()
+    await second.get('[data-join-revoke]').trigger('click')
+    await second.get('[data-join-revoke-confirm]').trigger('click')
     await vi.waitFor(() => expect(second.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE))
-    expect(second.findComponent(AccessPanel).exists()).toBe(false)
+    expect(second.findComponent(JoinDevicePage).exists()).toBe(false)
   })
 
   it('clears the one-time token state when a create reports session expiry', async () => {
@@ -1798,19 +1815,22 @@ describe('DeviceTable', () => {
     mockedFetchTokens.mockResolvedValue(tokenRows)
     const first = await loginToDevices()
     await flushPromises()
-    await first.get('[data-testid="generate-token"]').trigger('click')
+    await first.get('#fd-nav-join').trigger('click')
     await flushPromises()
-    expect(first.getComponent(AccessPanel).props('feedback')).toBe('generated-token')
+    await first.get('[data-join-generate]').trigger('click')
+    await flushPromises()
+    expect(first.getComponent(JoinDevicePage).props('feedback')).toBe('generated-token')
 
     mockedCreateToken.mockRejectedValueOnce(new Error(SESSION_EXPIRED_MESSAGE))
-    await first.get('[data-testid="generate-token"]').trigger('click')
+    await first.get('[data-join-generate]').trigger('click')
     await vi.waitFor(() => expect(first.findComponent(LoginPanel).exists()).toBe(true))
 
     const second = await loginToDevices()
     await flushPromises()
-    expect(second.getComponent(AccessPanel).props('feedback')).toBeUndefined()
-    expect(second.getComponent(AccessPanel).props('tokens')).toEqual(tokenRows)
-    expect(second.getComponent(AccessPanel).props('error')).toBeUndefined()
+    const page = await openJoinPage(second)
+    expect(page.props('feedback')).toBeUndefined()
+    expect(page.props('tokens')).toEqual(tokenRows)
+    expect(page.props('error')).toBeUndefined()
   })
 
   it('clears token state on logout', async () => {
@@ -1819,30 +1839,38 @@ describe('DeviceTable', () => {
     ])
     const wrapper = await loginToDevices()
     await flushPromises()
-    expect(wrapper.find('[data-testid="token-row"]').exists()).toBe(true)
-
-    await wrapper.get('[data-testid="generate-token"]').trigger('click')
+    await wrapper.get('#fd-nav-join').trigger('click')
     await flushPromises()
-    expect(wrapper.getComponent(AccessPanel).props('feedback')).toBe('generated-token')
+    expect(wrapper.find('[data-join-token-row]').exists()).toBe(true)
+
+    await wrapper.get('[data-join-generate]').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(JoinDevicePage).props('feedback')).toBe('generated-token')
 
     await wrapper.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(wrapper.findComponent(LoginPanel).exists()).toBe(true))
-    expect(wrapper.findComponent(AccessPanel).exists()).toBe(false)
+    expect(wrapper.findComponent(JoinDevicePage).exists()).toBe(false)
 
     const next = await loginToDevices()
     await flushPromises()
-    expect(next.getComponent(AccessPanel).props('feedback')).toBeUndefined()
+    const page = await openJoinPage(next)
+    expect(page.props('feedback')).toBeUndefined()
   })
 
   it('builds the hub URL from a secure page origin', async () => {
     await withPageOrigin('https:', 'hub.example:8443', async (wrapper) => {
-      expect(wrapper.getComponent(AccessPanel).props('hubUrl')).toBe('wss://hub.example:8443')
+      const page = await openJoinPage(wrapper)
+      expect(page.props('hubUrl')).toBe('wss://hub.example:8443')
+      // The command text is derived, not stored: a different origin must show through.
+      expect(page.get('[data-join-command]').text()).toContain('--hub wss://hub.example:8443')
     })
   })
 
   it('builds the hub URL from a plain page origin', async () => {
     await withPageOrigin('http:', 'hub.example:8080', async (wrapper) => {
-      expect(wrapper.getComponent(AccessPanel).props('hubUrl')).toBe('ws://hub.example:8080')
+      const page = await openJoinPage(wrapper)
+      expect(page.props('hubUrl')).toBe('ws://hub.example:8080')
+      expect(page.get('[data-join-command]').text()).toContain('--hub ws://hub.example:8080')
     })
   })
 })

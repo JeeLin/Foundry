@@ -74,11 +74,14 @@
 
 **职责**：看到哪些设备在线、上面有什么 agent。
 
-- 接入扇区固定在设备表格上方：标题「接入一台设备」，两条命令分别是 `fdcli join --hub <hubUrl> --token <token>` 与 `fdcli`，每条右侧有「复制」按钮
+- **v0.6.0 起，接入不再挂在设备页上**：它有自己的场景页（侧栏底部「接入设备」，快捷键 `g j`），见 2.6。设备页只留设备与 agent
+- 两条命令分别是 `fdcli join --hub <hubUrl> --token <token>` 与 `fdcli`，每条右侧有「复制」按钮
 - `hubUrl` 由当前页面 origin 推导：`window.location.protocol === 'https:' ? 'wss' : 'ws'` + `window.location.host`，不写死端口
 - 「生成令牌」调用 `POST /api/tokens`；明文 token 只在该次响应出现一次，页面用 `role="status"` 显示「令牌已生成，只显示这一次」，随后只展示 token_id 前 8 位、创建时间与「撤销」按钮
 - 列表用 `used_at === null` 统计「未使用 N 个」；「撤销」调用 `DELETE /api/tokens/{token_id}`，生成/撤销后重新读取列表；401 一律回登录页
 - 命令复制依赖 `navigator.clipboard.writeText`，失败显示「复制失败，请手动选中」；加载中、空列表和错误各有独立分支，错误提供「重试」
+- 令牌只在接入页读取：`navigate('join')` 时重新拉一次列表；切回设备页不再重复请求（v0.6.0 之前设备页也会拉）
+- 撤销要二次确认：第一次点「撤销」只把该行切到确认态（「确定撤销」/「取消」），取消不调接口
 - 每台一行：在线状态 / agent 数量 / 最后心跳时间
 - 设备详情页：扫描结果（每个 agent 三态 + 能力标签）
 - 按钮：重新扫描
@@ -151,6 +154,18 @@
   发送失败保留草稿并给出可读错误。
 - **真正发送尚未接通**：`sendable` 默认 `false`，输入区显示「会话发送将在后续里程碑开放」，
   不伪造一条本地消息。会话头只显示 `agent @ device` 标签，时长与工作区状态待会话运行面落地。
+
+### 2.6 接入设备页
+
+**职责**：把一台新设备接进来。这是唯一显示令牌明文的页面。
+
+- 侧栏底部「接入设备」，快捷键 `g j`；`packages/web/src/components/JoinDevicePage.vue`
+- 两步式：第一步 `fdcli join --hub <hubUrl> --token <token>`，第二步之后直接 `fdcli`；两条都有「复制」，成功后该条下方出现「已复制」
+- `hubUrl` 仍由页面 origin 推导，命令文本是**派生**的：换 host 断言命令文本随之改变，不缓存、不写死
+- 一次性语义：明文只来自 `POST /api/tokens` 的那次响应，靠 `feedback` prop 传给本页；刷新页面或重新进入后 `feedback` 为空，命令回落到 `<token>` 占位
+- 撤销二次确认：点「撤销」把该行切成确认态，「确定撤销」才发 `DELETE /api/tokens/{token_id}`，「取消」不发请求
+- 外部访问告警在本页重复一次（`externalAccess`）：令牌就在这里显示，告警放在别处等于没有
+- 密钥说明写在同一页：设备密钥在设备本地生成、Hub 只存指纹、令牌只用于首次准入
 
 ---
 

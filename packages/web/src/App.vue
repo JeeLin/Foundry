@@ -18,13 +18,12 @@ import {
   type AgentView,
   type TokenView,
 } from './api'
-import AccessPanel from './components/AccessPanel.vue'
+import JoinDevicePage from './components/JoinDevicePage.vue'
 import DeviceOverview from './components/DeviceOverview.vue'
 import AgentDetail from './components/AgentDetail.vue'
 import AgentTable from './components/AgentTable.vue'
 import PageShell from './components/PageShell.vue'
 import ConversationWorkspace from './components/ConversationWorkspace.vue'
-import PagePlaceholder from './components/PagePlaceholder.vue'
 import type { DeviceView } from './device-status'
 import type { PageKey } from './page-key'
 import type { Theme } from './theme'
@@ -75,7 +74,7 @@ const agentDetailFeedback = ref<string | undefined>(undefined)
 const tokens = ref<TokenView[]>([])
 const tokensLoading = ref(false)
 const tokenError = ref<string | undefined>(undefined)
-/** One-time plaintext token; passed to AccessPanel, never persisted. */
+/** One-time plaintext token; passed to the join page, never persisted. */
 const generatedToken = ref<string | undefined>(undefined)
 /** Current Hub origin with the WebSocket scheme chosen by the page protocol. */
 const hubUrl = computed(() => {
@@ -264,7 +263,8 @@ async function navigate(page: PageKey): Promise<void> {
   if (page === 'agent') {
     await loadAgents()
   }
-  if (page === 'device' || page === 'join') {
+  // Tokens are only read where they are shown; the join page re-reads on entry.
+  if (page === 'join') {
     await loadTokens()
   }
 }
@@ -522,17 +522,6 @@ onBeforeUnmount(() => {
               现场清单：确认设备在线状态，再进入 agent 或会话。
             </p>
           </header>
-          <AccessPanel
-            :tokens="tokens"
-            :loading="tokensLoading"
-            :error="tokenError"
-            :retryable="tokenError?.startsWith('读取令牌失败')"
-            :feedback="generatedToken"
-            :hub-url="hubUrl"
-            @create="createAccessToken"
-            @revoke="revokeAccessToken"
-            @retry="loadTokens"
-          />
           <AgentDetail
             v-if="selectedAgent !== null"
             :agent="selectedAgent"
@@ -587,12 +576,18 @@ onBeforeUnmount(() => {
             @rescan="rescan($event.nodeId, $event.bin)"
           />
         </div>
-        <PagePlaceholder
+        <JoinDevicePage
           v-else-if="activePage === 'join'"
-          title="接入设备"
-          description="生成一次性令牌，在设备上运行 fdcli join --hub <ws-url> --token <token> 完成首次接入。"
-          state-line="阶段 0 · 接入页骨架"
-          test-id="join-placeholder"
+          :tokens="tokens"
+          :loading="tokensLoading"
+          :error="tokenError"
+          :retryable="tokenError?.startsWith('读取令牌失败')"
+          :feedback="generatedToken"
+          :hub-url="hubUrl"
+          :external-access="externalAccess"
+          @create="createAccessToken"
+          @revoke="revokeAccessToken"
+          @retry="loadTokens"
         />
         <ConversationWorkspace
           v-else

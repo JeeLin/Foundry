@@ -200,6 +200,55 @@ body {
   gap: var(--fd-space-2) var(--fd-space-3);
 }
 
+/* Access page: numbered steps, each with its own copyable command. */
+.fd-page--join {
+  display: grid;
+  gap: var(--fd-space-4);
+  max-width: 84ch;
+}
+
+.fd-join__steps {
+  display: grid;
+  gap: var(--fd-space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fd-join__step {
+  display: grid;
+  gap: var(--fd-space-2);
+}
+
+.fd-join__step-label {
+  margin: 0;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+}
+
+.fd-join__tokens {
+  display: grid;
+  gap: var(--fd-space-3);
+  border-top: var(--fd-border-width) solid var(--fd-border);
+  padding-top: var(--fd-space-4);
+}
+
+.fd-join__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fd-space-3);
+}
+
+.fd-code {
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius-sm);
+  background: var(--fd-bg-sunken);
+  padding: 0 var(--fd-space-1);
+  font-family: var(--fd-font-mono);
+}
+
 /* Status/error banners own their title and body; colour is never the only cue. */
 .fd-banner {
   display: grid;
@@ -208,6 +257,26 @@ body {
   border-radius: var(--fd-radius);
   background: var(--fd-surface);
   padding: var(--fd-space-4);
+}
+
+.fd-banner--danger {
+  border-color: var(--fd-danger);
+}
+
+.fd-button--danger {
+  border-color: var(--fd-danger);
+  color: var(--fd-danger);
+}
+
+.fd-button--danger:hover {
+  border-color: var(--fd-danger);
+  color: var(--fd-bg);
+  background: var(--fd-danger);
+}
+
+.fd-button--danger:focus-visible {
+  outline: var(--fd-accent-border-width) solid var(--fd-focus-ring);
+  outline-offset: var(--fd-accent-border-width);
 }
 
 .fd-banner__title {
