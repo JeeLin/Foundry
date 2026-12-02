@@ -7,9 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
+### Added
+
+- 设计语言 v2：15 个颜色 token 配齐黑暗 / 明亮 / 护眼三主题，字体、间距、圆角、布局与动效 token 全量落地；`tokens.test.ts` 强制「文档 token ⊆ CSS 定义」「三主题覆盖同一组颜色 token」「组件无裸色值」三向校验。
+- 主题模块：固定深色默认值（用户裁定，不跟随系统）、`localStorage` 持久化（键 `fd-theme`）、`<head>` 内联脚本在首帧前应用以消除闪烁；侧栏底部三主题分段按钮带 `aria-pressed`。
+- 应用骨架：三段式侧栏（场景组「对话 / agent」+ 设备组「设备 / 接入设备」沉底），`g d`/`g c`/`g a`/`g j` 跳转与 `?` 帮助层（焦点陷阱、背景 inert、Esc 关闭）；登录落点固定设备页。
+- 对话工作区：等宽事件流 + `ToolCallCard` 五要素（工具名 / 输入 / 输出 / 耗时 / 成败），耗时缺失显示 `—` 不伪造，未知事件保留 `kind`；只读发送面，不伪造本地消息。
+- 设备概览 + agent 详情：设备行内 agent 条带（按 `node_id` 过滤），详情页七项事实表与 `node_id + agent_id` 重扫；全量 agent 页每行「重扫」按行 `node_id` 而非作用域标签派发。
+- 接入设备正式页：`AccessPanel` 迁入并删除原组件，一次性 token 生成 / 撤销与两条 `fdcli join` 命令同页呈现。
+
+### Changed
+
+- 用户可见文案收敛到 `src/text.ts`，HTTP 状态码与主题存储键改为具名常量单一来源；导航配置改为 `Record<PageKey, …>` 穷尽映射，消除重复的模板块。
+- 默认主题由「跟随系统」改为固定深色（用户裁定 2026-12-02），三主题可手动切换。
+
 ### Fixed
 
-- GitHub Actions 不再依赖 `mise`：覆盖率门禁直接调用 CI 安装的 `cargo llvm-cov`；C7 校验 workflow run step 与 cov-gate 脚本都不调用 mise。
+- Windows 测试夹具跨平台化：`.cmd` 脚本 + POSIX body 到 cmd 的纯函数翻译（`cat`/单引号/`sleep` 转换），消除 tag 流水线 `test-desktop (windows-msvc)` 的 9 个失败用例，且不以 `cfg(windows)` 跳过。
+- 发布流水线恢复：checkout ref 收敛到 workflow 级 `RELEASE_TAG` 唯一真相源、修正 `gh release edit` 的 flag 用法、C7 校验 env 间接 ref 必须解析到发布 tag；GitHub Actions 不再依赖 `mise`（覆盖率门禁直接调用 CI 安装的 `cargo llvm-cov`）。
+- 5 轮审查共 64 条 Bugs 全部验证通过，含 stale in-flight 回写缺 epoch 守卫、会话态复位不对称、帮助层无焦点陷阱、cwd 负样本假绿与无效断言。
+- Rust 与前端行覆盖率维持 100%：`cov-gate` 输出 9224/9224，前端 299 测试全绿；`cov-gate` 每轮确定性清理插桩目录，消除脏 target 幻影零计数。
+
+### Added
+
+- Design language v2: 15 color tokens across dark / light / eye themes, with the full typography, spacing, radius, layout and motion token set; `tokens.test.ts` enforces three-way consistency (documented tokens ⊆ CSS, all themes cover the same color tokens, no bare colors in components).
+- Theme module: fixed dark default (user decision, no OS follow-through), `localStorage` persistence (key `fd-theme`), and an inline `<head>` script applying the theme before first paint; three segmented theme buttons with `aria-pressed` in the sidebar footer.
+- App shell: three-section sidebar (scenes "conversation / agents" plus a bottom "devices / join" group), `g d`/`g c`/`g a`/`g j` navigation and a `?` help layer (focus trap, background inert, Esc to close); login lands on the device page.
+- Conversation workspace: monospace event stream plus `ToolCallCard` with all five elements (name / input / output / duration / outcome); missing duration renders `—` rather than a fabricated value, unknown kinds retain their `kind`; read-only send surface with no fake local messages.
+- Device overview and agent detail: inline per-device agent strip (filtered by `node_id`), a seven-field detail table with `node_id + agent_id` rescan; the all-agents page dispatches each row's "rescan" by that row's `node_id`, not the scope label.
+- Dedicated join-device page: `AccessPanel` migrated in and the old component removed; one-time token create / revoke and both `fdcli join` commands on one page.
+
+### Changed
+
+- User-visible copy converges in `src/text.ts`; HTTP status codes and the theme storage key become named single-source constants; navigation config uses an exhaustive `Record<PageKey, …>` mapping, removing duplicated template blocks.
+- Default theme changes from "follow system" to fixed dark (user decision 2026-12-02), with manual switching across all three themes.
+
+### Fixed
+
+- Windows test fixtures made cross-platform: `.cmd` scripts plus a pure POSIX-to-cmd body translation (`cat` / single quotes / `sleep`), removing the 9 `test-desktop (windows-msvc)` failures in the tag pipeline without `cfg(windows)` skips.
+- Release pipeline restored: checkout ref converges on the workflow-level `RELEASE_TAG` single source, `gh release edit` flag usage corrected, and C7 validates that an env-indirect ref resolves to the release tag; GitHub Actions no longer depends on `mise` (coverage gate calls the CI-installed `cargo llvm-cov` directly).
+- All 64 Bugs across five review rounds are verified fixed, including stale in-flight writes missing the epoch guard, asymmetric session cleanup, the help layer's missing focus trap, cwd negative-sample false greens, and invalid assertions.
+- Rust and frontend line coverage stay at 100%: `cov-gate` reports 9224/9224 and all 299 frontend tests pass; `cov-gate` deterministically clears its instrumentation directory each run to eliminate phantom zero-count lines from a stale target.
 
 ## [0.5.0] - 2026-12-02
 

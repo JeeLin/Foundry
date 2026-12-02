@@ -4,7 +4,7 @@ members = ["crates/hub", "crates/storage", "crates/protocol", "crates/identity",
 
 [workspace.package]
 edition = "2021"
-version = "0.5.0"
+version = "0.6.0"
 
 [workspace.dependencies]
 include_dir = "0.7.4"
