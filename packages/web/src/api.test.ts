@@ -929,7 +929,7 @@ describe('session transport', () => {
     expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions')
   })
 
-  it('creates a session from an agent id and cwd', async () => {
+  it('creates a session from an agent id, node id and cwd', async () => {
     const fetchMock = vi.fn(async () => ({
       ok: true,
       status: 200,
@@ -937,8 +937,8 @@ describe('session transport', () => {
     }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(createSession('agent-a', '/work')).resolves.toEqual({ session_id: 'sess-2', accepted: true })
-    expectPostRequest(fetchMock, '/api/sessions', '{"agent_id":"agent-a","cwd":"/work"}')
+    await expect(createSession('agent-a', 'node-1', '/work')).resolves.toEqual({ session_id: 'sess-2', accepted: true })
+    expectPostRequest(fetchMock, '/api/sessions', '{"agent_id":"agent-a","node_id":"node-1","cwd":"/work"}')
   })
 
   it('queues a prompt with the wire field name', async () => {
@@ -962,9 +962,9 @@ describe('session transport', () => {
   })
 
   it.each([
-    { name: 'create 401', call: () => createSession('agent-a', '/work'), message: SESSION_EXPIRED_MESSAGE, status: 401 },
-    { name: 'create 404', call: () => createSession('agent-a', '/work'), message: '未找到该 agent', status: 404 },
-    { name: 'create 5xx', call: () => createSession('agent-a', '/work'), message: 'HTTP 500', status: 500 },
+    { name: 'create 401', call: () => createSession('agent-a', 'node-1', '/work'), message: SESSION_EXPIRED_MESSAGE, status: 401 },
+    { name: 'create 404', call: () => createSession('agent-a', 'node-1', '/work'), message: '未找到该 agent', status: 404 },
+    { name: 'create 5xx', call: () => createSession('agent-a', 'node-1', '/work'), message: 'HTTP 500', status: 500 },
     { name: 'prompt 401', call: () => sendPrompt('sess-1', 'hi'), message: SESSION_EXPIRED_MESSAGE, status: 401 },
     { name: 'prompt 404', call: () => sendPrompt('sess-1', 'hi'), message: SESSION_NOT_FOUND_MESSAGE, status: 404 },
     { name: 'prompt 5xx', call: () => sendPrompt('sess-1', 'hi'), message: 'HTTP 500', status: 500 },

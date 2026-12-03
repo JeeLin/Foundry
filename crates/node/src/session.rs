@@ -188,7 +188,7 @@ fn protocol_error(error: impl std::fmt::Display) -> SessionError {
 /// option is offered. No Hub state is consulted.
 fn default_policy(params: &RequestPermissionParams) -> RequestPermissionResult {
     let outcome = match params.options.first() {
-        Some(option) => serde_json::json!({"outcome": "selected", "optionId": option}),
+        Some(option) => serde_json::json!({"outcome": "selected", "optionId": option["optionId"]}),
         None => serde_json::json!({"outcome": "cancelled"}),
     };
     RequestPermissionResult {
@@ -1602,13 +1602,29 @@ done
         .unwrap();
         let result = default_policy(&with_option);
         assert_eq!(result.outcome["outcome"], "selected");
-        assert_eq!(result.outcome["optionId"]["optionId"], "allow");
+        assert_eq!(result.outcome["optionId"], "allow");
         let without_option: RequestPermissionParams = serde_json::from_value(serde_json::json!({
             "sessionId": "s", "toolCall": {}, "options": []
         }))
         .unwrap();
         let result = default_policy(&without_option);
         assert_eq!(result.outcome["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn default_policy_selects_first_option_id() {
+        let with_options: RequestPermissionParams = serde_json::from_value(serde_json::json!({
+            "sessionId": "s",
+            "toolCall": {},
+            "options": [
+                {"optionId":"allow","kind":"allow_once","name":"Allow","description":"d"},
+                {"optionId":"reject","kind":"reject_once","name":"Reject","description":"d"}
+            ]
+        }))
+        .unwrap();
+        let result = default_policy(&with_options);
+        assert_eq!(result.outcome["outcome"], "selected");
+        assert_eq!(result.outcome["optionId"], "allow");
     }
 
     #[test]

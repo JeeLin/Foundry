@@ -334,6 +334,7 @@ struct SessionEventListView {
 #[derive(Debug, Deserialize)]
 struct NewSessionRequest {
     agent_id: String,
+    node_id: String,
     cwd: String,
 }
 
@@ -941,7 +942,7 @@ async fn create_session(
             Ok(storage
                 .list_agent_scans()?
                 .into_iter()
-                .find(|scan| scan.agent_id == request.agent_id)
+                .find(|scan| scan.agent_id == request.agent_id && scan.node_id == request.node_id)
                 .map(|scan| {
                     let agent_bin = scan.detected_bin.unwrap_or_else(|| scan.agent_id.clone());
                     (scan.node_id, agent_bin)
@@ -980,6 +981,17 @@ async fn create_session(
             cwd: request.cwd,
         },
     ) {
+        // The session row was created before the node command was queued. If
+        // the node cannot accept the command, remove the row so `GET
+        // /api/sessions` never exposes an orphan the node knows nothing about.
+        // A failed cleanup is reported instead of being silently swallowed.
+        if let Err(cleanup) = with_storage(
+            state.storage.lock(),
+            |storage| storage.delete_session(&session_id),
+            storage_error,
+        ) {
+            return *cleanup;
+        }
         return *response;
     }
     Json(CreatedSessionPayload {
@@ -3446,7 +3458,8 @@ mod tests {
     #[tokio::test]
     async fn create_session_requires_session_and_queues_session_new_frame() {
         let (fixture, session) = signed_in_fixture().await;
-        let body = serde_json::json!({"agent_id":"dsh","cwd":"/repo"}).to_string();
+        let body =
+            serde_json::json!({"agent_id":"dsh","node_id":"node-1","cwd":"/repo"}).to_string();
         assert_unauthorized_endpoint(Method::POST, "/api/sessions", &body).await;
 
         let response =
@@ -3502,7 +3515,8 @@ mod tests {
             })
             .expect("upsert scan");
         let mut receiver = register_live_sender(&fixture, "node-1");
-        let body = serde_json::json!({"agent_id":"dsh","cwd":"/repo"}).to_string();
+        let body =
+            serde_json::json!({"agent_id":"dsh","node_id":"node-1","cwd":"/repo"}).to_string();
         let response =
             with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -3512,6 +3526,113 @@ mod tests {
             Command::SessionNew { agent_bin, .. } => assert_eq!(agent_bin, "dsh"),
             other => panic!("expected SessionNew, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn create_session_routes_to_requested_node_when_agent_is_on_two_nodes() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-a", "dsh");
+        insert_agent_scan(&fixture, "node-b", "dsh");
+        let mut receiver_a = register_live_sender(&fixture, "node-a");
+        let mut receiver_b = register_live_sender(&fixture, "node-b");
+        let body =
+            serde_json::json!({"agent_id":"dsh","node_id":"node-b","cwd":"/repo"}).to_string();
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created = body_json(response).await;
+        let session_id = created["session_id"].as_str().expect("session id");
+        assert!(session_id.starts_with("fd-node-b-dsh-"));
+        let frame = receiver_b.try_recv().expect("session new frame on node-b");
+        let (framed_id, _, _) = decode_session_new_frame(&frame);
+        assert_eq!(framed_id, session_id);
+        assert!(
+            receiver_a.try_recv().is_err(),
+            "node-a must not receive a frame for a node-b session"
+        );
+        let stored = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .get_session(session_id)
+            .expect("get created session")
+            .expect("created session exists");
+        assert_eq!(stored.node_id, "node-b");
+    }
+
+    #[tokio::test]
+    async fn create_session_removes_row_when_queue_fails() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("live lock")
+            .insert("node-1".to_owned(), sender);
+        let body =
+            serde_json::json!({"agent_id":"dsh","node_id":"node-1","cwd":"/repo"}).to_string();
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let sessions = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .list_sessions()
+            .expect("list sessions");
+        assert!(
+            sessions.is_empty(),
+            "failed create must not leave an orphan session"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_session_reports_cleanup_failure_when_queue_fails() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute_batch(
+                "CREATE TRIGGER block_session_delete BEFORE DELETE ON session \
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .expect("create delete-blocking trigger");
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("live lock")
+            .insert("node-1".to_owned(), sender);
+        let body =
+            serde_json::json!({"agent_id":"dsh","node_id":"node-1","cwd":"/repo"}).to_string();
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let payload = body_json(response).await;
+        assert_eq!(payload["error"], "storage error");
+        let sessions = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .list_sessions()
+            .expect("list sessions");
+        assert_eq!(
+            sessions.len(),
+            1,
+            "a failed cleanup keeps the row for a later retry"
+        );
     }
 
     #[tokio::test]
@@ -3652,7 +3773,8 @@ mod tests {
         let (fixture, session) = signed_in_fixture().await;
         insert_agent_scan(&fixture, "node-1", "dsh");
         poison_lock(&fixture.state.live_txs, "live");
-        let body = serde_json::json!({"agent_id":"dsh","cwd":"/repo"}).to_string();
+        let body =
+            serde_json::json!({"agent_id":"dsh","node_id":"node-1","cwd":"/repo"}).to_string();
         let response =
             with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -3709,7 +3831,8 @@ mod tests {
             .storage_conn()
             .execute_batch("DROP TABLE session")
             .expect("drop session table");
-        let body = serde_json::json!({"agent_id":"dsh","cwd":"/repo"}).to_string();
+        let body =
+            serde_json::json!({"agent_id":"dsh","node_id":"node-1","cwd":"/repo"}).to_string();
         let response =
             with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);

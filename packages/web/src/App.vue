@@ -96,11 +96,18 @@ const sessionEventsError = ref<string | undefined>(undefined)
 /** Draft lives here so a failed prompt leaves the text exactly where it was. */
 const sessionDraft = ref('')
 const sessionSendError = ref<string | undefined>(undefined)
-/** New-session form: the node needs both an agent identity and a working dir. */
+/** New-session form: the node needs an agent identity, its node, and a working dir. */
 const newSessionAgentId = ref('')
+const newSessionNodeId = ref('')
 const newSessionCwd = ref('')
 const newSessionError = ref<string | undefined>(undefined)
 const newSessionBusy = ref(false)
+/** Matches the disabled placeholder while empty, and the exact row when picked. */
+const newSessionSelection = computed(() =>
+  newSessionAgentId.value === '' && newSessionNodeId.value === ''
+    ? ''
+    : JSON.stringify({ node_id: newSessionNodeId.value, agent_id: newSessionAgentId.value }),
+)
 /** Increments on every session switch so late poll callbacks can be dropped. */
 let sessionEpoch = 0
 
@@ -170,6 +177,7 @@ function clearSessionState(): void {
   sessionDraft.value = ''
   sessionSendError.value = undefined
   newSessionAgentId.value = ''
+  newSessionNodeId.value = ''
   newSessionCwd.value = ''
   newSessionError.value = undefined
   newSessionBusy.value = false
@@ -419,17 +427,31 @@ async function openSession(sessionId: string): Promise<void> {
   await loadSessionEvents(sessionId)
 }
 
+/** Session selection carries both ids; matching only agent_id is ambiguous across nodes. */
+function onNewSessionAgentChange(event: Event): void {
+  const selected = (event.target as HTMLSelectElement).value
+  if (selected === '') {
+    newSessionNodeId.value = ''
+    newSessionAgentId.value = ''
+    return
+  }
+  const parsed = JSON.parse(selected) as { node_id: string, agent_id: string }
+  newSessionNodeId.value = parsed.node_id
+  newSessionAgentId.value = parsed.agent_id
+}
+
 /** Creates a session, refreshes the sidebar, and opens the new conversation. */
 async function createNewSession(): Promise<void> {
   newSessionBusy.value = true
   newSessionError.value = undefined
   await runAuthed(
-    () => createSession(newSessionAgentId.value, newSessionCwd.value),
+    () => createSession(newSessionAgentId.value, newSessionNodeId.value, newSessionCwd.value),
     (error) => {
       newSessionError.value = `新建会话失败：${message(error)}`
     },
     async (created) => {
       newSessionAgentId.value = ''
+      newSessionNodeId.value = ''
       newSessionCwd.value = ''
       await loadSessions()
       await openSession(created.session_id)
@@ -950,6 +972,7 @@ onBeforeUnmount(() => {
           class="fd-conversation-page"
         >
           <form
+            v-if="agents.length > 0"
             class="fd-card fd-conversation__new"
             data-field="new-session"
             @submit.prevent="createNewSession"
@@ -962,10 +985,11 @@ onBeforeUnmount(() => {
             </label>
             <select
               id="fd-new-session-agent"
-              v-model="newSessionAgentId"
+              :value="newSessionSelection"
               class="fd-input"
               :disabled="newSessionBusy"
               required
+              @change="onNewSessionAgentChange"
             >
               <option
                 value=""
@@ -976,7 +1000,7 @@ onBeforeUnmount(() => {
               <option
                 v-for="agent in agents"
                 :key="`${agent.node_id}:${agent.agent_id}`"
-                :value="agent.agent_id"
+                :value="JSON.stringify({ node_id: agent.node_id, agent_id: agent.agent_id })"
               >
                 {{ agent.agent_id }} @ {{ agent.node_id }}
               </option>
@@ -1000,7 +1024,7 @@ onBeforeUnmount(() => {
               class="fd-button fd-button--primary"
               type="submit"
               :disabled="
-                newSessionBusy || newSessionAgentId === '' || newSessionCwd === ''
+                newSessionBusy || newSessionAgentId === '' || newSessionNodeId === '' || newSessionCwd === ''
               "
             >
               新建
@@ -1013,13 +1037,24 @@ onBeforeUnmount(() => {
             >
               {{ newSessionError }}
             </p>
-            <p
-              v-else-if="agents.length === 0"
-              class="fd-state-line"
-            >
-              还没有可选择的 agent，请先到设备概览确认。
-            </p>
           </form>
+          <div
+            v-else
+            class="fd-card fd-conversation__new"
+            data-field="new-session-empty"
+          >
+            <p class="fd-state-line">
+              设备上还没有 agent，请先到设备概览确认接入
+            </p>
+            <button
+              class="fd-button fd-button--primary"
+              type="button"
+              data-action="browse-devices"
+              @click="void navigate('device')"
+            >
+              去设备概览
+            </button>
+          </div>
           <ConversationWorkspace
             :session-id="selectedSessionId"
             :session-label="selectedSessionLabel"

@@ -226,13 +226,8 @@ function onKeydown(event: KeyboardEvent): void {
         还没有会话
       </h3>
       <p class="fd-blank__body">
-        会话由设备上的 agent 产生。接入一台设备、确认 agent 可用后，就能在这里看到对话并接着聊。
+        去设备概览接入 agent 后即可新建会话，并开始对话。
       </p>
-      <ol class="fd-blank__steps">
-        <li>接入一台装好 fdcli 的设备</li>
-        <li>在设备概览确认有一个可用的 agent</li>
-        <li>回到这里选择会话开始对话</li>
-      </ol>
       <button
         class="fd-button fd-button--primary"
         type="button"

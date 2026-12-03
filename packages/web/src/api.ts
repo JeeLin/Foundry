@@ -428,12 +428,12 @@ export async function fetchSessionEvents(sessionId: string, after = 0): Promise<
 }
 
 /** Create a Hub-owned session and let the node start the ACP session. */
-export async function createSession(agentId: string, cwd: string): Promise<{ session_id: string, accepted: boolean }> {
+export async function createSession(agentId: string, nodeId: string, cwd: string): Promise<{ session_id: string, accepted: boolean }> {
   const response = await fetch('/api/sessions', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ agent_id: agentId, cwd }),
+    body: JSON.stringify({ agent_id: agentId, node_id: nodeId, cwd }),
   })
   ensureAuthedResponse(response, { notFoundMessage: '未找到该 agent' })
   const payload: { session_id: string, accepted: boolean } = await response.json()

@@ -427,6 +427,17 @@ impl Storage {
         Ok(())
     }
 
+    /// Remove a session row. Returns `false` when the id was already absent;
+    /// the Hub uses this to roll back a session whose node command could not
+    /// be queued.
+    pub fn delete_session(&self, session_id: &str) -> Result<bool, StorageError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM session WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
     pub fn get_session(&self, session_id: &str) -> Result<Option<Session>, StorageError> {
         let sql = format!("SELECT {SESSION_COLUMNS} FROM session WHERE session_id = ?1");
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1195,6 +1206,27 @@ mod tests {
             .update_session_state("missing", "Failed")
             .expect("unknown session unchanged"));
         assert_eq!(storage.get_session("missing").expect("still missing"), None);
+    }
+
+    #[test]
+    fn delete_session_covers_present_absent_and_query_error() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .create_session(&sample_session("s", "node", 1))
+            .expect("create session");
+        assert!(storage.delete_session("s").expect("delete existing"));
+        assert_eq!(storage.get_session("s").expect("get after delete"), None);
+        assert!(!storage.delete_session("s").expect("delete absent"));
+
+        storage
+            .conn
+            .execute_batch("DROP TABLE session")
+            .expect("drop session table");
+        assert!(matches!(
+            storage.delete_session("s").expect_err("delete must fail"),
+            StorageError::Query(_)
+        ));
     }
 
     #[test]

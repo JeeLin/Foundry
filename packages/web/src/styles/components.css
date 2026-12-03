@@ -57,7 +57,7 @@ body {
   width: min(380px, 100%);
 }
 
-/* 登录面是产品第一次露面：标记与标题同一行，卡片正文保持左对齐。 */
+/* 顶栏已有品牌标记，登录卡只留标题，避免同一屏重复 Foundry 标识。 */
 .fd-card__brand {
   display: flex;
   align-items: center;
@@ -173,6 +173,76 @@ body {
   cursor: not-allowed;
 }
 
+/* Password fields reserve space for the inline eye toggle so revealing the
+   value never shifts the submit row or the card width. */
+.fd-password-field {
+  position: relative;
+}
+
+.fd-input--with-toggle {
+  padding-right: var(--fd-space-7);
+}
+
+.fd-password-toggle {
+  position: absolute;
+  top: 50%;
+  right: var(--fd-space-2);
+  transform: translateY(-50%);
+  border: 0;
+  border-radius: var(--fd-radius-sm);
+  background: transparent;
+  color: var(--fd-text-muted);
+  font: inherit;
+  line-height: 1;
+  padding: var(--fd-space-1);
+  cursor: pointer;
+}
+
+.fd-password-toggle:hover {
+  color: var(--fd-text);
+  background: var(--fd-surface-raised);
+}
+
+.fd-password-toggle:focus-visible {
+  outline: var(--fd-accent-border-width) solid var(--fd-focus-ring);
+  outline-offset: var(--fd-border-width);
+}
+
+.fd-password-toggle[aria-pressed='true'] {
+  color: var(--fd-accent);
+}
+
+.fd-password-toggle svg {
+  display: block;
+  width: var(--fd-icon-size);
+  height: var(--fd-icon-size);
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.5;
+}
+
+/* First-run guidance stays in the form, next to the fields it explains. */
+.fd-setup-guide {
+  margin: 0 0 var(--fd-space-4);
+  border-left: var(--fd-accent-border-width) solid var(--fd-accent);
+  border-radius: var(--fd-radius-sm);
+  background: var(--fd-bg-sunken);
+  padding: var(--fd-space-2);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+}
+
+.fd-submit-hint {
+  margin: var(--fd-space-2) 0 0;
+  color: var(--fd-text-faint);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  text-align: right;
+}
+
 .fd-button {
   border: var(--fd-border-width) solid var(--fd-accent);
   border-radius: var(--fd-radius);
@@ -245,6 +315,10 @@ body {
 
 .fd-error {
   margin: var(--fd-space-3) 0 0;
+  border: var(--fd-border-width) solid var(--fd-danger);
+  border-radius: var(--fd-radius);
+  background: var(--fd-bg-sunken);
+  padding: var(--fd-space-3);
   color: var(--fd-danger);
   font-size: var(--fd-font-sm);
   line-height: var(--fd-line-sm);

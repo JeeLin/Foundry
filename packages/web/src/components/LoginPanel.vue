@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import BrandMark from './BrandMark.vue'
 import { computed, ref, watch } from 'vue'
 import { LOGIN_HINT, SETUP_TOKEN_FILE_HINT, SETUP_TOKEN_HINT } from '../api'
 
@@ -35,9 +34,13 @@ watch(() => props.initialMode, (next) => {
 const password = ref('')
 const setupToken = ref('')
 const setupPassword = ref('')
+const showPassword = ref(false)
+const showSetupPassword = ref(false)
 
 const isSetup = computed(() => mode.value === 'setup')
-const title = computed(() => (isSetup.value ? '首次设置 Foundry' : '登录 Foundry'))
+const title = computed(() => (isSetup.value ? '首次设置' : '登录'))
+const passwordInputType = computed(() => (showPassword.value ? 'text' : 'password'))
+const setupPasswordInputType = computed(() => (showSetupPassword.value ? 'text' : 'password'))
 /** First-run hint for a fresh hub, login hint for a configured one. */
 const notice = computed(() => {
   if (props.error) {
@@ -56,6 +59,14 @@ function switchMode(next: AuthMode) {
   setupPassword.value = ''
 }
 
+function togglePassword() {
+  showPassword.value = !showPassword.value
+}
+
+function toggleSetupPassword() {
+  showSetupPassword.value = !showSetupPassword.value
+}
+
 function onSubmit() {
   emit('submit', password.value)
 }
@@ -71,7 +82,6 @@ function onSetupSubmit() {
     aria-labelledby="fd-login-title"
   >
     <div class="fd-card__brand">
-      <BrandMark :size="28" />
       <h2
         id="fd-login-title"
         class="fd-card__title"
@@ -127,6 +137,9 @@ function onSetupSubmit() {
       :id="SETUP_FORM_ID"
       @submit.prevent="onSetupSubmit"
     >
+      <p class="fd-setup-guide">
+        token 来源：Hub 日志中的 “hub: initial setup token” 或数据目录 setup-token.txt（权限 0600）；设置密码成功后该文件立即删除。
+      </p>
       <div class="fd-field">
         <label
           class="fd-label"
@@ -147,15 +160,37 @@ function onSetupSubmit() {
           class="fd-label"
           for="fd-setup-password"
         >新密码</label>
-        <input
-          id="fd-setup-password"
-          v-model="setupPassword"
-          class="fd-input"
-          type="password"
-          name="new-password"
-          autocomplete="new-password"
-          required
-        >
+        <div class="fd-password-field">
+          <input
+            id="fd-setup-password"
+            v-model="setupPassword"
+            class="fd-input fd-input--with-toggle"
+            :type="setupPasswordInputType"
+            name="new-password"
+            autocomplete="new-password"
+            required
+          >
+          <button
+            class="fd-password-toggle"
+            type="button"
+            :aria-label="showSetupPassword ? '隐藏密码' : '显示密码'"
+            :aria-pressed="showSetupPassword"
+            @click="toggleSetupPassword"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z" />
+              <circle
+                cx="12"
+                cy="12"
+                r="3"
+              />
+            </svg>
+          </button>
+        </div>
       </div>
       <button
         class="fd-button"
@@ -163,6 +198,9 @@ function onSetupSubmit() {
       >
         首次设置
       </button>
+      <p class="fd-submit-hint">
+        按 Enter 提交
+      </p>
     </form>
     <form
       v-else
@@ -174,15 +212,37 @@ function onSetupSubmit() {
           class="fd-label"
           for="fd-password"
         >密码</label>
-        <input
-          id="fd-password"
-          v-model="password"
-          class="fd-input"
-          type="password"
-          name="password"
-          autocomplete="current-password"
-          required
-        >
+        <div class="fd-password-field">
+          <input
+            id="fd-password"
+            v-model="password"
+            class="fd-input fd-input--with-toggle"
+            :type="passwordInputType"
+            name="password"
+            autocomplete="current-password"
+            required
+          >
+          <button
+            class="fd-password-toggle"
+            type="button"
+            :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+            :aria-pressed="showPassword"
+            @click="togglePassword"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z" />
+              <circle
+                cx="12"
+                cy="12"
+                r="3"
+              />
+            </svg>
+          </button>
+        </div>
       </div>
       <button
         class="fd-button"
@@ -190,6 +250,9 @@ function onSetupSubmit() {
       >
         登录
       </button>
+      <p class="fd-submit-hint">
+        按 Enter 提交
+      </p>
     </form>
     <p
       v-if="error"

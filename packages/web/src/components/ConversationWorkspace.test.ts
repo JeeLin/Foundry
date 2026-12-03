@@ -50,7 +50,11 @@ const openSessionProps: WorkspaceProps = {
 describe('ConversationWorkspace', () => {
   it('guides to the device overview and hides the composer without a session', () => {
     const wrapper = mountWorkspace()
-    expect(wrapper.get('[data-state="no-session"]').text()).toContain('还没有会话')
+    const empty = wrapper.get('[data-state="no-session"]')
+    expect(empty.text()).toContain('还没有会话')
+    expect(empty.get('.fd-blank__body').text()).toBe('去设备概览接入 agent 后即可新建会话，并开始对话。')
+    expect(empty.text()).not.toContain('回到这里')
+    expect(wrapper.find('.fd-blank__steps').exists()).toBe(false)
     expect(wrapper.find('.fd-conversation__composer').exists()).toBe(false)
     expect(wrapper.find('.fd-conversation__stream').exists()).toBe(false)
     expect(wrapper.get('.fd-state-line').text()).toBe('还没有选择会话')

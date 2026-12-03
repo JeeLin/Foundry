@@ -263,7 +263,7 @@ describe('App', () => {
     expect(wrapper.get('.fd-brand strong').text()).toBe('Foundry')
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
-    expect(wrapper.get('h2').text()).toBe('登录 Foundry')
+    expect(wrapper.get('h2').text()).toBe('登录')
     expect(wrapper.get('.fd-hint').text()).toBe(LOGIN_HINT)
     expect(wrapper.text()).not.toContain('setup token')
     expect(mockedLogin).not.toHaveBeenCalled()
@@ -273,7 +273,7 @@ describe('App', () => {
     mockedProbe.mockResolvedValue(probe('uninitialized'))
     const wrapper = mount(App)
     await vi.waitFor(() => expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true'))
-    expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
+    expect(wrapper.get('h2').text()).toBe('首次设置')
     expect(wrapper.findAll('.fd-hint').map((hint) => hint.text())).toEqual([
       SETUP_TOKEN_HINT,
       SETUP_TOKEN_FILE_HINT,
@@ -293,7 +293,7 @@ describe('App', () => {
     expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true')
     // Before the probe settles the safe login surface is already authoritative:
     // login tab, login title, and the configured-hub login hint.
-    expect(wrapper.get('h2').text()).toBe('登录 Foundry')
+    expect(wrapper.get('h2').text()).toBe('登录')
     expect(wrapper.get('.fd-hint').text()).toBe(LOGIN_HINT)
     resolveProbe?.(probe('uninitialized'))
     await vi.waitFor(() => {
@@ -778,14 +778,63 @@ describe('App', () => {
     await flushPromises()
 
     const form = wrapper.get('[data-field="new-session"]')
-    await form.get('#fd-new-session-agent').setValue('dsh')
+    expect((form.get('#fd-new-session-agent').element as HTMLSelectElement).value).toBe('')
+    await form.get('#fd-new-session-agent').setValue(JSON.stringify({ node_id: 'mac-mini', agent_id: 'dsh' }))
     await form.get('#fd-new-session-cwd').setValue('/work')
     await form.trigger('submit')
     await flushPromises()
 
-    expect(mockedCreateSession).toHaveBeenCalledWith('dsh', '/work')
+    expect(mockedCreateSession).toHaveBeenCalledWith('dsh', 'mac-mini', '/work')
     expect(mockedFetchSessions).toHaveBeenCalled()
     expect(wrapper.get('[data-page="conversation-workspace"]').text()).toContain('dsh @ mac-mini')
+    wrapper.unmount()
+  })
+
+  it('routes the selected node when two nodes expose the same agent id', async () => {
+    const otherAgent: AgentView = { ...readyAgent, node_id: 'mac-studio', scan_id: 'scan-2' }
+    mockedFetchAgents.mockResolvedValue([readyAgent, otherAgent])
+    const wrapper = await login()
+    await (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents()
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+
+    const form = wrapper.get('[data-field="new-session"]')
+    const select = form.get('#fd-new-session-agent')
+    expect(select.findAll('option').map((option) => option.attributes('value'))).toEqual([
+      '',
+      JSON.stringify({ node_id: 'mac-mini', agent_id: 'dsh' }),
+      JSON.stringify({ node_id: 'mac-studio', agent_id: 'dsh' }),
+    ])
+    expect(select.text()).toContain('dsh @ mac-mini')
+    expect(select.text()).toContain('dsh @ mac-studio')
+
+    await select.setValue(JSON.stringify({ node_id: 'mac-studio', agent_id: 'dsh' }))
+    await form.get('#fd-new-session-cwd').setValue('/project')
+    expect((form.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(false)
+    await form.trigger('submit')
+    await flushPromises()
+    expect(mockedCreateSession).toHaveBeenCalledWith('dsh', 'mac-studio', '/project')
+
+    // Restoring the placeholder must not leave a stale node id behind.
+    await select.setValue('')
+    expect((form.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('hides the new-session form and leads to devices when there is no agent', async () => {
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-field="new-session"]').exists()).toBe(false)
+    const guide = wrapper.get('[data-field="new-session-empty"]')
+    expect(guide.text()).toBe('设备上还没有 agent，请先到设备概览确认接入  去设备概览')
+    expect(guide.find('select').exists()).toBe(false)
+
+    await guide.get('[data-action="browse-devices"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#fd-nav-device').attributes('aria-current')).toBe('page')
+    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -798,7 +847,7 @@ describe('App', () => {
     await flushPromises()
 
     const form = wrapper.get('[data-field="new-session"]')
-    await form.get('#fd-new-session-agent').setValue('dsh')
+    await form.get('#fd-new-session-agent').setValue(JSON.stringify({ node_id: 'mac-mini', agent_id: 'dsh' }))
     await form.get('#fd-new-session-cwd').setValue('/work')
     await form.trigger('submit')
     await flushPromises()
@@ -2621,7 +2670,7 @@ describe('DeviceTable', () => {
 describe('LoginPanel', () => {
   it('emits the submitted password and defaults to login mode', async () => {
     const wrapper = mount(LoginPanel)
-    expect(wrapper.get('h2').text()).toBe('登录 Foundry')
+    expect(wrapper.get('h2').text()).toBe('登录')
     expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('true')
     expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('false')
     // Login mode explains that the hub already has a password.
@@ -2636,7 +2685,7 @@ describe('LoginPanel', () => {
 
   it('opens in setup mode with the first-run hint when requested', () => {
     const wrapper = mount(LoginPanel, { props: { initialMode: 'setup' } })
-    expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
+    expect(wrapper.get('h2').text()).toBe('首次设置')
     expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true')
     expect(wrapper.findAll('.fd-hint').map((hint) => hint.text())).toEqual([
       SETUP_TOKEN_HINT,
@@ -2648,7 +2697,7 @@ describe('LoginPanel', () => {
   it('emits setup credentials after switching tabs', async () => {
     const wrapper = mount(LoginPanel)
     await wrapper.get('#fd-setup-tab').trigger('click')
-    expect(wrapper.get('h2').text()).toBe('首次设置 Foundry')
+    expect(wrapper.get('h2').text()).toBe('首次设置')
     expect(wrapper.get('#fd-login-tab').attributes('aria-selected')).toBe('false')
     expect(wrapper.get('#fd-setup-tab').attributes('aria-selected')).toBe('true')
     const token = wrapper.get('#fd-setup-token')
