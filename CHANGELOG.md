@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-04
+
+### Added
+
+- 会话与对话：接入 ACP session/new / session/prompt / session/cancel 方法投影、protocol 会话命令帧、Hub 会话 API（新建 / 提示 / 取消 / 关闭 / 事件流）、SQLite 会话与事件落库。
+- 对话页接线：真实会话新建、按 after=seq 800ms 轮询增量、Enter 发送 / Shift+Enter 换行 / IME 拦截、工具调用卡片五要素（名称 / 输入 / 输出 / 耗时 / 成败，耗时缺失显示「—」）。
+- 多节点精确路由：新建会话带 node_id，Hub 按 (node_id, agent_id) 定节点，排队失败补偿删除孤儿会话。
+- 登录页优化：密码显隐切换（复用 PasswordToggle）、回车提交提示、带边框 alert 错误块、首次设置 token 引导单一来源、简化卡片品牌重复。
+
+### Changed
+
+- 权限确认走本机注入策略，default_policy 的 optionId 用字符串 ID；取消是 notification 不编造响应。
+- 新建会话表单在无 agent 时隐藏并引导去设备概览；对话空态文案单一指向接入。
+- 增量拉取由 WebSocket 改为 HTTP 轮询（用户裁定：单用户自托管下复用 cookie 鉴权，/ws 为 node 专用通道）。
+
+### Fixed
+
+- 修复 68 个审查 bug（含 v0.6.0 CI Windows test-desktop 20 分钟超时阻断 release）。
+- mise run cli 参数原样透传给 fdcli，热更新拆为独立 cli-watch。
+- Rust 覆盖率 12697/12697 = 100%，前端 337 测试 100% 覆盖。
+
+### English
+
+Added: ACP session methods, protocol session frames, Hub session API with SQLite persistence, conversation workspace wired to live sessions with HTTP polling, tool call cards, multi-node routing, login password toggle and first-run guidance. Changed: local permission policy with string optionId, cancel as notification, HTTP polling instead of WebSocket. Fixed: 68 review bugs including the v0.6.0 CI Windows timeout blocking releases; mise run cli passthrough.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added
