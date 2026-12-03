@@ -179,6 +179,13 @@ pub fn parse_agent_line(line: &str) -> Result<ParsedAgentLine, SessionError> {
 
 /// Default local policy: select the first offered option, or cancel when no
 /// option is offered. No Hub state is consulted.
+/// JSON-serialization failures are always a local projection/transport bug,
+/// never a remote protocol rejection; one place keeps the error kind distinct
+/// from timeout and write failures.
+fn protocol_error(error: impl std::fmt::Display) -> SessionError {
+    SessionError::Protocol(error.to_string())
+}
+
 fn default_policy(params: &RequestPermissionParams) -> RequestPermissionResult {
     let outcome = match params.options.first() {
         Some(option) => serde_json::json!({"outcome": "selected", "optionId": option}),
@@ -220,8 +227,7 @@ impl ActiveSession {
     ) -> Result<serde_json::Value, SessionError> {
         let id = self.next_id;
         self.next_id += 1;
-        let line = encode_request_line(method, params, id)
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        let line = encode_request_line(method, params, id).map_err(protocol_error)?;
         let mut request = line;
         request.push('\n');
         self.write_line(&request)?;
@@ -234,8 +240,7 @@ impl ActiveSession {
                 "{method} response id {reply_id} != {id}"
             )));
         }
-        decode_response_with_id::<serde_json::Value>(&reply, id)
-            .map_err(|error| SessionError::Protocol(error.to_string()))
+        decode_response_with_id::<serde_json::Value>(&reply, id).map_err(protocol_error)
     }
 
     fn send_notification(
@@ -248,8 +253,7 @@ impl ActiveSession {
             "method": method,
             "params": params,
         });
-        let mut text = serde_json::to_string(&line)
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        let mut text = serde_json::to_string(&line).map_err(protocol_error)?;
         text.push('\n');
         self.write_line(&text)
     }
@@ -323,8 +327,7 @@ impl SessionManager {
             responses: responses_rx,
             next_id: 1,
         };
-        let init_params = serde_json::to_value(InitializeParams::new())
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        let init_params = serde_json::to_value(InitializeParams::new()).map_err(protocol_error)?;
         let init_value = match session.send_request("initialize", &init_params, INITIALIZE_TIMEOUT)
         {
             Ok(value) => value,
@@ -350,8 +353,7 @@ impl SessionManager {
             system_prompt: None,
             meta: None,
         };
-        let value = serde_json::to_value(&params)
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        let value = serde_json::to_value(&params).map_err(protocol_error)?;
         let created_value = match session.send_request("session/new", &value, INITIALIZE_TIMEOUT) {
             Ok(value) => value,
             Err(error) => return fail_session(&mut session.child, error),
@@ -386,11 +388,10 @@ impl SessionManager {
             prompt: vec![serde_json::json!({"type": "text", "text": text})],
             meta: None,
         };
-        let value = serde_json::to_value(&params)
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        let value = serde_json::to_value(&params).map_err(protocol_error)?;
         let result_value = session.send_request("session/prompt", &value, PROMPT_TIMEOUT)?;
-        let result: SessionPromptResult = serde_json::from_value(result_value)
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        let result: SessionPromptResult =
+            serde_json::from_value(result_value).map_err(protocol_error)?;
         self.push_state(hub_session_id, SessionState::Idle);
         if matches!(
             result.stop_reason,
@@ -415,27 +416,36 @@ impl SessionManager {
             session_id: session.agent_session_id.clone(),
             meta: None,
         })
-        .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        .map_err(protocol_error)?;
         session.send_notification("session/cancel", &params)?;
         self.push_state(hub_session_id, SessionState::Idle);
         Ok(())
     }
 
     /// Cancel, terminate with SIGTERM → grace → SIGKILL, and release.
+    ///
+    /// The cancel notification is best-effort. An agent that already exited on
+    /// its own makes that write fail with `BrokenPipe`, and the session has
+    /// already been removed from `self.sessions` — so returning early would
+    /// skip `terminate_child` and leak an unreaped child (there is no `Drop`
+    /// fallback). Termination therefore runs unconditionally and its result
+    /// takes precedence; the write error is reported only when termination
+    /// itself succeeded.
     pub fn close(&mut self, hub_session_id: &str) -> Result<(), SessionError> {
         let mut session = self
             .sessions
             .remove(hub_session_id)
             .ok_or_else(|| SessionError::Unknown(hub_session_id.to_owned()))?;
-        let params = serde_json::to_value(&acp::SessionCancelParams {
+        let notified = serde_json::to_value(&acp::SessionCancelParams {
             session_id: session.agent_session_id.clone(),
             meta: None,
         })
-        .map_err(|error| SessionError::Protocol(error.to_string()))?;
-        session.send_notification("session/cancel", &params)?;
-        terminate_child(&mut session.child)?;
+        .map_err(protocol_error)
+        .and_then(|params| session.send_notification("session/cancel", &params));
+        let terminated = terminate_child(&mut session.child);
         self.push_state(hub_session_id, SessionState::Released);
-        Ok(())
+        terminated?;
+        notified
     }
 
     /// Drain reader-thread signals into queued Hub frames.
@@ -803,11 +813,26 @@ mod tests {
 
     /// Same agent as `fake_agent_body`, but optionally sleeps before the
     /// `id:3` prompt response so long-turn timeouts are falsifiable.
+    /// Quote a filesystem path for safe interpolation inside a double-quoted
+    /// shell string. `$` and backticks are expanded inside `"..."`, so escaping
+    /// only `\\` and `"` leaves a temp dir containing `$HOME` pointing the
+    /// redirect at a different file.
+    fn shell_double_quoted(path: &Path) -> String {
+        let mut escaped = String::new();
+        for character in path.to_string_lossy().chars() {
+            match character {
+                '\\' | '"' | '$' | '`' => {
+                    escaped.push('\\');
+                    escaped.push(character);
+                }
+                other => escaped.push(other),
+            }
+        }
+        escaped
+    }
+
     fn fake_agent_body_with_prompt_delay(log_path: &Path, prompt_delay_secs: u32) -> String {
-        let log = log_path
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+        let log = shell_double_quoted(log_path);
         let prompt_delay = if prompt_delay_secs > 0 {
             format!("      sleep {prompt_delay_secs}\n")
         } else {
@@ -827,14 +852,8 @@ while IFS= read -r line; do
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session_notification","params":{{"sessionId":"agent-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"hello"}}}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session_notification","params":{{"sessionId":"agent-1","update":{{"sessionUpdate":"tool_call","toolCallId":"t1","title":"grep","status":"in_progress","rawInput":{{"q":1}},"rawOutput":{{"o":2}},"fdStartedAt":100,"fdFinishedAt":200}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/request_permission","id":77,"params":{{"sessionId":"agent-1","toolCall":{{"toolCallId":"t1","title":"grep","status":"in_progress"}},"options":[{{"optionId":"allow","kind":"allow_once","name":"Allow","description":"d"}}]}}}}'
-      printf '%s\n' "$line" >> "{log}"
+      printf '%s\n' "$line" >> "{log}" || exit 9
       {prompt_delay}      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
-      ;;
-    *'"method":"session/cancel"'*)
-      # A cancel *notification* must not kill the agent: the ACP spec keeps the
-      # session alive after cancel, and `close()` sends cancel again before
-      # SIGTERM. Exiting here makes that second write hit a broken pipe.
-      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}'
       ;;
   esac
 done
@@ -861,15 +880,10 @@ done
         // "the function merely returned Err". The body is single-quoted in
         // shell, so `'` must be escaped as the `'\''` dance — otherwise a temp
         // path containing a quote yields `sh: Unterminated quoted string`.
-        let marker_path = marker
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\'', "'\\''");
-        // `exit 0` matters: a trap that only writes the marker leaves the child
-        // blocked in `read`, so cleanup would burn the full SHUTDOWN_GRACE and
-        // then SIGKILL — a fixed 3s per test and a window where the marker may
-        // not have been flushed yet.
+        let marker_path = shell_double_quoted(marker).replace('\'', "'\\''");
+        // `exit 0` makes the child end inside the trap rather than returning to
+        // `read`. It does not save any grace period: `terminate_child_with`
+        // calls `try_wait` first and returns as soon as the child is reaped.
         format!(
             r#"
 trap 'echo cleaned > "{marker_path}"; exit 0' TERM
@@ -877,16 +891,80 @@ while IFS= read -r line; do
   case "$line" in
     *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{init_result}}}' ;;
     *'"id":2'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{new_result}}}' ;;
-    *'"method":"session/cancel"'*)
-      # A cancel *notification* must not kill the agent: the ACP spec keeps the
-      # session alive after cancel, and `close()` sends cancel again before
-      # SIGTERM. Exiting here makes that second write hit a broken pipe.
-      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}'
-      ;;
   esac
 done
 "#
         )
+    }
+
+    #[test]
+    fn protocol_error_keeps_the_protocol_kind() {
+        let error = protocol_error("decode failed");
+        assert!(
+            matches!(&error, SessionError::Protocol(message) if message == "decode failed"),
+            "serialization failures must stay Protocol, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn shell_double_quoted_escapes_every_expanded_character() {
+        let quoted = shell_double_quoted(Path::new(r#"/tmp/a$b`c\d"e"#));
+        assert_eq!(
+            quoted, r#"/tmp/a\$b\`c\\d\"e"#,
+            "every shell-expanded character must be backslash-escaped"
+        );
+        assert!(
+            !quoted.contains("$b") || quoted.contains(r"\$b"),
+            "$ must be escaped so the shell cannot expand the temp path: {quoted}"
+        );
+    }
+
+    /// An agent may exit on its own right after `session/new`, while the parent
+    /// still holds the write end of its stdin pipe. `close()` must still reap
+    /// that child: it removes the session from the map first, so an early
+    /// return on the failed cancel write would leak an unreaped process.
+    #[tokio::test]
+    async fn close_reaps_child_that_already_exited() {
+        let tmp = TmpDir::new();
+        let script = make_script(
+            &tmp,
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}'; exit 0 ;;
+  esac
+done
+"#,
+        );
+        let mut mgr = SessionManager::new();
+        mgr.new_session(
+            "s".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let pid = mgr.sessions["s"].child.id();
+        // Give the agent time to exit on its own while our write end stays open.
+        std::thread::sleep(StdDuration::from_millis(400));
+        // The cancel write now hits a closed pipe; cleanup must still run.
+        let result = mgr.close("s");
+        assert!(
+            matches!(result, Err(SessionError::Write(_))),
+            "the failed cancel write must be reported, got {result:?}"
+        );
+        assert!(mgr.is_empty(), "session must be released from the map");
+        let alive = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!("kill -0 {pid} 2>/dev/null && echo ALIVE || echo GONE"),
+            ])
+            .output()
+            .expect("probe child liveness");
+        assert_eq!(
+            String::from_utf8_lossy(&alive.stdout).trim(),
+            "GONE",
+            "close() must reap the child even when the cancel write fails"
+        );
     }
 
     fn allow_policy(_params: &RequestPermissionParams) -> RequestPermissionResult {
@@ -1576,7 +1654,7 @@ done
     fn permission_reply_failure_breaks_reader_for_write_and_flush() {
         for fail_write in [true, false] {
             let (signals_tx, signals_rx) = mpsc::channel();
-            let (resp_tx, resp_rx) = mpsc::channel();
+            let (resp_tx, _resp_rx) = mpsc::channel();
             let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter { fail_write }));
             let cursor =
                 std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
@@ -1589,10 +1667,11 @@ done
                 events, 0,
                 "fail_write={fail_write}: reply failure must stop before the notification"
             );
-            assert!(
-                resp_rx.try_recv().is_err(),
-                "fail_write={fail_write}: reply failure must stop before the next response"
-            );
+            // No response assertion here: the cursor holds no response frame,
+            // so such an assertion could not fail. The discriminating guard for
+            // "stopped reading" is
+            // `reader_loop_breaks_on_read_error_for_events_and_responses`,
+            // which places a response *after* the break point.
         }
     }
 
