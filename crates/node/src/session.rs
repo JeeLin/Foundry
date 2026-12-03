@@ -830,7 +830,12 @@ while IFS= read -r line; do
       printf '%s\n' "$line" >> "{log}"
       {prompt_delay}      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
       ;;
-    *'"method":"session/cancel"'*) exit 0 ;;
+    *'"method":"session/cancel"'*)
+      # A cancel *notification* must not kill the agent: the ACP spec keeps the
+      # session alive after cancel, and `close()` sends cancel again before
+      # SIGTERM. Exiting here makes that second write hit a broken pipe.
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}'
+      ;;
   esac
 done
 "#
@@ -853,19 +858,31 @@ done
         };
         // The trap is an observable side effect of SIGTERM: only `fail_session`
         // sends it, so the marker file distinguishes "cleanup happened" from
-        // "the function merely returned Err".
+        // "the function merely returned Err". The body is single-quoted in
+        // shell, so `'` must be escaped as the `'\''` dance — otherwise a temp
+        // path containing a quote yields `sh: Unterminated quoted string`.
         let marker_path = marker
             .to_string_lossy()
             .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+            .replace('"', "\\\"")
+            .replace('\'', "'\\''");
+        // `exit 0` matters: a trap that only writes the marker leaves the child
+        // blocked in `read`, so cleanup would burn the full SHUTDOWN_GRACE and
+        // then SIGKILL — a fixed 3s per test and a window where the marker may
+        // not have been flushed yet.
         format!(
             r#"
-trap 'echo cleaned > "{marker_path}"' TERM
+trap 'echo cleaned > "{marker_path}"; exit 0' TERM
 while IFS= read -r line; do
   case "$line" in
     *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{init_result}}}' ;;
     *'"id":2'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{new_result}}}' ;;
-    *'"method":"session/cancel"'*) exit 0 ;;
+    *'"method":"session/cancel"'*)
+      # A cancel *notification* must not kill the agent: the ACP spec keeps the
+      # session alive after cancel, and `close()` sends cancel again before
+      # SIGTERM. Exiting here makes that second write hit a broken pipe.
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}'
+      ;;
   esac
 done
 "#
@@ -985,6 +1002,18 @@ done
             }
             Ok(_) => panic!("expected Protocol error containing {expected:?}, got a success"),
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "expected \"decode failed\" in")]
+    fn expect_protocol_error_rejects_wrong_message() {
+        // Round 4/4b-1: the stage prefix added to `new_session`'s decode errors
+        // is only guarded by the `contains` assert above. Without this case,
+        // deleting that assert turns zero tests red.
+        expect_protocol_error(
+            Err::<(), SessionError>(SessionError::Protocol("initialize failed".to_owned())),
+            "decode failed",
+        );
     }
 
     #[test]
@@ -1560,32 +1589,11 @@ done
                 events, 0,
                 "fail_write={fail_write}: reply failure must stop before the notification"
             );
-            assert!(resp_rx.try_recv().is_err());
+            assert!(
+                resp_rx.try_recv().is_err(),
+                "fail_write={fail_write}: reply failure must stop before the next response"
+            );
         }
-    }
-
-    #[test]
-    fn permission_flush_failure_breaks_reader() {
-        let (signals_tx, signals_rx) = mpsc::channel();
-        let (resp_tx, resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter { fail_write: false }));
-        // A permission request that fails to flush must stop the reader before
-        // the following response is processed.
-        let cursor = std::io::Cursor::new(format!(
-            "{}\n{}\n",
-            permission_line(),
-            r#"{"jsonrpc":"2.0","id":9,"result":{}}"#
-        ));
-        reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
-        assert!(
-            resp_rx.try_recv().is_err(),
-            "failed permission reply must stop the reader"
-        );
-        let events = signals_rx
-            .try_iter()
-            .filter(|s| matches!(s, SessionSignal::Event { .. }))
-            .count();
-        assert_eq!(events, 0);
     }
 
     /// Invalid UTF-8 makes `BufRead::lines()` yield `Err` — the single
