@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use axum::extract::ws::{
     rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
 };
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{self, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use storage::{AgentScan, Device, Storage};
+use storage::{AgentScan, Device, Session, Storage, StorageError};
 use tokio::sync::mpsc;
 use tower_cookies::cookie::time::Duration;
 use tower_cookies::cookie::SameSite;
@@ -301,6 +301,63 @@ struct RemovedTokenPayload {
     removed: bool,
 }
 
+/// Web-facing projection of a Hub-owned session. `updated_at` is derived from
+/// the newest persisted event (or the creation time when no event exists), so
+/// the frontend sees a stable identifier for polling.
+#[derive(Debug, Serialize)]
+struct SessionView {
+    session_id: String,
+    node_id: String,
+    agent_id: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionListView {
+    sessions: Vec<SessionView>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionEventView {
+    seq: i64,
+    kind: String,
+    text: Option<String>,
+    tool_call: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionEventListView {
+    events: Vec<SessionEventView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NewSessionRequest {
+    agent_id: String,
+    cwd: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptSessionRequest {
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionEventsQuery {
+    after: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatedSessionPayload {
+    session_id: String,
+    accepted: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AcceptedPayload {
+    accepted: bool,
+}
+
 /// Build the complete HTTP/ingress router with the embedded web bundle.
 pub fn router(state: AppState) -> Router {
     router_with_web_source(state, WebSource::embedded())
@@ -320,7 +377,15 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         .route("/api/tokens", get(tokens).post(create_token))
         .route("/api/tokens/{token_id}", delete(delete_token))
         .route("/api/agents", get(agents))
-        .route("/api/agents/rescan", post(rescan));
+        .route("/api/agents/rescan", post(rescan))
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/api/sessions/{session_id}/events",
+            get(list_session_events),
+        )
+        .route("/api/sessions/{session_id}/prompt", post(prompt_session))
+        .route("/api/sessions/{session_id}/cancel", post(cancel_session))
+        .route("/api/sessions/{session_id}/close", post(close_session));
     for path in WS_PATHS {
         router = router.route(path, get(websocket_or_page));
     }
@@ -729,6 +794,284 @@ fn encode_rescan_frame(bin: Option<String>) -> Result<String, HttpError> {
         },
     ))
     .map_err(|error| ingress_error(IngressError::Protocol(error.to_string())))
+}
+
+/// Encode the same Hub → node frame that the rescan handler sends, but for
+/// session lifecycle commands. Keeping this separate means the test can pin
+/// the error mapping without serializing an impossible `Command`.
+fn encode_session_frame(command: protocol::Command) -> Result<String, HttpError> {
+    protocol::encode(&command)
+        .map_err(|error| ingress_error(IngressError::Protocol(error.to_string())))
+}
+
+/// Queue a frame on the node's already-registered WebSocket. A poisoned
+/// registry is a 500, while a missing or closed socket is a 404: the node
+/// cannot receive the command right now.
+fn queue_node_frame(
+    state: &AppState,
+    node_id: &str,
+    command: protocol::Command,
+) -> Result<(), HttpError> {
+    let frame = encode_session_frame(command)?;
+    let guard = state.live_txs.lock().map_err(lock_error)?;
+    let sender = guard.get(node_id).cloned().ok_or_else(lock_not_found)?;
+    sender.send(frame).map_err(|_| lock_not_found())
+}
+
+fn session_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
+        serde_json::to_string(&ErrorPayload {
+            error: "session not found",
+        })
+        .unwrap_or_else(|_| "{\"error\":\"session not found\"}".to_owned()),
+    )
+        .into_response()
+}
+
+fn event_payload(value: serde_json::Value) -> (Option<String>, Option<serde_json::Value>) {
+    let text = value
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| value.as_str().map(str::to_owned));
+    let tool_call = value.get("tool_call").cloned();
+    (text, tool_call)
+}
+
+fn session_view(session: Session, storage: &Storage) -> Result<SessionView, StorageError> {
+    let events = storage.events_after(&session.session_id, 0)?;
+    let updated_at = events
+        .last()
+        .and_then(|event| event.fd_finished_at.or(event.fd_started_at))
+        .unwrap_or(session.created_at);
+    Ok(SessionView {
+        session_id: session.session_id,
+        node_id: session.node_id,
+        agent_id: session.agent_id,
+        created_at: session.created_at,
+        updated_at,
+    })
+}
+
+/// Generate a collision-resistant Hub-side session id without a UUID dep.
+/// The node sees this id verbatim in `SessionNew`, so it must be stable for
+/// the whole session and unique across restarts.
+fn new_session_id(node_id: &str, agent_id: &str, now: i64) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("fd-{node_id}-{agent_id}-{now}-{nanos}")
+}
+
+async fn list_sessions(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let sessions = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.list_sessions(),
+        storage_error,
+    ));
+    let views = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| {
+            sessions
+                .into_iter()
+                .map(|session| session_view(session, storage))
+                .collect::<Result<Vec<_>, _>>()
+        },
+        storage_error,
+    ));
+    Json(SessionListView { sessions: views }).into_response()
+}
+
+async fn list_session_events(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(session_id): Path<String>,
+    Query(query): Query<SessionEventsQuery>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let events = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.events_after(&session_id, query.after.unwrap_or(0)),
+        storage_error,
+    ));
+    let events = events
+        .into_iter()
+        .map(|event| {
+            let (text, tool_call) = serde_json::from_str::<serde_json::Value>(&event.payload_json)
+                .map(event_payload)
+                .unwrap_or((None, None));
+            SessionEventView {
+                seq: event.event_seq,
+                kind: event.kind,
+                text,
+                tool_call,
+            }
+        })
+        .collect();
+    Json(SessionEventListView { events }).into_response()
+}
+
+async fn create_session(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+    Json(request): Json<NewSessionRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let (node_id, agent_bin) = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| -> Result<Option<(String, String)>, StorageError> {
+            Ok(storage
+                .list_agent_scans()?
+                .into_iter()
+                .find(|scan| scan.agent_id == request.agent_id)
+                .map(|scan| {
+                    let agent_bin = scan.detected_bin.unwrap_or_else(|| scan.agent_id.clone());
+                    (scan.node_id, agent_bin)
+                }))
+        },
+        storage_error,
+    )) {
+        Some(route) => route,
+        None => return session_not_found(),
+    };
+    let session_id = new_session_id(&node_id, &request.agent_id, now);
+    let session = Session {
+        session_id: session_id.clone(),
+        node_id: node_id.clone(),
+        agent_id: request.agent_id.clone(),
+        origin: "fd_created".to_owned(),
+        title: None,
+        cwd: request.cwd.clone(),
+        state: "Idle".to_owned(),
+        created_at: now,
+        last_seq: 0,
+    };
+    if let Err(response) = with_storage(
+        state.storage.lock(),
+        |storage| storage.create_session(&session),
+        storage_error,
+    ) {
+        return *response;
+    }
+    if let Err(response) = queue_node_frame(
+        &state,
+        &node_id,
+        protocol::Command::SessionNew {
+            session_id: session_id.clone(),
+            agent_bin,
+            cwd: request.cwd,
+        },
+    ) {
+        return *response;
+    }
+    Json(CreatedSessionPayload {
+        session_id,
+        accepted: true,
+    })
+    .into_response()
+}
+
+async fn prompt_session(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(session_id): Path<String>,
+    cookies: Cookies,
+    Json(request): Json<PromptSessionRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let session = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.get_session(&session_id),
+        storage_error,
+    )) {
+        Some(session) => session,
+        None => return session_not_found(),
+    };
+    if let Err(response) = queue_node_frame(
+        &state,
+        &session.node_id,
+        protocol::Command::SessionPrompt {
+            session_id,
+            text: request.text,
+        },
+    ) {
+        return *response;
+    }
+    Json(AcceptedPayload { accepted: true }).into_response()
+}
+
+async fn cancel_session(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(session_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let session = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.get_session(&session_id),
+        storage_error,
+    )) {
+        Some(session) => session,
+        None => return session_not_found(),
+    };
+    if let Err(response) = queue_node_frame(
+        &state,
+        &session.node_id,
+        protocol::Command::SessionCancel { session_id },
+    ) {
+        return *response;
+    }
+    Json(AcceptedPayload { accepted: true }).into_response()
+}
+
+async fn close_session(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(session_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let session = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.get_session(&session_id),
+        storage_error,
+    )) {
+        Some(session) => session,
+        None => return session_not_found(),
+    };
+    if let Err(response) = queue_node_frame(
+        &state,
+        &session.node_id,
+        protocol::Command::SessionClose { session_id },
+    ) {
+        return *response;
+    }
+    Json(AcceptedPayload { accepted: true }).into_response()
 }
 
 /// Effective liveness of a stored device: the connection that registered it
@@ -1252,6 +1595,7 @@ mod tests {
     use protocol::{AgentState, ClockError, Command, Hello, HelloPacket};
     use std::io::Error as IoError;
     use std::time::Duration as StdDuration;
+    use storage::NewEvent;
     use test_support::TempDb;
     use tokio::net::TcpListener;
     use tokio_tungstenite::connect_async;
@@ -1404,6 +1748,91 @@ mod tests {
 
     async fn with_cookie(app: &axum::Router, method: Method, uri: &str, session: &str) -> Response {
         send_request(app, method, uri, "", Some(session)).await
+    }
+
+    async fn with_cookie_body(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: &str,
+        session: &str,
+    ) -> Response {
+        send_request(app, method, uri, body, Some(session)).await
+    }
+
+    async fn signed_in_fixture() -> (Fixture, String) {
+        let fixture = fixture();
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        (fixture, session)
+    }
+
+    fn insert_agent_scan(fixture: &Fixture, node_id: &str, agent_id: &str) {
+        let now = protocol::now_millis().expect("clock");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .upsert_agent_scan(&AgentScan {
+                scan_id: format!("{node_id}:{agent_id}"),
+                node_id: node_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                state: "ready".to_owned(),
+                capabilities_json: "[\"session/list\"]".to_owned(),
+                note: None,
+                detected_bin: Some("/bin/dsh".to_owned()),
+                is_custom: false,
+                scanned_at: now,
+            })
+            .expect("insert scan");
+    }
+
+    fn insert_session(fixture: &Fixture, session_id: &str, node_id: &str) {
+        let now = protocol::now_millis().expect("clock");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .create_session(&Session {
+                session_id: session_id.to_owned(),
+                node_id: node_id.to_owned(),
+                agent_id: "dsh".to_owned(),
+                origin: "fd_created".to_owned(),
+                title: None,
+                cwd: "/workspace".to_owned(),
+                state: "Idle".to_owned(),
+                created_at: now,
+                last_seq: 0,
+            })
+            .expect("insert session");
+    }
+
+    fn register_live_sender(fixture: &Fixture, node_id: &str) -> mpsc::UnboundedReceiver<String> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("live lock")
+            .insert(node_id.to_owned(), sender);
+        receiver
+    }
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        serde_json::from_str(&body_text(response).await).expect("json response body")
+    }
+
+    async fn assert_unauthorized_endpoint(method: Method, uri: &str, body: &str) {
+        let fixture = fixture();
+        let response = fixture.request(method, uri, body, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     /// Build and dispatch a test request through the router. Both request
@@ -2851,6 +3280,473 @@ mod tests {
         assert_eq!(agents[0]["detected_bin"], "/usr/bin/codex");
         assert_eq!(agents[0]["is_custom"], false);
         assert_eq!(agents[0]["scanned_at"], 60_000);
+    }
+
+    #[tokio::test]
+    async fn sessions_get_requires_session_and_returns_projected_sessions() {
+        assert_unauthorized_endpoint(Method::GET, "/api/sessions", "").await;
+        let (fixture, session) = signed_in_fixture().await;
+        insert_session(&fixture, "s-1", "node-1");
+        {
+            let storage = fixture.state.storage.lock().expect("storage lock");
+            storage
+                .append_event(&NewEvent {
+                    session_id: "s-1".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    kind: "text".to_owned(),
+                    payload_json: "{\"text\":\"hello\"}".to_owned(),
+                    fd_started_at: Some(1000),
+                    fd_finished_at: None,
+                })
+                .expect("append event");
+        }
+
+        let response = with_cookie(&fixture.app, Method::GET, "/api/sessions", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let sessions = body["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], "s-1");
+        assert_eq!(sessions[0]["node_id"], "node-1");
+        assert_eq!(sessions[0]["agent_id"], "dsh");
+        assert!(sessions[0]["created_at"].is_number());
+        assert_eq!(sessions[0]["updated_at"], 1000);
+    }
+
+    #[tokio::test]
+    async fn sessions_get_uses_created_at_when_no_events_exist() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_session(&fixture, "s-1", "node-1");
+        let created_at = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .get_session("s-1")
+            .expect("get session")
+            .expect("session exists")
+            .created_at;
+        let response = with_cookie(&fixture.app, Method::GET, "/api/sessions", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["sessions"][0]["updated_at"], created_at);
+    }
+
+    #[tokio::test]
+    async fn session_events_requires_session_and_returns_tail_from_after() {
+        assert_unauthorized_endpoint(Method::GET, "/api/sessions/s-1/events", "").await;
+        let (fixture, session) = signed_in_fixture().await;
+        insert_session(&fixture, "s-1", "node-1");
+        let first = {
+            let storage = fixture.state.storage.lock().expect("storage lock");
+            let first = storage
+                .append_event(&NewEvent {
+                    session_id: "s-1".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    kind: "text".to_owned(),
+                    payload_json: "{\"text\":\"hello\"}".to_owned(),
+                    fd_started_at: Some(1),
+                    fd_finished_at: None,
+                })
+                .expect("append first");
+            storage
+                .append_event(&NewEvent {
+                    session_id: "s-1".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    kind: "tool_call".to_owned(),
+                    payload_json: "{\"tool_call\":{\"name\":\"read\"}}".to_owned(),
+                    fd_started_at: Some(2),
+                    fd_finished_at: Some(3),
+                })
+                .expect("append second");
+            storage
+                .append_event(&NewEvent {
+                    session_id: "s-1".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    kind: "text".to_owned(),
+                    payload_json: "\"plain\"".to_owned(),
+                    fd_started_at: Some(4),
+                    fd_finished_at: None,
+                })
+                .expect("append third");
+            storage
+                .append_event(&NewEvent {
+                    session_id: "s-1".to_owned(),
+                    node_id: "node-1".to_owned(),
+                    kind: "text".to_owned(),
+                    payload_json: "not json".to_owned(),
+                    fd_started_at: Some(5),
+                    fd_finished_at: None,
+                })
+                .expect("append malformed");
+            first
+        };
+
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/sessions/s-1/events?after={first}"),
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let events = body["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["kind"], "tool_call");
+        assert_eq!(events[0]["text"], serde_json::Value::Null);
+        assert_eq!(events[0]["tool_call"]["name"], "read");
+        assert_eq!(events[1]["text"], "plain");
+        assert_eq!(events[2]["text"], serde_json::Value::Null);
+        assert_eq!(events[2]["tool_call"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn session_events_returns_empty_tail_and_defaults_after_to_zero() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_session(&fixture, "s-1", "node-1");
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/sessions/s-1/events?after=999999",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["events"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/sessions/s-1/events",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["events"].as_array().map(Vec::len),
+            Some(0)
+        );
+    }
+
+    fn decode_session_new_frame(frame: &str) -> (String, String, String) {
+        let command: Command = protocol::decode(frame).expect("decode session new");
+        match command {
+            Command::SessionNew {
+                session_id,
+                agent_bin,
+                cwd,
+            } => (session_id, agent_bin, cwd),
+            other => panic!("expected SessionNew, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "expected SessionNew")]
+    fn decode_session_new_frame_rejects_other_commands() {
+        let frame = protocol::encode(&Command::SessionCancel {
+            session_id: "s".to_owned(),
+        })
+        .expect("encode cancel");
+        decode_session_new_frame(&frame);
+    }
+
+    #[tokio::test]
+    async fn create_session_requires_session_and_queues_session_new_frame() {
+        let (fixture, session) = signed_in_fixture().await;
+        let body = serde_json::json!({"agent_id":"dsh","cwd":"/repo"}).to_string();
+        assert_unauthorized_endpoint(Method::POST, "/api/sessions", &body).await;
+
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let mut receiver = register_live_sender(&fixture, "node-1");
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created = body_json(response).await;
+        assert_eq!(created["accepted"], true);
+        let session_id = created["session_id"].as_str().expect("session id");
+        assert!(session_id.starts_with("fd-node-1-dsh-"));
+        let frame = receiver.try_recv().expect("session new frame");
+        let (framed_id, agent_bin, cwd) = decode_session_new_frame(&frame);
+        assert_eq!(
+            (framed_id.as_str(), agent_bin.as_str(), cwd.as_str()),
+            (session_id, "/bin/dsh", "/repo")
+        );
+        let stored = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .get_session(session_id)
+            .expect("get created session")
+            .expect("created session exists");
+        assert_eq!(stored.node_id, "node-1");
+        assert_eq!(stored.state, "Idle");
+    }
+
+    #[tokio::test]
+    async fn create_session_falls_back_to_agent_id_when_no_bin_detected() {
+        let (fixture, session) = signed_in_fixture().await;
+        let now = protocol::now_millis().expect("clock");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .upsert_agent_scan(&AgentScan {
+                scan_id: "node-1:dsh".to_owned(),
+                node_id: "node-1".to_owned(),
+                agent_id: "dsh".to_owned(),
+                state: "ready".to_owned(),
+                capabilities_json: "[]".to_owned(),
+                note: None,
+                detected_bin: None,
+                is_custom: false,
+                scanned_at: now,
+            })
+            .expect("upsert scan");
+        let mut receiver = register_live_sender(&fixture, "node-1");
+        let body = serde_json::json!({"agent_id":"dsh","cwd":"/repo"}).to_string();
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let frame = receiver.try_recv().expect("session new frame");
+        let command: Command = protocol::decode(&frame).expect("decode session new");
+        match command {
+            Command::SessionNew { agent_bin, .. } => assert_eq!(agent_bin, "dsh"),
+            other => panic!("expected SessionNew, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_actions_require_session_and_queue_expected_frames() {
+        for (path, expected) in [
+            ("/api/sessions/s-1/prompt", "SessionPrompt"),
+            ("/api/sessions/s-1/cancel", "SessionCancel"),
+            ("/api/sessions/s-1/close", "SessionClose"),
+        ] {
+            let (fixture, session) = signed_in_fixture().await;
+            insert_session(&fixture, "s-1", "node-1");
+            let mut receiver = register_live_sender(&fixture, "node-1");
+            let body = if expected == "SessionPrompt" {
+                serde_json::json!({"text":"hello"}).to_string()
+            } else {
+                "{}".to_owned()
+            };
+            assert_unauthorized_endpoint(Method::POST, path, &body).await;
+            let response =
+                with_cookie_body(&fixture.app, Method::POST, path, &body, &session).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let payload = body_json(response).await;
+            assert_eq!(payload["accepted"], true);
+            let frame = receiver.try_recv().expect("session action frame");
+            let command: Command = protocol::decode(&frame).expect("decode session action");
+            let actual = match command {
+                Command::SessionPrompt { session_id, text } => {
+                    assert_eq!(session_id, "s-1");
+                    assert_eq!(text, "hello");
+                    "SessionPrompt"
+                }
+                Command::SessionCancel { session_id } => {
+                    assert_eq!(session_id, "s-1");
+                    "SessionCancel"
+                }
+                Command::SessionClose { session_id } => {
+                    assert_eq!(session_id, "s-1");
+                    "SessionClose"
+                }
+                other => panic!("unexpected session command {other:?}"),
+            };
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_actions_return_404_for_missing_session() {
+        let (fixture, session) = signed_in_fixture().await;
+        for (path, body) in [
+            ("/api/sessions/missing/prompt", "{\"text\":\"hi\"}"),
+            ("/api/sessions/missing/cancel", "{}"),
+            ("/api/sessions/missing/close", "{}"),
+        ] {
+            let response = with_cookie_body(&fixture.app, Method::POST, path, body, &session).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_routes_propagate_storage_errors() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        insert_session(&fixture, "s-1", "node-1");
+        {
+            let storage = fixture.state.storage.lock().expect("storage lock");
+            storage
+                .storage_conn()
+                .execute_batch("DROP TABLE event")
+                .expect("drop event table");
+        }
+
+        for (method, uri, body) in [
+            (Method::GET, "/api/sessions", ""),
+            (Method::GET, "/api/sessions/s-1/events", ""),
+        ] {
+            let response = with_cookie_body(&fixture.app, method, uri, body, &session).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        let (fixture2, session2) = signed_in_fixture().await;
+        fixture2
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute_batch("DROP TABLE session")
+            .expect("drop session table");
+        for (uri, body) in [
+            ("/api/sessions/s-1/prompt", "{\"text\":\"hi\"}"),
+            ("/api/sessions/s-1/cancel", "{}"),
+            ("/api/sessions/s-1/close", "{}"),
+        ] {
+            let response =
+                with_cookie_body(&fixture2.app, Method::POST, uri, body, &session2).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_routes_report_poisoned_live_registry_and_closed_channel() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_session(&fixture, "s-1", "node-1");
+        poison_lock(&fixture.state.live_txs, "live");
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/s-1/cancel",
+            "{}",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let (fixture2, session2) = signed_in_fixture().await;
+        insert_session(&fixture2, "s-1", "node-1");
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        fixture2
+            .state
+            .live_txs
+            .lock()
+            .expect("live lock")
+            .insert("node-1".to_owned(), sender);
+        let response = with_cookie_body(
+            &fixture2.app,
+            Method::POST,
+            "/api/sessions/s-1/close",
+            "{}",
+            &session2,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn session_create_reports_poisoned_live_registry_and_send_failure() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        poison_lock(&fixture.state.live_txs, "live");
+        let body = serde_json::json!({"agent_id":"dsh","cwd":"/repo"}).to_string();
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let (fixture2, session2) = signed_in_fixture().await;
+        insert_agent_scan(&fixture2, "node-1", "dsh");
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        fixture2
+            .state
+            .live_txs
+            .lock()
+            .expect("live lock")
+            .insert("node-1".to_owned(), sender);
+        let response = with_cookie_body(
+            &fixture2.app,
+            Method::POST,
+            "/api/sessions",
+            &body,
+            &session2,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn session_helpers_cover_encoding_and_payload_projection() {
+        let frame = encode_session_frame(Command::SessionCancel {
+            session_id: "s".to_owned(),
+        })
+        .expect("encode session cancel");
+        let command: Command = protocol::decode(&frame).expect("decode session cancel");
+        assert!(matches!(command, Command::SessionCancel { .. }));
+
+        let (text, tool_call) = event_payload(serde_json::json!({"text":"hi"}));
+        assert_eq!(text.as_deref(), Some("hi"));
+        assert_eq!(tool_call, None);
+        let (text, _) = event_payload(serde_json::json!({"text":42}));
+        assert_eq!(text, None);
+
+        let id = new_session_id("node", "dsh", 123);
+        assert!(id.starts_with("fd-node-dsh-123-"));
+    }
+
+    #[tokio::test]
+    async fn create_session_propagates_storage_write_error() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute_batch("DROP TABLE session")
+            .expect("drop session table");
+        let body = serde_json::json!({"agent_id":"dsh","cwd":"/repo"}).to_string();
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn prompt_session_propagates_queue_failure() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_session(&fixture, "s-1", "node-1");
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("live lock")
+            .insert("node-1".to_owned(), sender);
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/s-1/prompt",
+            "{\"text\":\"hello\"}",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

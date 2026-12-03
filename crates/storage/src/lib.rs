@@ -127,6 +127,80 @@ pub struct Device {
     pub created_at: i64,
 }
 
+/// A Hub-owned session index row. The ACP process itself stays on the node;
+/// the Hub only keeps the identity, ownership and lifecycle fields needed to
+/// answer the session API and to map node reports back to the right device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub session_id: String,
+    pub node_id: String,
+    pub agent_id: String,
+    pub origin: String,
+    pub title: Option<String>,
+    pub cwd: String,
+    pub state: String,
+    pub created_at: i64,
+    /// Highest `event.event_seq` appended for this session. Redundant by
+    /// design: it lets the API answer "where do I resume" without a MAX query.
+    pub last_seq: i64,
+}
+
+/// Fields supplied by a node report. `event_seq` is assigned by SQLite, not
+/// by the reporter, so two sessions can never collide on a global sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEvent {
+    pub session_id: String,
+    pub node_id: String,
+    pub kind: String,
+    pub payload_json: String,
+    pub fd_started_at: Option<i64>,
+    pub fd_finished_at: Option<i64>,
+}
+
+/// One append-only row from the `event` table. `event_seq` is the monotonic
+/// cursor accepted by [`Storage::events_after`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEvent {
+    pub event_seq: i64,
+    pub session_id: String,
+    pub node_id: String,
+    pub kind: String,
+    pub payload_json: String,
+    pub fd_started_at: Option<i64>,
+    pub fd_finished_at: Option<i64>,
+}
+
+const SESSION_COLUMNS: &str =
+    "session_id, node_id, agent_id, origin, title, cwd, state, created_at, last_seq";
+const EVENT_COLUMNS: &str =
+    "event_seq, session_id, node_id, kind, payload_json, fd_started_at, fd_finished_at";
+
+fn map_session(row: &Row<'_>) -> Result<Session, rusqlite::Error> {
+    Ok(Session {
+        session_id: row.get(0)?,
+        node_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        origin: row.get(3)?,
+        title: row.get(4)?,
+        cwd: row.get(5)?,
+        state: row.get(6)?,
+        created_at: row.get(7)?,
+        last_seq: row.get(8)?,
+    })
+}
+
+fn map_event(row: &Row<'_>) -> Result<SessionEvent, rusqlite::Error> {
+    Ok(SessionEvent {
+        event_seq: row.get(0)?,
+        session_id: row.get(1)?,
+        node_id: row.get(2)?,
+        kind: row.get(3)?,
+        payload_json: row.get(4)?,
+        fd_started_at: row.get(5)?,
+        fd_finished_at: row.get(6)?,
+    })
+}
+
 /// A one-time token used only for a device's first admission. Only the SHA-256
 /// hash is stored; the raw token is shown to the operator once and never
 /// persisted.
@@ -149,6 +223,16 @@ pub enum ConsumeOutcome {
 
 pub struct Storage {
     conn: rusqlite::Connection,
+}
+
+impl Storage {
+    /// Expose the underlying connection for in-process fault injection in
+    /// cross-crate tests. Production code must not use this to bypass
+    /// `Storage`'s typed query helpers.
+    #[doc(hidden)]
+    pub fn storage_conn(&self) -> &rusqlite::Connection {
+        &self.conn
+    }
 }
 
 impl Storage {
@@ -317,6 +401,106 @@ impl Storage {
         let sql = format!("SELECT {AGENT_SCAN_COLUMNS} FROM agent_scan ORDER BY node_id, agent_id");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_agent_scan)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// Insert a new Hub-owned session. A duplicate `session_id` is a query
+    /// error from SQLite rather than a silent overwrite: the id is generated
+    /// by the Hub and must never be aliased to another session.
+    pub fn create_session(&self, session: &Session) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO session (session_id, node_id, agent_id, origin, title, cwd, state, created_at, last_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                session.session_id,
+                session.node_id,
+                session.agent_id,
+                session.origin,
+                session.title,
+                session.cwd,
+                session.state,
+                session.created_at,
+                session.last_seq,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Result<Option<Session>, StorageError> {
+        let sql = format!("SELECT {SESSION_COLUMNS} FROM session WHERE session_id = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![session_id])?;
+        let row = rows.next()?;
+        match row {
+            Some(row) => map_session(row).map(Some).map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<Session>, StorageError> {
+        let sql = format!("SELECT {SESSION_COLUMNS} FROM session ORDER BY created_at, session_id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_session)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// Apply a state transition reported by a node. `false` means the session
+    /// was unknown; the caller must not invent a session row from a report.
+    pub fn update_session_state(
+        &self,
+        session_id: &str,
+        state: &str,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE session SET state = ?2 WHERE session_id = ?1",
+            rusqlite::params![session_id, state],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Append one event and advance the session's resume cursor in the same
+    /// call. SQLite assigns `event_seq` monotonically; returning it lets the
+    /// caller hand the exact cursor to the reporting node / HTTP client.
+    pub fn append_event(&self, event: &NewEvent) -> Result<i64, StorageError> {
+        self.conn.execute(
+            "INSERT INTO event (session_id, node_id, kind, payload_json, fd_started_at, fd_finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                event.session_id,
+                event.node_id,
+                event.kind,
+                event.payload_json,
+                event.fd_started_at,
+                event.fd_finished_at,
+            ],
+        )?;
+        let event_seq = self.conn.last_insert_rowid();
+        // `last_seq` is a cache of the highest stored event_seq. The insert
+        // above is the only writer, so a plain assignment is already maximal;
+        // no separate read is needed (and a missing row is not fatal here —
+        // the ingress layer validates session ownership before calling).
+        self.conn.execute(
+            "UPDATE session SET last_seq = ?2 WHERE session_id = ?1 AND last_seq < ?2",
+            rusqlite::params![event.session_id, event_seq],
+        )?;
+        Ok(event_seq)
+    }
+
+    /// Events strictly after `after`, in ascending sequence order. `after = 0`
+    /// means from the beginning; a gap-free tail is returned when the caller
+    /// resumes from a previously observed cursor.
+    pub fn events_after(
+        &self,
+        session_id: &str,
+        after: i64,
+    ) -> Result<Vec<SessionEvent>, StorageError> {
+        let sql = format!(
+            "SELECT {EVENT_COLUMNS} FROM event WHERE session_id = ?1 AND event_seq > ?2 ORDER BY event_seq"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![session_id, after], map_event)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::Query)
     }
@@ -935,6 +1119,200 @@ mod tests {
         ));
         assert!(matches!(
             storage.list_agent_scans().expect_err("list must fail"),
+            StorageError::Query(_)
+        ));
+    }
+
+    fn sample_session(id: &str, node: &str, created_at: i64) -> Session {
+        Session {
+            session_id: id.to_owned(),
+            node_id: node.to_owned(),
+            agent_id: "dsh".to_owned(),
+            origin: "fd_created".to_owned(),
+            title: Some("first question".to_owned()),
+            cwd: "/workspace".to_owned(),
+            state: "Idle".to_owned(),
+            created_at,
+            last_seq: 0,
+        }
+    }
+
+    fn sample_event(session_id: &str, node: &str, kind: &str) -> NewEvent {
+        NewEvent {
+            session_id: session_id.to_owned(),
+            node_id: node.to_owned(),
+            kind: kind.to_owned(),
+            payload_json: "{\"text\":\"hello\"}".to_owned(),
+            fd_started_at: Some(10),
+            fd_finished_at: None,
+        }
+    }
+
+    #[test]
+    fn session_crud_and_state_replay() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        assert!(storage.list_sessions().expect("list empty").is_empty());
+        assert_eq!(storage.get_session("missing").expect("get missing"), None);
+
+        storage
+            .create_session(&sample_session("s-2", "node-b", 200))
+            .expect("create s-2");
+        storage
+            .create_session(&sample_session("s-1", "node-a", 100))
+            .expect("create s-1");
+        let sessions = storage.list_sessions().expect("list sessions");
+        let ids: Vec<&str> = sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-1", "s-2"]);
+        assert_eq!(
+            storage.get_session("s-1").expect("get s-1"),
+            Some(sample_session("s-1", "node-a", 100))
+        );
+
+        // Replaying state transitions in order ends at the last value; an
+        // unknown session is reported as an unchanged row, never inserted.
+        assert!(storage
+            .update_session_state("s-1", "Running")
+            .expect("state Running"));
+        assert!(storage
+            .update_session_state("s-1", "WaitingPermission")
+            .expect("state WaitingPermission"));
+        assert!(storage
+            .update_session_state("s-1", "Running")
+            .expect("replay state Running"));
+        assert_eq!(
+            storage
+                .get_session("s-1")
+                .expect("get after replay")
+                .expect("session exists")
+                .state,
+            "Running"
+        );
+        assert!(!storage
+            .update_session_state("missing", "Failed")
+            .expect("unknown session unchanged"));
+        assert_eq!(storage.get_session("missing").expect("still missing"), None);
+    }
+
+    #[test]
+    fn append_event_is_monotonic_and_events_after_is_incremental() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .create_session(&sample_session("s", "node", 1))
+            .expect("create session");
+        storage
+            .create_session(&sample_session("other", "node", 2))
+            .expect("create other session");
+
+        let first = storage
+            .append_event(&sample_event("s", "node", "prompt"))
+            .expect("append first");
+        let second = storage
+            .append_event(&sample_event("s", "node", "text"))
+            .expect("append second");
+        let third = storage
+            .append_event(&sample_event("other", "node", "text"))
+            .expect("append other session");
+        assert!(
+            first < second && second < third,
+            "event_seq must be monotonic"
+        );
+
+        assert_eq!(
+            storage.events_after("s", third).expect("empty tail").len(),
+            0
+        );
+        let resumed = storage
+            .events_after("s", first)
+            .expect("resume after first");
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].event_seq, second);
+        assert_eq!(resumed[0].kind, "text");
+        assert_eq!(resumed[0].fd_started_at, Some(10));
+        assert_eq!(resumed[0].fd_finished_at, None);
+        let all = storage.events_after("s", 0).expect("all events");
+        assert_eq!(
+            all.iter().map(|event| event.event_seq).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        let stored = storage
+            .get_session("s")
+            .expect("get session")
+            .expect("session exists");
+        assert_eq!(stored.last_seq, second, "last_seq mirrors newest event_seq");
+    }
+
+    #[test]
+    fn session_and_event_queries_propagate_query_errors() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .conn
+            .execute_batch("DROP TABLE session")
+            .expect("drop session table");
+        assert!(matches!(
+            storage
+                .create_session(&sample_session("s", "n", 1))
+                .expect_err("create must fail"),
+            StorageError::Query(_)
+        ));
+        assert!(matches!(
+            storage.get_session("s").expect_err("get must fail"),
+            StorageError::Query(_)
+        ));
+        assert!(matches!(
+            storage.list_sessions().expect_err("list must fail"),
+            StorageError::Query(_)
+        ));
+        assert!(matches!(
+            storage
+                .update_session_state("s", "Running")
+                .expect_err("update state must fail"),
+            StorageError::Query(_)
+        ));
+    }
+
+    #[test]
+    fn event_queries_propagate_query_errors() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .conn
+            .execute_batch("DROP TABLE event")
+            .expect("drop event table");
+        assert!(matches!(
+            storage
+                .append_event(&sample_event("s", "n", "text"))
+                .expect_err("append must fail"),
+            StorageError::Query(_)
+        ));
+        assert!(matches!(
+            storage
+                .events_after("s", 0)
+                .expect_err("list events must fail"),
+            StorageError::Query(_)
+        ));
+    }
+
+    #[test]
+    fn append_event_propagates_cursor_update_error() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .create_session(&sample_session("s", "n", 1))
+            .expect("create session");
+        storage
+            .conn
+            .execute_batch("DROP TABLE session")
+            .expect("drop session after insert path is allowed");
+        assert!(matches!(
+            storage
+                .append_event(&sample_event("s", "n", "text"))
+                .expect_err("cursor update must fail"),
             StorageError::Query(_)
         ));
     }

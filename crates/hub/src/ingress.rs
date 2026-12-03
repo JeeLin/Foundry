@@ -25,6 +25,11 @@ use tokio_tungstenite::tungstenite::Message;
 /// Shared detail for rejected agent-scan reports.
 const AGENT_SCAN_REJECTED: &str = "agent scan identity or signature rejected";
 
+/// Shared detail for session reports that fail ownership or session checks.
+/// The same message is used for every failure so a node cannot enumerate
+/// sessions belonging to other devices.
+const SESSION_REJECTED: &str = "session report rejected";
+
 /// One shared rejection message for every failed join attempt, so an attacker
 /// cannot distinguish an unknown token from one that was already redeemed.
 const JOIN_REJECTED: &str = "invalid or used join token";
@@ -297,8 +302,67 @@ enum CommandDecision {
     Join(JoinRequest),
     Heartbeat(protocol::HeartbeatPacket),
     AgentScan(AgentScanReportPacket),
+    SessionEvent(SessionEventReport),
+    SessionState(SessionStateReport),
     Shutdown,
     Ignore,
+}
+
+/// A session event accepted from the registered node. The `node_id` comes
+/// from the connection's hello, never from the frame, so a node cannot claim
+/// another device's events by rewriting its own report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionEventReport {
+    node_id: String,
+    session_id: String,
+    kind: String,
+    payload_json: String,
+    fd_started_at: Option<i64>,
+    fd_finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionStateReport {
+    node_id: String,
+    session_id: String,
+    state: String,
+}
+
+/// Verify that a session belongs to the reporting node before any write.
+fn session_owner_matches(storage: &Storage, session_id: &str, node_id: &str) -> bool {
+    matches!(
+        storage.get_session(session_id),
+        Ok(Some(session)) if session.node_id == node_id
+    )
+}
+
+fn handle_session_event(
+    report: &SessionEventReport,
+    storage: &Storage,
+) -> Result<(), IngressError> {
+    if !session_owner_matches(storage, &report.session_id, &report.node_id) {
+        return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+    }
+    storage.append_event(&storage::NewEvent {
+        session_id: report.session_id.clone(),
+        node_id: report.node_id.clone(),
+        kind: report.kind.clone(),
+        payload_json: report.payload_json.clone(),
+        fd_started_at: report.fd_started_at,
+        fd_finished_at: report.fd_finished_at,
+    })?;
+    Ok(())
+}
+
+fn handle_session_state(
+    report: &SessionStateReport,
+    storage: &Storage,
+) -> Result<(), IngressError> {
+    if !session_owner_matches(storage, &report.session_id, &report.node_id) {
+        return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+    }
+    storage.update_session_state(&report.session_id, &report.state)?;
+    Ok(())
 }
 
 fn decide_command(
@@ -332,19 +396,49 @@ fn decide_command(
             }
             Ok(CommandDecision::AgentScan(packet))
         }
+        // `SessionEvent.seq` is a node-local counter. The persisted cursor is
+        // SQLite's global `event_seq`, so the protocol field is consumed but
+        // deliberately not copied into the fixed event table.
+        Ok(Command::SessionEvent {
+            session_id,
+            seq: _,
+            kind,
+            payload_json,
+            fd_started_at,
+            fd_finished_at,
+        }) => {
+            let Some(node_id) = registered.clone() else {
+                return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+            };
+            Ok(CommandDecision::SessionEvent(SessionEventReport {
+                node_id,
+                session_id,
+                kind,
+                payload_json,
+                fd_started_at,
+                fd_finished_at,
+            }))
+        }
+        Ok(Command::SessionState { session_id, state }) => {
+            let Some(node_id) = registered.clone() else {
+                return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+            };
+            Ok(CommandDecision::SessionState(SessionStateReport {
+                node_id,
+                session_id,
+                state,
+            }))
+        }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
         // ScanAgents, JoinAck and the Session* commands are Hub → node only.
         // A node sending one to the Hub is ignored rather than treated as
         // fatal, matching the "unknown message does not crash" contract.
-        // Subtask 4 replaces SessionEvent/SessionState with real ingestion.
         Ok(Command::ScanAgents(_))
         | Ok(Command::JoinAck(_))
         | Ok(Command::SessionNew { .. })
         | Ok(Command::SessionPrompt { .. })
         | Ok(Command::SessionCancel { .. })
-        | Ok(Command::SessionClose { .. })
-        | Ok(Command::SessionEvent { .. })
-        | Ok(Command::SessionState { .. }) => Ok(CommandDecision::Ignore),
+        | Ok(Command::SessionClose { .. }) => Ok(CommandDecision::Ignore),
         Err(error) => {
             eprintln!("ingress ignoring undecodable frame: {error}");
             Ok(CommandDecision::Ignore)
@@ -379,6 +473,14 @@ pub fn handle_command(
         }
         CommandDecision::AgentScan(packet) => {
             handle_agent_scan(&packet, storage)?;
+            Ok((None, false))
+        }
+        CommandDecision::SessionEvent(report) => {
+            handle_session_event(&report, storage)?;
+            Ok((None, false))
+        }
+        CommandDecision::SessionState(report) => {
+            handle_session_state(&report, storage)?;
             Ok((None, false))
         }
         CommandDecision::Shutdown => Ok((None, true)),
@@ -436,6 +538,22 @@ impl StorageActor {
             CommandDecision::AgentScan(packet) => {
                 self.apply(move |storage| {
                     handle_agent_scan(&packet, storage)?;
+                    Ok(String::new())
+                })
+                .await?;
+                Ok((None, false))
+            }
+            CommandDecision::SessionEvent(report) => {
+                self.apply(move |storage| {
+                    handle_session_event(&report, storage)?;
+                    Ok(String::new())
+                })
+                .await?;
+                Ok((None, false))
+            }
+            CommandDecision::SessionState(report) => {
+                self.apply(move |storage| {
+                    handle_session_state(&report, storage)?;
                     Ok(String::new())
                 })
                 .await?;
@@ -698,6 +816,38 @@ mod tests {
             matches!(&error, IngressError::Unauthorized(detail) if detail == AGENT_SCAN_REJECTED),
             "unexpected rejection reason: {error:?}"
         );
+    }
+
+    fn assert_session_rejected(error: IngressError) {
+        assert!(
+            matches!(&error, IngressError::Unauthorized(detail) if detail == SESSION_REJECTED),
+            "unexpected session rejection reason: {error:?}"
+        );
+    }
+
+    fn sample_session_for_test(session_id: &str, node_id: &str) -> storage::Session {
+        storage::Session {
+            session_id: session_id.to_owned(),
+            node_id: node_id.to_owned(),
+            agent_id: "dsh".to_owned(),
+            origin: "fd_created".to_owned(),
+            title: Some("first question".to_owned()),
+            cwd: "/workspace".to_owned(),
+            state: "Idle".to_owned(),
+            created_at: 100,
+            last_seq: 0,
+        }
+    }
+
+    fn session_event_command(session_id: &str, seq: u64, kind: &str) -> Command {
+        Command::SessionEvent {
+            session_id: session_id.to_owned(),
+            seq,
+            kind: kind.to_owned(),
+            payload_json: "{\"text\":\"hello\"}".to_owned(),
+            fd_started_at: Some(10),
+            fd_finished_at: None,
+        }
     }
 
     fn start_actor(storage: Storage) -> (StorageActor, tokio::task::JoinHandle<()>) {
@@ -1332,6 +1482,200 @@ mod tests {
         assert_eq!(scans[0].scanned_at, 1234);
     }
 
+    #[test]
+    fn session_reports_require_prior_hello() {
+        let (_db, storage) = sample_storage();
+        let mut unregistered = None;
+
+        let error = handle_command(
+            Ok(session_event_command("s", 1, "text")),
+            &storage,
+            &mut unregistered,
+        )
+        .expect_err("event without hello");
+        assert_session_rejected(error);
+        assert!(unregistered.is_none());
+
+        let error = handle_command(
+            Ok(Command::SessionState {
+                session_id: "s".to_owned(),
+                state: "Running".to_owned(),
+            }),
+            &storage,
+            &mut unregistered,
+        )
+        .expect_err("state without hello");
+        assert_session_rejected(error);
+    }
+
+    #[test]
+    fn session_event_and_state_ingest_only_own_sessions() {
+        let (_db, storage) = sample_storage();
+        let key_pair = KeyPair::generate();
+        let node_id = identity::node_id(&key_pair.public_key());
+        let mut registered = Some(node_id.clone());
+        storage
+            .create_session(&sample_session_for_test("own", &node_id))
+            .expect("create own session");
+        storage
+            .create_session(&sample_session_for_test("other", "another-node"))
+            .expect("create other session");
+
+        let (reply, stop) = handle_command(
+            Ok(session_event_command("own", 7, "text")),
+            &storage,
+            &mut registered,
+        )
+        .expect("own event accepted");
+        assert!(reply.is_none());
+        assert!(!stop);
+        let events = storage.events_after("own", 0).expect("list events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].node_id, node_id);
+        assert_eq!(events[0].kind, "text");
+        assert_eq!(events[0].payload_json, "{\"text\":\"hello\"}");
+        assert_eq!(events[0].fd_started_at, Some(10));
+        assert_eq!(events[0].fd_finished_at, None);
+        assert_eq!(
+            storage
+                .get_session("own")
+                .expect("get own")
+                .expect("own exists")
+                .last_seq,
+            events[0].event_seq
+        );
+
+        let state = Command::SessionState {
+            session_id: "own".to_owned(),
+            state: "Running".to_owned(),
+        };
+        let (reply, stop) = handle_command(Ok(state.clone()), &storage, &mut registered)
+            .expect("own state accepted");
+        assert!(reply.is_none());
+        assert!(!stop);
+        assert_eq!(
+            storage
+                .get_session("own")
+                .expect("get own")
+                .expect("own exists")
+                .state,
+            "Running"
+        );
+
+        // A node cannot claim another device's session even if it knows the
+        // session id. This is the ownership negative sample required by the
+        // milestone.
+        let error = handle_command(
+            Ok(session_event_command("other", 8, "text")),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("event for foreign session rejected");
+        assert_session_rejected(error);
+        let error = handle_command(
+            Ok(Command::SessionState {
+                session_id: "other".to_owned(),
+                state: "Failed".to_owned(),
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("state for foreign session rejected");
+        assert_session_rejected(error);
+        assert!(storage
+            .events_after("other", 0)
+            .expect("list other events")
+            .is_empty());
+        assert_eq!(
+            storage
+                .get_session("other")
+                .expect("get other")
+                .expect("other exists")
+                .state,
+            "Idle"
+        );
+
+        // An unknown session must not be auto-created by a report.
+        let error = handle_command(
+            Ok(session_event_command("missing", 9, "text")),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("unknown session rejected");
+        assert_session_rejected(error);
+        let error = handle_command(
+            Ok(Command::SessionState {
+                session_id: "missing".to_owned(),
+                state: "Running".to_owned(),
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("unknown state session rejected");
+        assert_session_rejected(error);
+        assert_eq!(storage.get_session("missing").expect("get missing"), None);
+    }
+
+    #[test]
+    fn session_handlers_propagate_storage_errors() {
+        let (_db, storage) = sample_storage();
+        let mut registered = Some("node".to_owned());
+        storage
+            .create_session(&sample_session_for_test("s", "node"))
+            .expect("create session");
+        let event_db = Storage::open(&_db.path()).expect("reopen event db");
+        event_db
+            .storage_conn()
+            .execute_batch("DROP TABLE event")
+            .expect("drop event table");
+        let error = handle_command(
+            Ok(session_event_command("s", 1, "text")),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("event storage error");
+        assert!(matches!(error, IngressError::Storage(_)));
+
+        event_db
+            .storage_conn()
+            .execute_batch("DROP TABLE session")
+            .expect("drop session table");
+        let state_error = handle_command(
+            Ok(Command::SessionState {
+                session_id: "s".to_owned(),
+                state: "Running".to_owned(),
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("state storage error");
+        // With the session table gone, ownership verification fails before
+        // the state UPDATE. Both are intentional rejections, never panics.
+        assert_session_rejected(state_error);
+
+        let (_state_db, state_storage) = sample_storage();
+        state_storage
+            .create_session(&sample_session_for_test("s", "node"))
+            .expect("create state session");
+        state_storage
+            .storage_conn()
+            .execute_batch(
+                "CREATE TRIGGER deny_state_update BEFORE UPDATE ON session \
+                 BEGIN SELECT RAISE(ABORT, 'state update denied by test'); END;",
+            )
+            .expect("create deny-state-update trigger");
+        let state_error = handle_session_state(
+            &SessionStateReport {
+                node_id: "node".to_owned(),
+                session_id: "s".to_owned(),
+                state: "Running".to_owned(),
+            },
+            &state_storage,
+        )
+        .expect_err("state storage error");
+        assert!(matches!(state_error, IngressError::Storage(_)));
+    }
+
     #[tokio::test]
     async fn storage_actor_dispatches_commands_and_tracks_registration() {
         let db = ingress_temp_db();
@@ -1348,6 +1692,46 @@ mod tests {
         let ack: HelloAck = protocol::decode(&reply.expect("ack")).expect("decode ack");
         assert_eq!(ack, HelloAck { ok: true });
         assert_eq!(registered.as_deref(), Some(packet.hello.node_id.as_str()));
+
+        // Session reports go through the same actor path so storage writes
+        // never run on the WebSocket reader task.
+        let session_node = packet.hello.node_id.clone();
+        let session_storage = Storage::open(&db.path()).expect("open session storage");
+        session_storage
+            .create_session(&sample_session_for_test("s", &session_node))
+            .expect("create actor session");
+        let mut session_registered = Some(session_node);
+        let (reply, stop) = actor
+            .handle_command(
+                Ok(session_event_command("s", 1, "text")),
+                &mut session_registered,
+            )
+            .await
+            .expect("session event through actor");
+        assert!(reply.is_none());
+        assert!(!stop);
+        let (reply, stop) = actor
+            .handle_command(
+                Ok(Command::SessionState {
+                    session_id: "s".to_owned(),
+                    state: "Running".to_owned(),
+                }),
+                &mut session_registered,
+            )
+            .await
+            .expect("session state through actor");
+        assert!(reply.is_none());
+        assert!(!stop);
+        let actor_events = session_storage.events_after("s", 0).expect("actor events");
+        assert_eq!(actor_events.len(), 1);
+        assert_eq!(
+            session_storage
+                .get_session("s")
+                .expect("get actor session")
+                .expect("actor session exists")
+                .state,
+            "Running"
+        );
 
         // A heartbeat without a prior hello must be rejected by the actor too.
         let mut unregistered = None;
