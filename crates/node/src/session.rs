@@ -330,8 +330,15 @@ impl SessionManager {
             Ok(value) => value,
             Err(error) => return fail_session(&mut session.child, error),
         };
-        let init: acp::InitializeResult = serde_json::from_value(init_value)
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        let init: acp::InitializeResult = match serde_json::from_value(init_value) {
+            Ok(init) => init,
+            Err(error) => {
+                return fail_session(
+                    &mut session.child,
+                    SessionError::Protocol(error.to_string()),
+                );
+            }
+        };
         if init.protocol_version != PROTOCOL_VERSION {
             let note = format!("unsupported protocol version {}", init.protocol_version);
             return fail_session(&mut session.child, SessionError::Protocol(note));
@@ -349,8 +356,15 @@ impl SessionManager {
             Ok(value) => value,
             Err(error) => return fail_session(&mut session.child, error),
         };
-        let created: SessionNewResult = serde_json::from_value(created_value)
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
+        let created: SessionNewResult = match serde_json::from_value(created_value) {
+            Ok(created) => created,
+            Err(error) => {
+                return fail_session(
+                    &mut session.child,
+                    SessionError::Protocol(error.to_string()),
+                );
+            }
+        };
         session.agent_session_id = created.session_id.clone();
         self.sessions.insert(hub_session_id.clone(), session);
         self.push_state(&hub_session_id, SessionState::Idle);
@@ -823,6 +837,33 @@ done
         )
     }
 
+    /// Agent that answers `id:1` (initialize) or `id:2` (session/new) with a
+    /// structurally invalid result, so `serde_json::from_value` in
+    /// `new_session` fails and the `fail_session` cleanup branch is exercised.
+    fn fake_agent_body_with_malformed_handshake(bad_id: u8) -> String {
+        let init_result = if bad_id == 1 {
+            "{}"
+        } else {
+            r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#
+        };
+        let new_result = if bad_id == 2 {
+            "{}"
+        } else {
+            r#"{"sessionId":"agent-1"}"#
+        };
+        format!(
+            r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{init_result}}}' ;;
+    *'"id":2'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{new_result}}}' ;;
+    *'"method":"session/cancel"'*) exit 0 ;;
+  esac
+done
+"#
+        )
+    }
+
     fn allow_policy(_params: &RequestPermissionParams) -> RequestPermissionResult {
         RequestPermissionResult {
             outcome: serde_json::json!({"outcome": "selected", "optionId": "allow"}),
@@ -922,11 +963,39 @@ done
             .any(|c| matches!(c, Command::SessionState { state, .. } if state == "Released")));
     }
 
+    #[test]
+    fn new_session_cleans_up_on_malformed_initialize_result() {
+        let tmp = TmpDir::new();
+        let script = make_script(&tmp, &fake_agent_body_with_malformed_handshake(1));
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        let result = mgr.new_session(
+            "bad-init".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        );
+        assert!(matches!(result, Err(SessionError::Protocol(_))));
+        assert!(mgr.is_empty());
+    }
+
+    #[test]
+    fn new_session_cleans_up_on_malformed_session_new_result() {
+        let tmp = TmpDir::new();
+        let script = make_script(&tmp, &fake_agent_body_with_malformed_handshake(2));
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        let result = mgr.new_session(
+            "bad-new".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        );
+        assert!(matches!(result, Err(SessionError::Protocol(_))));
+        assert!(mgr.is_empty());
+    }
+
     #[tokio::test]
     async fn prompt_outlives_initialize_timeout() {
         let tmp = TmpDir::new();
         let log = tmp.file("slow.log");
-        let script = make_script(&tmp, &fake_agent_body_with_prompt_delay(&log, 2));
+        let script = make_script(&tmp, &fake_agent_body_with_prompt_delay(&log, 3));
         let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
         mgr.new_session(
             "slow".to_owned(),
@@ -934,8 +1003,9 @@ done
             script.to_string_lossy().into_owned(),
         )
         .unwrap();
-        // The agent sleeps 2s before id:3. With the old 2s recv_timeout this
-        // unwrap would panic with Err(Timeout); PROMPT_TIMEOUT lets it finish.
+        // The agent sleeps 3s before id:3 — comfortably past the old 2s
+        // recv_timeout, so the pre-fix code would panic with Err(Timeout)
+        // instead of flaking. PROMPT_TIMEOUT (30s) lets it finish.
         mgr.prompt("slow", "x").unwrap();
         let cmds = drain(&mut mgr);
         assert!(cmds
@@ -1393,10 +1463,20 @@ done
         })
     }
 
-    struct FailingFlushWriter;
-    impl Write for FailingFlushWriter {
+    /// One writer covers both failure modes: `fail_write` makes `write` itself
+    /// fail (the `write_all` branch), otherwise `write` succeeds and `flush`
+    /// fails. Both trait methods run in at least one test, so no test-double
+    /// method is left as dead coverage.
+    struct FailingWriter {
+        fail_write: bool,
+    }
+    impl Write for FailingWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            Ok(buf.len())
+            if self.fail_write {
+                Err(std::io::Error::other("write failed"))
+            } else {
+                Ok(buf.len())
+            }
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Err(std::io::Error::other("flush failed"))
@@ -1415,7 +1495,25 @@ done
     fn permission_write_failure_breaks_reader() {
         let (signals_tx, signals_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingFlushWriter));
+        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter { fail_write: true }));
+        // The reply itself cannot be written, so the reader stops before the
+        // following notification is processed.
+        let cursor =
+            std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
+        reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
+        let events = signals_rx
+            .try_iter()
+            .filter(|s| matches!(s, SessionSignal::Event { .. }))
+            .count();
+        assert_eq!(events, 0, "write failure must stop before the notification");
+        assert!(resp_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn permission_flush_failure_breaks_reader() {
+        let (signals_tx, signals_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter { fail_write: false }));
         // A permission request that fails to flush must stop the reader before
         // the following response is processed.
         let cursor = std::io::Cursor::new(format!(
@@ -1436,10 +1534,10 @@ done
     }
 
     #[test]
-    fn failing_writer_flush_is_exercised() {
+    fn permission_flush_failure_stops_before_notification() {
         let (signals_tx, signals_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingFlushWriter));
+        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter { fail_write: false }));
         let cursor =
             std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
         reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
@@ -1452,7 +1550,7 @@ done
     }
 
     #[test]
-    fn failing_reader_impl_methods_are_exercised() {
+    fn reader_loop_breaks_on_invalid_utf8_line() {
         let (signals_tx, _signals_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
         let stdin: StdinHandle = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -1502,44 +1600,6 @@ done
             .count();
         assert_eq!(events, 1, "reader must stop at the invalid UTF-8 line");
         assert!(resp_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn reader_loop_breaks_on_permission_flush_error() {
-        let (signals_tx, signals_rx) = mpsc::channel();
-        let (resp_tx, resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingFlushWriter));
-        let cursor = std::io::Cursor::new(format!(
-            "{}\n{}\n",
-            permission_line(),
-            r#"{"jsonrpc":"2.0","id":9,"result":{}}"#
-        ));
-        reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
-        assert!(
-            resp_rx.try_recv().is_err(),
-            "flush failure must stop before the response"
-        );
-        let events = signals_rx
-            .try_iter()
-            .filter(|s| matches!(s, SessionSignal::Event { .. }))
-            .count();
-        assert_eq!(events, 0);
-    }
-
-    #[test]
-    fn reader_loop_breaks_on_permission_write_error() {
-        let (signals_tx, signals_rx) = mpsc::channel();
-        let (resp_tx, resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingFlushWriter));
-        let cursor =
-            std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
-        reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
-        assert!(resp_rx.try_recv().is_err());
-        let events = signals_rx
-            .try_iter()
-            .filter(|s| matches!(s, SessionSignal::Event { .. }))
-            .count();
-        assert_eq!(events, 0, "reply failure must stop before the notification");
     }
 
     #[test]
