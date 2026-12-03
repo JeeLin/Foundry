@@ -44,7 +44,9 @@ crates/
 
 1. **字段名照抄**：ACP 叫 `stop_reason` 就叫 `stop_reason`，不翻译成 `finishReason`。
 2. **枚举不重命名**：`ToolKind` 十个变体照搬，不折叠成「读/写/执行」。
-3. **协议没给的字段我们自己加，带 `af_` 前缀**：让读代码的人一眼分清「协议规定」与「我们扩展」。
+3. **协议没给的字段我们自己加，带 `fd_` 前缀**：让读代码的人一眼分清「协议规定」与「我们扩展」。
+
+阶段 0 的落地形状见 `crates/acp/src/lib.rs`：会话方法（`session/new`、`session/prompt`、`session/cancel`、`session/request_permission`）的参数/结果与 `SessionNotification` 更新均按上述原则投影；复杂嵌套载荷（内容块、`mcpServers`、权限选项等）保留为 `serde_json::Value`，`sessionUpdate` 未知变体原样保留，工具调用耗时使用 `fd_started_at`/`fd_finished_at` 扩展字段。通用 JSON-RPC 2.0 信封编解码（`encode_request_line`、`decode_response_with_id`）负责方法请求与响应校验，与 `initialize` 握手共用同一套错误模型。
 
 ```rust
 pub struct ToolCall {
@@ -174,16 +176,16 @@ Agent 自带文件操作和命令执行能力，我们只观测，不替它做�
 | 方向 | 方法 | 阶段 0 |
 |---|---|---|
 | Client → Agent | `initialize` | ✅ 三态探测 + 能力协商 |
-| | `session/new` | ✅ |
-| | `session/prompt` | ✅ |
-| | `session/cancel` | ✅（notification） |
+| | `session/new` | ✅ `SessionNewParams` / `SessionNewResult` 已投影 |
+| | `session/prompt` | ✅ `SessionPromptParams` / `SessionPromptResult` 已投影 |
+| | `session/cancel` | ✅ `SessionCancelParams`（notification，无响应）已投影 |
 | | `session/list` | ✅ 若 agent 上报该能力 |
 | | `session/resume` | ✅ 若 agent 上报该能力 |
 | | `session/close` | ✅ 若 agent 上报该能力 |
 | | `session/load` | ⬜ DSH 不支持；后续 agent 支持时再加 |
 | | `providers/list|set|disable` | ⬜ 阶段 0 只读 `configOptions` |
-| Agent → Client | `session_notification` | ✅ |
-| | `session/request_permission` | ✅ 本机应答 |
+| Agent → Client | `session_notification` | ✅ `SessionNotification` / `SessionEventKind` 已投影（文本块 / 工具调用 / 未知保留） |
+| | `session/request_permission` | ✅ 本机应答；`RequestPermissionParams` / `RequestPermissionResult` 已投影 |
 | | `fs/*` `terminal/*` | ❌ 不声明，不实现 |
 
 ---

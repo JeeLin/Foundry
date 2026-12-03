@@ -13,6 +13,7 @@ use agent_client_protocol_schema::v1::{
 };
 use agent_client_protocol_schema::ProtocolVersion;
 use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
 
 /// JSON-RPC request id used by the scan-only initialize probe.
 pub const INITIALIZE_REQUEST_ID: i64 = 1;
@@ -77,6 +78,197 @@ pub struct AgentCapabilities {
     pub meta: Option<serde_json::Value>,
 }
 
+// ---------------------------------------------------------------------------
+// Stage-0 session method projections.
+//
+// Every field below is copied verbatim (name + wire shape) from the matching
+// `agent_client_protocol_schema::v1` type. Complex nested schema types are
+// kept as `serde_json::Value` so the wire shape is preserved exactly without
+// re-deriving the schema's own enums here. Fields we add carry `fd_` prefix.
+// ---------------------------------------------------------------------------
+
+/// Projection of `agent_client_protocol_schema::v1::NewSessionRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionNewParams {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<serde_json::Value>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::NewSessionResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionNewResult {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_options: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::PromptRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPromptParams {
+    pub session_id: String,
+    /// Content blocks; each value keeps the ACP `{ "type": ... }` shape verbatim.
+    pub prompt: Vec<serde_json::Value>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::StopReason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    EndTurn,
+    MaxTokens,
+    MaxTurnRequests,
+    Refusal,
+    Cancelled,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::PromptResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPromptResult {
+    pub stop_reason: StopReason,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::CancelNotification`
+/// (the `session/cancel` notification; it has no response).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCancelParams {
+    pub session_id: String,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::ToolCallStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+/// Projection of a tool call (`ToolCall` / `ToolCallUpdate`) with our `fd_`
+/// duration extensions used by the event table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedToolCall {
+    /// The ACP `sessionUpdate` discriminator, kept for wire round-trip fidelity.
+    #[serde(rename = "sessionUpdate")]
+    pub session_update: String,
+    pub tool_call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ToolCallStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_finished_at: Option<i64>,
+}
+
+/// Projected `SessionUpdate` union: text chunk, tool call, or preserved unknown.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEventKind {
+    /// `user_message_chunk` / `agent_message_chunk` / `agent_thought_chunk`.
+    Text(serde_json::Value),
+    /// `tool_call` / `tool_call_update` projected into the five-element shape.
+    ToolCall(Box<ProjectedToolCall>),
+    /// Any other ACP update kind, preserved verbatim (never dropped).
+    Unknown(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for SessionEventKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(classify_session_update(value))
+    }
+}
+
+impl Serialize for SessionEventKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Text(value) | Self::Unknown(value) => value.serialize(serializer),
+            Self::ToolCall(tool_call) => tool_call.serialize(serializer),
+        }
+    }
+}
+
+fn classify_session_update(value: serde_json::Value) -> SessionEventKind {
+    match value.get("sessionUpdate").and_then(|v| v.as_str()) {
+        Some("user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk") => {
+            SessionEventKind::Text(value)
+        }
+        Some("tool_call" | "tool_call_update") => {
+            match serde_json::from_value::<ProjectedToolCall>(value.clone()) {
+                Ok(tool_call) => SessionEventKind::ToolCall(Box::new(tool_call)),
+                Err(_) => SessionEventKind::Unknown(value),
+            }
+        }
+        _ => SessionEventKind::Unknown(value),
+    }
+}
+
+/// Projection of `agent_client_protocol_schema::v1::SessionNotification`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionNotification {
+    pub session_id: String,
+    pub update: SessionEventKind,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::RequestPermissionRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPermissionParams {
+    pub session_id: String,
+    pub tool_call: serde_json::Value,
+    pub options: Vec<serde_json::Value>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::RequestPermissionResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPermissionResult {
+    pub outcome: serde_json::Value,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
 /// Errors returned while decoding an initialize result.
 #[derive(Debug)]
 pub enum AcpError {
@@ -92,6 +284,8 @@ pub enum AcpError {
     InvalidResult(String),
     /// The initialize request could not be serialized to JSON.
     SerializeRequest(serde_json::Error),
+    /// A generic JSON-RPC result could not be deserialized into the target type.
+    DecodeResult(String),
 }
 
 impl fmt::Display for AcpError {
@@ -105,6 +299,7 @@ impl fmt::Display for AcpError {
             Self::SerializeRequest(error) => {
                 write!(f, "cannot serialize initialize request: {error}")
             }
+            Self::DecodeResult(msg) => write!(f, "cannot decode result: {msg}"),
         }
     }
 }
@@ -204,6 +399,65 @@ pub fn initialize_request_line() -> Result<String, AcpError> {
 
 fn serialize_request_line<T: serde::Serialize>(request: &T) -> Result<String, AcpError> {
     serde_json::to_string(request).map_err(AcpError::SerializeRequest)
+}
+
+/// Encode one generic JSON-RPC request line with the given method, params and id.
+///
+/// Used by the session methods (session/new, session/prompt, ...) whose wire
+/// shape is a JSON-RPC 2.0 request object.
+pub fn encode_request_line(
+    method: &str,
+    params: &serde_json::Value,
+    id: i64,
+) -> Result<String, AcpError> {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    serde_json::to_string(&request).map_err(AcpError::SerializeRequest)
+}
+
+/// Decode one generic JSON-RPC response line into `T`.
+///
+/// Validates the envelope (`jsonrpc: "2.0"`, matching id, no non-null `error`)
+/// before deserializing the `result` field into the caller's projection type.
+pub fn decode_response_with_id<T: DeserializeOwned>(
+    text: &str,
+    expected_id: i64,
+) -> Result<T, AcpError> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(AcpError::InvalidJson)?;
+    decode_response_value_with_id(value, expected_id)
+}
+
+fn decode_response_value_with_id<T: DeserializeOwned>(
+    value: serde_json::Value,
+    expected_id: i64,
+) -> Result<T, AcpError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| AcpError::InvalidEnvelope("response is not an object".to_owned()))?;
+    if object.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Err(AcpError::InvalidEnvelope(
+            "missing or invalid jsonrpc version".to_owned(),
+        ));
+    }
+    let id = object
+        .get("id")
+        .ok_or_else(|| AcpError::InvalidEnvelope("missing id".to_owned()))?;
+    if id != &serde_json::json!(expected_id) {
+        return Err(AcpError::UnexpectedId);
+    }
+    if let Some(error) = object.get("error") {
+        if !error.is_null() {
+            return Err(AcpError::RpcError(error.to_string()));
+        }
+    }
+    let result = object
+        .get("result")
+        .ok_or_else(|| AcpError::InvalidEnvelope("missing result".to_owned()))?;
+    serde_json::from_value(result.clone()).map_err(|error| AcpError::DecodeResult(error.to_string()))
 }
 
 #[cfg(test)]
@@ -380,5 +634,352 @@ mod tests {
             assert!(Error::source(&error).is_none());
             assert!(!error.to_string().is_empty());
         }
+    }
+
+    // ---- session method projections ----
+
+    #[test]
+    fn session_new_params_round_trip_keeps_all_schema_fields() {
+        let params = SessionNewParams {
+            cwd: "/home/dev/project".to_owned(),
+            additional_directories: vec!["/home/dev/lib".to_owned()],
+            mcp_servers: vec![serde_json::json!({"name": "git"})],
+            system_prompt: Some(serde_json::json!({"type": "text", "text": "be concise"})),
+            meta: Some(serde_json::json!({"trace": 7})),
+        };
+        let wire = serde_json::to_string(&params).expect("serialize session new params");
+        let value: serde_json::Value = serde_json::from_str(&wire).expect("valid json");
+        assert_eq!(value["cwd"], "/home/dev/project");
+        assert_eq!(value["additionalDirectories"][0], "/home/dev/lib");
+        assert_eq!(value["mcpServers"][0]["name"], "git");
+        assert_eq!(value["systemPrompt"]["text"], "be concise");
+        assert_eq!(value["_meta"]["trace"], 7);
+        let back: SessionNewParams = serde_json::from_str(&wire).expect("deserialize");
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn session_new_params_omits_empty_and_none_fields() {
+        let params = SessionNewParams {
+            cwd: "/".to_owned(),
+            additional_directories: Vec::new(),
+            mcp_servers: Vec::new(),
+            system_prompt: None,
+            meta: None,
+        };
+        let value = serde_json::to_value(&params).expect("serialize");
+        assert_eq!(value, serde_json::json!({"cwd": "/"}));
+    }
+
+    #[test]
+    fn session_new_result_round_trip_keeps_session_id() {
+        let result = SessionNewResult {
+            session_id: "sess-42".to_owned(),
+            modes: Some(serde_json::json!({"currentModeId": "ask"})),
+            config_options: Some(vec![serde_json::json!({"configId": "model"})]),
+            meta: Some(serde_json::json!({"k": 1})),
+        };
+        let wire = serde_json::to_value(&result).expect("serialize");
+        assert_eq!(wire["sessionId"], "sess-42");
+        assert_eq!(wire["modes"]["currentModeId"], "ask");
+        assert_eq!(wire["configOptions"][0]["configId"], "model");
+        assert_eq!(wire["_meta"]["k"], 1);
+        let back: SessionNewResult = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, result);
+    }
+
+    #[test]
+    fn session_new_result_deserializes_minimal_wire() {
+        let result: SessionNewResult = serde_json::from_str(r#"{"sessionId":"s1"}"#)
+            .expect("minimal new session result");
+        assert_eq!(result.session_id, "s1");
+        assert!(result.modes.is_none());
+        assert!(result.config_options.is_none());
+        assert!(result.meta.is_none());
+    }
+
+    #[test]
+    fn session_prompt_params_round_trip_preserves_content_blocks() {
+        let params = SessionPromptParams {
+            session_id: "s1".to_owned(),
+            prompt: vec![
+                serde_json::json!({"type": "text", "text": "hello"}),
+                serde_json::json!({"type": "resource_link", "uri": "file:///x"}),
+            ],
+            meta: None,
+        };
+        let wire = serde_json::to_value(&params).expect("serialize");
+        assert_eq!(wire["sessionId"], "s1");
+        assert_eq!(wire["prompt"][0]["type"], "text");
+        assert_eq!(wire["prompt"][1]["type"], "resource_link");
+        assert!(wire.get("_meta").is_none());
+        let back: SessionPromptParams = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn session_prompt_result_wire_uses_snake_case_stop_reason() {
+        for (reason, wire) in [
+            (StopReason::EndTurn, "end_turn"),
+            (StopReason::MaxTokens, "max_tokens"),
+            (StopReason::MaxTurnRequests, "max_turn_requests"),
+            (StopReason::Refusal, "refusal"),
+            (StopReason::Cancelled, "cancelled"),
+        ] {
+            let result = SessionPromptResult {
+                stop_reason: reason,
+                meta: None,
+            };
+            let value = serde_json::to_value(&result).expect("serialize");
+            assert_eq!(value["stopReason"], wire);
+            let back: SessionPromptResult = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(back, result);
+        }
+    }
+
+    #[test]
+    fn session_cancel_params_round_trip() {
+        let params = SessionCancelParams {
+            session_id: "s1".to_owned(),
+            meta: None,
+        };
+        let wire = serde_json::to_value(&params).expect("serialize");
+        assert_eq!(wire, serde_json::json!({"sessionId": "s1"}));
+        let back: SessionCancelParams = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn session_notification_text_update_round_trips() {
+        let text: serde_json::Value = serde_json::from_str(
+            r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}"#,
+        )
+        .expect("text update");
+        let wire = serde_json::json!({"sessionId":"s1","update":text});
+        let note: SessionNotification = serde_json::from_value(wire.clone()).expect("notification");
+        assert_eq!(note.session_id, "s1");
+        assert!(matches!(&note.update, SessionEventKind::Text(value) if value["content"]["text"] == "hi"));
+        let back = serde_json::to_value(&note).expect("serialize");
+        assert_eq!(back, wire);
+    }
+
+    #[test]
+    fn session_notification_tool_call_projects_five_elements() {
+        let wire = serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "title": "Read file",
+                "name": "read_file",
+                "status": "in_progress",
+                "rawInput": {"path": "/a"},
+                "rawOutput": {"bytes": 12},
+                "fdStartedAt": 100,
+                "fdFinishedAt": 250
+            }
+        });
+        let note: SessionNotification = serde_json::from_value(wire).expect("notification");
+        assert!(matches!(
+            &note.update,
+            SessionEventKind::ToolCall(call)
+                if call.tool_call_id == "tc-1"
+                    && call.name.as_deref() == Some("read_file")
+                    && call.raw_input.as_ref().expect("input")["path"] == "/a"
+                    && call.raw_output.as_ref().expect("output")["bytes"] == 12
+                    && call.status == Some(ToolCallStatus::InProgress)
+                    && call.fd_started_at == Some(100)
+                    && call.fd_finished_at == Some(250)
+        ));
+    }
+
+    #[test]
+    fn session_notification_tool_call_update_variant_is_recognized() {
+        let wire = serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-2",
+                "status": "completed",
+                "fdStartedAt": 10,
+                "fdFinishedAt": 20
+            }
+        });
+        let note: SessionNotification = serde_json::from_value(wire).expect("notification");
+        assert!(matches!(
+            &note.update,
+            SessionEventKind::ToolCall(call)
+                if call.session_update == "tool_call_update"
+                    && call.tool_call_id == "tc-2"
+                    && call.status == Some(ToolCallStatus::Completed)
+                    && call.title.is_none()
+                    && call.name.is_none()
+                    && call.raw_input.is_none()
+                    && call.raw_output.is_none()
+        ));
+        let back = serde_json::to_value(&note).expect("serialize");
+        assert_eq!(back["update"]["sessionUpdate"], "tool_call_update");
+    }
+
+    #[test]
+    fn session_notification_unknown_update_is_preserved_verbatim() {
+        let update = serde_json::json!({"sessionUpdate":"plan","plan":{"entries":[1,2]}});
+        let wire = serde_json::json!({"sessionId":"s1","update":update});
+        let note: SessionNotification = serde_json::from_value(wire.clone()).expect("notification");
+        assert!(matches!(&note.update, SessionEventKind::Unknown(value) if value["plan"]["entries"][1] == 2));
+        let back = serde_json::to_value(&note).expect("serialize");
+        assert_eq!(back, wire);
+    }
+
+    #[test]
+    fn session_notification_malformed_tool_call_falls_back_to_unknown() {
+        let update = serde_json::json!({"sessionUpdate":"tool_call","title":"no id"});
+        let note: SessionNotification =
+            serde_json::from_value(serde_json::json!({"sessionId":"s1","update":update}))
+                .expect("notification");
+        assert!(matches!(&note.update, SessionEventKind::Unknown(value) if value["title"] == "no id"));
+    }
+
+    #[test]
+    fn session_notification_text_chunks_all_recognized() {
+        for tag in ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk"] {
+            let note: SessionNotification = serde_json::from_value(serde_json::json!({
+                "sessionId": "s1",
+                "update": {"sessionUpdate": tag, "content": {"type": "text", "text": "x"}}
+            }))
+            .expect("notification");
+            assert!(matches!(note.update, SessionEventKind::Text(_)));
+        }
+    }
+
+    #[test]
+    fn request_permission_params_round_trip() {
+        let params = RequestPermissionParams {
+            session_id: "s1".to_owned(),
+            tool_call: serde_json::json!({"toolCallId":"tc-1","status":"pending"}),
+            options: vec![serde_json::json!({
+                "optionId":"allow-once","name":"Allow","kind":"allow_once"
+            })],
+            meta: None,
+        };
+        let wire = serde_json::to_value(&params).expect("serialize");
+        assert_eq!(wire["sessionId"], "s1");
+        assert_eq!(wire["toolCall"]["toolCallId"], "tc-1");
+        assert_eq!(wire["options"][0]["optionId"], "allow-once");
+        let back: RequestPermissionParams = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn request_permission_result_round_trip() {
+        let result = RequestPermissionResult {
+            outcome: serde_json::json!({"outcome":"selected","optionId":"allow-once"}),
+            meta: Some(serde_json::json!({"note":"ok"})),
+        };
+        let wire = serde_json::to_value(&result).expect("serialize");
+        assert_eq!(wire["outcome"]["outcome"], "selected");
+        assert_eq!(wire["_meta"]["note"], "ok");
+        let back: RequestPermissionResult = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, result);
+    }
+
+    // ---- generic JSON-RPC envelope ----
+
+    #[test]
+    fn encode_request_line_builds_valid_envelope() {
+        let params = serde_json::json!({"cwd": "/x"});
+        let line = encode_request_line("session/new", &params, 7).expect("encode request");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(value["jsonrpc"], "2.0");
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["method"], "session/new");
+        assert_eq!(value["params"], params);
+    }
+
+    #[test]
+    fn decode_response_with_id_decodes_typed_result() {
+        let text = r#"{"jsonrpc":"2.0","id":7,"result":{"sessionId":"s-1"}}"#;
+        let result: SessionNewResult = decode_response_with_id(text, 7).expect("decode result");
+        assert_eq!(result.session_id, "s-1");
+    }
+
+    #[test]
+    fn decode_response_with_id_ignores_null_error() {
+        let text = r#"{"jsonrpc":"2.0","id":3,"error":null,"result":{"stopReason":"end_turn"}}"#;
+        let result: SessionPromptResult = decode_response_with_id(text, 3).expect("decode");
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+    }
+
+    #[test]
+    fn decode_response_with_id_rejects_malformed_json() {
+        let error = decode_response_with_id::<SessionNewResult>("nope", 1)
+            .expect_err("invalid json");
+        assert!(matches!(error, AcpError::InvalidJson(_)));
+        assert!(Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn decode_response_with_id_rejects_non_object() {
+        let error = decode_response_with_id::<SessionNewResult>("[]", 1).expect_err("array");
+        assert!(matches!(error, AcpError::InvalidEnvelope(msg) if msg.contains("not an object")));
+    }
+
+    #[test]
+    fn decode_response_with_id_rejects_bad_version() {
+        let error = decode_response_with_id::<SessionNewResult>(r#"{"id":1,"result":{}}"#, 1)
+            .expect_err("bad version");
+        assert!(matches!(error, AcpError::InvalidEnvelope(msg) if msg.contains("jsonrpc version")));
+    }
+
+    #[test]
+    fn decode_response_with_id_rejects_missing_id() {
+        let error = decode_response_with_id::<SessionNewResult>(
+            r#"{"jsonrpc":"2.0","result":{}}"#,
+            1,
+        )
+        .expect_err("missing id");
+        assert!(matches!(error, AcpError::InvalidEnvelope(msg) if msg.contains("missing id")));
+    }
+
+    #[test]
+    fn decode_response_with_id_rejects_id_mismatch() {
+        let error = decode_response_with_id::<SessionNewResult>(
+            r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+            1,
+        )
+        .expect_err("id mismatch");
+        assert!(matches!(error, AcpError::UnexpectedId));
+    }
+
+    #[test]
+    fn decode_response_with_id_rejects_rpc_error() {
+        let error = decode_response_with_id::<SessionNewResult>(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"boom"}}"#,
+            1,
+        )
+        .expect_err("rpc error");
+        assert!(matches!(error, AcpError::RpcError(_)));
+    }
+
+    #[test]
+    fn decode_response_with_id_rejects_missing_result() {
+        let error = decode_response_with_id::<SessionNewResult>(
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            1,
+        )
+        .expect_err("missing result");
+        assert!(matches!(error, AcpError::InvalidEnvelope(msg) if msg.contains("missing result")));
+    }
+
+    #[test]
+    fn decode_result_error_is_typed_and_source_free() {
+        let error = decode_response_with_id::<SessionNewResult>(
+            r#"{"jsonrpc":"2.0","id":1,"result":"bad"}"#,
+            1,
+        )
+        .expect_err("bad result");
+        assert!(matches!(error, AcpError::DecodeResult(_)));
+        assert!(error.to_string().contains("cannot decode result"));
+        assert!(Error::source(&error).is_none());
     }
 }
