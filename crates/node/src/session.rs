@@ -424,19 +424,14 @@ impl SessionManager {
 
     /// Cancel, terminate with SIGTERM → grace → SIGKILL, and release.
     ///
-    /// The cancel notification is best-effort. An agent that already exited on
-    /// its own makes that write fail with `BrokenPipe`, and the session has
-    /// already been removed from `self.sessions` — so returning early would
-    /// skip `terminate_child` and leak an unreaped child (there is no `Drop`
-    /// fallback). Termination therefore runs unconditionally and its result
-    /// takes precedence; the write error is reported only when termination
-    /// itself succeeded.
-    ///
-    /// When the child *is* reaped the close has succeeded: reporting the
-    /// best-effort cancel failure as an error would make the caller emit a
-    /// `Failed` state after `Released` and roll Hub state backwards on a
-    /// session that was closed correctly. The reason is kept as a local
-    /// stderr diagnostic instead.
+    /// The cancel notification is best-effort. Termination always runs, even
+    /// when the agent already exited and that write failed with `BrokenPipe`;
+    /// returning early would leak an unreaped child (there is no `Drop`
+    /// fallback). A reaped child means the close succeeded, so the cancel
+    /// failure is only logged to stderr — returning it as `Err` would make the
+    /// caller emit `Failed` after `Released` and roll Hub state backwards.
+    /// If termination itself fails the session is put back so it stays
+    /// trackable and can be retried.
     pub fn close(&mut self, hub_session_id: &str) -> Result<(), SessionError> {
         self.close_with(hub_session_id, terminate_child)
     }
@@ -444,7 +439,7 @@ impl SessionManager {
     /// Testable core of [`SessionManager::close`]. `terminate` is injectable so
     /// the error-priority rule is observable without relying on real signal
     /// timing.
-    pub(crate) fn close_with(
+    fn close_with(
         &mut self,
         hub_session_id: &str,
         terminate: fn(&mut Child) -> Result<(), SessionError>,
@@ -461,7 +456,10 @@ impl SessionManager {
         .and_then(|params| session.send_notification("session/cancel", &params));
         let terminated = terminate(&mut session.child);
         match terminated {
-            Err(error) => Err(error),
+            Err(error) => {
+                self.sessions.insert(hub_session_id.to_owned(), session);
+                Err(error)
+            }
             Ok(()) => {
                 self.push_state(hub_session_id, SessionState::Released);
                 if let Err(error) = cancel_write {
@@ -822,6 +820,10 @@ mod tests {
 
     fn make_script(tmp: &TmpDir, body: &str) -> PathBuf {
         let path = tmp.file(&unique_id("agent"));
+        let init_line = format!(
+            r#"    *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{AGENT_INIT_RESULT}}}' ;;"#
+        );
+        let body = body.replace("@@INIT@@", &init_line);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         #[cfg(unix)]
         {
@@ -833,11 +835,12 @@ mod tests {
         path
     }
 
+    const AGENT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
+
     fn fake_agent_body(log_path: &Path) -> String {
         fake_agent_body_with_prompt_delay(log_path, 0)
     }
 
-    /// Same agent as `fake_agent_body`, but optionally sleeps before the
     /// Quote a filesystem path for safe interpolation inside a double-quoted
     /// shell string. `$` and backticks are expanded inside `"..."`, so escaping
     /// only `\\` and `"` leaves a temp dir containing `$HOME` pointing the
@@ -859,10 +862,6 @@ mod tests {
     /// Escape text for use **inside** an already single-quoted shell string
     /// (no surrounding quotes added). A `'` cannot appear in a single-quoted
     /// string, so it is closed, escaped and reopened: `'\''`.
-    ///
-    /// This is a different context from [`shell_double_quoted`]; compose the
-    /// two when a path lands in a double-quoted command that itself sits in
-    /// single quotes, rather than leaving one ambiguous `replace` inline.
     fn shell_single_quoted_body(text: &str) -> String {
         text.replace('\'', "'\\''")
     }
@@ -881,9 +880,7 @@ mod tests {
             r#"
 while IFS= read -r line; do
   case "$line" in
-    *'"id":1'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false,"promptCapabilities":{{}},"sessionCapabilities":{{}},"mcpCapabilities":{{}},"auth":{{}}}},"authMethods":[],"agentInfo":null,"_meta":null}}}}'
-      ;;
+    @@INIT@@
     *'"id":2'*)
       printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agent-1"}}}}'
       ;;
@@ -907,11 +904,7 @@ done
     /// structurally invalid result, so `serde_json::from_value` in
     /// `new_session` fails and the `fail_session` cleanup branch is exercised.
     fn fake_agent_body_with_malformed_handshake(bad_id: u8, marker: &Path) -> String {
-        let init_result = if bad_id == 1 {
-            "{}"
-        } else {
-            r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#
-        };
+        let init_result = if bad_id == 1 { "{}" } else { AGENT_INIT_RESULT };
         let new_result = if bad_id == 2 {
             "{}"
         } else {
@@ -989,7 +982,7 @@ done
             &tmp,
             r#"while IFS= read -r line; do
   case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    @@INIT@@
     *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}'; exit 0 ;;
   esac
 done
@@ -1048,9 +1041,9 @@ done
             &format!(
                 r#"while IFS= read -r line; do
   case "$line" in
-    *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false,"promptCapabilities":{{}},"sessionCapabilities":{{}},"mcpCapabilities":{{}},"auth":{{}}}},"authMethods":[],"agentInfo":null,"_meta":null}}}}' ;;
+    @@INIT@@
     *'"id":2'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agent-1"}}}}' ;;
-    *'"session/cancel"'*) printf '%s\n' "$line" >> "{log}" ;;
+    *'"session/cancel"'*) printf '%s\n' "$line" >> "{log}"; exit 0 ;;
   esac
 done
 "#
@@ -1063,15 +1056,16 @@ done
             script.to_string_lossy().into_owned(),
         )
         .unwrap();
-        mgr.close_with("s", |_| Ok(())).unwrap();
-        let mut recorded = String::new();
-        for _ in 0..100 {
-            recorded = fs::read_to_string(&seen).unwrap_or_default();
-            if !recorded.is_empty() {
-                break;
-            }
-            std::thread::sleep(StdDuration::from_millis(20));
-        }
+        // Reap through the real terminator so this test leaves no child behind;
+        // `|_| Ok(())` would drop the `Child` without waiting for it.
+        mgr.close("s").unwrap();
+        wait_for(|| {
+            fs::read_to_string(&seen)
+                .unwrap_or_default()
+                .contains(r#""method":"session/cancel""#)
+        })
+        .await;
+        let recorded = fs::read_to_string(&seen).unwrap_or_default();
         assert!(
             recorded.contains(r#""method":"session/cancel""#),
             "close must send a session/cancel notification, log was: {recorded:?}"
@@ -1087,7 +1081,7 @@ done
             &tmp,
             r#"while IFS= read -r line; do
   case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    @@INIT@@
     *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}'; exit 0 ;;
   esac
 done
@@ -1115,8 +1109,8 @@ done
         );
     }
 
-    /// Session state names emitted so far, in order. One call site keeps both
-    /// the `SessionState` and the non-state arm reachable.
+    /// Session state names emitted so far, in order. Shared by the close tests
+    /// so the `SessionState` and non-state arms have one canonical reader.
     fn collect_states(mgr: &mut SessionManager) -> Vec<String> {
         let mut states = Vec::new();
         for command in mgr.take_outbound() {
@@ -1221,9 +1215,26 @@ done
         mgr.close("hub-1").unwrap();
         assert!(mgr.is_empty());
         let tail = drain(&mut mgr);
-        assert!(tail
+        // Include a known non-state command so the filter's `_ => None` arm
+        // is exercised, not just its `SessionState` arm.
+        let mut mixed = tail.clone();
+        mixed.push(Command::JoinAck(protocol::JoinAckPacket {
+            ok: true,
+            error: None,
+        }));
+        let states: Vec<&str> = mixed
             .iter()
-            .any(|c| matches!(c, Command::SessionState { state, .. } if state == "Released")));
+            .filter_map(|c| match c {
+                Command::SessionState { state, .. } => Some(state.as_str()),
+                _ => None,
+            })
+            .collect();
+        let last_state = states.last().copied();
+        assert_eq!(
+            last_state,
+            Some("Released"),
+            "Released must be the final state after close; got states {tail:?}"
+        );
     }
 
     fn expect_protocol_error<T>(result: Result<T, SessionError>, expected: &str) -> String {
@@ -1623,7 +1634,7 @@ done
             &tmp,
             r#"while IFS= read -r line; do
   case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    @@INIT@@
     *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
     *'"session/prompt"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}' ;;
   esac
@@ -1652,7 +1663,7 @@ done
             &tmp,
             r#"while IFS= read -r line; do
   case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    @@INIT@@
     *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
   esac
 done
@@ -1700,7 +1711,7 @@ done
             &tmp,
             r#"while IFS= read -r line; do
   case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    @@INIT@@
     *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":99,"result":{"sessionId":"agent-1"}}' ;;
   esac
 done
