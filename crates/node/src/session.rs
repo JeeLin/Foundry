@@ -1107,10 +1107,15 @@ done
             !states.contains(&"Released".to_owned()),
             "a failed termination must not report Released, got {states:?}"
         );
+        assert_eq!(
+            mgr.len(),
+            1,
+            "a failed termination must keep the session retrievable in the map"
+        );
     }
 
     /// Session state names emitted so far, in order. Shared by the close tests
-    /// so the `SessionState` and non-state arms have one canonical reader.
+    /// so state extraction has one canonical reader.
     fn collect_states(mgr: &mut SessionManager) -> Vec<String> {
         let mut states = Vec::new();
         for command in mgr.take_outbound() {
