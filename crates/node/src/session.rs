@@ -177,15 +177,15 @@ pub fn parse_agent_line(line: &str) -> Result<ParsedAgentLine, SessionError> {
     }
 }
 
-/// Default local policy: select the first offered option, or cancel when no
-/// option is offered. No Hub state is consulted.
-/// JSON-serialization failures are always a local projection/transport bug,
-/// never a remote protocol rejection; one place keeps the error kind distinct
-/// from timeout and write failures.
+/// Map JSON encode/decode failures to `Protocol`, distinct from timeout/write
+/// failures. Decoding can fail on an agent's malformed reply, so this error
+/// kind is not necessarily a local bug.
 fn protocol_error(error: impl std::fmt::Display) -> SessionError {
     SessionError::Protocol(error.to_string())
 }
 
+/// Default local policy: select the first offered option, or cancel when no
+/// option is offered. No Hub state is consulted.
 fn default_policy(params: &RequestPermissionParams) -> RequestPermissionResult {
     let outcome = match params.options.first() {
         Some(option) => serde_json::json!({"outcome": "selected", "optionId": option}),
@@ -431,21 +431,47 @@ impl SessionManager {
     /// fallback). Termination therefore runs unconditionally and its result
     /// takes precedence; the write error is reported only when termination
     /// itself succeeded.
+    ///
+    /// When the child *is* reaped the close has succeeded: reporting the
+    /// best-effort cancel failure as an error would make the caller emit a
+    /// `Failed` state after `Released` and roll Hub state backwards on a
+    /// session that was closed correctly. The reason is kept as a local
+    /// stderr diagnostic instead.
     pub fn close(&mut self, hub_session_id: &str) -> Result<(), SessionError> {
+        self.close_with(hub_session_id, terminate_child)
+    }
+
+    /// Testable core of [`SessionManager::close`]. `terminate` is injectable so
+    /// the error-priority rule is observable without relying on real signal
+    /// timing.
+    pub(crate) fn close_with(
+        &mut self,
+        hub_session_id: &str,
+        terminate: fn(&mut Child) -> Result<(), SessionError>,
+    ) -> Result<(), SessionError> {
         let mut session = self
             .sessions
             .remove(hub_session_id)
             .ok_or_else(|| SessionError::Unknown(hub_session_id.to_owned()))?;
-        let notified = serde_json::to_value(&acp::SessionCancelParams {
+        let cancel_write = serde_json::to_value(&acp::SessionCancelParams {
             session_id: session.agent_session_id.clone(),
             meta: None,
         })
         .map_err(protocol_error)
         .and_then(|params| session.send_notification("session/cancel", &params));
-        let terminated = terminate_child(&mut session.child);
-        self.push_state(hub_session_id, SessionState::Released);
-        terminated?;
-        notified
+        let terminated = terminate(&mut session.child);
+        match terminated {
+            Err(error) => Err(error),
+            Ok(()) => {
+                self.push_state(hub_session_id, SessionState::Released);
+                if let Err(error) = cancel_write {
+                    eprintln!(
+                        "fdcli: session {hub_session_id} released; cancel notification failed: {error}"
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Drain reader-thread signals into queued Hub frames.
@@ -812,7 +838,6 @@ mod tests {
     }
 
     /// Same agent as `fake_agent_body`, but optionally sleeps before the
-    /// `id:3` prompt response so long-turn timeouts are falsifiable.
     /// Quote a filesystem path for safe interpolation inside a double-quoted
     /// shell string. `$` and backticks are expanded inside `"..."`, so escaping
     /// only `\\` and `"` leaves a temp dir containing `$HOME` pointing the
@@ -831,6 +856,20 @@ mod tests {
         escaped
     }
 
+    /// Escape text for use **inside** an already single-quoted shell string
+    /// (no surrounding quotes added). A `'` cannot appear in a single-quoted
+    /// string, so it is closed, escaped and reopened: `'\''`.
+    ///
+    /// This is a different context from [`shell_double_quoted`]; compose the
+    /// two when a path lands in a double-quoted command that itself sits in
+    /// single quotes, rather than leaving one ambiguous `replace` inline.
+    fn shell_single_quoted_body(text: &str) -> String {
+        text.replace('\'', "'\\''")
+    }
+
+    /// Agent that answers `id:1` (initialize) / `id:2` (session/new), echoes
+    /// the prompt's events, and `id:3` after an optional delay so long-turn
+    /// timeouts are falsifiable.
     fn fake_agent_body_with_prompt_delay(log_path: &Path, prompt_delay_secs: u32) -> String {
         let log = shell_double_quoted(log_path);
         let prompt_delay = if prompt_delay_secs > 0 {
@@ -852,6 +891,9 @@ while IFS= read -r line; do
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session_notification","params":{{"sessionId":"agent-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"hello"}}}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session_notification","params":{{"sessionId":"agent-1","update":{{"sessionUpdate":"tool_call","toolCallId":"t1","title":"grep","status":"in_progress","rawInput":{{"q":1}},"rawOutput":{{"o":2}},"fdStartedAt":100,"fdFinishedAt":200}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/request_permission","id":77,"params":{{"sessionId":"agent-1","toolCall":{{"toolCallId":"t1","title":"grep","status":"in_progress"}},"options":[{{"optionId":"allow","kind":"allow_once","name":"Allow","description":"d"}}]}}}}'
+      # `|| exit 9` keeps a failed log write loud: the compound command would
+      # otherwise only set a status, and tests that rely on the log to observe
+      # behaviour would silently pass with nothing recorded.
       printf '%s\n' "$line" >> "{log}" || exit 9
       {prompt_delay}      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
       ;;
@@ -877,10 +919,11 @@ done
         };
         // The trap is an observable side effect of SIGTERM: only `fail_session`
         // sends it, so the marker file distinguishes "cleanup happened" from
-        // "the function merely returned Err". The body is single-quoted in
-        // shell, so `'` must be escaped as the `'\''` dance — otherwise a temp
-        // path containing a quote yields `sh: Unterminated quoted string`.
-        let marker_path = shell_double_quoted(marker).replace('\'', "'\\''");
+        // "the function merely returned Err". The path is expanded inside
+        // `"..."` (double-quote escaping) and that command sits in a
+        // single-quoted trap string (single-quote escaping); both contexts are
+        // escaped explicitly instead of by one ambiguous inline `replace`.
+        let marker_path = shell_single_quoted_body(&shell_double_quoted(marker));
         // `exit 0` makes the child end inside the trap rather than returning to
         // `read`. It does not save any grace period: `terminate_child_with`
         // calls `try_wait` first and returns as soon as the child is reaped.
@@ -913,16 +956,32 @@ done
             quoted, r#"/tmp/a\$b\`c\\d\"e"#,
             "every shell-expanded character must be backslash-escaped"
         );
-        assert!(
-            !quoted.contains("$b") || quoted.contains(r"\$b"),
-            "$ must be escaped so the shell cannot expand the temp path: {quoted}"
+    }
+
+    #[test]
+    fn shell_single_quoted_body_closes_escapes_and_reopens() {
+        assert_eq!(shell_single_quoted_body("/tmp/plain"), "/tmp/plain");
+        assert_eq!(
+            shell_single_quoted_body("/tmp/has'quote"),
+            r"/tmp/has'\''quote",
+            "a quote must close, escape and reopen the single-quoted string"
         );
+        // The composition used by the malformed fixture must stay parseable by
+        // sh with a path that needs both contexts escaped.
+        let composed =
+            shell_single_quoted_body(&shell_double_quoted(Path::new("/tmp/ha's $HOME`x`")));
+        assert_eq!(composed, r"/tmp/ha'\''s \$HOME\`x\`");
     }
 
     /// An agent may exit on its own right after `session/new`, while the parent
     /// still holds the write end of its stdin pipe. `close()` must still reap
     /// that child: it removes the session from the map first, so an early
     /// return on the failed cancel write would leak an unreaped process.
+    ///
+    /// A reaped child means the close *succeeded*: the failed best-effort
+    /// cancel write is a stderr diagnostic, not a `Failed` state. Rust's std
+    /// ignores `SIGPIPE` on Unix, so the write surfaces as `EPIPE` rather than
+    /// killing this test process.
     #[tokio::test]
     async fn close_reaps_child_that_already_exited() {
         let tmp = TmpDir::new();
@@ -949,10 +1008,19 @@ done
         // The cancel write now hits a closed pipe; cleanup must still run.
         let result = mgr.close("s");
         assert!(
-            matches!(result, Err(SessionError::Write(_))),
-            "the failed cancel write must be reported, got {result:?}"
+            result.is_ok(),
+            "a reaped child means close succeeded even when the cancel write failed: {result:?}"
         );
         assert!(mgr.is_empty(), "session must be released from the map");
+        let states = collect_states(&mut mgr);
+        assert!(
+            states.contains(&"Released".to_owned()),
+            "close must report Released, got {states:?}"
+        );
+        assert!(
+            !states.contains(&"Failed".to_owned()),
+            "a reaped child must never be reported Failed; that rolls Hub state back: {states:?}"
+        );
         let alive = std::process::Command::new("sh")
             .args([
                 "-c",
@@ -965,6 +1033,98 @@ done
             "GONE",
             "close() must reap the child even when the cancel write fails"
         );
+    }
+
+    /// `close()` must actually send `session/cancel` before terminating. Only a
+    /// fixture that records the received line proves it: asserting on reap
+    /// alone stays green when the notification is deleted.
+    #[tokio::test]
+    async fn close_sends_cancel_notification() {
+        let tmp = TmpDir::new();
+        let seen = tmp.path().join("cancel-seen.log");
+        let log = shell_double_quoted(&seen);
+        let script = make_script(
+            &tmp,
+            &format!(
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false,"promptCapabilities":{{}},"sessionCapabilities":{{}},"mcpCapabilities":{{}},"auth":{{}}}},"authMethods":[],"agentInfo":null,"_meta":null}}}}' ;;
+    *'"id":2'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agent-1"}}}}' ;;
+    *'"session/cancel"'*) printf '%s\n' "$line" >> "{log}" ;;
+  esac
+done
+"#
+            ),
+        );
+        let mut mgr = SessionManager::new();
+        mgr.new_session(
+            "s".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        mgr.close_with("s", |_| Ok(())).unwrap();
+        let mut recorded = String::new();
+        for _ in 0..100 {
+            recorded = fs::read_to_string(&seen).unwrap_or_default();
+            if !recorded.is_empty() {
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(20));
+        }
+        assert!(
+            recorded.contains(r#""method":"session/cancel""#),
+            "close must send a session/cancel notification, log was: {recorded:?}"
+        );
+    }
+
+    /// Termination failure must win over a failed cancel write: reporting the
+    /// write error would hide that the child was never reaped.
+    #[tokio::test]
+    async fn close_prefers_terminate_error_over_cancel_write_error() {
+        let tmp = TmpDir::new();
+        let script = make_script(
+            &tmp,
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}'; exit 0 ;;
+  esac
+done
+"#,
+        );
+        let mut mgr = SessionManager::new();
+        mgr.new_session(
+            "s".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        std::thread::sleep(StdDuration::from_millis(400));
+        let result = mgr.close_with("s", |_| {
+            Err(SessionError::Terminate("signal failed".to_owned()))
+        });
+        assert!(
+            matches!(result, Err(SessionError::Terminate(_))),
+            "terminate failure must take precedence over the cancel write error, got {result:?}"
+        );
+        let states = collect_states(&mut mgr);
+        assert!(
+            !states.contains(&"Released".to_owned()),
+            "a failed termination must not report Released, got {states:?}"
+        );
+    }
+
+    /// Session state names emitted so far, in order. One call site keeps both
+    /// the `SessionState` and the non-state arm reachable.
+    fn collect_states(mgr: &mut SessionManager) -> Vec<String> {
+        let mut states = Vec::new();
+        for command in mgr.take_outbound() {
+            if let Command::SessionState { state, .. } = command {
+                states.push(state);
+            }
+        }
+        states
     }
 
     fn allow_policy(_params: &RequestPermissionParams) -> RequestPermissionResult {
