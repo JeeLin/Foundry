@@ -963,7 +963,7 @@ mod tests {
     /// commands. Fixtures are written once in shell syntax and shared by both
     /// platforms; four constructs do not carry over to `cmd.exe`:
     ///   * `cat >/dev/null; ` drains stdin — the Windows wrapper already does
-    ///     that with `type con >nul`, so drop it.
+    ///     that with `find /v "" >nul`, so drop it.
     ///
     ///   * `; ` is not a command separator in `cmd.exe` — use a newline.
     ///

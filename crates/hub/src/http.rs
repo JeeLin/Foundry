@@ -989,35 +989,52 @@ async fn create_session(
     .into_response()
 }
 
+/// Shared skeleton for the post/session lifecycle commands (`prompt`,
+/// `cancel`, `close`): authenticate, look up the session's node, then queue
+/// the command built from the validated session id. Keeping the skeleton in
+/// one place means the three handlers cannot drift in their preamble or
+/// error mapping.
+async fn scoped_session_command<F>(
+    state: &AppState,
+    cookies: &Cookies,
+    session_id: &str,
+    build: F,
+) -> Response
+where
+    F: FnOnce(&str) -> protocol::Command,
+{
+    let now = now_or_return!(state);
+    if let Err(response) = require_session(state, cookies, now) {
+        return *response;
+    }
+    let node_id = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.get_session(session_id),
+        storage_error,
+    )) {
+        Some(session) => session.node_id,
+        None => return session_not_found(),
+    };
+    if let Err(response) = queue_node_frame(state, &node_id, build(session_id)) {
+        return *response;
+    }
+    Json(AcceptedPayload { accepted: true }).into_response()
+}
+
 async fn prompt_session(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     Path(session_id): Path<String>,
     cookies: Cookies,
     Json(request): Json<PromptSessionRequest>,
 ) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    let session = match http_try!(with_storage(
-        state.storage.lock(),
-        |storage| storage.get_session(&session_id),
-        storage_error,
-    )) {
-        Some(session) => session,
-        None => return session_not_found(),
-    };
-    if let Err(response) = queue_node_frame(
-        &state,
-        &session.node_id,
+    let text = request.text;
+    scoped_session_command(&state, &cookies, &session_id, move |sid| {
         protocol::Command::SessionPrompt {
-            session_id,
-            text: request.text,
-        },
-    ) {
-        return *response;
-    }
-    Json(AcceptedPayload { accepted: true }).into_response()
+            session_id: sid.to_owned(),
+            text,
+        }
+    })
+    .await
 }
 
 async fn cancel_session(
@@ -1025,26 +1042,12 @@ async fn cancel_session(
     Path(session_id): Path<String>,
     cookies: Cookies,
 ) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    let session = match http_try!(with_storage(
-        state.storage.lock(),
-        |storage| storage.get_session(&session_id),
-        storage_error,
-    )) {
-        Some(session) => session,
-        None => return session_not_found(),
-    };
-    if let Err(response) = queue_node_frame(
-        &state,
-        &session.node_id,
-        protocol::Command::SessionCancel { session_id },
-    ) {
-        return *response;
-    }
-    Json(AcceptedPayload { accepted: true }).into_response()
+    scoped_session_command(&state, &cookies, &session_id, |sid| {
+        protocol::Command::SessionCancel {
+            session_id: sid.to_owned(),
+        }
+    })
+    .await
 }
 
 async fn close_session(
@@ -1052,26 +1055,12 @@ async fn close_session(
     Path(session_id): Path<String>,
     cookies: Cookies,
 ) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    let session = match http_try!(with_storage(
-        state.storage.lock(),
-        |storage| storage.get_session(&session_id),
-        storage_error,
-    )) {
-        Some(session) => session,
-        None => return session_not_found(),
-    };
-    if let Err(response) = queue_node_frame(
-        &state,
-        &session.node_id,
-        protocol::Command::SessionClose { session_id },
-    ) {
-        return *response;
-    }
-    Json(AcceptedPayload { accepted: true }).into_response()
+    scoped_session_command(&state, &cookies, &session_id, |sid| {
+        protocol::Command::SessionClose {
+            session_id: sid.to_owned(),
+        }
+    })
+    .await
 }
 
 /// Effective liveness of a stored device: the connection that registered it

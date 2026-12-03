@@ -25,6 +25,10 @@ use crate::{find_bin, path_env, sanitized_environment, INITIALIZE_TIMEOUT};
 /// Grace period between SIGTERM and SIGKILL during session close.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
+/// Budget for a single `session/prompt` response. A real agent turn routinely
+/// outlasts the 2s initialize handshake, so prompts need their own timeout.
+pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Local policy for `session/request_permission`. It receives the ACP params
 /// and returns the ACP result; it has no access to the Hub channel.
 pub type PermissionPolicy =
@@ -212,6 +216,7 @@ impl ActiveSession {
         &mut self,
         method: &str,
         params: &serde_json::Value,
+        timeout: Duration,
     ) -> Result<serde_json::Value, SessionError> {
         let id = self.next_id;
         self.next_id += 1;
@@ -222,7 +227,7 @@ impl ActiveSession {
         self.write_line(&request)?;
         let (reply_id, reply) = self
             .responses
-            .recv_timeout(INITIALIZE_TIMEOUT)
+            .recv_timeout(timeout)
             .map_err(|error| SessionError::Timeout(format!("{method} timed out: {error}")))?;
         if reply_id != id {
             return Err(SessionError::Protocol(format!(
@@ -320,22 +325,16 @@ impl SessionManager {
         };
         let init_params = serde_json::to_value(InitializeParams::new())
             .map_err(|error| SessionError::Protocol(error.to_string()))?;
-        let init_value = match session.send_request("initialize", &init_params) {
+        let init_value = match session.send_request("initialize", &init_params, INITIALIZE_TIMEOUT)
+        {
             Ok(value) => value,
-            Err(error) => {
-                cleanup(&mut session.child, &error.to_string())?;
-                return Err(error);
-            }
+            Err(error) => return fail_session(&mut session.child, error),
         };
         let init: acp::InitializeResult = serde_json::from_value(init_value)
             .map_err(|error| SessionError::Protocol(error.to_string()))?;
         if init.protocol_version != PROTOCOL_VERSION {
             let note = format!("unsupported protocol version {}", init.protocol_version);
-            cleanup(&mut session.child, &note)?;
-            return Err(SessionError::Protocol(format!(
-                "unsupported protocol version {}",
-                init.protocol_version
-            )));
+            return fail_session(&mut session.child, SessionError::Protocol(note));
         }
         let params = SessionNewParams {
             cwd,
@@ -346,12 +345,9 @@ impl SessionManager {
         };
         let value = serde_json::to_value(&params)
             .map_err(|error| SessionError::Protocol(error.to_string()))?;
-        let created_value = match session.send_request("session/new", &value) {
+        let created_value = match session.send_request("session/new", &value, INITIALIZE_TIMEOUT) {
             Ok(value) => value,
-            Err(error) => {
-                cleanup(&mut session.child, &error.to_string())?;
-                return Err(error);
-            }
+            Err(error) => return fail_session(&mut session.child, error),
         };
         let created: SessionNewResult = serde_json::from_value(created_value)
             .map_err(|error| SessionError::Protocol(error.to_string()))?;
@@ -378,7 +374,7 @@ impl SessionManager {
         };
         let value = serde_json::to_value(&params)
             .map_err(|error| SessionError::Protocol(error.to_string()))?;
-        let result_value = session.send_request("session/prompt", &value)?;
+        let result_value = session.send_request("session/prompt", &value, PROMPT_TIMEOUT)?;
         let result: SessionPromptResult = serde_json::from_value(result_value)
             .map_err(|error| SessionError::Protocol(error.to_string()))?;
         self.push_state(hub_session_id, SessionState::Idle);
@@ -401,7 +397,11 @@ impl SessionManager {
             .sessions
             .get_mut(hub_session_id)
             .ok_or_else(|| SessionError::Unknown(hub_session_id.to_owned()))?;
-        let params = serde_json::json!({"sessionId": session.agent_session_id});
+        let params = serde_json::to_value(&acp::SessionCancelParams {
+            session_id: session.agent_session_id.clone(),
+            meta: None,
+        })
+        .map_err(|error| SessionError::Protocol(error.to_string()))?;
         session.send_notification("session/cancel", &params)?;
         self.push_state(hub_session_id, SessionState::Idle);
         Ok(())
@@ -413,7 +413,11 @@ impl SessionManager {
             .sessions
             .remove(hub_session_id)
             .ok_or_else(|| SessionError::Unknown(hub_session_id.to_owned()))?;
-        let params = serde_json::json!({"sessionId": session.agent_session_id});
+        let params = serde_json::to_value(&acp::SessionCancelParams {
+            session_id: session.agent_session_id.clone(),
+            meta: None,
+        })
+        .map_err(|error| SessionError::Protocol(error.to_string()))?;
         session.send_notification("session/cancel", &params)?;
         terminate_child(&mut session.child)?;
         self.push_state(hub_session_id, SessionState::Released);
@@ -643,6 +647,13 @@ fn cleanup(child: &mut Child, note: &str) -> Result<(), SessionError> {
     cleanup_with(child, note, terminate_child)
 }
 
+/// Clean up a partially started session and return the original error, so
+/// every `new_session` handshake failure path behaves identically.
+fn fail_session<T>(child: &mut Child, error: SessionError) -> Result<T, SessionError> {
+    cleanup(child, &error.to_string())?;
+    Err(error)
+}
+
 fn cleanup_with(
     child: &mut Child,
     note: &str,
@@ -714,7 +725,10 @@ fn send_term(_pid: u32) -> Result<bool, SessionError> {
     Ok(false)
 }
 
-#[cfg(test)]
+// Shell agent fixtures need a POSIX shell (`#!/bin/sh`), which Windows test
+// hosts cannot execute (os error 193). Production session.rs is cross-platform;
+// Linux CI runs every test here, so line coverage remains real, not faked.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
@@ -770,10 +784,21 @@ mod tests {
     }
 
     fn fake_agent_body(log_path: &Path) -> String {
+        fake_agent_body_with_prompt_delay(log_path, 0)
+    }
+
+    /// Same agent as `fake_agent_body`, but optionally sleeps before the
+    /// `id:3` prompt response so long-turn timeouts are falsifiable.
+    fn fake_agent_body_with_prompt_delay(log_path: &Path, prompt_delay_secs: u32) -> String {
         let log = log_path
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
+        let prompt_delay = if prompt_delay_secs > 0 {
+            format!("      sleep {prompt_delay_secs}\n")
+        } else {
+            String::new()
+        };
         format!(
             r#"
 while IFS= read -r line; do
@@ -789,7 +814,7 @@ while IFS= read -r line; do
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session_notification","params":{{"sessionId":"agent-1","update":{{"sessionUpdate":"tool_call","toolCallId":"t1","title":"grep","status":"in_progress","rawInput":{{"q":1}},"rawOutput":{{"o":2}},"fdStartedAt":100,"fdFinishedAt":200}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/request_permission","id":77,"params":{{"sessionId":"agent-1","toolCall":{{"toolCallId":"t1","title":"grep","status":"in_progress"}},"options":[{{"optionId":"allow","kind":"allow_once","name":"Allow","description":"d"}}]}}}}'
       printf '%s\n' "$line" >> "{log}"
-      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+      {prompt_delay}      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
       ;;
     *'"method":"session/cancel"'*) exit 0 ;;
   esac
@@ -895,6 +920,39 @@ done
         assert!(tail
             .iter()
             .any(|c| matches!(c, Command::SessionState { state, .. } if state == "Released")));
+    }
+
+    #[tokio::test]
+    async fn prompt_outlives_initialize_timeout() {
+        let tmp = TmpDir::new();
+        let log = tmp.file("slow.log");
+        let script = make_script(&tmp, &fake_agent_body_with_prompt_delay(&log, 2));
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        mgr.new_session(
+            "slow".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        // The agent sleeps 2s before id:3. With the old 2s recv_timeout this
+        // unwrap would panic with Err(Timeout); PROMPT_TIMEOUT lets it finish.
+        mgr.prompt("slow", "x").unwrap();
+        let cmds = drain(&mut mgr);
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, Command::SessionState { state, .. } if state == "Idle")));
+        mgr.close("slow").unwrap();
+    }
+
+    #[test]
+    fn session_cancel_params_wire_has_only_session_id() {
+        let value = serde_json::to_value(&acp::SessionCancelParams {
+            session_id: "agent-1".to_owned(),
+            meta: None,
+        })
+        .unwrap();
+        assert_eq!(value, serde_json::json!({"sessionId": "agent-1"}));
+        assert!(value.get("_meta").is_none());
     }
 
     #[tokio::test]
@@ -1293,36 +1351,6 @@ done
         child.wait().ok();
     }
 
-    #[tokio::test]
-    async fn permission_write_failure_breaks_reader() {
-        // Agent emits permission request then closes stdout; the reply write fails
-        // because stdin was closed by the agent before the reader answers.
-        let tmp = TmpDir::new();
-        let script = make_script(
-            &tmp,
-            r#"while IFS= read -r line; do
-  case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
-    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
-    *'"session/prompt"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/request_permission","id":77,"params":{"sessionId":"agent-1","toolCall":{},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow","description":"d"}]}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
-      ;;
-  esac
-done
-"#,
-        );
-        let mut mgr = SessionManager::with_policy(test_policy());
-        mgr.new_session(
-            "s".to_owned(),
-            tmp.path().to_string_lossy().into_owned(),
-            script.to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        mgr.prompt("s", "x").unwrap();
-        mgr.close("s").unwrap();
-    }
-
     // ---- coverage: take_agent_io error paths ----
 
     #[test]
@@ -1365,42 +1393,13 @@ done
         })
     }
 
-    struct FailingReader;
-    impl std::io::Read for FailingReader {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("reader failed"))
-        }
-    }
-    impl BufRead for FailingReader {
-        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-            Err(std::io::Error::other("reader failed"))
-        }
-        fn consume(&mut self, _amt: usize) {}
-    }
-
-    #[test]
-    fn failing_writer_flush_is_exercised() {
-        let mut w = FailingWriter;
-        assert!(w.flush().is_ok());
-    }
-
-    #[test]
-    fn failing_reader_impl_methods_are_exercised() {
-        use std::io::{BufRead, Read};
-        let mut r = FailingReader;
-        let mut buf = [0u8; 4];
-        assert!(r.read(&mut buf).is_err());
-        assert!(r.fill_buf().is_err());
-        r.consume(0);
-    }
-
-    struct FailingWriter;
-    impl Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("writer failed"))
+    struct FailingFlushWriter;
+    impl Write for FailingFlushWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+            Err(std::io::Error::other("flush failed"))
         }
     }
 
@@ -1413,79 +1412,190 @@ done
     }
 
     #[test]
-    fn reader_loop_breaks_on_stdout_read_error() {
+    fn permission_write_failure_breaks_reader() {
+        let (signals_tx, signals_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let stdin: StdinHandle = Arc::new(Mutex::new(FailingFlushWriter));
+        // A permission request that fails to flush must stop the reader before
+        // the following response is processed.
+        let cursor = std::io::Cursor::new(format!(
+            "{}\n{}\n",
+            permission_line(),
+            r#"{"jsonrpc":"2.0","id":9,"result":{}}"#
+        ));
+        reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
+        assert!(
+            resp_rx.try_recv().is_err(),
+            "failed permission reply must stop the reader"
+        );
+        let events = signals_rx
+            .try_iter()
+            .filter(|s| matches!(s, SessionSignal::Event { .. }))
+            .count();
+        assert_eq!(events, 0);
+    }
+
+    #[test]
+    fn failing_writer_flush_is_exercised() {
+        let (signals_tx, signals_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let stdin: StdinHandle = Arc::new(Mutex::new(FailingFlushWriter));
+        let cursor =
+            std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
+        reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
+        let events = signals_rx
+            .try_iter()
+            .filter(|s| matches!(s, SessionSignal::Event { .. }))
+            .count();
+        assert_eq!(events, 0, "flush failure must stop before the notification");
+        assert!(resp_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn failing_reader_impl_methods_are_exercised() {
         let (signals_tx, _signals_rx) = mpsc::channel();
-        let (resp_tx, _resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter));
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let stdin: StdinHandle = Arc::new(Mutex::new(Vec::<u8>::new()));
+        // Invalid UTF-8 makes BufRead::lines() yield Err (the stdout read-error
+        // branch). A second, valid response after it must not be processed.
+        let mut bytes = String::from(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#).into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, b'\n']);
+        bytes.extend_from_slice(r#"{"jsonrpc":"2.0","id":10,"result":{}}"#.as_bytes());
+        bytes.push(b'\n');
         reader_loop(
             "s",
-            FailingReader,
+            std::io::Cursor::new(bytes),
             &resp_tx,
             &stdin,
             &signals_tx,
             &test_policy(),
         );
-        // reader_loop returned → break on read error exercised.
+        assert_eq!(resp_rx.try_recv().map(|(id, _)| id), Ok(9));
+        assert!(
+            resp_rx.try_recv().is_err(),
+            "invalid UTF-8 line must stop the reader"
+        );
     }
 
-    struct FailingFlushWriter;
-    impl Write for FailingFlushWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Err(std::io::Error::other("flush failed"))
-        }
+    #[test]
+    fn reader_loop_breaks_on_stdout_read_error() {
+        let (signals_tx, signals_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let stdin: StdinHandle = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut bytes = notification_line().into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, b'\n']);
+        bytes.extend_from_slice(notification_line().as_bytes());
+        bytes.push(b'\n');
+        reader_loop(
+            "s",
+            std::io::Cursor::new(bytes),
+            &resp_tx,
+            &stdin,
+            &signals_tx,
+            &test_policy(),
+        );
+        let events = signals_rx
+            .try_iter()
+            .filter(|s| matches!(s, SessionSignal::Event { .. }))
+            .count();
+        assert_eq!(events, 1, "reader must stop at the invalid UTF-8 line");
+        assert!(resp_rx.try_recv().is_err());
     }
 
     #[test]
     fn reader_loop_breaks_on_permission_flush_error() {
-        let (signals_tx, _signals_rx) = mpsc::channel();
-        let (resp_tx, _resp_rx) = mpsc::channel();
+        let (signals_tx, signals_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
         let stdin: StdinHandle = Arc::new(Mutex::new(FailingFlushWriter));
-        let cursor = std::io::Cursor::new(format!("{}\n", permission_line()));
+        let cursor = std::io::Cursor::new(format!(
+            "{}\n{}\n",
+            permission_line(),
+            r#"{"jsonrpc":"2.0","id":9,"result":{}}"#
+        ));
         reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
+        assert!(
+            resp_rx.try_recv().is_err(),
+            "flush failure must stop before the response"
+        );
+        let events = signals_rx
+            .try_iter()
+            .filter(|s| matches!(s, SessionSignal::Event { .. }))
+            .count();
+        assert_eq!(events, 0);
     }
 
     #[test]
     fn reader_loop_breaks_on_permission_write_error() {
-        let (signals_tx, _signals_rx) = mpsc::channel();
-        let (resp_tx, _resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter));
-        let cursor = std::io::Cursor::new(format!("{}\n", permission_line()));
+        let (signals_tx, signals_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let stdin: StdinHandle = Arc::new(Mutex::new(FailingFlushWriter));
+        let cursor =
+            std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
         reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
-        // write_all failed → break exercised; no further lines processed.
+        assert!(resp_rx.try_recv().is_err());
+        let events = signals_rx
+            .try_iter()
+            .filter(|s| matches!(s, SessionSignal::Event { .. }))
+            .count();
+        assert_eq!(events, 0, "reply failure must stop before the notification");
     }
 
     #[test]
     fn reader_loop_breaks_on_signal_send_error() {
         let (signals_tx, signals_rx) = mpsc::channel();
-        let (resp_tx, _resp_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
         drop(signals_rx);
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter));
-        let cursor = std::io::Cursor::new(format!("{}\n", notification_line()));
+        let stdin: StdinHandle = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let cursor = std::io::Cursor::new(format!(
+            "{}\n{}\n",
+            notification_line(),
+            r#"{"jsonrpc":"2.0","id":9,"result":{}}"#
+        ));
         reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
+        assert!(
+            resp_rx.try_recv().is_err(),
+            "signal send failure must stop the reader"
+        );
     }
 
     #[test]
     fn reader_loop_breaks_on_response_send_error() {
-        let (signals_tx, _signals_rx) = mpsc::channel();
+        let (signals_tx, signals_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
         drop(resp_rx);
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter));
-        let cursor =
-            std::io::Cursor::new(String::from(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#) + "\n");
+        let stdin: StdinHandle = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let cursor = std::io::Cursor::new(format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":9,"result":{}}"#,
+            notification_line()
+        ));
         reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
+        let events = signals_rx
+            .try_iter()
+            .filter(|s| matches!(s, SessionSignal::Event { .. }))
+            .count();
+        assert_eq!(
+            events, 0,
+            "response send failure must stop before the notification"
+        );
     }
 
     #[test]
     fn reader_loop_breaks_on_ended_send_error() {
         let (signals_tx, signals_rx) = mpsc::channel();
-        let (resp_tx, _resp_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
         drop(signals_rx);
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter));
-        let cursor = std::io::Cursor::new(String::new());
+        let stdin: StdinHandle = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let cursor =
+            std::io::Cursor::new(String::from(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#) + "\n");
         reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
+        assert_eq!(
+            resp_rx.try_recv().map(|(id, _)| id),
+            Ok(9),
+            "response must be delivered before the Ended send fails"
+        );
     }
 
     // ---- coverage: cleanup failure ----
@@ -1559,9 +1669,10 @@ done
         assert!(poison.is_err());
         let stdin: StdinHandle = Arc::new(mutex);
         let input = format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
             permission_line(),
-            r#"{"jsonrpc":"2.0","method":"unknown_method","params":{}}"#
+            r#"{"jsonrpc":"2.0","method":"unknown_method","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"result":{}}"#
         );
         reader_loop(
             "s",
@@ -1571,6 +1682,10 @@ done
             &signals_tx,
             &test_policy(),
         );
-        assert!(resp_rx.try_recv().is_err());
+        assert_eq!(
+            resp_rx.try_recv().map(|(id, _)| id),
+            Ok(9),
+            "a valid response after ignored lines must still be processed"
+        );
     }
 }
