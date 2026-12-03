@@ -335,7 +335,7 @@ impl SessionManager {
             Err(error) => {
                 return fail_session(
                     &mut session.child,
-                    SessionError::Protocol(error.to_string()),
+                    SessionError::Protocol(format!("initialize response decode failed: {error}")),
                 );
             }
         };
@@ -361,7 +361,7 @@ impl SessionManager {
             Err(error) => {
                 return fail_session(
                     &mut session.child,
-                    SessionError::Protocol(error.to_string()),
+                    SessionError::Protocol(format!("session/new response decode failed: {error}")),
                 );
             }
         };
@@ -840,7 +840,7 @@ done
     /// Agent that answers `id:1` (initialize) or `id:2` (session/new) with a
     /// structurally invalid result, so `serde_json::from_value` in
     /// `new_session` fails and the `fail_session` cleanup branch is exercised.
-    fn fake_agent_body_with_malformed_handshake(bad_id: u8) -> String {
+    fn fake_agent_body_with_malformed_handshake(bad_id: u8, marker: &Path) -> String {
         let init_result = if bad_id == 1 {
             "{}"
         } else {
@@ -851,8 +851,16 @@ done
         } else {
             r#"{"sessionId":"agent-1"}"#
         };
+        // The trap is an observable side effect of SIGTERM: only `fail_session`
+        // sends it, so the marker file distinguishes "cleanup happened" from
+        // "the function merely returned Err".
+        let marker_path = marker
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         format!(
             r#"
+trap 'echo cleaned > "{marker_path}"' TERM
 while IFS= read -r line; do
   case "$line" in
     *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{init_result}}}' ;;
@@ -963,32 +971,73 @@ done
             .any(|c| matches!(c, Command::SessionState { state, .. } if state == "Released")));
     }
 
+    fn expect_protocol_error<T>(result: Result<T, SessionError>, expected: &str) -> String {
+        match result {
+            Err(SessionError::Protocol(error)) => {
+                assert!(
+                    error.contains(expected),
+                    "expected {expected:?} in {error:?}"
+                );
+                error
+            }
+            Err(other) => {
+                panic!("expected Protocol error containing {expected:?}, got {other:?}")
+            }
+            Ok(_) => panic!("expected Protocol error containing {expected:?}, got a success"),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "expected Protocol error containing")]
+    fn expect_protocol_error_rejects_other_variants() {
+        expect_protocol_error(
+            Err::<(), SessionError>(SessionError::Timeout("slow".to_owned())),
+            "decode failed",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "expected Protocol error containing")]
+    fn expect_protocol_error_rejects_success() {
+        expect_protocol_error(Ok::<(), SessionError>(()), "decode failed");
+    }
+
     #[test]
     fn new_session_cleans_up_on_malformed_initialize_result() {
         let tmp = TmpDir::new();
-        let script = make_script(&tmp, &fake_agent_body_with_malformed_handshake(1));
+        let marker = tmp.path().join("init-cleanup.marker");
+        let script = make_script(&tmp, &fake_agent_body_with_malformed_handshake(1, &marker));
         let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
         let result = mgr.new_session(
             "bad-init".to_owned(),
             tmp.path().to_string_lossy().into_owned(),
             script.to_string_lossy().into_owned(),
         );
-        assert!(matches!(result, Err(SessionError::Protocol(_))));
+        expect_protocol_error(result, "initialize response decode failed");
         assert!(mgr.is_empty());
+        assert!(
+            marker.exists(),
+            "cleanup must SIGTERM the child (marker missing => no cleanup)"
+        );
     }
 
     #[test]
     fn new_session_cleans_up_on_malformed_session_new_result() {
         let tmp = TmpDir::new();
-        let script = make_script(&tmp, &fake_agent_body_with_malformed_handshake(2));
+        let marker = tmp.path().join("new-cleanup.marker");
+        let script = make_script(&tmp, &fake_agent_body_with_malformed_handshake(2, &marker));
         let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
         let result = mgr.new_session(
             "bad-new".to_owned(),
             tmp.path().to_string_lossy().into_owned(),
             script.to_string_lossy().into_owned(),
         );
-        assert!(matches!(result, Err(SessionError::Protocol(_))));
+        expect_protocol_error(result, "session/new response decode failed");
         assert!(mgr.is_empty());
+        assert!(
+            marker.exists(),
+            "cleanup must SIGTERM the child (marker missing => no cleanup)"
+        );
     }
 
     #[tokio::test]
@@ -1003,9 +1052,9 @@ done
             script.to_string_lossy().into_owned(),
         )
         .unwrap();
-        // The agent sleeps 3s before id:3 — comfortably past the old 2s
-        // recv_timeout, so the pre-fix code would panic with Err(Timeout)
-        // instead of flaking. PROMPT_TIMEOUT (30s) lets it finish.
+        // The agent sleeps 3s before id:3 — one second past the old 2s
+        // recv_timeout, so the pre-fix code would hit Err(Timeout) instead of
+        // flaking. The real margin comes from PROMPT_TIMEOUT (30s).
         mgr.prompt("slow", "x").unwrap();
         let cmds = drain(&mut mgr);
         assert!(cmds
@@ -1491,22 +1540,28 @@ done
         r#"{"jsonrpc":"2.0","method":"session_notification","params":{"sessionId":"agent-1","update":{"sessionUpdate":"agent_message_chunk","text":"hi"}}}"#.to_owned()
     }
 
+    /// `write_all(..).and_then(flush)` reports both failure modes through the
+    /// same `is_err()`, so one test loops over them instead of pretending two
+    /// distinct behaviours exist.
     #[test]
-    fn permission_write_failure_breaks_reader() {
-        let (signals_tx, signals_rx) = mpsc::channel();
-        let (resp_tx, resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter { fail_write: true }));
-        // The reply itself cannot be written, so the reader stops before the
-        // following notification is processed.
-        let cursor =
-            std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
-        reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
-        let events = signals_rx
-            .try_iter()
-            .filter(|s| matches!(s, SessionSignal::Event { .. }))
-            .count();
-        assert_eq!(events, 0, "write failure must stop before the notification");
-        assert!(resp_rx.try_recv().is_err());
+    fn permission_reply_failure_breaks_reader_for_write_and_flush() {
+        for fail_write in [true, false] {
+            let (signals_tx, signals_rx) = mpsc::channel();
+            let (resp_tx, resp_rx) = mpsc::channel();
+            let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter { fail_write }));
+            let cursor =
+                std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
+            reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
+            let events = signals_rx
+                .try_iter()
+                .filter(|s| matches!(s, SessionSignal::Event { .. }))
+                .count();
+            assert_eq!(
+                events, 0,
+                "fail_write={fail_write}: reply failure must stop before the notification"
+            );
+            assert!(resp_rx.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -1533,32 +1588,22 @@ done
         assert_eq!(events, 0);
     }
 
+    /// Invalid UTF-8 makes `BufRead::lines()` yield `Err` — the single
+    /// `Err(_) => break` branch. One test observes both channels it guards:
+    /// the event already emitted, and the response/notification after it that
+    /// must not be processed.
     #[test]
-    fn permission_flush_failure_stops_before_notification() {
+    fn reader_loop_breaks_on_read_error_for_events_and_responses() {
         let (signals_tx, signals_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(FailingWriter { fail_write: false }));
-        let cursor =
-            std::io::Cursor::new(format!("{}\n{}\n", permission_line(), notification_line()));
-        reader_loop("s", cursor, &resp_tx, &stdin, &signals_tx, &test_policy());
-        let events = signals_rx
-            .try_iter()
-            .filter(|s| matches!(s, SessionSignal::Event { .. }))
-            .count();
-        assert_eq!(events, 0, "flush failure must stop before the notification");
-        assert!(resp_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn reader_loop_breaks_on_invalid_utf8_line() {
-        let (signals_tx, _signals_rx) = mpsc::channel();
-        let (resp_tx, resp_rx) = mpsc::channel();
         let stdin: StdinHandle = Arc::new(Mutex::new(Vec::<u8>::new()));
-        // Invalid UTF-8 makes BufRead::lines() yield Err (the stdout read-error
-        // branch). A second, valid response after it must not be processed.
-        let mut bytes = String::from(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#).into_bytes();
+        let mut bytes = notification_line().into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#.as_bytes());
         bytes.push(b'\n');
         bytes.extend_from_slice(&[0xff, b'\n']);
+        bytes.extend_from_slice(notification_line().as_bytes());
+        bytes.push(b'\n');
         bytes.extend_from_slice(r#"{"jsonrpc":"2.0","id":10,"result":{}}"#.as_bytes());
         bytes.push(b'\n');
         reader_loop(
@@ -1569,37 +1614,16 @@ done
             &signals_tx,
             &test_policy(),
         );
-        assert_eq!(resp_rx.try_recv().map(|(id, _)| id), Ok(9));
-        assert!(
-            resp_rx.try_recv().is_err(),
-            "invalid UTF-8 line must stop the reader"
-        );
-    }
-
-    #[test]
-    fn reader_loop_breaks_on_stdout_read_error() {
-        let (signals_tx, signals_rx) = mpsc::channel();
-        let (resp_tx, resp_rx) = mpsc::channel();
-        let stdin: StdinHandle = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let mut bytes = notification_line().into_bytes();
-        bytes.push(b'\n');
-        bytes.extend_from_slice(&[0xff, b'\n']);
-        bytes.extend_from_slice(notification_line().as_bytes());
-        bytes.push(b'\n');
-        reader_loop(
-            "s",
-            std::io::Cursor::new(bytes),
-            &resp_tx,
-            &stdin,
-            &signals_tx,
-            &test_policy(),
-        );
         let events = signals_rx
             .try_iter()
             .filter(|s| matches!(s, SessionSignal::Event { .. }))
             .count();
-        assert_eq!(events, 1, "reader must stop at the invalid UTF-8 line");
-        assert!(resp_rx.try_recv().is_err());
+        assert_eq!(events, 1, "only the pre-error notification may emit");
+        assert_eq!(resp_rx.try_recv().map(|(id, _)| id), Ok(9));
+        assert!(
+            resp_rx.try_recv().is_err(),
+            "no response after the read error may be processed"
+        );
     }
 
     #[test]
