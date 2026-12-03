@@ -57,15 +57,18 @@ describe('LoginPanel', () => {
     expect(panel.find('.fd-hint').exists()).toBe(false)
   })
 
-  it('renders first-run token guidance inside the setup form', () => {
+  it('derives all first-run token guidance from the shared constants, with no duplicate', () => {
     const panel = mount(LoginPanel, { props: { initialMode: 'setup' } })
-    const guide = panel.get('.fd-setup-guide').text()
-    expect(guide).toContain('Hub 日志')
-    expect(guide).toContain('setup-token.txt')
-    expect(guide).toContain('0600')
-    expect(guide).toContain('删除')
+    // Single source of truth: the two hint paragraphs come straight from api.ts.
     expect(panel.get('[data-testid="setup-token-file-hint"]').text()).toBe(SETUP_TOKEN_FILE_HINT)
     expect(panel.get('.fd-hint').text()).toBe(SETUP_TOKEN_HINT)
+    const guidance = `${SETUP_TOKEN_HINT} ${SETUP_TOKEN_FILE_HINT}`
+    expect(guidance).toContain('hub: initial setup token')
+    expect(guidance).toContain('setup-token.txt')
+    expect(guidance).toContain('0600')
+    expect(guidance).toContain('删除')
+    // No third hardcoded copy rendered next to the fields.
+    expect(panel.find('.fd-setup-guide').exists()).toBe(false)
   })
 
   it('keeps a single compact card title without repeating the Foundry brand', () => {

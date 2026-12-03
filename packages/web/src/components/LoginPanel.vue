@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { LOGIN_HINT, SETUP_TOKEN_FILE_HINT, SETUP_TOKEN_HINT } from '../api'
+import PasswordToggle from './PasswordToggle.vue'
 
 /** Auth surface the panel can open on; `setup` is the first-run form only. */
 export type AuthMode = 'login' | 'setup'
@@ -137,9 +138,6 @@ function onSetupSubmit() {
       :id="SETUP_FORM_ID"
       @submit.prevent="onSetupSubmit"
     >
-      <p class="fd-setup-guide">
-        token 来源：Hub 日志中的 “hub: initial setup token” 或数据目录 setup-token.txt（权限 0600）；设置密码成功后该文件立即删除。
-      </p>
       <div class="fd-field">
         <label
           class="fd-label"
@@ -170,26 +168,10 @@ function onSetupSubmit() {
             autocomplete="new-password"
             required
           >
-          <button
-            class="fd-password-toggle"
-            type="button"
-            :aria-label="showSetupPassword ? '隐藏密码' : '显示密码'"
-            :aria-pressed="showSetupPassword"
-            @click="toggleSetupPassword"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z" />
-              <circle
-                cx="12"
-                cy="12"
-                r="3"
-              />
-            </svg>
-          </button>
+          <PasswordToggle
+            :visible="showSetupPassword"
+            @toggle="toggleSetupPassword"
+          />
         </div>
       </div>
       <button
@@ -222,26 +204,10 @@ function onSetupSubmit() {
             autocomplete="current-password"
             required
           >
-          <button
-            class="fd-password-toggle"
-            type="button"
-            :aria-label="showPassword ? '隐藏密码' : '显示密码'"
-            :aria-pressed="showPassword"
-            @click="togglePassword"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z" />
-              <circle
-                cx="12"
-                cy="12"
-                r="3"
-              />
-            </svg>
-          </button>
+          <PasswordToggle
+            :visible="showPassword"
+            @toggle="togglePassword"
+          />
         </div>
       </div>
       <button
