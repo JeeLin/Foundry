@@ -1035,6 +1035,29 @@ body {
 }
 
 /* Conversation workspace: one event stream, tool calls as inline cards. */
+.fd-conversation-page {
+  display: grid;
+  gap: var(--fd-space-5);
+  width: 100%;
+  max-width: var(--fd-content-max);
+  margin-inline: auto;
+}
+
+.fd-conversation__new {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--fd-space-3);
+}
+
+.fd-conversation__new .fd-label {
+  width: 100%;
+}
+
+.fd-conversation__new .fd-input {
+  min-width: 12rem;
+}
+
 .fd-page--conversation {
   display: flex;
   flex-direction: column;

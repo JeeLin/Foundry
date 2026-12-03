@@ -13,11 +13,12 @@
 
 ### 1.1 历史 / 增量边界
 
-- 对话页：**HTTP 拉历史 + WebSocket 推增量**。
-- 历史请求：`GET /api/sessions/{id}/events?after={seq}`。
+- 对话页：**HTTP 拉历史 + HTTP 轮询增量（`after=seq`）**。
+- 历史与增量走同一个请求：`GET /api/sessions/{id}/events?after={seq}`。
   - `after=0` = 从第一条开始
-  - 增量：`after=last_seen_seq` 长连接推送 `seq > last_seen_seq` 的事件
-  - 重连先查历史补齐缺口，再用 `seq` 去重
+  - 增量：约 800ms 轮询 `after=last_seen_seq`，只取 `seq > last_seen_seq` 的事件
+  - 轮询复用登录 cookie（`require_session`）；Hub 的 `/ws` 是设备节点专用，不承载 Web 会话事件
+  - 切换会话、登出或卸载页面即停止轮询；结果按 `seq` 去重，单调追加，不因 seq 回归重渲染
 - 页面只认 `seq`（单调递增），不认时间。时间只用来显示。
 - 服务端保证：一条事件一旦分配 `seq`，顺序不再变；重连靠 `seq` 续，不靠时间戳。
 
@@ -119,6 +120,9 @@
 1. **Foundry 发起的**：有标题（第一句前 N 字）+ 创建时间
 2. **agent 原生的**：裸 UUID（无标题、无时间、无消息数）
 
+- **v0.7.0 起**：侧栏会话数据来自 `GET /api/sessions`，每条渲染 `agent_id @ node_id`；
+  点击后 `GET /api/sessions/{id}/events?after=0` 拉历史并开始按 `after` 轮询增量
+- 会话创建走 `POST /api/sessions`（`agent_id` + `cwd`），成功后刷新列表并打开新会话
 - 每条可「导入并继续」（需要 agent 上报 `sessionCapabilities.list && resume`）
 - 没有该能力 → 整组不显示（能力降级，不是灰按钮）
 
@@ -150,10 +154,11 @@
   `fd_started_at` / `fd_finished_at` 相减得到，任一缺失或为负（时钟漂移）显示 `—`，
   **前端不自己计时**，也不编一个 0。
 - 未知 `kind` 渲染为「未渲染事件（{kind}）」并保留 `data-kind`，不丢弃、不猜测。
-- 输入区：`Enter` 发送、`Shift+Enter` 换行、IME 组字期间不拦 `Enter`；只有输入为空才禁用发送；
-  发送失败保留草稿并给出可读错误。
-- **真正发送尚未接通**：`sendable` 默认 `false`，输入区显示「会话发送将在后续里程碑开放」，
-  不伪造一条本地消息。会话头只显示 `agent @ device` 标签，时长与工作区状态待会话运行面落地。
+- 输入区：`Enter` 发送、`Shift+Enter` 换行、IME 组字期间不拦 `Enter`；只在 `sendable=true` 且
+  草稿非空时启用发送；发送失败保留草稿并给出可读错误。
+- **v0.7.0 起真正发送已接通**：`POST /api/sessions/{id}/prompt` 发送文本，`POST /api/sessions/{id}/cancel`
+  停止当前轮次；事件流按 `seq` 单调追加。无会话时仍不渲染输入区，只保留去设备概览的引导。
+  会话头只显示 `agent @ device` 标签，时长与工作区状态待会话运行面落地。
 
 ### 2.6 接入设备页
 
@@ -180,7 +185,8 @@
 - 登录页是唯一入口；未登录访问其它页跳登录
 - 设备页选一台 → agent 页显示扫描结果
 - agent 页选一个「能用」的 → 新会话进对话页；有历史会话的进会话列表
-- 会话列表点「导入并继续」→ 对话页（resume 已有会话）
+- 对话页顶部可用 agent + `cwd` 新建会话 → 打开新会话
+- 会话列表点已有会话 → 对话页（HTTP 拉历史并轮询增量）
 
 ---
 
@@ -188,7 +194,7 @@
 
 **确定**：
 - 四页职责与信息结构
-- 历史/增量边界（HTTP + `after=seq` + WebSocket）
+- 历史/增量边界（HTTP 拉历史 + HTTP 轮询增量，`after=seq`）
 - ToolCall 聚合键与状态机
 - 会话状态五态
 - 侧栏本地存储

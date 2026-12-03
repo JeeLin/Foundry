@@ -30,12 +30,21 @@ type WorkspaceProps = {
   events: ConversationEvent[]
   loading: boolean
   error?: string
+  sendable?: boolean
+  draft?: string
+  sendError?: string
 }
 
 function mountWorkspace(props: Partial<WorkspaceProps> = {}): ReturnType<typeof mount> {
   return mount(ConversationWorkspace, {
     props: { events: [], loading: false, ...props } as WorkspaceProps,
   })
+}
+
+const openSessionProps: WorkspaceProps = {
+  sessionId: 'sess-1',
+  events: [],
+  loading: false,
 }
 
 describe('ConversationWorkspace', () => {
@@ -111,15 +120,88 @@ describe('ConversationWorkspace', () => {
     expect(events[3]!.attributes('data-kind')).toBe('plan')
   })
 
-  it('keeps the composer as a read-only visual placeholder until sending exists', () => {
-    const wrapper = mountWorkspace({ sessionId: 'sess-1', events: [], loading: false })
-    const composer = wrapper.get('.fd-conversation__composer')
-    expect(composer.get('textarea').attributes('disabled')).toBeDefined()
-    expect(composer.get('textarea').attributes('placeholder')).toBe('会话发送暂不可用')
-    expect(wrapper.get('.fd-conversation__actions .fd-state-line').text()).toBe(
-      '会话发送将在后续里程碑开放',
+  it('keeps the composer disabled and hinted when the session cannot send', () => {
+    const wrapper = mountWorkspace(openSessionProps)
+    const composer = wrapper.get('[data-field="composer"]')
+    expect(composer.get('[data-field="draft"]').attributes()).toHaveProperty('disabled', '')
+    expect(composer.get('[data-field="draft"]').attributes('placeholder')).toBe(
+      '输入消息，Enter 发送，Shift+Enter 换行',
     )
-    expect(wrapper.findAll('button[type="submit"]')).toHaveLength(0)
+    expect(composer.get('.fd-state-line').text()).toBe('请先选择一个会话')
+    expect(composer.get('[data-action="send"]').attributes()).toHaveProperty('disabled', '')
+    expect(composer.get('[data-action="cancel"]').attributes()).toHaveProperty('disabled', '')
+  })
+
+  it('enables the send surface only for a live session with a non-empty draft', async () => {
+    const wrapper = mountWorkspace({ ...openSessionProps, sendable: true })
+    const input = wrapper.get('[data-field="draft"]')
+    const send = wrapper.get('[data-action="send"]')
+    expect(input.attributes()).not.toHaveProperty('disabled')
+    expect(send.attributes()).toHaveProperty('disabled', '')
+    expect(wrapper.find('.fd-state-line').exists()).toBe(false)
+
+    await input.setValue('   ')
+    expect(send.attributes()).toHaveProperty('disabled', '')
+
+    await input.setValue('  看一下 a.txt  ')
+    // `setValue` only emits input; the draft prop is owned by the shell. Passing
+    // it back is what enables the button, so assert both halves of the contract.
+    expect(wrapper.emitted('update:draft')?.at(-1)).toEqual(['  看一下 a.txt  '])
+    await wrapper.setProps({ draft: '  看一下 a.txt  ' })
+    expect(send.attributes()).not.toHaveProperty('disabled')
+    expect(wrapper.get('[data-action="cancel"]').attributes()).not.toHaveProperty('disabled')
+  })
+
+  it('sends by Enter and keeps Shift+Enter as a newline', async () => {
+    const wrapper = mountWorkspace({ ...openSessionProps, sendable: true, draft: '第一行' })
+    const input = wrapper.get('[data-field="draft"]')
+    await input.trigger('keydown', { key: 'Enter', shiftKey: true })
+    expect(wrapper.emitted('send')).toBeUndefined()
+
+    await input.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('send')).toEqual([['第一行']])
+  })
+
+  it('does not send while an IME composition is in progress', async () => {
+    const wrapper = mountWorkspace({ ...openSessionProps, sendable: true, draft: '中文' })
+    const input = wrapper.get('[data-field="draft"]')
+    await input.trigger('compositionstart')
+    await input.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('send')).toBeUndefined()
+
+    await input.trigger('compositionend')
+    await input.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('send')).toEqual([['中文']])
+  })
+
+  it('submits the form with the current draft and emits cancel', async () => {
+    const wrapper = mountWorkspace({
+      ...openSessionProps,
+      sendable: true,
+      draft: '请继续',
+    })
+    await wrapper.get('[data-field="composer"]').trigger('submit')
+    expect(wrapper.emitted('send')).toEqual([['请继续']])
+    await wrapper.get('[data-action="cancel"]').trigger('click')
+    expect(wrapper.emitted('cancel')).toHaveLength(1)
+  })
+
+  it('does not submit an empty or non-sendable draft', async () => {
+    const wrapper = mountWorkspace({ ...openSessionProps, draft: '   ' })
+    await wrapper.get('[data-field="composer"]').trigger('submit')
+    await wrapper.get('[data-field="draft"]').trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('send')).toBeUndefined()
+  })
+
+  it('shows a readable send error while keeping the draft visible', () => {
+    const wrapper = mountWorkspace({
+      ...openSessionProps,
+      sendable: true,
+      draft: '重试这段',
+      sendError: '发送失败：连接中断',
+    })
+    expect(wrapper.get('[data-field="send-error"]').text()).toBe('发送失败：连接中断')
+    expect(wrapper.get('[data-field="draft"]').element).toHaveProperty('value', '重试这段')
   })
 
   it('renders a failed tool call as failed, not as a plain message', () => {

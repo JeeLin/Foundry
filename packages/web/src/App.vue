@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 import {
+  cancelSession,
   changePassword,
+  createSession,
   createToken,
   EXTERNAL_ACCESS_WARNING,
   fetchAgents,
@@ -16,6 +18,7 @@ import {
   rescanAgents,
   revokeToken,
   SESSION_EXPIRED_MESSAGE,
+  sendPrompt,
   setup,
   type AgentView,
   type ConversationEvent,
@@ -82,11 +85,7 @@ const agentDetailFeedback = ref<string | undefined>(undefined)
 /** Structured rescan result; the feedback copy is display-only, never a state signal. */
 const agentDetailOutcome = ref<'success' | 'error' | undefined>(undefined)
 
-/**
- * Sessions come from `GET /api/sessions`. The Hub does not serve that route yet,
- * so the read resolves to an empty list (api.ts) and the workspace legitimately
- * shows its guide — the state is reported, not hardcoded in the template.
- */
+/** Sessions and their events come from the Hub's HTTP session endpoints. */
 const sessions = ref<SessionView[]>([])
 const sessionsLoading = ref(false)
 const sessionError = ref<string | undefined>(undefined)
@@ -94,6 +93,16 @@ const selectedSessionId = ref<string | undefined>(undefined)
 const selectedSessionEvents = ref<ConversationEvent[]>([])
 const sessionEventsLoading = ref(false)
 const sessionEventsError = ref<string | undefined>(undefined)
+/** Draft lives here so a failed prompt leaves the text exactly where it was. */
+const sessionDraft = ref('')
+const sessionSendError = ref<string | undefined>(undefined)
+/** New-session form: the node needs both an agent identity and a working dir. */
+const newSessionAgentId = ref('')
+const newSessionCwd = ref('')
+const newSessionError = ref<string | undefined>(undefined)
+const newSessionBusy = ref(false)
+/** Increments on every session switch so late poll callbacks can be dropped. */
+let sessionEpoch = 0
 
 const tokens = ref<TokenView[]>([])
 const tokensLoading = ref(false)
@@ -126,9 +135,6 @@ function resetTokenState(): void {
   generatedToken.value = undefined
 }
 
-/** Incremented on every session reset so stale in-flight reads cannot write back. */
-let sessionEpoch = 0
-
 /**
  * Every piece of signed-in state, cleared in one place. Logout and mid-session
  * expiry must not drift apart: a missed field leaks the previous session's
@@ -137,7 +143,6 @@ let sessionEpoch = 0
  */
 function clearSessionState(): void {
   // Any Hub read that resolves after this reset must not rehydrate the old session.
-  sessionEpoch += 1
   authenticated.value = false
   devices.value = []
   deviceError.value = undefined
@@ -161,6 +166,14 @@ function clearSessionState(): void {
   selectedSessionEvents.value = []
   sessionEventsLoading.value = false
   sessionEventsError.value = undefined
+  stopEventPolling()
+  sessionDraft.value = ''
+  sessionSendError.value = undefined
+  newSessionAgentId.value = ''
+  newSessionCwd.value = ''
+  newSessionError.value = undefined
+  newSessionBusy.value = false
+  sessionEpoch += 1
   resetSlot(deviceLoad)
   resetSlot(agentLoad)
   externalAccess.value = false
@@ -296,10 +309,8 @@ function loadAgents(): Promise<void> {
 }
 
 /**
- * Sessions are read lazily: the Hub has no session store yet, so this is the
- * one call that tells us whether a conversation exists at all. A 404 resolves
- * to an empty list inside `fetchSessions`, which is how the page can honestly
- * say "还没有会话" instead of shipping a hardcoded empty state.
+ * Sessions are read lazily. A 404 from an older Hub resolves to an empty list
+ * inside `fetchSessions`, so the page reports no session instead of guessing.
  */
 async function loadSessions(): Promise<void> {
   await withLoader(
@@ -313,6 +324,52 @@ async function loadSessions(): Promise<void> {
   )
 }
 
+const SESSION_EVENT_POLL_MS = 800
+let eventPollTimer: ReturnType<typeof setInterval> | undefined
+
+/** Appending must be monotonic: a late poll must never rewind the stream. */
+function appendSessionEvents(fresh: ConversationEvent[]): void {
+  const rendered = selectedSessionEvents.value
+  const last = rendered[rendered.length - 1]
+  const maxSeq = last?.seq ?? 0
+  const additions = fresh.filter((event) => event.seq > maxSeq)
+  if (additions.length > 0) {
+    selectedSessionEvents.value = [...rendered, ...additions]
+  }
+}
+
+function stopEventPolling(): void {
+  if (eventPollTimer !== undefined) {
+    clearInterval(eventPollTimer)
+    eventPollTimer = undefined
+  }
+}
+
+/** Polls only while this exact session is selected, and only one request at a time. */
+function startEventPolling(sessionId: string): void {
+  stopEventPolling()
+  eventPollTimer = setInterval(() => {
+    if (selectedSessionId.value !== sessionId) {
+      return
+    }
+    if (sessionEventsLoading.value) {
+      return
+    }
+    const rendered = selectedSessionEvents.value
+    const last = rendered[rendered.length - 1]
+    const after = last?.seq ?? 0
+    void runAuthed(
+      () => fetchSessionEvents(sessionId, after),
+      () => {
+        // Incremental errors are transient; keep the history readable and retry.
+      },
+      (value) => {
+        appendSessionEvents(value)
+      },
+    )
+  }, SESSION_EVENT_POLL_MS)
+}
+
 /** Events are per-session; `after` is the last rendered seq, so re-entry is incremental. */
 async function loadSessionEvents(sessionId: string): Promise<void> {
   await withLoader(
@@ -321,7 +378,10 @@ async function loadSessionEvents(sessionId: string): Promise<void> {
     '读取会话事件失败：',
     () => fetchSessionEvents(sessionId, 0),
     (value) => {
-      selectedSessionEvents.value = value
+      if (selectedSessionId.value === sessionId) {
+        selectedSessionEvents.value = value
+        startEventPolling(sessionId)
+      }
     },
   )
 }
@@ -339,14 +399,82 @@ const selectedSessionLabel = computed<string | undefined>(() =>
 )
 
 async function retrySelectedSession(sessionId: string): Promise<void> {
-  await loadSessionEvents(sessionId)
+  if (sessionId === selectedSessionId.value) {
+    await loadSessionEvents(sessionId)
+  }
 }
 
 async function openSession(sessionId: string): Promise<void> {
+  if (sessionId === selectedSessionId.value) {
+    return
+  }
+  stopEventPolling()
+  sessionEpoch += 1
   selectedSessionId.value = sessionId
   activePage.value = 'conversation'
   selectedSessionEvents.value = []
+  sessionEventsError.value = undefined
+  sessionDraft.value = ''
+  sessionSendError.value = undefined
   await loadSessionEvents(sessionId)
+}
+
+/** Indexes the sidebar order so the minimal create form does not need extra IDs. */
+const newSessionAgentOptions = computed<AgentView[]>(() => agents.value)
+
+/** Creates a session, refreshes the sidebar, and opens the new conversation. */
+async function createNewSession(): Promise<void> {
+  newSessionBusy.value = true
+  newSessionError.value = undefined
+  await runAuthed(
+    () => createSession(newSessionAgentId.value, newSessionCwd.value),
+    (error) => {
+      newSessionError.value = `新建会话失败：${message(error)}`
+    },
+    async (created) => {
+      newSessionAgentId.value = ''
+      newSessionCwd.value = ''
+      await loadSessions()
+      await openSession(created.session_id)
+    },
+  )
+  newSessionBusy.value = false
+}
+
+/** Successful sends keep the draft empty; failures keep it for one-click retry. */
+async function sendSessionPrompt(text: string): Promise<void> {
+  const sessionId = selectedSessionId.value
+  if (sessionId === undefined) {
+    return
+  }
+  sessionSendError.value = undefined
+  await runAuthed(
+    () => sendPrompt(sessionId, text),
+    (error) => {
+      sessionSendError.value = `发送失败：${message(error)}`
+    },
+    () => {
+      sessionDraft.value = ''
+      void loadSessionEvents(sessionId)
+    },
+  )
+}
+
+async function cancelSessionPrompt(): Promise<void> {
+  const sessionId = selectedSessionId.value
+  if (sessionId === undefined) {
+    return
+  }
+  sessionSendError.value = undefined
+  await runAuthed(
+    () => cancelSession(sessionId),
+    (error) => {
+      sessionSendError.value = `停止失败：${message(error)}`
+    },
+    () => {
+      void loadSessionEvents(sessionId)
+    },
+  )
 }
 
 async function loadTokens(): Promise<void> {
@@ -532,7 +660,7 @@ async function authenticate(submit: () => Promise<void>) {
     activePage.value = 'device'
     await loadDevices()
     await loadTokens()
-    // 侧栏的会话列表要跟上登录态；Hub 暂不提供时这里是空列表。
+    // The sidebar session list follows the authenticated Hub state.
     await loadSessions()
   } catch (error) {
     loginError.value = message(error)
@@ -695,6 +823,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   clearShortcutTimer()
+  stopEventPolling()
 })
 </script>
 
@@ -819,16 +948,97 @@ onBeforeUnmount(() => {
           @retry="loadTokens"
           @dismiss="dismissTokenError"
         />
-        <ConversationWorkspace
+        <div
           v-else
-          :session-id="selectedSessionId"
-          :session-label="selectedSessionLabel"
-          :events="selectedSessionEvents"
-          :loading="sessionEventsLoading"
-          :error="sessionEventsError"
-          @retry="retrySelectedSession($event)"
-          @browse-agents="void navigate('device')"
-        />
+          class="fd-conversation-page"
+        >
+          <form
+            class="fd-card fd-conversation__new"
+            data-field="new-session"
+            @submit.prevent="createNewSession"
+          >
+            <label
+              class="fd-label"
+              for="fd-new-session-agent"
+            >
+              新建会话
+            </label>
+            <select
+              id="fd-new-session-agent"
+              v-model="newSessionAgentId"
+              class="fd-input"
+              :disabled="newSessionBusy"
+              required
+            >
+              <option
+                value=""
+                disabled
+              >
+                选择 agent
+              </option>
+              <option
+                v-for="agent in newSessionAgentOptions"
+                :key="`${agent.node_id}:${agent.agent_id}`"
+                :value="agent.agent_id"
+              >
+                {{ agent.agent_id }} @ {{ agent.node_id }}
+              </option>
+            </select>
+            <label
+              class="fd-visually-hidden"
+              for="fd-new-session-cwd"
+            >
+              工作目录
+            </label>
+            <input
+              id="fd-new-session-cwd"
+              v-model="newSessionCwd"
+              class="fd-input"
+              type="text"
+              placeholder="工作目录，例如 /work"
+              :disabled="newSessionBusy"
+              required
+            >
+            <button
+              class="fd-button fd-button--primary"
+              type="submit"
+              :disabled="
+                newSessionBusy || newSessionAgentId === '' || newSessionCwd === ''
+              "
+            >
+              新建
+            </button>
+            <p
+              v-if="newSessionError"
+              class="fd-error"
+              role="alert"
+              data-field="new-session-error"
+            >
+              {{ newSessionError }}
+            </p>
+            <p
+              v-else-if="agents.length === 0"
+              class="fd-state-line"
+            >
+              还没有可选择的 agent，请先到设备概览确认。
+            </p>
+          </form>
+          <ConversationWorkspace
+            :session-id="selectedSessionId"
+            :session-label="selectedSessionLabel"
+            :events="selectedSessionEvents"
+            :loading="sessionEventsLoading"
+            :error="sessionEventsError"
+            :sendable="selectedSessionId !== undefined"
+            :draft="sessionDraft"
+            :send-error="sessionSendError"
+            @retry="retrySelectedSession($event)"
+            @browse-agents="void navigate('device')"
+            @send="sendSessionPrompt"
+            @cancel="cancelSessionPrompt"
+            @update:draft="sessionDraft = $event"
+          />
+        </div>
         <p
           v-if="authError"
           class="fd-error"

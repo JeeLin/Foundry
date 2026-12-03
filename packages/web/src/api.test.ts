@@ -2,7 +2,9 @@ import { mount } from '@vue/test-utils'
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  cancelSession,
   changePassword,
+  createSession,
   createToken,
   EXTERNAL_ACCESS_WARNING,
   fetchAgents,
@@ -24,6 +26,8 @@ import {
   RESCAN_NOT_FOUND_MESSAGE,
   revokeToken,
   SESSION_EXPIRED_MESSAGE,
+  SESSION_NOT_FOUND_MESSAGE,
+  sendPrompt,
   setup,
   SETUP_TOKEN_FILE_HINT,
   SETUP_TOKEN_HINT,
@@ -917,13 +921,60 @@ describe('session transport', () => {
     await expect(call()).rejects.toThrow(message)
   })
 
-  // The Hub has no /api/sessions route yet, so its API fallback answers 404.
-  // That must read as "no sessions", not as an error the page has to explain.
-  it('treats a missing sessions route as an empty list', async () => {
+  it('treats an older Hub 404 as an empty session list', async () => {
     const fetchMock = vi.fn(async () => ({ ok: false, status: 404 }))
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(fetchSessions()).resolves.toEqual([])
     expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions')
+  })
+
+  it('creates a session from an agent id and cwd', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ session_id: 'sess-2', accepted: true }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(createSession('agent-a', '/work')).resolves.toEqual({ session_id: 'sess-2', accepted: true })
+    expectPostRequest(fetchMock, '/api/sessions', '{"agent_id":"agent-a","cwd":"/work"}')
+  })
+
+  it('queues a prompt with the wire field name', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ accepted: true }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(sendPrompt('sess/1', '继续')).resolves.toBeUndefined()
+    expectPostRequest(fetchMock, '/api/sessions/sess%2F1/prompt', '{"text":"继续"}')
+  })
+
+  it('cancels the current turn without a body', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ accepted: true }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(cancelSession('sess/1')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions/sess%2F1/cancel')
+    const request = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit
+    expect(request.method).toBe('POST')
+    expect(request.credentials).toBe('same-origin')
+    expect(request.body).toBeUndefined()
+  })
+
+  it.each([
+    { name: 'create 401', call: () => createSession('agent-a', '/work'), message: SESSION_EXPIRED_MESSAGE, status: 401 },
+    { name: 'create 404', call: () => createSession('agent-a', '/work'), message: '未找到该 agent', status: 404 },
+    { name: 'create 5xx', call: () => createSession('agent-a', '/work'), message: 'HTTP 500', status: 500 },
+    { name: 'prompt 401', call: () => sendPrompt('sess-1', 'hi'), message: SESSION_EXPIRED_MESSAGE, status: 401 },
+    { name: 'prompt 404', call: () => sendPrompt('sess-1', 'hi'), message: SESSION_NOT_FOUND_MESSAGE, status: 404 },
+    { name: 'prompt 5xx', call: () => sendPrompt('sess-1', 'hi'), message: 'HTTP 500', status: 500 },
+    { name: 'cancel 401', call: () => cancelSession('sess-1'), message: SESSION_EXPIRED_MESSAGE, status: 401 },
+    { name: 'cancel 404', call: () => cancelSession('sess-1'), message: SESSION_NOT_FOUND_MESSAGE, status: 404 },
+    { name: 'cancel 5xx', call: () => cancelSession('sess-1'), message: 'HTTP 500', status: 500 },
+  ])('reports $name with its own message', async ({ call, message, status }) => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(call()).rejects.toThrow(message)
   })
 })

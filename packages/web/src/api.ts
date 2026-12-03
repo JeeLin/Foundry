@@ -65,6 +65,9 @@ export const LOGIN_HINT = '该 Hub 已设置密码，请用密码登录'
 /** `/api/devices` 401: the session expired, so the UI must return to login. */
 export const SESSION_EXPIRED_MESSAGE = '未登录或会话已过期'
 
+/** A session id that the Hub no longer knows about. */
+export const SESSION_NOT_FOUND_MESSAGE = '未找到该会话'
+
 /** `/api/agents/rescan` 409: the node is not eligible to scan right now. */
 export const RESCAN_CONFLICT_MESSAGE = '该节点当前不能重扫，请确认设备在线后重试'
 
@@ -389,10 +392,8 @@ export interface SessionView {
 }
 
 /**
- * Session list. The Hub does not serve `/api/sessions` yet, so the only
- * reachable answer today is the API fallback's 404; callers must render the
- * empty state rather than pretending a list exists (see
- * docs/architecture/stage0-frontend.md §2.5).
+ * Session list. A 404 still resolves to an empty list for an older Hub build,
+ * while every other answer goes through the shared auth/status guard.
  */
 export async function fetchSessions(): Promise<SessionView[]> {
   const response = await fetch('/api/sessions', { credentials: 'same-origin' })
@@ -413,7 +414,7 @@ export async function fetchSessionEvents(sessionId: string, after = 0): Promise<
     `/api/sessions/${encodeURIComponent(sessionId)}/events?after=${after}`,
     { credentials: 'same-origin' },
   )
-  ensureAuthedResponse(response, { notFoundMessage: '未找到该会话' })
+  ensureAuthedResponse(response, { notFoundMessage: SESSION_NOT_FOUND_MESSAGE })
   const payload: { events: SessionEventPayload[] } = await response.json()
   return payload.events.map((event) => ({
     seq: event.seq,
@@ -424,4 +425,37 @@ export async function fetchSessionEvents(sessionId: string, after = 0): Promise<
     // absent" for every consumer of ConversationEvent.
     tool_call: event.tool_call ?? null,
   }))
+}
+
+/** Create a Hub-owned session and let the node start the ACP session. */
+export async function createSession(agentId: string, cwd: string): Promise<{ session_id: string, accepted: boolean }> {
+  const response = await fetch('/api/sessions', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent_id: agentId, cwd }),
+  })
+  ensureAuthedResponse(response, { notFoundMessage: '未找到该 agent' })
+  const payload: { session_id: string, accepted: boolean } = await response.json()
+  return { session_id: payload.session_id, accepted: payload.accepted }
+}
+
+/** Queue one prompt for an existing session. */
+export async function sendPrompt(sessionId: string, text: string): Promise<void> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/prompt`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  })
+  ensureAuthedResponse(response, { notFoundMessage: SESSION_NOT_FOUND_MESSAGE })
+}
+
+/** Ask the node to cancel the current turn; the session itself stays open. */
+export async function cancelSession(sessionId: string): Promise<void> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  ensureAuthedResponse(response, { notFoundMessage: SESSION_NOT_FOUND_MESSAGE })
 }

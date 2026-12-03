@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue'
 import type { ConversationEvent } from '../api'
 import ToolCallCard from './ToolCallCard.vue'
 
@@ -10,19 +11,52 @@ interface Props {
   events: ConversationEvent[]
   loading: boolean
   error?: string
+  /** Owned by the shell: the Hub can accept a prompt only inside a live session. */
+  sendable?: boolean
+  /** Draft lives in the shell so a failed prompt can leave the text untouched. */
+  draft?: string
+  sendError?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   sessionId: undefined,
   sessionLabel: undefined,
   error: undefined,
+  sendable: false,
+  draft: '',
+  sendError: undefined,
 })
 
 const emit = defineEmits<{
   /** Carries the id so the owner never has to guess which session failed. */
   (event: 'retry', sessionId: string): void
   (event: 'browse-agents'): void
+  (event: 'send', text: string): void
+  (event: 'cancel'): void
+  (event: 'update:draft', text: string): void
 }>()
+
+const composing = ref(false)
+const canSend = computed(() => props.sendable && props.draft.trim() !== '')
+
+function onDraftInput(event: Event): void {
+  emit('update:draft', (event.target as HTMLTextAreaElement).value)
+}
+
+function submit(): void {
+  if (!canSend.value) {
+    return
+  }
+  emit('send', props.draft)
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Enter' || event.shiftKey || composing.value) {
+    return
+  }
+  event.preventDefault()
+  submit()
+}
 </script>
 
 <template>
@@ -110,7 +144,11 @@ const emit = defineEmits<{
         </li>
       </ol>
 
-      <div class="fd-conversation__composer">
+      <form
+        class="fd-conversation__composer"
+        data-field="composer"
+        @submit.prevent="submit"
+      >
         <label
           class="fd-visually-hidden"
           for="fd-conversation-input"
@@ -119,17 +157,49 @@ const emit = defineEmits<{
           id="fd-conversation-input"
           class="fd-conversation__input"
           rows="3"
-          placeholder="会话发送暂不可用"
-          :disabled="true"
+          placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+          :value="props.draft"
+          :disabled="!props.sendable"
+          data-field="draft"
+          @input="onDraftInput"
+          @keydown="onKeydown"
+          @compositionstart="composing = true"
+          @compositionend="composing = false"
         />
+        <p
+          v-if="props.sendError"
+          class="fd-error"
+          role="alert"
+          data-field="send-error"
+        >
+          {{ props.sendError }}
+        </p>
         <div class="fd-conversation__actions">
           <p
+            v-if="!props.sendable"
             class="fd-state-line"
           >
-            会话发送将在后续里程碑开放
+            请先选择一个会话
           </p>
+          <button
+            class="fd-button fd-button--quiet"
+            type="button"
+            data-action="cancel"
+            :disabled="!props.sendable"
+            @click="emit('cancel')"
+          >
+            停止
+          </button>
+          <button
+            class="fd-button fd-button--primary"
+            type="submit"
+            data-action="send"
+            :disabled="!canSend"
+          >
+            发送
+          </button>
         </div>
-      </div>
+      </form>
     </template>
 
     <div
