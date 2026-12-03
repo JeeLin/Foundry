@@ -68,6 +68,31 @@ pub enum Command {
     ScanAgents(ScanAgentsRequest),
     /// node → Hub: signed scan results for one agent on one node.
     AgentScanReport(AgentScanReportPacket),
+    /// Hub → node: open a new session for an agent in a working directory.
+    SessionNew {
+        session_id: String,
+        agent_bin: String,
+        cwd: String,
+    },
+    /// Hub → node: send a prompt into an existing session.
+    SessionPrompt { session_id: String, text: String },
+    /// Hub → node: cancel the in-flight turn of a session.
+    SessionCancel { session_id: String },
+    /// Hub → node: close and tear down a session.
+    SessionClose { session_id: String },
+    /// node → Hub: one append-only session event. `fd_*` timestamps mirror the
+    /// `event` table in storage; `None` means the duration is unknown and must
+    /// never be fabricated by the receiver.
+    SessionEvent {
+        session_id: String,
+        seq: u64,
+        kind: String,
+        payload_json: String,
+        fd_started_at: Option<i64>,
+        fd_finished_at: Option<i64>,
+    },
+    /// node → Hub: session state transition.
+    SessionState { session_id: String, state: String },
     Shutdown,
 }
 
@@ -409,11 +434,105 @@ mod tests {
     }
 
     #[test]
+    fn session_command_wire_tags_and_round_trip() {
+        // (command, command tag, exact wire frame). Exact frames pin both the
+        // snake_case tag and every field name, so a missing tag or a renamed
+        // field turns this test red (same regression class as JoinAck).
+        let cases: Vec<(Command, &str, &str)> = vec![
+            (
+                Command::SessionNew {
+                    session_id: "s1".to_owned(),
+                    agent_bin: "dsh".to_owned(),
+                    cwd: "/work".to_owned(),
+                },
+                "session_new",
+                r#"{"command":"session_new","session_id":"s1","agent_bin":"dsh","cwd":"/work"}"#,
+            ),
+            (
+                Command::SessionPrompt {
+                    session_id: "s1".to_owned(),
+                    text: "hello".to_owned(),
+                },
+                "session_prompt",
+                r#"{"command":"session_prompt","session_id":"s1","text":"hello"}"#,
+            ),
+            (
+                Command::SessionCancel {
+                    session_id: "s1".to_owned(),
+                },
+                "session_cancel",
+                r#"{"command":"session_cancel","session_id":"s1"}"#,
+            ),
+            (
+                Command::SessionClose {
+                    session_id: "s1".to_owned(),
+                },
+                "session_close",
+                r#"{"command":"session_close","session_id":"s1"}"#,
+            ),
+            (
+                Command::SessionEvent {
+                    session_id: "s1".to_owned(),
+                    seq: 7,
+                    kind: "agent_message".to_owned(),
+                    payload_json: "{}".to_owned(),
+                    fd_started_at: Some(1_700_000_000),
+                    fd_finished_at: Some(1_700_000_001),
+                },
+                "session_event",
+                r#"{"command":"session_event","session_id":"s1","seq":7,"kind":"agent_message","payload_json":"{}","fd_started_at":1700000000,"fd_finished_at":1700000001}"#,
+            ),
+            (
+                Command::SessionState {
+                    session_id: "s1".to_owned(),
+                    state: "working".to_owned(),
+                },
+                "session_state",
+                r#"{"command":"session_state","session_id":"s1","state":"working"}"#,
+            ),
+        ];
+
+        for (command, tag, expected_frame) in cases {
+            let frame = encode(&command).expect("encode session command");
+            assert!(
+                frame.contains(&format!(r#""command":"{tag}""#)),
+                "{tag} frame must carry the command tag: {frame}"
+            );
+            assert_eq!(frame, expected_frame, "{tag} wire shape must stay exact");
+            let decoded: Command = decode(&frame).expect("decode session command");
+            assert_eq!(decoded, command);
+        }
+
+        // Missing fd_ timestamps stay null and round-trip as None: the receiver
+        // must never fabricate a duration the node did not report.
+        let without_timestamps = Command::SessionEvent {
+            session_id: "s1".to_owned(),
+            seq: 8,
+            kind: "agent_message".to_owned(),
+            payload_json: "{}".to_owned(),
+            fd_started_at: None,
+            fd_finished_at: None,
+        };
+        let frame = encode(&without_timestamps).expect("encode session event without timestamps");
+        assert!(
+            frame.contains(r#""fd_started_at":null"#)
+                && frame.contains(r#""fd_finished_at":null"#),
+            "missing fd_ timestamps must stay null: {frame}"
+        );
+        let decoded: Command = decode(&frame).expect("decode session event without timestamps");
+        assert_eq!(decoded, without_timestamps);
+    }
+
+    #[test]
     fn unknown_type_is_error_not_panic() {
         let result: Result<Command, ProtocolError> = decode(r#"{"command":"__unknown__"}"#);
         let error = result.expect_err("unknown command must fail");
         assert_eq!(error.to_string(), "unknown protocol message type");
         assert!(Error::source(&error).is_none());
+
+        // A session-shaped but unknown tag is ignored the same way, never a panic.
+        let unknown_session: Result<Command, ProtocolError> = decode(r#"{"command":"session_unknown"}"#);
+        assert!(matches!(unknown_session, Err(ProtocolError::UnknownType)));
     }
 
     #[test]
@@ -486,6 +605,17 @@ mod tests {
         assert_eq!(
             ClockError::OutOfRange.to_string(),
             "timestamp out of i64 range"
+        );
+    }
+
+    #[test]
+    fn now_millis_returns_a_monotonic_timestamp() {
+        let before = millis_since_epoch(std::time::SystemTime::now()).expect("before");
+        let now = super::now_millis().expect("now");
+        let after = millis_since_epoch(std::time::SystemTime::now()).expect("after");
+        assert!(
+            before <= now && now <= after,
+            "now_millis must land around the current time: {before} <= {now} <= {after}"
         );
     }
 }

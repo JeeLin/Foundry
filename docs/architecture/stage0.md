@@ -230,6 +230,15 @@ note    = String                  人话备注，失败时显示
 Hub → node：命令帧 `CommandEnvelope { node_id, command, payload }`。
 node → Hub：事件帧 `EventEnvelope { node_id, channel, seq?, payload }`。
 
+会话命令帧（`Command` 枚举内部标签 `command`，snake_case；`?` 表示可选）：
+
+- Hub → node：`SessionNew { session_id, agent_bin, cwd }`
+- Hub → node：`SessionPrompt { session_id, text }`
+- Hub → node：`SessionCancel { session_id }`
+- Hub → node：`SessionClose { session_id }`
+- node → Hub：`SessionEvent { session_id, seq, kind, payload_json, fd_started_at?, fd_finished_at? }`
+- node → Hub：`SessionState { session_id, state }`
+
 - `payload` 是 ACP 类型的直接投影（见 §3），**不包第二层自造语义**。
 - 事件帧带单调 `seq`；命令帧不带（命令是请求/响应，有序由调用方负责）。
 - 断线重连：node 上报 `last_seen_seq`，Hub 从 SQLite 补发缺口，前端按 `seq` 去重。

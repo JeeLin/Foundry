@@ -333,10 +333,18 @@ fn decide_command(
             Ok(CommandDecision::AgentScan(packet))
         }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
-        // ScanAgents and JoinAck are Hub → node only. A node sending one to
-        // the Hub is ignored rather than treated as fatal, matching the
-        // "unknown message does not crash" contract.
-        Ok(Command::ScanAgents(_)) | Ok(Command::JoinAck(_)) => Ok(CommandDecision::Ignore),
+        // ScanAgents, JoinAck and the Session* commands are Hub → node only.
+        // A node sending one to the Hub is ignored rather than treated as
+        // fatal, matching the "unknown message does not crash" contract.
+        // Subtask 4 replaces SessionEvent/SessionState with real ingestion.
+        Ok(Command::ScanAgents(_))
+        | Ok(Command::JoinAck(_))
+        | Ok(Command::SessionNew { .. })
+        | Ok(Command::SessionPrompt { .. })
+        | Ok(Command::SessionCancel { .. })
+        | Ok(Command::SessionClose { .. })
+        | Ok(Command::SessionEvent { .. })
+        | Ok(Command::SessionState { .. }) => Ok(CommandDecision::Ignore),
         Err(error) => {
             eprintln!("ingress ignoring undecodable frame: {error}");
             Ok(CommandDecision::Ignore)
