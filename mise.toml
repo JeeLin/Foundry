@@ -44,7 +44,12 @@ description = "Frontend production build via bun"
 run = "cd packages/web && bun run build"
 
 [tasks.cli]
-description = "Run the fdcli node process with the given arguments"
+description = "Run the fdcli node process with all arguments passed through"
+raw_args = true
+run = "cargo run -p node --bin fdcli --"
+
+[tasks.cli-watch]
+description = "Run the fdcli node process under cargo watch with hot reload (no argument passthrough)"
 run = "cargo watch -w crates/node -w crates/identity -w crates/protocol -x 'run -p node --bin fdcli'"
 
 [tasks.cli-scan]
