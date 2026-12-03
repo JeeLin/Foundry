@@ -1,5 +1,7 @@
 //! `fdcli` node process: device identity, hub connection and heartbeat loop.
 
+pub mod session;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -414,6 +416,7 @@ async fn handle_inbound_command<S>(
     stream: &mut WebSocketStream<S>,
     frame: Message,
     key_pair: &KeyPair,
+    sessions: &mut session::SessionManager,
 ) -> Result<(), NodeError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -440,8 +443,63 @@ where
             }
             Ok(())
         }
+        Command::SessionNew {
+            session_id,
+            agent_bin,
+            cwd,
+        } => {
+            match sessions.new_session(session_id.clone(), cwd, agent_bin) {
+                Ok(agent_session_id) => {
+                    // Keep the mapping observable without leaking it onto the wire.
+                    let _agent_session_id = agent_session_id;
+                }
+                Err(error) => sessions.record_failure(&session_id, &error),
+            }
+            Ok(())
+        }
+        Command::SessionPrompt { session_id, text } => {
+            if let Err(error) = sessions.prompt(&session_id, &text) {
+                sessions.record_failure(&session_id, &error);
+            }
+            Ok(())
+        }
+        Command::SessionCancel { session_id } => {
+            if let Err(error) = sessions.cancel(&session_id) {
+                sessions.record_failure(&session_id, &error);
+            }
+            Ok(())
+        }
+        Command::SessionClose { session_id } => {
+            if let Err(error) = sessions.close(&session_id) {
+                sessions.record_failure(&session_id, &error);
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+/// Drain queued session frames onto the Hub socket.
+async fn flush_sessions<S>(
+    stream: &mut WebSocketStream<S>,
+    sessions: &mut session::SessionManager,
+) -> Result<(), NodeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    sessions.poll();
+    for command in sessions.take_outbound() {
+        let frame = protocol::encode(&command)?;
+        stream
+            .send(Message::Text(frame.into()))
+            .await
+            .map_err(session_frame_send_error)?;
+    }
+    Ok(())
+}
+
+fn session_frame_send_error(error: impl std::fmt::Display) -> NodeError {
+    NodeError::Transport(format!("session frame send failed: {error}"))
 }
 
 /// Run the long-lived node session: send heartbeats on a timer while handling
@@ -456,11 +514,13 @@ pub async fn run_node_session<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let mut sessions = session::SessionManager::new();
     loop {
         tokio::select! {
             inbound = stream.next() => {
                 let frame = inbound_step(inbound)?;
-                handle_inbound_command(stream, frame, key_pair).await?;
+                handle_inbound_command(stream, frame, key_pair, &mut sessions).await?;
+                flush_sessions(stream, &mut sessions).await?;
             }
             _ = tokio::time::sleep(interval) => {
                 let frame = heartbeat_frame(key_pair, capabilities, now_millis()?)?;
@@ -468,6 +528,7 @@ where
                     .send(Message::Text(frame.into()))
                     .await
                     .map_err(heartbeat_send_error)?;
+                flush_sessions(stream, &mut sessions).await?;
             }
         }
     }
@@ -872,16 +933,25 @@ mod tests {
         name.to_owned()
     }
 
-    /// Fixture body for a runnable agent. POSIX shells read the body directly;
-    /// `cmd.exe` needs `@echo off` plus `type con` to swallow the initialize
-    /// request the probe writes to the child's stdin, and the POSIX-only body
-    /// commands are translated first (see [`cmd_fixture_body`]).
-    #[cfg(windows)]
-    fn script_body(body: &str) -> String {
+    /// Fixture body for a runnable agent on Windows. `cmd.exe` needs `@echo off`
+    /// plus a stdin drain for the initialize request the probe writes to the
+    /// child; POSIX-only body commands are translated first (see [`cmd_fixture_body`]).
+    ///
+    /// IMPORTANT: never use `type con` here. `con` is the console device on
+    /// Windows and ignores redirected stdin, so with a pipe or `Stdio::null()`
+    /// it waits for keyboard input forever (observed as a hung test on the
+    /// GitHub `windows-latest` runner). `find /v ""` drains redirected stdin
+    /// to EOF and exits, which is what the fixtures need.
+    fn windows_script_body(body: &str) -> String {
         format!(
-            "@echo off\r\ntype con >nul\r\n{}\r\n",
+            "@echo off\r\nfind /v \"\" >nul\r\n{}\r\n",
             cmd_fixture_body(body)
         )
+    }
+
+    #[cfg(windows)]
+    fn script_body(body: &str) -> String {
+        windows_script_body(body)
     }
 
     #[cfg(not(windows))]
@@ -936,6 +1006,16 @@ mod tests {
         );
         // stdin-closed fixture: passes through unchanged
         assert_eq!(cmd_fixture_body("echo never-runs"), "echo never-runs");
+    }
+
+    #[test]
+    fn windows_script_body_drains_stdin_without_console_device() {
+        let body = windows_script_body("cat >/dev/null; echo '{\"ok\":true}'");
+        assert!(body.starts_with("@echo off\r\nfind /v \"\" >nul\r\n"));
+        assert!(body.contains("echo {\"ok\":true}"));
+        // Regression: `type con` reads the console and hangs under a pipe/null
+        // stdin on windows-latest; it must never appear in a fixture.
+        assert!(!body.contains("type con"), "console device drain hangs");
     }
 
     #[test]
@@ -2120,5 +2200,194 @@ mod tests {
             assert_eq!(report.public_key.len(), 32);
             assert_eq!(report.signature.len(), 64);
         }
+    }
+
+    // ---- session dispatch arm tests (v0.7.0 subtask2) ----
+
+    #[tokio::test]
+    async fn session_dispatch_arms_and_flush_emit_frames() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let tmp = ScanTmp::new();
+        let script = tmp.write_script("agent", r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
+    *'"id":3'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}' ;;
+    *'"session/cancel"'*) ;;
+  esac
+ done"#);
+        let mut sessions = session::SessionManager::new();
+        // SessionNew success
+        let frame = protocol::encode(&Command::SessionNew {
+            session_id: "s1".to_owned(),
+            agent_bin: script.clone(),
+            cwd: tmp.path(),
+        })
+        .expect("encode SessionNew");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch new");
+        // SessionPrompt success
+        let frame = protocol::encode(&Command::SessionPrompt {
+            session_id: "s1".to_owned(),
+            text: "go".to_owned(),
+        })
+        .expect("encode prompt");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch prompt");
+        // SessionCancel success
+        let frame = protocol::encode(&Command::SessionCancel {
+            session_id: "s1".to_owned(),
+        })
+        .expect("encode cancel");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch cancel");
+        // SessionClose success
+        let frame = protocol::encode(&Command::SessionClose {
+            session_id: "s1".to_owned(),
+        })
+        .expect("encode close");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch close");
+        // flush pending frames
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("flush");
+        let mut saw_state = false;
+        let mut saw_event = false;
+        while let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), hub.next()).await
+        {
+            let cmd = protocol::decode::<Command>(text.as_str()).ok();
+            if cmd
+                .as_ref()
+                .is_some_and(|c| matches!(c, Command::SessionState { .. }))
+            {
+                saw_state = true;
+            }
+            if cmd
+                .as_ref()
+                .is_some_and(|c| matches!(c, Command::SessionEvent { .. }))
+            {
+                saw_event = true;
+            }
+        }
+        assert!(saw_state, "expected SessionState frames");
+        assert!(saw_event, "expected SessionEvent frames");
+        assert!(sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_dispatch_arms_report_errors_on_unknown_ids() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let mut sessions = session::SessionManager::new();
+        for command in [
+            Command::SessionPrompt {
+                session_id: "missing".to_owned(),
+                text: "x".to_owned(),
+            },
+            Command::SessionCancel {
+                session_id: "missing".to_owned(),
+            },
+            Command::SessionClose {
+                session_id: "missing".to_owned(),
+            },
+        ] {
+            let frame = protocol::encode(&command).expect("encode command");
+            handle_inbound_command(
+                &mut node,
+                Message::Text(frame.into()),
+                &key_pair,
+                &mut sessions,
+            )
+            .await
+            .expect("dispatch");
+        }
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("flush");
+        let mut saw_error = false;
+        while let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), hub.next()).await
+        {
+            if let Ok(Command::SessionEvent { kind, .. }) =
+                protocol::decode::<Command>(text.as_str())
+            {
+                if kind == "error" {
+                    saw_error = true;
+                }
+            }
+        }
+        assert!(saw_error, "expected error event from failed dispatch");
+    }
+
+    #[tokio::test]
+    async fn session_dispatch_new_failure_records_failure() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let mut sessions = session::SessionManager::new();
+        let frame = protocol::encode(&Command::SessionNew {
+            session_id: "bad".to_owned(),
+            agent_bin: "definitely-not-a-real-agent-binary".to_owned(),
+            cwd: "/tmp".to_owned(),
+        })
+        .expect("encode SessionNew");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch new bad");
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("flush");
+        let mut saw_failed = false;
+        while let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), hub.next()).await
+        {
+            if let Ok(Command::SessionState { state, .. }) =
+                protocol::decode::<Command>(text.as_str())
+            {
+                if state == "Failed" {
+                    saw_failed = true;
+                }
+            }
+        }
+        assert!(saw_failed, "expected Failed state after SessionNew failure");
+    }
+
+    #[tokio::test]
+    async fn session_frame_send_error_is_readable() {
+        let error = session_frame_send_error("broken pipe");
+        assert!(error
+            .to_string()
+            .contains("session frame send failed: broken pipe"));
     }
 }

@@ -143,12 +143,14 @@ node 进程（一台设备一个）
 ```
 
 - **Hub 不直接 spawn agent 进程**。Hub 只说「给这个会话开个 agent」，node 负责 spawn / 监控 / 回收。
-- 状态外置到 Hub 的 SQLite：会话可能跨 Hub 重启、跨网络抖动，不能把生命周期绑在本机 socket 上。
+- 状态外置到 Hub 的 SQLite：会话可能跨 Hub 重启、跨网络抖动，不能把生命周期绑在本机 socket 上。Hub 校验 node 归属后把 `SessionEvent` 追加进 `event` 表、把 `SessionState` 回写 `session.state`，作为唯一会话索引与增量事件源。
 
 ### 4.1 会话状态机
 
 五个状态：`Running` / `Idle` / `WaitingPermission` / `Failed` / `Released`。
 区分 `Running`（在跑）和 `WaitingPermission`（在等人）是关键——混在一起会误判为卡住。
+
+落地标注（v0.7.0 子任务2）：node 侧 `SessionManager` 按 Hub 会话 id 维护状态，并以 Hub 会话 id 对应的单调 `seq` 上报 `SessionEvent`；`SessionState` 由 node 在本地状态迁移时生成，`WaitingPermission` 阶段仅由本机策略闭包应答 `request_permission`，不向 Hub 发任何与权限请求相关的帧。Hub 侧 session_id 与 agent 侧 ACP session_id 的映射只存在 node 内存中。
 
 ### 4.2 优雅关闭四步
 
@@ -168,6 +170,8 @@ cancel ACP session → SIGTERM → wait(3s) → 超时 SIGKILL → 清理
 
 只实现两个 ACP client 回调：`session_notification` + `request_permission`。
 Agent 自带文件操作和命令执行能力，我们只观测，不替它做——避免「文件是谁改的」责任不清。
+
+落地标注（v0.7.0 子任务2）：`request_permission` 由构造 `SessionManager` 时注入的策略闭包在本机直接返回 ACP `result`，写入 agent 的 stdin；应答路径不接触 WebSocket / Hub，不产生 `SessionEvent` 或 `SessionState` 帧。策略可替换（允许 / 拒绝）且行为随策略变化，可证伪。`session_notification` 仅投影为 `SessionEvent` 上报，不声明 fs / terminal host capability。
 
 ---
 
@@ -242,6 +246,7 @@ node → Hub：事件帧 `EventEnvelope { node_id, channel, seq?, payload }`。
 - `payload` 是 ACP 类型的直接投影（见 §3），**不包第二层自造语义**。
 - 事件帧带单调 `seq`；命令帧不带（命令是请求/响应，有序由调用方负责）。
 - 断线重连：node 上报 `last_seen_seq`，Hub 从 SQLite 补发缺口，前端按 `seq` 去重。
+- Hub 侧会话索引与落库职责：`SessionEvent` 只追加不修改，`event_seq` 由 SQLite 生成为全局单调游标；`after=N` 返回 `event_seq > N` 的增量。Hub 只接受与该会话 `node_id` 一致的上报，否则拒绝；`SessionState` 可重复回放，以最后一次上报覆盖 `session.state`。
 
 ### 7.3 心跳字段
 
