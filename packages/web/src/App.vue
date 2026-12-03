@@ -419,9 +419,6 @@ async function openSession(sessionId: string): Promise<void> {
   await loadSessionEvents(sessionId)
 }
 
-/** Indexes the sidebar order so the minimal create form does not need extra IDs. */
-const newSessionAgentOptions = computed<AgentView[]>(() => agents.value)
-
 /** Creates a session, refreshes the sidebar, and opens the new conversation. */
 async function createNewSession(): Promise<void> {
   newSessionBusy.value = true
@@ -977,7 +974,7 @@ onBeforeUnmount(() => {
                 选择 agent
               </option>
               <option
-                v-for="agent in newSessionAgentOptions"
+                v-for="agent in agents"
                 :key="`${agent.node_id}:${agent.agent_id}`"
                 :value="agent.agent_id"
               >
