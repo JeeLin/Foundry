@@ -75,11 +75,18 @@ pub enum Command {
         cwd: String,
     },
     /// Hub → node: send a prompt into an existing session.
-    SessionPrompt { session_id: String, text: String },
+    SessionPrompt {
+        session_id: String,
+        text: String,
+    },
     /// Hub → node: cancel the in-flight turn of a session.
-    SessionCancel { session_id: String },
+    SessionCancel {
+        session_id: String,
+    },
     /// Hub → node: close and tear down a session.
-    SessionClose { session_id: String },
+    SessionClose {
+        session_id: String,
+    },
     /// node → Hub: one append-only session event. `fd_*` timestamps mirror the
     /// `event` table in storage; `None` means the duration is unknown and must
     /// never be fabricated by the receiver.
@@ -92,7 +99,10 @@ pub enum Command {
         fd_finished_at: Option<i64>,
     },
     /// node → Hub: session state transition.
-    SessionState { session_id: String, state: String },
+    SessionState {
+        session_id: String,
+        state: String,
+    },
     Shutdown,
 }
 
@@ -515,8 +525,7 @@ mod tests {
         };
         let frame = encode(&without_timestamps).expect("encode session event without timestamps");
         assert!(
-            frame.contains(r#""fd_started_at":null"#)
-                && frame.contains(r#""fd_finished_at":null"#),
+            frame.contains(r#""fd_started_at":null"#) && frame.contains(r#""fd_finished_at":null"#),
             "missing fd_ timestamps must stay null: {frame}"
         );
         let decoded: Command = decode(&frame).expect("decode session event without timestamps");
@@ -531,7 +540,8 @@ mod tests {
         assert!(Error::source(&error).is_none());
 
         // A session-shaped but unknown tag is ignored the same way, never a panic.
-        let unknown_session: Result<Command, ProtocolError> = decode(r#"{"command":"session_unknown"}"#);
+        let unknown_session: Result<Command, ProtocolError> =
+            decode(r#"{"command":"session_unknown"}"#);
         assert!(matches!(unknown_session, Err(ProtocolError::UnknownType)));
     }
 

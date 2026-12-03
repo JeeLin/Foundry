@@ -12,8 +12,8 @@ use agent_client_protocol_schema::v1::{
     AgentCapabilities as SchemaAgentCapabilities, InitializeRequest, InitializeResponse,
 };
 use agent_client_protocol_schema::ProtocolVersion;
-use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 /// JSON-RPC request id used by the scan-only initialize probe.
 pub const INITIALIZE_REQUEST_ID: i64 = 1;
@@ -457,7 +457,8 @@ fn decode_response_value_with_id<T: DeserializeOwned>(
     let result = object
         .get("result")
         .ok_or_else(|| AcpError::InvalidEnvelope("missing result".to_owned()))?;
-    serde_json::from_value(result.clone()).map_err(|error| AcpError::DecodeResult(error.to_string()))
+    serde_json::from_value(result.clone())
+        .map_err(|error| AcpError::DecodeResult(error.to_string()))
 }
 
 #[cfg(test)]
@@ -690,8 +691,8 @@ mod tests {
 
     #[test]
     fn session_new_result_deserializes_minimal_wire() {
-        let result: SessionNewResult = serde_json::from_str(r#"{"sessionId":"s1"}"#)
-            .expect("minimal new session result");
+        let result: SessionNewResult =
+            serde_json::from_str(r#"{"sessionId":"s1"}"#).expect("minimal new session result");
         assert_eq!(result.session_id, "s1");
         assert!(result.modes.is_none());
         assert!(result.config_options.is_none());
@@ -758,7 +759,9 @@ mod tests {
         let wire = serde_json::json!({"sessionId":"s1","update":text});
         let note: SessionNotification = serde_json::from_value(wire.clone()).expect("notification");
         assert_eq!(note.session_id, "s1");
-        assert!(matches!(&note.update, SessionEventKind::Text(value) if value["content"]["text"] == "hi"));
+        assert!(
+            matches!(&note.update, SessionEventKind::Text(value) if value["content"]["text"] == "hi")
+        );
         let back = serde_json::to_value(&note).expect("serialize");
         assert_eq!(back, wire);
     }
@@ -826,7 +829,9 @@ mod tests {
         let update = serde_json::json!({"sessionUpdate":"plan","plan":{"entries":[1,2]}});
         let wire = serde_json::json!({"sessionId":"s1","update":update});
         let note: SessionNotification = serde_json::from_value(wire.clone()).expect("notification");
-        assert!(matches!(&note.update, SessionEventKind::Unknown(value) if value["plan"]["entries"][1] == 2));
+        assert!(
+            matches!(&note.update, SessionEventKind::Unknown(value) if value["plan"]["entries"][1] == 2)
+        );
         let back = serde_json::to_value(&note).expect("serialize");
         assert_eq!(back, wire);
     }
@@ -837,12 +842,18 @@ mod tests {
         let note: SessionNotification =
             serde_json::from_value(serde_json::json!({"sessionId":"s1","update":update}))
                 .expect("notification");
-        assert!(matches!(&note.update, SessionEventKind::Unknown(value) if value["title"] == "no id"));
+        assert!(
+            matches!(&note.update, SessionEventKind::Unknown(value) if value["title"] == "no id")
+        );
     }
 
     #[test]
     fn session_notification_text_chunks_all_recognized() {
-        for tag in ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk"] {
+        for tag in [
+            "user_message_chunk",
+            "agent_message_chunk",
+            "agent_thought_chunk",
+        ] {
             let note: SessionNotification = serde_json::from_value(serde_json::json!({
                 "sessionId": "s1",
                 "update": {"sessionUpdate": tag, "content": {"type": "text", "text": "x"}}
@@ -912,8 +923,8 @@ mod tests {
 
     #[test]
     fn decode_response_with_id_rejects_malformed_json() {
-        let error = decode_response_with_id::<SessionNewResult>("nope", 1)
-            .expect_err("invalid json");
+        let error =
+            decode_response_with_id::<SessionNewResult>("nope", 1).expect_err("invalid json");
         assert!(matches!(error, AcpError::InvalidJson(_)));
         assert!(Error::source(&error).is_some());
     }
@@ -933,11 +944,9 @@ mod tests {
 
     #[test]
     fn decode_response_with_id_rejects_missing_id() {
-        let error = decode_response_with_id::<SessionNewResult>(
-            r#"{"jsonrpc":"2.0","result":{}}"#,
-            1,
-        )
-        .expect_err("missing id");
+        let error =
+            decode_response_with_id::<SessionNewResult>(r#"{"jsonrpc":"2.0","result":{}}"#, 1)
+                .expect_err("missing id");
         assert!(matches!(error, AcpError::InvalidEnvelope(msg) if msg.contains("missing id")));
     }
 
@@ -963,11 +972,8 @@ mod tests {
 
     #[test]
     fn decode_response_with_id_rejects_missing_result() {
-        let error = decode_response_with_id::<SessionNewResult>(
-            r#"{"jsonrpc":"2.0","id":1}"#,
-            1,
-        )
-        .expect_err("missing result");
+        let error = decode_response_with_id::<SessionNewResult>(r#"{"jsonrpc":"2.0","id":1}"#, 1)
+            .expect_err("missing result");
         assert!(matches!(error, AcpError::InvalidEnvelope(msg) if msg.contains("missing result")));
     }
 
