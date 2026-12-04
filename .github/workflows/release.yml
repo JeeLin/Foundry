@@ -1,4 +1,4 @@
-# Foundry v0.5.0 发布通路：打 tag（`v*`）或手动 `workflow_dispatch` 即产出二进制与 GitHub Release。
+# Foundry 发布通路：打 tag（`v*`）或手动 `workflow_dispatch` 即产出二进制、Hub 镜像与 GitHub Release。
 #
 # **这是本仓唯一的 workflow**（`ci.yml` 已删除）：门禁就在产线里，`gate-static` /
 # `gate-coverage` / `gate-web` 三个 job 的步骤名逐项映射到 `mise run ci` 的 depends；
@@ -13,7 +13,7 @@ on:
     tags: ['v*']
   # 手动补发（tag 已存在但某一步失败时用，不必删 tag 重打）：
   # 输入一个已存在的 tag 名即可。`ref` 不再作为输入项——它由 workflow 级
-  # env `RELEASE_TAG`（见下）统一提供，8 处 checkout 都写
+  # env `RELEASE_TAG`（见下）统一提供，所有 checkout 都写
   # `ref: ${{ env.RELEASE_TAG }}`，单个真相源，避免各写一份表达式而漏改。
   workflow_dispatch:
     inputs:
@@ -22,8 +22,8 @@ on:
         required: true
         type: string
 
-# 最小权限：只有 release job 需要写仓库内容（创建 Release / 上传资产）；
-# 其余 job 只读。没有镜像推送，因此不需要 packages 权限。
+# 最小权限：release job 写仓库内容（创建 Release / 上传资产），build-image
+# 写 GHCR；其余 job 只读。
 permissions:
   contents: write
 
@@ -459,6 +459,125 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
+  # 3.5 归拢镜像输入：复用 build-binaries / build-desktop 产物，不重复编译
+  # ---------------------------------------------------------------------------
+  package-node-binaries:
+    needs: [build-frontend, build-binaries, build-desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: 取回全部二进制产物
+        uses: actions/download-artifact@v7
+        with:
+          pattern: bin-*
+          path: staging
+          merge-multiple: true
+
+      - name: 归拢 dist/node-binaries 与镜像用 fdhub
+        run: |
+          set -euo pipefail
+          mkdir -p \
+            dist/node-binaries/linux/amd64 \
+            dist/node-binaries/linux/arm64 \
+            dist/node-binaries/windows/amd64 \
+            dist/node-binaries/darwin/arm64
+
+          # Linux 两个目标同时带 fdhub 与 fdcli；桌面只带 fdcli。
+          cp staging/fdhub-linux-amd64-musl dist/fdhub
+          cp staging/fdhub-linux-amd64-musl dist/node-binaries/linux/amd64/fdhub
+          cp staging/fdhub-linux-arm64-musl dist/node-binaries/linux/arm64/fdhub
+          cp staging/fdcli-linux-amd64-musl dist/node-binaries/linux/amd64/fdcli
+          cp staging/fdcli-linux-arm64-musl dist/node-binaries/linux/arm64/fdcli
+          cp staging/fdcli-windows-amd64.exe dist/node-binaries/windows/amd64/fdcli.exe
+          cp staging/fdcli-macos-arm64 dist/node-binaries/darwin/arm64/fdcli
+
+          chmod +x \
+            dist/fdhub \
+            dist/node-binaries/linux/amd64/fdhub \
+            dist/node-binaries/linux/arm64/fdhub \
+            dist/node-binaries/linux/amd64/fdcli \
+            dist/node-binaries/linux/arm64/fdcli \
+            dist/node-binaries/darwin/arm64/fdcli
+
+          find dist/node-binaries -type f | sort
+          count=$(find dist/node-binaries -type f | wc -l)
+          if [ "$count" -ne 6 ]; then
+            echo "FAIL 期望 6 个内置二进制，实际 $count 个" >&2
+            exit 1
+          fi
+          echo "OK dist/node-binaries = 6 个二进制"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hub-image-inputs
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 3.6 Hub 镜像：摄入 dist/node-binaries/，推送到 GHCR
+  # ---------------------------------------------------------------------------
+  build-image:
+    needs: [package-node-binaries]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_NAME: ${{ github.repository_owner }}/fdhub
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: 取回镜像输入（fdhub + node-binaries）
+        uses: actions/download-artifact@v7
+        with:
+          name: hub-image-inputs
+          path: .
+
+      - name: 校验镜像输入
+        run: |
+          set -euo pipefail
+          test -f dist/fdhub || { echo "缺少 dist/fdhub" >&2; exit 1; }
+          test -f dist/node-binaries/linux/amd64/fdcli \
+            || { echo "缺少 dist/node-binaries/linux/amd64/fdcli" >&2; exit 1; }
+          test -f dist/node-binaries/linux/arm64/fdcli \
+            || { echo "缺少 dist/node-binaries/linux/arm64/fdcli" >&2; exit 1; }
+          test -f dist/node-binaries/windows/amd64/fdcli.exe \
+            || { echo "缺少 dist/node-binaries/windows/amd64/fdcli.exe" >&2; exit 1; }
+          test -f dist/node-binaries/darwin/arm64/fdcli \
+            || { echo "缺少 dist/node-binaries/darwin/arm64/fdcli" >&2; exit 1; }
+          echo "OK Dockerfile 输入在位"
+
+      - name: 设置 Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送 Hub 镜像
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.RELEASE_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ---------------------------------------------------------------------------
   # 4. 桌面平台测试：在真 Windows / macOS runner 上跑 node 的全部测试
   # ---------------------------------------------------------------------------
   test-desktop:
@@ -516,6 +635,7 @@ jobs:
       - build-binaries
       - build-desktop
       - test-desktop
+      - build-image
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5

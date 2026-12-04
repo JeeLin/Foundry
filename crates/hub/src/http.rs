@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::ws::{
@@ -19,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use storage::{AgentScan, Device, Session, Storage, StorageError};
 use tokio::sync::mpsc;
 use tower_cookies::cookie::time::Duration;
@@ -80,6 +82,19 @@ const WS_IDLE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(
 const SCAN_CAPABILITY: &str = "acp";
 /// Fixed agent id for a Hub-triggered rescan of the supported-bin list.
 const RESCAN_AGENT_ID: &str = "acp";
+/// Directory holding Hub-hosted node binaries. The Docker image sets this to
+/// its built-in `/app/node-binaries`; binary deployments may point it at a
+/// local mirror. The handler never fetches binaries from any external source.
+const NODE_BINARIES_DIR_ENV: &str = "FD_NODE_BINARIES_DIR";
+/// Closed target sets: exact lowercase matches only. `..`, absolute paths and
+/// case variants fail here before any filesystem path is assembled.
+const NODE_BINARY_OSES: [&str; 3] = ["linux", "windows", "darwin"];
+const NODE_BINARY_ARCHES: [&str; 3] = ["amd64", "arm64", "armv7"];
+const NODE_BINARY_FILENAME: &str = "fdcli";
+const NODE_BINARY_FILENAME_WINDOWS: &str = "fdcli.exe";
+/// Response header carrying the lowercase hex SHA-256 of the served bytes.
+/// Clients must verify it before executing the binary.
+const NODE_BINARY_SHA256_HEADER: &str = "x-sha256";
 
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
@@ -367,6 +382,14 @@ struct SessionEventsQuery {
     after: Option<i64>,
 }
 
+/// Query for `GET /api/node-binary`. Both fields are required; axum rejects a
+/// missing field before the handler is called.
+#[derive(Debug, Deserialize)]
+struct NodeBinaryQuery {
+    os: String,
+    arch: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct SessionImportRequest {
     node_id: String,
@@ -436,7 +459,8 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         )
         .route("/api/sessions/{session_id}/prompt", post(prompt_session))
         .route("/api/sessions/{session_id}/cancel", post(cancel_session))
-        .route("/api/sessions/{session_id}/close", post(close_session));
+        .route("/api/sessions/{session_id}/close", post(close_session))
+        .route("/api/node-binary", get(node_binary));
     for path in WS_PATHS {
         router = router.route(path, get(websocket_or_page));
     }
@@ -477,6 +501,117 @@ async fn serve_router(addr: SocketAddr, app: Router) -> Result<(), IngressError>
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// Build a readable JSON error for a node-binary request. Every failure shares
+/// this body so clients can branch on `err.code` without parsing prose.
+fn node_binary_error(
+    status: StatusCode,
+    code: &'static str,
+    detail: impl std::fmt::Display,
+) -> Response {
+    let body = serde_json::json!({
+        "error": code,
+        "err": { "code": code, "detail": detail.to_string() },
+    })
+    .to_string();
+    (
+        status,
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
+        body,
+    )
+        .into_response()
+}
+
+/// Validate before touching the filesystem: exact lowercase whitelist only.
+/// `..`, absolute paths, mixed case and unknown values all return 400 here.
+fn validate_node_binary_target(query: &NodeBinaryQuery) -> Result<(), Response> {
+    if !NODE_BINARY_OSES.contains(&query.os.as_str()) {
+        return Err(node_binary_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_os",
+            format!(
+                "unsupported os '{}'; allowed: {}",
+                query.os,
+                NODE_BINARY_OSES.join("|")
+            ),
+        ));
+    }
+    if !NODE_BINARY_ARCHES.contains(&query.arch.as_str()) {
+        return Err(node_binary_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_arch",
+            format!(
+                "unsupported arch '{}'; allowed: {}",
+                query.arch,
+                NODE_BINARY_ARCHES.join("|")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Relative path inside the configured binaries directory. Reached only after
+/// [`validate_node_binary_target`] accepted both components.
+fn node_binary_relative_path(query: &NodeBinaryQuery) -> PathBuf {
+    let filename = if query.os == "windows" {
+        NODE_BINARY_FILENAME_WINDOWS
+    } else {
+        NODE_BINARY_FILENAME
+    };
+    PathBuf::from(&query.os).join(&query.arch).join(filename)
+}
+
+/// Serve `GET /api/node-binary?os=&arch=`. The Hub only reads its local,
+/// configured directory; a missing file is a plain 404, never an external
+/// redirect or proxy to a public release.
+async fn node_binary(Query(query): Query<NodeBinaryQuery>) -> Response {
+    if let Err(response) = validate_node_binary_target(&query) {
+        return response;
+    }
+
+    let dir = match std::env::var(NODE_BINARIES_DIR_ENV) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return node_binary_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "node_binaries_dir_unset",
+                format!("{NODE_BINARIES_DIR_ENV} is not set: {error}"),
+            )
+        }
+    };
+    let path = PathBuf::from(dir).join(node_binary_relative_path(&query));
+
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let digest = hex::encode(Sha256::digest(&bytes));
+            (
+                StatusCode::OK,
+                [
+                    (http::header::CONTENT_TYPE, CONTENT_TYPE_BINARY),
+                    (
+                        http::HeaderName::from_static(NODE_BINARY_SHA256_HEADER),
+                        digest.as_str(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => node_binary_error(
+            StatusCode::NOT_FOUND,
+            "arch_not_supported",
+            format!(
+                "no node binary for os={} arch={}",
+                query.os, query.arch
+            ),
+        ),
+        Err(error) => node_binary_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "node_binary_read_failed",
+            format!("cannot read {}: {error}", path.display()),
+        ),
+    }
 }
 
 async fn setup(
@@ -1885,6 +2020,85 @@ mod tests {
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use tower::ServiceExt;
+
+    /// Environment is process-global; serialize node-binary tests so one test
+    /// cannot observe another's `FD_NODE_BINARIES_DIR`.
+    static NODE_BIN_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Temporary host directory for a node-binary fixture. `TempDb` is reused
+    /// because it already gives unique, self-cleaning directories.
+    fn node_bin_dir() -> TempDb {
+        TempDb::new("fd-hub-node-bin", report_cleanup_error).expect("node binary dir")
+    }
+
+    /// Place a binary at `dir/os/arch/fdcli[.exe]` and return its bytes.
+    fn write_node_binary(dir: &TempDb, os: &str, arch: &str, bytes: &[u8]) -> PathBuf {
+        let folder = dir.path().parent().expect("binaries parent").join(os).join(arch);
+        std::fs::create_dir_all(&folder).expect("create binary folder");
+        let name = if os == "windows" {
+            NODE_BINARY_FILENAME_WINDOWS
+        } else {
+            NODE_BINARY_FILENAME
+        };
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).expect("write binary");
+        path
+    }
+
+    /// Request through the real router; no cookie is needed for this endpoint.
+    async fn get_node_binary(uri: &str) -> Response {
+        fixture().request(Method::GET, uri, "", None).await
+    }
+
+    /// Assert the uniform JSON error contract of a rejected node-binary call.
+    async fn assert_node_binary_error(uri: &str, status: StatusCode, code: &str) {
+        let response = get_node_binary(uri).await;
+        assert_eq!(response.status(), status, "uri={uri}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"], code, "uri={uri}");
+        assert_eq!(body["err"]["code"], code, "uri={uri}");
+        assert!(body["err"]["detail"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    /// Restore the previous environment value even when an assertion fails.
+    /// `#[must_use]` makes a forgotten guard a compile error instead of a
+    /// leaked env var that could make other tests flaky.
+    #[must_use]
+    struct EnvGuard {
+        previous: Option<std::ffi::OsString>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn set(value: std::ffi::OsString) -> Self {
+            let lock = NODE_BIN_ENV_LOCK.lock().expect("node env lock");
+            let previous = std::env::var_os(NODE_BINARIES_DIR_ENV);
+            std::env::set_var(NODE_BINARIES_DIR_ENV, value);
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+
+        fn unset() -> Self {
+            let lock = NODE_BIN_ENV_LOCK.lock().expect("node env lock");
+            let previous = std::env::var_os(NODE_BINARIES_DIR_ENV);
+            std::env::remove_var(NODE_BINARIES_DIR_ENV);
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(NODE_BINARIES_DIR_ENV, value),
+                None => std::env::remove_var(NODE_BINARIES_DIR_ENV),
+            }
+        }
+    }
 
     /// One callback for all fixture databases: cleanup is best-effort and its
     /// failure is observable on stderr, never silently swallowed.
@@ -5805,5 +6019,176 @@ mod tests {
             .expect("device registered");
         assert_eq!(device.status, storage::DEVICE_STATUS_OFFLINE);
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn node_binary_serves_local_file_with_sha256_header() {
+        let dir = node_bin_dir();
+        let bytes = b"fdcli-linux-amd64-test";
+        write_node_binary(&dir, "linux", "amd64", bytes);
+        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+
+        let response = get_node_binary("/api/node-binary?os=linux&arch=amd64").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            CONTENT_TYPE_BINARY
+        );
+        assert_eq!(
+            response.headers()[NODE_BINARY_SHA256_HEADER],
+            hex::encode(Sha256::digest(bytes))
+        );
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("binary body");
+        assert_eq!(body.as_ref(), bytes);
+    }
+
+    #[tokio::test]
+    async fn node_binary_serves_windows_suffix() {
+        let dir = node_bin_dir();
+        write_node_binary(&dir, "windows", "amd64", b"fdcli.exe");
+        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+
+        let response = get_node_binary("/api/node-binary?os=windows&arch=amd64").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("binary body");
+        assert_eq!(body.as_ref(), b"fdcli.exe");
+    }
+
+    #[tokio::test]
+    async fn node_binary_serves_darwin_arm64() {
+        let dir = node_bin_dir();
+        write_node_binary(&dir, "darwin", "arm64", b"fdcli-darwin");
+        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+
+        let response = get_node_binary("/api/node-binary?os=darwin&arch=arm64").await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn node_binary_rejects_unknown_os_and_arch() {
+        assert_node_binary_error(
+            "/api/node-binary?os=plan9&arch=amd64",
+            StatusCode::BAD_REQUEST,
+            "invalid_os",
+        )
+        .await;
+        assert_node_binary_error(
+            "/api/node-binary?os=linux&arch=sparc",
+            StatusCode::BAD_REQUEST,
+            "invalid_arch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn node_binary_rejects_path_traversal_and_absolute_paths() {
+        assert_node_binary_error(
+            "/api/node-binary?os=..%2F&arch=amd64",
+            StatusCode::BAD_REQUEST,
+            "invalid_os",
+        )
+        .await;
+        assert_node_binary_error(
+            "/api/node-binary?os=linux&arch=..%2F..%2Fetc",
+            StatusCode::BAD_REQUEST,
+            "invalid_arch",
+        )
+        .await;
+        assert_node_binary_error(
+            "/api/node-binary?os=%2Fetc&arch=amd64",
+            StatusCode::BAD_REQUEST,
+            "invalid_os",
+        )
+        .await;
+        assert_node_binary_error(
+            "/api/node-binary?os=linux&arch=%2Fetc%2Fpasswd",
+            StatusCode::BAD_REQUEST,
+            "invalid_arch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn node_binary_rejects_case_variants() {
+        assert_node_binary_error(
+            "/api/node-binary?os=LINUX&arch=amd64",
+            StatusCode::BAD_REQUEST,
+            "invalid_os",
+        )
+        .await;
+        assert_node_binary_error(
+            "/api/node-binary?os=linux&arch=AMD64",
+            StatusCode::BAD_REQUEST,
+            "invalid_arch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn node_binary_reports_missing_file_as_arch_not_supported() {
+        let dir = node_bin_dir();
+        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+
+        assert_node_binary_error(
+            "/api/node-binary?os=linux&arch=amd64",
+            StatusCode::NOT_FOUND,
+            "arch_not_supported",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn node_binary_reports_unset_directory_without_panicking() {
+        let _guard = EnvGuard::unset();
+
+        assert_node_binary_error(
+            "/api/node-binary?os=linux&arch=amd64",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "node_binaries_dir_unset",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn node_binary_restores_preexisting_environment_value() {
+        let dir = node_bin_dir();
+        let original = dir.path().parent().expect("dir parent").as_os_str().to_owned();
+        // Simulate an ambient value from an earlier deployment/test.
+        std::env::set_var(NODE_BINARIES_DIR_ENV, &original);
+        {
+            let _guard = EnvGuard::unset();
+            assert!(std::env::var_os(NODE_BINARIES_DIR_ENV).is_none());
+        }
+        assert_eq!(
+            std::env::var_os(NODE_BINARIES_DIR_ENV),
+            Some(original),
+            "EnvGuard must restore a pre-existing value"
+        );
+        std::env::remove_var(NODE_BINARIES_DIR_ENV);
+    }
+
+    #[tokio::test]
+    async fn node_binary_reports_non_not_found_read_error() {
+        let dir = node_bin_dir();
+        // A directory at the binary path makes `read` fail with IsADirectory.
+        let folder = dir
+            .path()
+            .parent()
+            .expect("dir parent")
+            .join("linux")
+            .join("arm64");
+        std::fs::create_dir_all(folder.join(NODE_BINARY_FILENAME)).expect("directory as binary");
+        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+
+        assert_node_binary_error(
+            "/api/node-binary?os=linux&arch=arm64",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "node_binary_read_failed",
+        )
+        .await;
     }
 }

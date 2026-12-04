@@ -115,8 +115,16 @@
   不单独作为附件上传。
 - **Release 附件**：上述 6 个二进制加 `SHA256SUMS`，共 7 个文件；发布说明从
   `CHANGELOG.md` 的当前版本段生成。
-- **范围裁剪**：不构建容器镜像、不附安装脚本；当前 develop 没有
-  `Dockerfile.hub`、`Dockerfile.node`、`install.sh`，不从 `origin/main` 继承
-  对应步骤或附件。
+- **Hub 托管 node 二进制**：发布 workflow 把 6 个构建产物归拢到
+  `dist/node-binaries/{os}/{arch}/fdcli[.exe]`，根 `Dockerfile` 将该目录内置到
+  `/app/node-binaries` 并设置 `FD_NODE_BINARIES_DIR=/app/node-binaries`。
+  二进制部署时，把同一目录放在本地并由环境变量指向即可；Hub 对设备提供
+  `GET /api/node-binary?os=&arch=`，os 仅接受 `linux|windows|darwin`、arch 仅
+  接受 `amd64|arm64|armv7`，拒绝 `..`、绝对路径与大小写变体（400 带错误码）；
+  文件缺失返回 404 `arch_not_supported`；成功响应带 `X-SHA256`。设备只从 Hub
+  拉取，Hub 自身绝不 fallback 到 GitHub；如无本地目录，需在启动前放置或挂载。
+- **范围裁剪**：不附安装脚本；当前 develop 没有 `install.sh`，不从
+  `origin/main` 继承对应附件。容器镜像由唯一 workflow 构建并推送到 GHCR，
+  供自托管部署直接拉取。
 - **本地日常守卫**：`mise run -j 1 ci` 仍是本地日常唯一守卫；tag 推送后才触发
   远端唯一 workflow。

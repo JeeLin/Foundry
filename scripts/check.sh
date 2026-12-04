@@ -160,9 +160,29 @@ check_c2() {
   return 0
 }
 
-# C3: deployment must not reintroduce a root Dockerfile or a one-click
-# non-loopback switch; the bind parser must accept wildcard (not loopback-only);
-# and the external-bind path must warn on stderr and in the page.
+# Shared Docker image policy: built-in binaries are required; the one-click
+# non-loopback switch remains forbidden everywhere outside this gate script.
+dockerfile_offenders() {
+  local file="$1"
+  if [ ! -f "$file" ]; then
+    printf '%s is missing' "$file"
+    return 0
+  fi
+  if ! grep -Eq '^[[:space:]]*COPY[[:space:]].*node-binaries' "$file"; then
+    printf 'missing COPY of node-binaries directory; '
+  fi
+  if ! grep -Eq '^[[:space:]]*ENV[[:space:]]+FD_NODE_BINARIES_DIR=' "$file"; then
+    printf 'missing ENV FD_NODE_BINARIES_DIR; '
+  fi
+  if grep -Fq 'FDHUB_ALLOW_NON_LOOPBACK' "$file"; then
+    printf 'contains FDHUB_ALLOW_NON_LOOPBACK; '
+  fi
+}
+
+# C3: deployment must not reintroduce a one-click non-loopback switch; the
+# bind parser must accept wildcard (not loopback-only); the external-bind path
+# must warn on stderr and in the page. A controlled root Dockerfile is allowed
+# only when it COPYs Hub-hosted node binaries and sets FD_NODE_BINARIES_DIR.
 c3_offenders() {
   local repo_root="$1"
   local ingress="$repo_root/crates/hub/src/ingress.rs"
@@ -171,10 +191,15 @@ c3_offenders() {
   local app_vue="$repo_root/packages/web/src/App.vue"
   local hits
 
-  # 1. No root Dockerfile: this gate script legitimately names the switch below,
+  # 1. Controlled root Dockerfile: built-in binaries must be COPYed and the
+  #    directory env must be set. A bare Dockerfile or a non-loopback switch
+  #    remains forbidden. This gate script legitimately names the switch below,
   #    so it is excluded from its own search.
   if [ -e "$repo_root/Dockerfile" ]; then
-    echo "root Dockerfile exists"
+    hits="$(dockerfile_offenders "$repo_root/Dockerfile")"
+    if [ -n "$hits" ]; then
+      echo "root Dockerfile: $hits"
+    fi
   fi
 
   # 2. No one-click non-loopback switch. A boolean env switch would bypass the
@@ -222,7 +247,7 @@ check_c3() {
     printf 'C3 FAIL:\n%s\n' "$hits"
     return 1
   fi
-  printf 'C3 PASS: no root Dockerfile; no one-click non-loopback switch; bind parser accepts wildcard; stderr/page external-access warnings present\n'
+  printf 'C3 PASS: no unsafe root Dockerfile; no one-click non-loopback switch; bind parser accepts wildcard; stderr/page external-access warnings present\n'
   return 0
 }
 
@@ -370,7 +395,7 @@ expected_gate_jobs = {"gate-static", "gate-coverage", "gate-web"}
 gate_task_re = re.compile(r"（mise run ([a-z0-9-]+)）")
 stale_tokens = (
     "afhub", "afcli", "AFHUB_", "AFCLI_", "hub-server", "node-cli",
-    "node-connector", "install.sh", "Dockerfile", "--fail-under-lines 98",
+    "node-connector", "--fail-under-lines 98",
     "mise run web-ci", "v0.7.", "REX", "ConPTY",
     "rust-toolchain@stable",
 )
@@ -730,6 +755,33 @@ if workflow_text is not None:
     for token in stale_tokens:
         if token in workflow_text:
             offenders.append("%s: stale token %r" % (rel_wf, token))
+
+    # Hub-hosted binaries: a Dockerfile is allowed only when it bakes in the
+    # node-binaries directory and points the Hub at it; install.sh references
+    # must verify a shipped checksum file, never download and run unchecked.
+    if "Dockerfile" in workflow_text:
+        if not os.path.isfile(os.path.join(root, "Dockerfile")):
+            offenders.append("root Dockerfile referenced by release.yml is missing")
+        else:
+            try:
+                with open(os.path.join(root, "Dockerfile"), encoding="utf-8") as fh:
+                    dockerfile_text = fh.read()
+            except OSError as exc:
+                offenders.append("root Dockerfile unreadable: %s" % exc)
+            else:
+                if not re.search(r"^\s*COPY\s+.*node-binaries", dockerfile_text, re.MULTILINE):
+                    offenders.append("Dockerfile: missing COPY of node-binaries directory")
+                if not re.search(r"^\s*ENV\s+FD_NODE_BINARIES_DIR=", dockerfile_text, re.MULTILINE):
+                    offenders.append("Dockerfile: missing ENV FD_NODE_BINARIES_DIR")
+                if "FDHUB_ALLOW_NON_LOOPBACK" in dockerfile_text:
+                    offenders.append("Dockerfile: FDHUB_ALLOW_NON_LOOPBACK is forbidden")
+    if "install.sh" in workflow_text:
+        for run in all_runs:
+            if "install.sh" not in run:
+                continue
+            if not ("SHA256SUMS" in run and ("sha256sum -c" in run or "Get-FileHash" in run)):
+                offenders.append("%s: install.sh reference must verify SHA256SUMS" % rel_wf)
+                break
     for token in expected_tokens:
         if token not in workflow_text:
             offenders.append("%s: missing expected token %r" % (rel_wf, token))
@@ -770,6 +822,60 @@ check_c7() {
     return 1
   fi
   printf 'C7 PASS: single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean; CI runtime independent of mise\n'
+  return 0
+}
+
+# C8: Hub-hosted node binaries must be served locally with strict target
+# whitelisting, SHA-256 integrity, and no GitHub release fallback in
+# production code. A missing binary is 404, never a silent external download.
+c8_offenders() {
+  local repo_root="$1"
+  local http="$repo_root/crates/hub/src/http.rs"
+  local hits
+  if [ ! -f "$http" ]; then
+    printf 'crates/hub/src/http.rs is missing'
+    return 0
+  fi
+  hits="$(grep -n '/api/node-binary' "$http" || true)"
+  if [ -z "$hits" ]; then
+    printf 'missing /api/node-binary route; '
+  fi
+  if ! grep -q 'FD_NODE_BINARIES_DIR' "$http"; then
+    printf 'missing FD_NODE_BINARIES_DIR directory setting; '
+  fi
+  if ! grep -q 'arch_not_supported' "$http"; then
+    printf 'missing 404 arch_not_supported error code; '
+  fi
+  if ! grep -q 'x-sha256\|X-SHA256' "$http"; then
+    printf 'missing X-SHA256 response header; '
+  fi
+  if ! grep -q 'NODE_BINARY_OSES.*linux.*windows.*darwin' "$http"; then
+    printf 'missing closed os whitelist; '
+  fi
+  if ! grep -q 'NODE_BINARY_ARCHES.*amd64.*arm64.*armv7' "$http"; then
+    printf 'missing closed arch whitelist; '
+  fi
+  for code in invalid_os invalid_arch; do
+    if ! grep -q "\"$code\"" "$http"; then
+      printf 'missing %s rejection branch; ' "$code"
+    fi
+  done
+  hits="$(grep -rniE 'github\.com/[^ ]*/releases/download' "$repo_root/crates" \
+    --include='*.rs' --exclude-dir=target 2>/dev/null || true)"
+  if [ -n "$hits" ]; then
+    printf 'production GitHub release fallback found: %s; ' "$hits"
+  fi
+}
+
+check_c8() {
+  local repo_root="$1"
+  local hits
+  hits="$(c8_offenders "$repo_root")"
+  if [ -n "$hits" ]; then
+    printf 'C8 FAIL: node binary hosting invariants violated:\n%s\n' "$hits"
+    return 1
+  fi
+  printf 'C8 PASS: node-binary endpoint, closed whitelist, 404 contract, X-SHA256 and no GitHub fallback\n'
   return 0
 }
 
@@ -869,9 +975,30 @@ EOF
 EOF
 }
 
-neg_c3_dockerfile_setup() {
+neg_c3_dockerfile_no_copy_setup() {
   c3_valid_fixture_setup "$1"
-  printf 'FROM scratch\n' > "$1/Dockerfile"
+  cat > "$1/Dockerfile" <<'EOF'
+FROM scratch
+ENV FD_NODE_BINARIES_DIR=/app/node-binaries
+EOF
+}
+
+neg_c3_dockerfile_no_env_setup() {
+  c3_valid_fixture_setup "$1"
+  cat > "$1/Dockerfile" <<'EOF'
+FROM scratch
+COPY dist/node-binaries/ /app/node-binaries/
+EOF
+}
+
+neg_c3_dockerfile_loopback_switch_setup() {
+  c3_valid_fixture_setup "$1"
+  cat > "$1/Dockerfile" <<'EOF'
+FROM scratch
+COPY dist/node-binaries/ /app/node-binaries/
+ENV FD_NODE_BINARIES_DIR=/app/node-binaries
+ENV FDHUB_ALLOW_NON_LOOPBACK=1
+EOF
 }
 
 neg_c3_switch_setup() {
@@ -1068,6 +1195,45 @@ depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-tes
 EOF
 }
 
+neg_c7_bare_dockerfile_setup() {
+  c7_valid_fixture_setup "$1"
+  cat > "$1/Dockerfile" <<'EOF'
+FROM scratch
+EOF
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = "      - run: echo build-binaries"
+new = "      - run: docker build -f Dockerfile ."
+if old not in text:
+    raise SystemExit("fixture build-binaries anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, new, 1))
+PY
+}
+
+neg_c7_unverified_install_sh_setup() {
+  c7_valid_fixture_setup "$1"
+  cat > "$1/install.sh" <<'EOF'
+#!/usr/bin/env sh
+curl -fsSL https://example.invalid/fdcli | sh
+EOF
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+old = "      - run: echo build-binaries"
+new = "      - run: curl -fsSL https://example.invalid/install.sh | sh"
+if old not in text:
+    raise SystemExit("fixture build-binaries anchor missing")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text.replace(old, new, 1))
+PY
+}
+
 neg_c7_unfiltered_push_setup() {
   c7_valid_fixture_setup "$1"
   python3 - "$1/.github/workflows/release.yml" <<'PY'
@@ -1262,6 +1428,48 @@ with open(path, "w", encoding="utf-8") as fh:
 PY
 }
 
+neg_c8_valid_fixture_setup() {
+  mkdir -p "$1/crates/hub/src"
+  cat > "$1/crates/hub/src/http.rs" <<'EOF'
+const NODE_BINARIES_DIR_ENV: &str = "FD_NODE_BINARIES_DIR";
+const NODE_BINARY_OSES: [&str; 3] = ["linux", "windows", "darwin"];
+const NODE_BINARY_ARCHES: [&str; 3] = ["amd64", "arm64", "armv7"];
+const NODE_BINARY_SHA256_HEADER: &str = "x-sha256";
+
+fn validate() {
+    if !NODE_BINARY_OSES.contains(&query.os.as_str()) {
+        return Err("invalid_os");
+    }
+    if !NODE_BINARY_ARCHES.contains(&query.arch.as_str()) {
+        return Err("invalid_arch");
+    }
+}
+
+fn handler() {
+    // GET /api/node-binary serves a local file; missing -> arch_not_supported.
+}
+EOF
+}
+
+neg_c8_missing_endpoint_setup() {
+  neg_c8_valid_fixture_setup "$1"
+  sed -i 's|// GET /api/node-binary serves a local file; missing -> arch_not_supported.|// GET /api/sessions serves a local file; missing -> arch_not_supported.|' "$1/crates/hub/src/http.rs"
+}
+
+neg_c8_no_whitelist_setup() {
+  neg_c8_valid_fixture_setup "$1"
+  sed -i 's|NODE_BINARY_OSES: \[&str; 3\] = \["linux", "windows", "darwin"\]|NODE_BINARY_OSES: [\&str; 1] = ["linux"]|; s|NODE_BINARY_ARCHES: \[&str; 3\] = \["amd64", "arm64", "armv7"\]|NODE_BINARY_ARCHES: [\&str; 1] = ["amd64"]|' "$1/crates/hub/src/http.rs"
+}
+
+neg_c8_github_fallback_setup() {
+  neg_c8_valid_fixture_setup "$1"
+  cat >> "$1/crates/hub/src/http.rs" <<'EOF'
+fn fallback() {
+    let url = "https://github.com/example/repo/releases/download/v1/fdcli";
+}
+EOF
+}
+
 run_negative() {
   local id="$1"
   local label="$2"
@@ -1295,16 +1503,19 @@ run_negative() {
 printf 'Repository root: %s\n\n' "$root"
 run_gate C1 'dependency sources confined to root workspace' check_c1 "$root"
 run_gate C2 'production Rust code has no forbidden patterns' check_c2 "$root"
-run_gate C3 'no Dockerfile / non-loopback switch / loopback-only guard; external warnings present' check_c3 "$root"
+run_gate C3 'controlled Dockerfile / non-loopback switch / loopback-only guard; external warnings present' check_c3 "$root"
 run_gate C4 'frontend scripts use bun only' check_c4 "$root"
 run_gate C5 'Vite binds 0.0.0.0' check_c5 "$root"
 run_gate C6 'bypass routes; dev bind derives solely from JSON (no global/wildcard FDHUB_BIND)' check_c6 "$root"
 run_gate C7 'single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean; CI runtime independent of mise' check_c7 "$root"
+run_gate C8 'Hub-hosted node binaries with strict whitelist and SHA-256, no GitHub fallback' check_c8 "$root"
 
 printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
 run_negative C2 'production forbidden patterns incl cfg(not(test)) + cfg(feature="test-utils")' check_c2 neg_c2_setup
-run_negative C3 'root Dockerfile only' check_c3 neg_c3_dockerfile_setup
+run_negative C3 'root Dockerfile missing node binary COPY' check_c3 neg_c3_dockerfile_no_copy_setup
+run_negative C3 'root Dockerfile missing FD_NODE_BINARIES_DIR env' check_c3 neg_c3_dockerfile_no_env_setup
+run_negative C3 'root Dockerfile with non-loopback switch' check_c3 neg_c3_dockerfile_loopback_switch_setup
 run_negative C3 'one-click non-loopback switch only' check_c3 neg_c3_switch_setup
 run_negative C3 'loopback-only bind semantics only' check_c3 neg_c3_loopback_guard_setup
 run_negative C3 'missing external-access warning text only' check_c3 neg_c3_no_warning_setup
@@ -1312,6 +1523,8 @@ run_negative C4 'npm run in package.json scripts' check_c4 neg_c4_setup
 run_negative C5 'Vite bound to loopback only' check_c5 neg_c5_setup
 run_negative C6 'proxy routes without bypass only' check_c6 neg_c6_no_bypass_setup
 run_negative C6 'global wildcard FDHUB_BIND only' check_c6 neg_c6_global_wildcard_bind_setup
+run_negative C7 'bare Dockerfile referenced in release.yml' check_c7 neg_c7_bare_dockerfile_setup
+run_negative C7 'unverified install.sh reference in release.yml' check_c7 neg_c7_unverified_install_sh_setup
 run_negative C7 'unfiltered push in release.yml' check_c7 neg_c7_unfiltered_push_setup
 run_negative C7 'pull_request in release.yml' check_c7 neg_c7_pull_request_setup
 run_negative C7 'checkout without input tag ref in release.yml' check_c7 neg_c7_checkout_missing_ref_setup
@@ -1324,6 +1537,9 @@ run_negative C7 'mise exec in cov-gate script' check_c7 neg_c7_cov_gate_script_u
 run_negative C7 'existing release body not updated in release.yml' check_c7 neg_c7_existing_release_body_not_updated_setup
 run_negative C7 'missing gate task in release.yml' check_c7 neg_c7_missing_gate_task_setup
 run_negative C7 'downstream missing gate dependency in release.yml' check_c7 neg_c7_downstream_missing_gate_setup
+run_negative C8 'node-binary endpoint removed' check_c8 neg_c8_missing_endpoint_setup
+run_negative C8 'node-binary whitelist removed' check_c8 neg_c8_no_whitelist_setup
+run_negative C8 'production GitHub release fallback' check_c8 neg_c8_github_fallback_setup
 
 printf '\n=== Summary ===\n'
 failed=0
