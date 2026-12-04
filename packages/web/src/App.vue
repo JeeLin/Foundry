@@ -191,11 +191,7 @@ function clearSessionState(): void {
   newSessionCwd.value = ''
   newSessionError.value = undefined
   newSessionBusy.value = false
-  importDialogOpen.value = false
-  importSessions.value = []
-  importLoading.value = false
-  importError.value = undefined
-  importTarget.value = undefined
+  resetImportState()
   sessionEpoch += 1
   resetSlot(deviceLoad)
   resetSlot(agentLoad)
@@ -488,12 +484,16 @@ async function openImportDialog(): Promise<void> {
   )
 }
 
-function closeImportDialog(): void {
+function resetImportState(): void {
   importDialogOpen.value = false
   importSessions.value = []
   importError.value = undefined
   importLoading.value = false
   importTarget.value = undefined
+}
+
+function closeImportDialog(): void {
+  resetImportState()
 }
 
 /** Import uses the ACP row's cwd only; no history is replayed into the new session. */

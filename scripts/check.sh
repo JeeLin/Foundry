@@ -369,7 +369,11 @@ check_c6() {
 # dependencies, command text, and stale/expected tokens.
 c7_offenders() {
   local repo_root="$1"
-  python3 - "$repo_root" <<'PY'
+  local dockerfile_hits=""
+  if [ -f "$repo_root/Dockerfile" ]; then
+    dockerfile_hits="$(dockerfile_offenders "$repo_root/Dockerfile")"
+  fi
+  FD_C7_DOCKERFILE_HITS="$dockerfile_hits" python3 - "$repo_root" <<'PY'
 import ast
 import os
 import re
@@ -763,18 +767,9 @@ if workflow_text is not None:
         if not os.path.isfile(os.path.join(root, "Dockerfile")):
             offenders.append("root Dockerfile referenced by release.yml is missing")
         else:
-            try:
-                with open(os.path.join(root, "Dockerfile"), encoding="utf-8") as fh:
-                    dockerfile_text = fh.read()
-            except OSError as exc:
-                offenders.append("root Dockerfile unreadable: %s" % exc)
-            else:
-                if not re.search(r"^\s*COPY\s+.*node-binaries", dockerfile_text, re.MULTILINE):
-                    offenders.append("Dockerfile: missing COPY of node-binaries directory")
-                if not re.search(r"^\s*ENV\s+FD_NODE_BINARIES_DIR=", dockerfile_text, re.MULTILINE):
-                    offenders.append("Dockerfile: missing ENV FD_NODE_BINARIES_DIR")
-                if "FDHUB_ALLOW_NON_LOOPBACK" in dockerfile_text:
-                    offenders.append("Dockerfile: FDHUB_ALLOW_NON_LOOPBACK is forbidden")
+            dockerfile_hits = os.environ.get("FD_C7_DOCKERFILE_HITS", "")
+            if dockerfile_hits:
+                offenders.append("Dockerfile: %s" % dockerfile_hits)
     if "install.sh" in workflow_text:
         for run in all_runs:
             if "install.sh" not in run:
