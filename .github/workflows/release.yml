@@ -540,7 +540,10 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: hub-image-inputs
-          path: .
+          # upload-artifact 以 path: dist/ 的 LCA 为根，归档内存的是 fdhub /
+          # node-binaries/...（不含 dist/ 前缀）；下载到 dist 才与校验步骤的
+          # dist/fdhub 及 Dockerfile 的 COPY dist/... 对齐。
+          path: dist
 
       - name: 校验镜像输入
         run: |
