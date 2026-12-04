@@ -766,6 +766,48 @@ describe('App', () => {
     }
   })
 
+  it('gates the session import entry on the selected agent capabilities', async () => {
+    const capableAgent: AgentView = {
+      ...readyAgent,
+      scan_id: 'scan-capable',
+      agent_id: 'agent-capable',
+      capabilities: ['session/list', 'session/resume'],
+    }
+    const listOnlyAgent: AgentView = {
+      ...readyAgent,
+      scan_id: 'scan-listonly',
+      agent_id: 'agent-listonly',
+      capabilities: ['session/list'],
+    }
+    mockedFetchAgents.mockResolvedValue([readyAgent, capableAgent, listOnlyAgent])
+    mockedFetchSessions.mockResolvedValue([])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    const wrapper = await login()
+    await (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents()
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+
+    const select = wrapper.get('#fd-new-session-agent')
+    // 未选中 agent：无导入入口。
+    expect(wrapper.find('[data-action="import-session"]').exists()).toBe(false)
+
+    // 控制组：同时具备 list + resume → 导入入口出现。
+    await select.setValue(JSON.stringify({ node_id: 'mac-mini', agent_id: 'agent-capable' }))
+    await flushPromises()
+    expect(wrapper.find('[data-action="import-session"]').exists()).toBe(true)
+
+    // 实验组：只有 list 没有 resume → 入口消失（缺一能力即降级）。
+    await select.setValue(JSON.stringify({ node_id: 'mac-mini', agent_id: 'agent-listonly' }))
+    await flushPromises()
+    expect(wrapper.find('[data-action="import-session"]').exists()).toBe(false)
+
+    // 实验组：两种能力都没有 → 入口消失。
+    await select.setValue(JSON.stringify({ node_id: 'mac-mini', agent_id: 'dsh' }))
+    await flushPromises()
+    expect(wrapper.find('[data-action="import-session"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('creates a session from the agent list and opens it', async () => {
     mockedFetchAgents.mockResolvedValue([readyAgent])
     mockedFetchSessions.mockResolvedValue([
