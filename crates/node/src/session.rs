@@ -469,26 +469,7 @@ impl SessionManager {
         agent_id: &str,
         sessions: Vec<SessionInfoProjection>,
     ) {
-        // `SessionInfoProjection` contains only strings, so the serde value
-        // is infallible to render; `Value::to_string` avoids an unreachable
-        // Result arm while preserving the exact camelCase payload contract.
-        let sessions_value = serde_json::Value::Array(
-            sessions
-                .into_iter()
-                .map(|info| {
-                    let mut entry = serde_json::Map::new();
-                    entry.insert(
-                        "sessionId".to_owned(),
-                        serde_json::Value::String(info.session_id),
-                    );
-                    if let Some(cwd) = info.cwd {
-                        entry.insert("cwd".to_owned(), serde_json::Value::String(cwd));
-                    }
-                    serde_json::Value::Object(entry)
-                })
-                .collect(),
-        );
-        let payload_json = sessions_value.to_string();
+        let payload_json = serde_json::to_string(&sessions).unwrap_or_else(|_| String::from("[]"));
         self.outbound.push(Command::SessionEvent {
             session_id: agent_id.to_owned(),
             seq: 0,
@@ -552,9 +533,7 @@ impl SessionManager {
                 )
                 .err()
                 .map_or_else(String::new, |error| error.to_string());
-                return Err(AcpError::DecodeResult(format!(
-                    "session/resume decode failed: {cleanup}"
-                )));
+                return Err(AcpError::DecodeResult(cleanup));
             }
         };
         session.agent_session_id = resumed.session_id.clone();

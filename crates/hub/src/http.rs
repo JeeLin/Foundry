@@ -1013,13 +1013,12 @@ fn cannot_scan() -> Response {
 /// composite `(node_id, agent_id)` lookup never falls through to a different
 /// node's agent, so a wrong `node_id` gets this readable error instead of
 /// routing to another node.
-/// JSON error response with a fixed message. All static error bodies share
-/// this one serializer so an added message cannot silently diverge in shape.
-fn json_error(status: StatusCode, message: &'static str) -> Response {
+/// JSON error response with a `{"error": "..."}` body and the given status.
+fn json_error(status: StatusCode, message: &str) -> Response {
     (
         status,
         [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
-        serde_json::to_string(&ErrorPayload { error: message })
+        serde_json::to_string(&serde_json::json!({ "error": message }))
             .unwrap_or_else(|_| format!("{{\"error\":\"{message}\"}}")),
     )
         .into_response()
@@ -1362,17 +1361,7 @@ async fn agent_sessions(
         if let Some(entry) = cached {
             if entry.updated_at >= baseline {
                 if let Some(error) = entry.error {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
-                        format!(
-                            "{{\"error\":{}}}",
-                            serde_json::to_string(&error).unwrap_or_else(|_| String::from(
-                                "\"session list failed on node\""
-                            ))
-                        ),
-                    )
-                        .into_response();
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error);
                 }
                 let infos: Vec<AgentSessionInfoProjection> =
                     serde_json::from_str(&entry.sessions_json).unwrap_or_default();
@@ -4755,11 +4744,6 @@ mod tests {
                 },
             );
 
-        // Override the clock so the deadline can be reached quickly in the
-        // test: use a fixture whose `ws_idle_timeout` is short for sleep? No,
-        // the deadline is fixed 5s. Instead, we test the timeout with a
-        // `tokio::time::pause` + `advance` under the `test-util` feature if
-        // available; otherwise assert the 504 after the real 5s wait.
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(8),
             with_cookie(

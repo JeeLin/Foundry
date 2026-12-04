@@ -56,6 +56,9 @@ export const HTTP_NOT_FOUND = 404
 /** Status constants stay named so callers never compare against a magic number. */
 export const HTTP_CONFLICT = 409
 
+/** A node-reported session error comes back as a 500 with a readable body. */
+export const HTTP_INTERNAL_SERVER_ERROR = 500
+
 export const INITIALIZATION_MESSAGE = '无法确认 Hub 是否已完成首次设置，请检查 Hub 服务是否可达'
 
 /** Persistent plaintext-access warning when the Hub binds a non-loopback address. */
@@ -321,6 +324,32 @@ function ensureAuthedResponse(
   }
 }
 
+/** Surface the Hub's `{"error":"..."}` body instead of a bare status. */
+async function readableHubError(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = await response.json() as { error?: string }
+    return body.error || fallback
+  } catch {
+    return fallback
+  }
+}
+
+/** Session endpoints read the node's real error; other failures keep the status mapping. */
+async function ensureSessionResponse(
+  response: Response,
+  options: { notFoundMessage: string, unsupportedMessage: string },
+): Promise<void> {
+  try {
+    ensureAuthedResponse(response, {
+      notFoundMessage: options.notFoundMessage,
+      failure: (status) => status === HTTP_BAD_REQUEST ? options.unsupportedMessage : `HTTP ${status}`,
+    })
+  } catch (error) {
+    if (response.status !== HTTP_INTERNAL_SERVER_ERROR) throw error
+    throw new Error(await readableHubError(response, `HTTP ${response.status}`))
+  }
+}
+
 export async function fetchTokens(): Promise<TokenView[]> {
   const response = await fetch('/api/tokens', { credentials: 'same-origin' })
   ensureAuthedResponse(response)
@@ -481,9 +510,9 @@ export async function fetchAgentSessions(nodeId: string, agentId: string): Promi
     `/api/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/sessions`,
     { credentials: 'same-origin' },
   )
-  ensureAuthedResponse(response, {
+  await ensureSessionResponse(response, {
     notFoundMessage: '未找到该 agent',
-    failure: (status) => status === HTTP_BAD_REQUEST ? AGENT_SESSIONS_UNSUPPORTED_MESSAGE : `HTTP ${status}`,
+    unsupportedMessage: AGENT_SESSIONS_UNSUPPORTED_MESSAGE,
   })
   const payload: { sessions: AgentSessionView[] } = await response.json()
   return payload.sessions
@@ -497,9 +526,9 @@ export async function importSession(request: ImportSessionRequest): Promise<Sess
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  ensureAuthedResponse(response, {
+  await ensureSessionResponse(response, {
     notFoundMessage: '未找到该 agent',
-    failure: (status) => status === HTTP_BAD_REQUEST ? SESSION_IMPORT_UNSUPPORTED_MESSAGE : `HTTP ${status}`,
+    unsupportedMessage: SESSION_IMPORT_UNSUPPORTED_MESSAGE,
   })
   return (await response.json()) as SessionView
 }

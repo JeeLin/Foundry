@@ -106,6 +106,15 @@ describe('session import transport', () => {
     )
     fetchMock.mockResolvedValueOnce(response({}, 500))
     await expect(actualApi.fetchAgentSessions('node-a', 'dsh')).rejects.toThrow('HTTP 500')
+    fetchMock.mockResolvedValueOnce(response({ error: 'session list failed on node: session/list timed out' }, 500))
+    await expect(actualApi.fetchAgentSessions('node-a', 'dsh')).rejects.toThrow(
+      'session list failed on node: session/list timed out',
+    )
+    fetchMock.mockResolvedValueOnce({
+      ...response({}, 500),
+      json: async () => { throw new TypeError('malformed body') },
+    })
+    await expect(actualApi.fetchAgentSessions('node-a', 'dsh')).rejects.toThrow('HTTP 500')
     fetchMock.mockResolvedValueOnce(response({}, 401))
     await expect(actualApi.fetchAgentSessions('node-a', 'dsh')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
     fetchMock.mockResolvedValueOnce(response({}, 404))
@@ -151,6 +160,21 @@ describe('session import transport', () => {
       agent_session_id: 'ACP-1',
     })).rejects.toThrow(SESSION_IMPORT_UNSUPPORTED_MESSAGE)
     fetchMock.mockResolvedValueOnce(response({}, 500))
+    await expect(actualApi.importSession({
+      node_id: 'node-a',
+      agent_id: 'dsh',
+      agent_session_id: 'ACP-1',
+    })).rejects.toThrow('HTTP 500')
+    fetchMock.mockResolvedValueOnce(response({ error: 'session/resume decode failed: bad shape' }, 500))
+    await expect(actualApi.importSession({
+      node_id: 'node-a',
+      agent_id: 'dsh',
+      agent_session_id: 'ACP-1',
+    })).rejects.toThrow('session/resume decode failed: bad shape')
+    fetchMock.mockResolvedValueOnce({
+      ...response({}, 500),
+      json: async () => { throw new TypeError('malformed body') },
+    })
     await expect(actualApi.importSession({
       node_id: 'node-a',
       agent_id: 'dsh',
