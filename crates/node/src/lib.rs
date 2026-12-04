@@ -2267,7 +2267,6 @@ mod tests {
         }
     }
 
-
     // ---- v0.8.0 subtask3: list / import dispatch ----
 
     const IMPORT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{"list":{},"resume":{}},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
@@ -2288,9 +2287,7 @@ done
         .replace("@RESUME@", resume_response)
     }
 
-    async fn collect_session_commands(
-        hub: &mut WebSocketStream<DuplexStream>,
-    ) -> Vec<Command> {
+    async fn collect_session_commands(hub: &mut WebSocketStream<DuplexStream>) -> Vec<Command> {
         let mut commands = Vec::new();
         while let Ok(Some(Ok(Message::Text(text)))) =
             tokio::time::timeout(Duration::from_millis(200), hub.next()).await

@@ -553,9 +553,10 @@ fn node_binary_error(
 
 /// Validate before touching the filesystem: exact lowercase whitelist only.
 /// `..`, absolute paths, mixed case and unknown values all return 400 here.
-fn validate_node_binary_target(query: &NodeBinaryQuery) -> Result<(), Response> {
+/// `None` means the target is accepted; `Some(response)` is the 400 to return.
+fn validate_node_binary_target(query: &NodeBinaryQuery) -> Option<Response> {
     if !NODE_BINARY_OSES.contains(&query.os.as_str()) {
-        return Err(node_binary_error(
+        return Some(node_binary_error(
             StatusCode::BAD_REQUEST,
             "invalid_os",
             format!(
@@ -566,7 +567,7 @@ fn validate_node_binary_target(query: &NodeBinaryQuery) -> Result<(), Response> 
         ));
     }
     if !NODE_BINARY_ARCHES.contains(&query.arch.as_str()) {
-        return Err(node_binary_error(
+        return Some(node_binary_error(
             StatusCode::BAD_REQUEST,
             "invalid_arch",
             format!(
@@ -576,7 +577,7 @@ fn validate_node_binary_target(query: &NodeBinaryQuery) -> Result<(), Response> 
             ),
         ));
     }
-    Ok(())
+    None
 }
 
 /// Relative path inside the configured binaries directory. Reached only after
@@ -594,7 +595,7 @@ fn node_binary_relative_path(query: &NodeBinaryQuery) -> PathBuf {
 /// configured directory; a missing file is a plain 404, never an external
 /// redirect or proxy to a public release.
 async fn node_binary(Query(query): Query<NodeBinaryQuery>) -> Response {
-    if let Err(response) = validate_node_binary_target(&query) {
+    if let Some(response) = validate_node_binary_target(&query) {
         return response;
     }
 
@@ -629,10 +630,7 @@ async fn node_binary(Query(query): Query<NodeBinaryQuery>) -> Response {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => node_binary_error(
             StatusCode::NOT_FOUND,
             "arch_not_supported",
-            format!(
-                "no node binary for os={} arch={}",
-                query.os, query.arch
-            ),
+            format!("no node binary for os={} arch={}", query.os, query.arch),
         ),
         Err(error) => node_binary_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1389,9 +1387,12 @@ async fn import_session(
     if let Err(response) = require_session(&state, &cookies, now) {
         return *response;
     }
-    if let Err(response) =
-        require_agent_capability(&state, &request.node_id, &request.agent_id, "session/resume")
-    {
+    if let Err(response) = require_agent_capability(
+        &state,
+        &request.node_id,
+        &request.agent_id,
+        "session/resume",
+    ) {
         return *response;
     }
     let session_id = new_session_id(&request.node_id, &request.agent_id, now);
@@ -1698,29 +1699,25 @@ async fn handle_text_frame(
             kind,
             payload_json,
             ..
-        }) if kind == "session_list_result" => {
-            Some((session_id.clone(), payload_json.clone()))
-        }
+        }) if kind == "session_list_result" => Some((session_id.clone(), payload_json.clone())),
         _ => None,
     };
     if let Some((agent_id, sessions_json)) = list_result {
         if let Some(node_id) = registered.as_deref() {
             let key = format!("{node_id}:{agent_id}");
             match (state.clock)() {
-                Ok(now) => {
-                    match state.agent_session_lists.lock() {
-                        Ok(mut guard) => {
-                            guard.insert(
-                                key,
-                                AgentSessionListCache {
-                                    sessions_json,
-                                    updated_at: now,
-                                },
-                            );
-                        }
-                        Err(error) => eprintln!("hub session list cache lock poisoned: {error}"),
+                Ok(now) => match state.agent_session_lists.lock() {
+                    Ok(mut guard) => {
+                        guard.insert(
+                            key,
+                            AgentSessionListCache {
+                                sessions_json,
+                                updated_at: now,
+                            },
+                        );
                     }
-                }
+                    Err(error) => eprintln!("hub session list cache lock poisoned: {error}"),
+                },
                 Err(error) => eprintln!("hub session list clock failed: {error}"),
             }
         }
@@ -2061,7 +2058,12 @@ mod tests {
 
     /// Place a binary at `dir/os/arch/fdcli[.exe]` and return its bytes.
     fn write_node_binary(dir: &TempDb, os: &str, arch: &str, bytes: &[u8]) -> PathBuf {
-        let folder = dir.path().parent().expect("binaries parent").join(os).join(arch);
+        let folder = dir
+            .path()
+            .parent()
+            .expect("binaries parent")
+            .join(os)
+            .join(arch);
         std::fs::create_dir_all(&folder).expect("create binary folder");
         let name = if os == "windows" {
             NODE_BINARY_FILENAME_WINDOWS
@@ -2085,7 +2087,9 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["error"], code, "uri={uri}");
         assert_eq!(body["err"]["code"], code, "uri={uri}");
-        assert!(body["err"]["detail"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(body["err"]["detail"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
     }
 
     /// Restore the previous environment value even when an assertion fails.
@@ -2312,7 +2316,12 @@ mod tests {
     }
 
     fn insert_agent_scan(fixture: &Fixture, node_id: &str, agent_id: &str) {
-        insert_agent_scan_with_caps(fixture, node_id, agent_id, "[\"session/list\",\"session/resume\"]");
+        insert_agent_scan_with_caps(
+            fixture,
+            node_id,
+            agent_id,
+            "[\"session/list\",\"session/resume\"]",
+        );
     }
 
     fn insert_agent_scan_with_caps(
@@ -3984,12 +3993,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_sessions_requires_session() {
-        assert_unauthorized_endpoint(
-            Method::GET,
-            "/api/agents/node-1/dsh/sessions",
-            "",
-        )
-        .await;
+        assert_unauthorized_endpoint(Method::GET, "/api/agents/node-1/dsh/sessions", "").await;
     }
 
     #[tokio::test]
@@ -4128,10 +4132,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            body_json(response).await["error"],
-            "session list cache"
-        );
+        assert_eq!(body_json(response).await["error"], "session list cache");
     }
 
     #[tokio::test]
@@ -4173,7 +4174,14 @@ mod tests {
             "cwd": "/work/imported",
         })
         .to_string();
-        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let view = body_json(response).await;
         assert_eq!(view["node_id"], "node-1");
@@ -4182,8 +4190,12 @@ mod tests {
         assert!(hub_id.starts_with("fd-node-1-dsh-"));
 
         let frame = rx.try_recv().expect("resume frame");
-        let (framed_session_id, agent_id, agent_session_id, cwd) = decode_session_resume_frame(&frame);
-        assert_eq!(framed_session_id, hub_id, "node must use the Hub-created session id");
+        let (framed_session_id, agent_id, agent_session_id, cwd) =
+            decode_session_resume_frame(&frame);
+        assert_eq!(
+            framed_session_id, hub_id,
+            "node must use the Hub-created session id"
+        );
         assert_eq!(agent_id, "dsh");
         assert_eq!(agent_session_id, "agent-sess-42");
         assert_eq!(cwd.as_deref(), Some("/work/imported"));
@@ -4214,7 +4226,14 @@ mod tests {
             "agent_session_id": "agent-sess-7",
         })
         .to_string();
-        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let frame = rx.try_recv().expect("resume frame");
         let (_, _, _, cwd) = decode_session_resume_frame(&frame);
@@ -4235,7 +4254,14 @@ mod tests {
             "cwd": "/work",
         })
         .to_string();
-        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let frame2 = rx2.try_recv().expect("node-2 frame");
         let (_, _, agent_sid, _) = decode_session_resume_frame(&frame2);
@@ -4250,9 +4276,19 @@ mod tests {
             "cwd": "/work",
         })
         .to_string();
-        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(body_json(response).await["error"], "agent not found on node");
+        assert_eq!(
+            body_json(response).await["error"],
+            "agent not found on node"
+        );
     }
 
     #[tokio::test]
@@ -4266,7 +4302,14 @@ mod tests {
             "cwd": "/work",
         })
         .to_string();
-        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             body_json(response).await["error"],
@@ -4286,7 +4329,14 @@ mod tests {
             "cwd": "/work",
         })
         .to_string();
-        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let sessions = fixture
             .state
@@ -4316,9 +4366,14 @@ mod tests {
             "agent_session_id": "agent-sess-42",
         })
         .to_string();
-        let response =
-            with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session)
-                .await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -4344,9 +4399,14 @@ mod tests {
             "agent_session_id": "agent-sess-42",
         })
         .to_string();
-        let response =
-            with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session)
-                .await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body_json(response).await["error"], "storage error");
     }
@@ -4401,7 +4461,14 @@ mod tests {
             "cwd": "/work",
         })
         .to_string();
-        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/import",
+            &body,
+            &session,
+        )
+        .await;
         let view = body_json(response).await;
         let hub_id = view["session_id"].as_str().expect("session_id string");
 
@@ -4435,10 +4502,7 @@ mod tests {
 
     // ── Session list result interception & polling ────────────────────────
 
-    fn encode_session_list_result(
-        agent_id: &str,
-        sessions_json: &str,
-    ) -> String {
+    fn encode_session_list_result(agent_id: &str, sessions_json: &str) -> String {
         protocol::encode(&Command::SessionEvent {
             session_id: agent_id.to_owned(),
             seq: 0,
@@ -4592,10 +4656,7 @@ mod tests {
         .await
         .expect("handler did not finish");
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(
-            body_json(response).await["error"],
-            "session list timed out"
-        );
+        assert_eq!(body_json(response).await["error"], "session list timed out");
     }
 
     fn decode_session_new_frame(frame: &str) -> (String, String, String) {
@@ -6067,7 +6128,13 @@ mod tests {
         let dir = node_bin_dir();
         let bytes = b"fdcli-linux-amd64-test";
         write_node_binary(&dir, "linux", "amd64", bytes);
-        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+        let _guard = EnvGuard::set(
+            dir.path()
+                .parent()
+                .expect("dir parent")
+                .as_os_str()
+                .to_owned(),
+        );
 
         let response = get_node_binary("/api/node-binary?os=linux&arch=amd64").await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -6089,7 +6156,13 @@ mod tests {
     async fn node_binary_serves_windows_suffix() {
         let dir = node_bin_dir();
         write_node_binary(&dir, "windows", "amd64", b"fdcli.exe");
-        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+        let _guard = EnvGuard::set(
+            dir.path()
+                .parent()
+                .expect("dir parent")
+                .as_os_str()
+                .to_owned(),
+        );
 
         let response = get_node_binary("/api/node-binary?os=windows&arch=amd64").await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -6103,7 +6176,13 @@ mod tests {
     async fn node_binary_serves_darwin_arm64() {
         let dir = node_bin_dir();
         write_node_binary(&dir, "darwin", "arm64", b"fdcli-darwin");
-        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+        let _guard = EnvGuard::set(
+            dir.path()
+                .parent()
+                .expect("dir parent")
+                .as_os_str()
+                .to_owned(),
+        );
 
         let response = get_node_binary("/api/node-binary?os=darwin&arch=arm64").await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -6172,7 +6251,13 @@ mod tests {
     #[tokio::test]
     async fn node_binary_reports_missing_file_as_arch_not_supported() {
         let dir = node_bin_dir();
-        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+        let _guard = EnvGuard::set(
+            dir.path()
+                .parent()
+                .expect("dir parent")
+                .as_os_str()
+                .to_owned(),
+        );
 
         assert_node_binary_error(
             "/api/node-binary?os=linux&arch=amd64",
@@ -6197,7 +6282,12 @@ mod tests {
     #[tokio::test]
     async fn node_binary_restores_preexisting_environment_value() {
         let dir = node_bin_dir();
-        let original = dir.path().parent().expect("dir parent").as_os_str().to_owned();
+        let original = dir
+            .path()
+            .parent()
+            .expect("dir parent")
+            .as_os_str()
+            .to_owned();
         // Simulate an ambient value from an earlier deployment/test. The whole
         // seed→unset→restore window holds the same lock EnvGuard uses, so a
         // concurrent node-binary test can never observe the process-global write.
@@ -6222,7 +6312,13 @@ mod tests {
             .join("linux")
             .join("arm64");
         std::fs::create_dir_all(folder.join(NODE_BINARY_FILENAME)).expect("directory as binary");
-        let _guard = EnvGuard::set(dir.path().parent().expect("dir parent").as_os_str().to_owned());
+        let _guard = EnvGuard::set(
+            dir.path()
+                .parent()
+                .expect("dir parent")
+                .as_os_str()
+                .to_owned(),
+        );
 
         assert_node_binary_error(
             "/api/node-binary?os=linux&arch=arm64",

@@ -587,9 +587,8 @@ mod tests {
         // A future-looking unknown tag carrying session fields is ignored too:
         // serde rejects the tag before any field is interpreted, so the frame
         // cannot crash the decoder or leak into a known command.
-        let unknown_with_fields: Result<Command, ProtocolError> = decode(
-            r#"{"command":"session_list_next","agent_id":"dsh","cwd":"/work"}"#,
-        );
+        let unknown_with_fields: Result<Command, ProtocolError> =
+            decode(r#"{"command":"session_list_next","agent_id":"dsh","cwd":"/work"}"#);
         assert!(matches!(
             unknown_with_fields,
             Err(ProtocolError::UnknownType)

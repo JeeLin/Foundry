@@ -336,7 +336,7 @@ impl SessionManager {
         hub_session_id: &str,
     ) -> Result<(ActiveSession, acp::InitializeResult), SessionError> {
         let path = path_env();
-        let resolved = find_bin(&agent_bin, &path)
+        let resolved = find_bin(agent_bin, &path)
             .ok_or_else(|| SessionError::Spawn(format!("{agent_bin} not found on PATH")))?;
         let mut child =
             spawn_agent(&resolved).map_err(|error| SessionError::Spawn(error.to_string()))?;
@@ -441,17 +441,16 @@ impl SessionManager {
                 "agent does not support session/list".to_owned(),
             ));
         }
-        let session = self
-            .sessions
-            .values()
-            .next()
-            .ok_or_else(|| AcpError::InvalidResult("no active session for session/list".to_owned()))?;
+        let session = self.sessions.values().next().ok_or_else(|| {
+            AcpError::InvalidResult("no active session for session/list".to_owned())
+        })?;
         let params = serde_json::json!({});
         let reply = session
             .send_request_with_id("session/list", &params, LIST_REQUEST_ID, INITIALIZE_TIMEOUT)
             .map_err(|error| AcpError::InvalidResult(format!("session/list failed: {error}")))?;
-        let listed: SessionListResult = serde_json::from_value(reply)
-            .map_err(|error| AcpError::DecodeResult(format!("session/list decode failed: {error}")))?;
+        let listed: SessionListResult = serde_json::from_value(reply).map_err(|error| {
+            AcpError::DecodeResult(format!("session/list decode failed: {error}"))
+        })?;
         Ok(listed
             .sessions
             .into_iter()
@@ -511,10 +510,9 @@ impl SessionManager {
         agent_session_id: String,
         cwd: Option<String>,
     ) -> Result<String, AcpError> {
-        let agent_bin = self
-            .agent_bin
-            .clone()
-            .ok_or_else(|| AcpError::InvalidResult("no agent initialized; cannot import session".to_owned()))?;
+        let agent_bin = self.agent_bin.clone().ok_or_else(|| {
+            AcpError::InvalidResult("no agent initialized; cannot import session".to_owned())
+        })?;
         if !self.supports_session_resume {
             return Err(AcpError::InvalidResult(
                 "agent does not support session/resume".to_owned(),
@@ -531,18 +529,22 @@ impl SessionManager {
             cwd,
         };
         let value = serde_json::to_value(&params).map_err(AcpError::SerializeRequest)?;
-        let result_value = match session.send_request("session/resume", &value, INITIALIZE_TIMEOUT) {
+        let result_value = match session.send_request("session/resume", &value, INITIALIZE_TIMEOUT)
+        {
             Ok(value) => value,
             Err(error) => {
                 let cleanup = fail_session::<()>(&mut session.child, error)
                     .err()
                     .map_or_else(String::new, |error| error.to_string());
-                return Err(AcpError::InvalidResult(format!("session/resume failed: {cleanup}")));
+                return Err(AcpError::InvalidResult(format!(
+                    "session/resume failed: {cleanup}"
+                )));
             }
         };
-        let resumed: acp::SessionResumeResult = serde_json::from_value(result_value).map_err(|error| {
-            AcpError::DecodeResult(format!("session/resume decode failed: {error}"))
-        })?;
+        let resumed: acp::SessionResumeResult =
+            serde_json::from_value(result_value).map_err(|error| {
+                AcpError::DecodeResult(format!("session/resume decode failed: {error}"))
+            })?;
         session.agent_session_id = resumed.session_id.clone();
         self.sessions.insert(hub_session_id.clone(), session);
         self.push_state(&hub_session_id, SessionState::Idle);
@@ -1040,11 +1042,7 @@ mod tests {
     /// are complete JSON-RPC `result`/`error` members so one script can model
     /// success, malformed results and RPC failures. Every request is logged
     /// so tests can prove `session/load` and history prompts are never sent.
-    fn import_agent_body(
-        log_path: &Path,
-        list_response: &str,
-        resume_response: &str,
-    ) -> String {
+    fn import_agent_body(log_path: &Path, list_response: &str, resume_response: &str) -> String {
         let template = r#"
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "@LOG@" || exit 9
@@ -2296,15 +2294,21 @@ done
         );
         let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
         let cwd = tmp.path().to_string_lossy().into_owned();
-        mgr.new_session("hub-list".to_owned(), cwd.clone(), script.to_string_lossy().into_owned())
-            .expect("new session");
+        mgr.new_session(
+            "hub-list".to_owned(),
+            cwd.clone(),
+            script.to_string_lossy().into_owned(),
+        )
+        .expect("new session");
 
         let matching = mgr.list_agent_sessions(Some("/work")).expect("list /work");
         assert_eq!(matching.len(), 1, "only the /work session may survive");
         assert_eq!(matching[0].session_id, "s-work");
         assert_eq!(matching[0].cwd.as_deref(), Some("/work"));
 
-        let other = mgr.list_agent_sessions(Some("/other")).expect("list /other");
+        let other = mgr
+            .list_agent_sessions(Some("/other"))
+            .expect("list /other");
         assert_eq!(other.len(), 1, "only the /other session may survive");
         assert_eq!(other[0].session_id, "s-other");
         assert_eq!(other[0].cwd.as_deref(), Some("/other"));
@@ -2330,18 +2334,26 @@ done
             script.to_string_lossy().into_owned(),
         )
         .expect("new session");
-        let error = mgr.list_agent_sessions(None).expect_err("no list capability");
+        let error = mgr
+            .list_agent_sessions(None)
+            .expect_err("no list capability");
         assert!(
-            error.to_string().contains("agent does not support session/list"),
+            error
+                .to_string()
+                .contains("agent does not support session/list"),
             "error must stay readable: {error}"
         );
         mgr.close("hub-no-list").expect("close");
 
         let mut fresh = SessionManager::new();
         fresh.supports_session_list = true;
-        let error = fresh.list_agent_sessions(None).expect_err("no active session");
+        let error = fresh
+            .list_agent_sessions(None)
+            .expect_err("no active session");
         assert!(
-            error.to_string().contains("no active session for session/list"),
+            error
+                .to_string()
+                .contains("no active session for session/list"),
             "error must stay readable: {error}"
         );
     }
@@ -2354,10 +2366,7 @@ done
         ] {
             let tmp = TmpDir::new();
             let log = tmp.file("list-error.log");
-            let script = make_script(
-                &tmp,
-                &import_agent_body(&log, response, RESUME_RESULT_OK),
-            );
+            let script = make_script(&tmp, &import_agent_body(&log, response, RESUME_RESULT_OK));
             let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
             mgr.new_session(
                 "hub-list-error".to_owned(),
@@ -2417,7 +2426,11 @@ done
         assert_eq!(original_agent, "agent-1");
 
         let imported = mgr
-            .import_session("hub-import-1".to_owned(), "agent-external".to_owned(), Some(cwd))
+            .import_session(
+                "hub-import-1".to_owned(),
+                "agent-external".to_owned(),
+                Some(cwd),
+            )
             .expect("import session");
         assert_eq!(imported, "hub-import-1");
         assert_ne!(imported, "hub-original");
@@ -2440,7 +2453,10 @@ done
         let requests = fs::read_to_string(&log).expect("read request log");
         assert!(requests.contains("\"method\":\"session/resume\""));
         assert!(requests.contains("\"sessionId\":\"agent-external\""));
-        assert!(!requests.contains("session/load"), "history load is forbidden");
+        assert!(
+            !requests.contains("session/load"),
+            "history load is forbidden"
+        );
         assert!(
             !requests.contains("session/prompt"),
             "no historical prompt may be replayed"
@@ -2466,7 +2482,11 @@ done
     fn import_session_reports_precondition_and_spawn_errors() {
         let mut fresh = SessionManager::new();
         let error = fresh
-            .import_session("hub-import-no-init".to_owned(), "agent-external".to_owned(), None)
+            .import_session(
+                "hub-import-no-init".to_owned(),
+                "agent-external".to_owned(),
+                None,
+            )
             .expect_err("no initialized agent");
         assert!(
             error.to_string().contains("no agent initialized"),
@@ -2485,10 +2505,16 @@ done
         )
         .expect("new session");
         let error = mgr
-            .import_session("hub-import-no-resume".to_owned(), "agent-external".to_owned(), None)
+            .import_session(
+                "hub-import-no-resume".to_owned(),
+                "agent-external".to_owned(),
+                None,
+            )
             .expect_err("no resume capability");
         assert!(
-            error.to_string().contains("agent does not support session/resume"),
+            error
+                .to_string()
+                .contains("agent does not support session/resume"),
             "error must stay readable: {error}"
         );
         mgr.close("hub-no-resume").expect("close");
@@ -2506,7 +2532,11 @@ done
         .expect("new session");
         fs::remove_file(&spawn_script).expect("remove agent binary");
         let error = mgr
-            .import_session("hub-import-spawn-err".to_owned(), "agent-external".to_owned(), None)
+            .import_session(
+                "hub-import-spawn-err".to_owned(),
+                "agent-external".to_owned(),
+                None,
+            )
             .expect_err("spawn must fail");
         assert!(
             error
@@ -2525,10 +2555,7 @@ done
         ] {
             let tmp = TmpDir::new();
             let log = tmp.file("resume-error.log");
-            let script = make_script(
-                &tmp,
-                &import_agent_body(&log, LIST_RESULT_OK, response),
-            );
+            let script = make_script(&tmp, &import_agent_body(&log, LIST_RESULT_OK, response));
             let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
             mgr.new_session(
                 "hub-resume-error".to_owned(),
@@ -2537,7 +2564,11 @@ done
             )
             .expect("new session");
             let error = mgr
-                .import_session("hub-import-resume-err".to_owned(), "agent-external".to_owned(), None)
+                .import_session(
+                    "hub-import-resume-err".to_owned(),
+                    "agent-external".to_owned(),
+                    None,
+                )
                 .expect_err("resume must fail");
             assert!(
                 error.to_string().contains(expected),
@@ -2561,10 +2592,7 @@ done
         let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&recorded);
         let policy: PermissionPolicy = Arc::new(move |params: &RequestPermissionParams| {
-            recorder
-                .lock()
-                .unwrap()
-                .push(params.session_id.clone());
+            recorder.lock().unwrap().push(params.session_id.clone());
             deny_policy(params)
         });
         let mut mgr = SessionManager::with_policy(policy);
@@ -2576,7 +2604,11 @@ done
         )
         .expect("new session");
         let imported = mgr
-            .import_session("hub-import-permission".to_owned(), "agent-external".to_owned(), Some(cwd))
+            .import_session(
+                "hub-import-permission".to_owned(),
+                "agent-external".to_owned(),
+                Some(cwd),
+            )
             .expect("import session");
         mgr.prompt(&imported, "x").expect("prompt imported session");
         wait_for(|| !recorded.lock().unwrap().is_empty()).await;
@@ -2638,7 +2670,8 @@ done
                 session_id: "session/import".to_owned(),
                 seq: 1,
                 kind: "error".to_owned(),
-                payload_json: r#"{"message":"invalid initialize result: import detail"}"#.to_owned(),
+                payload_json: r#"{"message":"invalid initialize result: import detail"}"#
+                    .to_owned(),
                 fd_started_at: None,
                 fd_finished_at: None,
             },
