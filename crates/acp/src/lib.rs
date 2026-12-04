@@ -313,6 +313,73 @@ impl Error for AcpError {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stage-0 session listing / import projections and capability negotiation.
+//
+// Field names and the camelCase wire shape are copied verbatim from the
+// matching `agent_client_protocol_schema::v1` types. `session/resume` reuses
+// the `session/new` response shape. No `fd_` fields are needed here.
+// ---------------------------------------------------------------------------
+
+/// Projection of one entry returned by ACP `session/list`.
+///
+/// ACP exposes only `sessionId` and an optional `cwd` here. There is
+/// deliberately no `title` field: inventing one would be self-deception
+/// (stage-0 architecture decision), so unknown extra keys are simply dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoProjection {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::ListSessionsResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListResult {
+    pub sessions: Vec<SessionInfoProjection>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::ResumeSessionRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionResumeParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// Projection of `agent_client_protocol_schema::v1::ResumeSessionResponse`.
+///
+/// `session/resume` reuses the `session/new` response shape verbatim.
+pub type SessionResumeResult = SessionNewResult;
+
+/// Whether the agent advertises the ACP `session/list` capability.
+///
+/// ACP encodes presence as a non-null value: the real wire shape is
+/// `{"sessionCapabilities":{"list":{},"resume":{}}}`, where `{}` means
+/// supported and `null` means unsupported. A missing key is unsupported too.
+/// Requiring a boolean `true` here would make every real agent read as false.
+pub fn agent_supports_session_list(capabilities: &AgentCapabilities) -> bool {
+    capabilities
+        .session_capabilities
+        .get("list")
+        .map(|value| !value.is_null())
+        == Some(true)
+}
+
+/// Whether the agent advertises the ACP `session/resume` capability.
+///
+/// Uses the same non-null presence convention as `agent_supports_session_list`.
+pub fn agent_supports_session_resume(capabilities: &AgentCapabilities) -> bool {
+    capabilities
+        .session_capabilities
+        .get("resume")
+        .map(|value| !value.is_null())
+        == Some(true)
+}
+
 /// Decode one JSON-RPC response line into the initialize result projection.
 ///
 /// The input is validated against the real ACP schema types first, then
@@ -987,5 +1054,140 @@ mod tests {
         assert!(matches!(error, AcpError::DecodeResult(_)));
         assert!(error.to_string().contains("cannot decode result"));
         assert!(Error::source(&error).is_none());
+    }
+
+    // ---- session/list and session/resume projections ----
+
+    #[test]
+    fn session_info_projection_round_trip_asserts_field_values() {
+        let entry = SessionInfoProjection {
+            session_id: "sess-list-1".to_owned(),
+            cwd: Some("/home/dev/project".to_owned()),
+        };
+        let wire = serde_json::to_value(&entry).expect("serialize session info");
+        assert_eq!(wire["sessionId"], "sess-list-1");
+        assert_eq!(wire["cwd"], "/home/dev/project");
+        assert!(wire.get("title").is_none());
+        let back: SessionInfoProjection = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back.session_id, "sess-list-1");
+        assert_eq!(back.cwd.as_deref(), Some("/home/dev/project"));
+        assert_eq!(back, entry);
+
+        let no_cwd = SessionInfoProjection {
+            session_id: "sess-list-2".to_owned(),
+            cwd: None,
+        };
+        let wire = serde_json::to_value(&no_cwd).expect("serialize no cwd");
+        assert_eq!(wire, serde_json::json!({"sessionId": "sess-list-2"}));
+        let back: SessionInfoProjection = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back.session_id, "sess-list-2");
+        assert!(back.cwd.is_none());
+    }
+
+    #[test]
+    fn session_list_result_round_trip_ignores_unknown_fields() {
+        let wire = serde_json::json!({
+            "sessions": [
+                {"sessionId": "sess-a", "cwd": "/a", "title": "invented", "extra": 7},
+                {"sessionId": "sess-b"}
+            ],
+            "unknownTop": true
+        });
+        let result: SessionListResult = serde_json::from_value(wire).expect("list result");
+        assert_eq!(result.sessions.len(), 2);
+        assert_eq!(result.sessions[0].session_id, "sess-a");
+        assert_eq!(result.sessions[0].cwd.as_deref(), Some("/a"));
+        assert_eq!(result.sessions[1].session_id, "sess-b");
+        assert!(result.sessions[1].cwd.is_none());
+
+        let back = serde_json::to_value(&result).expect("serialize list result");
+        assert_eq!(back["sessions"][0]["sessionId"], "sess-a");
+        assert_eq!(back["sessions"][0]["cwd"], "/a");
+        assert!(back["sessions"][0].get("title").is_none());
+        assert!(back["sessions"][0].get("extra").is_none());
+        assert!(back.get("unknownTop").is_none());
+        let again: SessionListResult = serde_json::from_value(back).expect("deserialize");
+        assert_eq!(again, result);
+    }
+
+    #[test]
+    fn capability_helpers_recognize_real_non_null_presence_and_reject_absence() {
+        // Control group: the real ACP shape uses `{}` (not `true`) for both keys.
+        let decoded = decode_initialize_result(VALID_RESPONSE).expect("valid result");
+        assert_eq!(
+            decoded.agent_capabilities.session_capabilities["list"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            decoded.agent_capabilities.session_capabilities["resume"],
+            serde_json::json!({})
+        );
+        assert!(agent_supports_session_list(&decoded.agent_capabilities));
+        assert!(agent_supports_session_resume(&decoded.agent_capabilities));
+
+        // Negative half one: explicit null means unsupported.
+        let null_caps = AgentCapabilities {
+            session_capabilities: serde_json::json!({"list": null, "resume": null}),
+            ..AgentCapabilities::default()
+        };
+        assert!(!agent_supports_session_list(&null_caps));
+        assert!(!agent_supports_session_resume(&null_caps));
+
+        // Negative half two: missing keys are unsupported (not vacuously true).
+        let missing_caps = AgentCapabilities {
+            session_capabilities: serde_json::json!({}),
+            ..AgentCapabilities::default()
+        };
+        assert!(!agent_supports_session_list(&missing_caps));
+        assert!(!agent_supports_session_resume(&missing_caps));
+
+        // Mixed shape: one supported, one not — helpers must stay independent.
+        let mixed_caps = AgentCapabilities {
+            session_capabilities: serde_json::json!({"list": {}}),
+            ..AgentCapabilities::default()
+        };
+        assert!(agent_supports_session_list(&mixed_caps));
+        assert!(!agent_supports_session_resume(&mixed_caps));
+    }
+
+    #[test]
+    fn session_resume_params_round_trip() {
+        let params = SessionResumeParams {
+            session_id: "sess-resume-1".to_owned(),
+            cwd: Some("/home/dev/project".to_owned()),
+        };
+        let wire = serde_json::to_value(&params).expect("serialize resume params");
+        assert_eq!(wire["sessionId"], "sess-resume-1");
+        assert_eq!(wire["cwd"], "/home/dev/project");
+        let back: SessionResumeParams = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back.session_id, "sess-resume-1");
+        assert_eq!(back.cwd.as_deref(), Some("/home/dev/project"));
+        assert_eq!(back, params);
+
+        let no_cwd = SessionResumeParams {
+            session_id: "sess-resume-2".to_owned(),
+            cwd: None,
+        };
+        let wire = serde_json::to_value(&no_cwd).expect("serialize no cwd");
+        assert_eq!(wire, serde_json::json!({"sessionId": "sess-resume-2"}));
+        let back: SessionResumeParams = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, no_cwd);
+    }
+
+    #[test]
+    fn session_resume_result_reuses_new_session_result_shape() {
+        let result: SessionResumeResult = serde_json::from_str(
+            r#"{"sessionId":"sess-resume-9","modes":{"currentModeId":"code"}}"#,
+        )
+        .expect("resume result");
+        assert_eq!(result.session_id, "sess-resume-9");
+        assert_eq!(
+            result.modes,
+            Some(serde_json::json!({"currentModeId": "code"}))
+        );
+        let wire = serde_json::to_value(&result).expect("serialize resume result");
+        assert_eq!(wire["sessionId"], "sess-resume-9");
+        let back: SessionResumeResult = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, result);
     }
 }
