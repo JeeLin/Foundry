@@ -18,7 +18,7 @@ COPY dist/fdhub /build/fdhub
 COPY dist/node-binaries/ /build/node-binaries/
 
 RUN chmod +x /build/fdhub \
-    && find /build/node-binaries -type f -name 'fdcli*' -exec chmod +x {} + \
+    && find /build/node-binaries -type f \( -name 'fsnode' -o -name 'fsnode.exe' \) -exec chmod +x {} + \
     && find /build/node-binaries -type f -name 'fdhub' -exec chmod +x {} +
 
 FROM alpine:3.21

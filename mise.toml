@@ -72,7 +72,7 @@ description = "Vite dev server via bun for external access on port 3002 (see vit
 run = "cd packages/web && bun run dev"
 
 [tasks.dev]
-description = "Run dev-hub, dev-fsnode and dev-web in parallel (never a sequential run array)"
+description = "Run dev-hub and dev-web in parallel (never a sequential run array)"
 depends = ["dev-hub", "dev-web"]
 
 [tasks.build]

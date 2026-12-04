@@ -162,7 +162,6 @@ download_and_verify() {
     rm -f -- "$tmp"
     die "SHA256 校验失败：期望 $expected，实际 $actual；已删除临时文件"
   fi
-  chmod +x "$tmp" || die "无法给下载的二进制加执行权限：$tmp"
   printf '%s' "$tmp"
 }
 

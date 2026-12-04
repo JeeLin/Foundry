@@ -161,7 +161,10 @@ pub struct AppState {
 /// arrives instead of returning a stale cached list.
 #[derive(Debug, Clone)]
 struct AgentSessionListCache {
+    /// Either a serialized list or a serialized error object; `error` is
+    /// `Some` for the latter so the endpoint can surface the real cause.
     sessions_json: String,
+    error: Option<String>,
     updated_at: i64,
 }
 
@@ -313,6 +316,21 @@ struct RescanAccepted {
 #[derive(Serialize)]
 struct ErrorPayload {
     error: &'static str,
+}
+
+/// Extract the `error` message from a serialized node session-list error
+/// frame. Falls back to a generic reason when the payload is malformed so a
+/// broken node never hides the fact that listing failed entirely.
+fn payload_error_message(payload_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(payload_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| String::from("session list failed on node"))
 }
 
 #[derive(Serialize)]
@@ -995,16 +1013,20 @@ fn cannot_scan() -> Response {
 /// composite `(node_id, agent_id)` lookup never falls through to a different
 /// node's agent, so a wrong `node_id` gets this readable error instead of
 /// routing to another node.
-fn agent_not_found() -> Response {
+/// JSON error response with a fixed message. All static error bodies share
+/// this one serializer so an added message cannot silently diverge in shape.
+fn json_error(status: StatusCode, message: &'static str) -> Response {
     (
-        StatusCode::NOT_FOUND,
+        status,
         [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
-        serde_json::to_string(&ErrorPayload {
-            error: "agent not found on node",
-        })
-        .unwrap_or_else(|_| "{\"error\":\"agent not found on node\"}".to_owned()),
+        serde_json::to_string(&ErrorPayload { error: message })
+            .unwrap_or_else(|_| format!("{{\"error\":\"{message}\"}}")),
     )
         .into_response()
+}
+
+fn agent_not_found() -> Response {
+    json_error(StatusCode::NOT_FOUND, "agent not found on node")
 }
 
 /// 4xx for an agent that does not advertise the required `session/list` or
@@ -1023,15 +1045,7 @@ fn capability_missing(capability: &'static str) -> Response {
 /// polling window. The frontend can show a readable retry hint instead of
 /// an empty list that looks like a successful "no sessions" result.
 fn session_list_timeout() -> Response {
-    (
-        StatusCode::GATEWAY_TIMEOUT,
-        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
-        serde_json::to_string(&ErrorPayload {
-            error: "session list timed out",
-        })
-        .unwrap_or_else(|_| "{\"error\":\"session list timed out\"}".to_owned()),
-    )
-        .into_response()
+    json_error(StatusCode::GATEWAY_TIMEOUT, "session list timed out")
 }
 
 fn lock_not_found() -> HttpError {
@@ -1074,15 +1088,7 @@ fn queue_node_frame(
 }
 
 fn session_not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
-        serde_json::to_string(&ErrorPayload {
-            error: "session not found",
-        })
-        .unwrap_or_else(|_| "{\"error\":\"session not found\"}".to_owned()),
-    )
-        .into_response()
+    json_error(StatusCode::NOT_FOUND, "session not found")
 }
 
 fn event_payload(value: serde_json::Value) -> (Option<String>, Option<serde_json::Value>) {
@@ -1355,6 +1361,19 @@ async fn agent_sessions(
         };
         if let Some(entry) = cached {
             if entry.updated_at >= baseline {
+                if let Some(error) = entry.error {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
+                        format!(
+                            "{{\"error\":{}}}",
+                            serde_json::to_string(&error).unwrap_or_else(|_| String::from(
+                                "\"session list failed on node\""
+                            ))
+                        ),
+                    )
+                        .into_response();
+                }
                 let infos: Vec<AgentSessionInfoProjection> =
                     serde_json::from_str(&entry.sessions_json).unwrap_or_default();
                 let sessions = infos
@@ -1688,21 +1707,23 @@ async fn handle_text_frame(
     text: &str,
 ) -> SocketExit {
     let result = protocol::decode::<protocol::Command>(text);
-    // `session_list_result` frames are Hub-internal: they carry a node's
-    // answer to a SessionList command, keyed by the agent id in `session_id`.
-    // They have no Hub session row, so they must bypass ingress validation
-    // and event persistence. Inspect by reference, then move into ingress
-    // for every other frame.
-    let list_result = match &result {
+    // `session_list_result` / `session_list_error` frames are Hub-internal:
+    // they carry a node's answer to a SessionList command, keyed by the agent
+    // id in `session_id`. They have no Hub session row, so they must bypass
+    // ingress validation and event persistence. Inspect by reference, then
+    // move into ingress for every other frame.
+    let list_reply = match &result {
         Ok(protocol::Command::SessionEvent {
             session_id,
             kind,
             payload_json,
             ..
-        }) if kind == "session_list_result" => Some((session_id.clone(), payload_json.clone())),
+        }) if kind == "session_list_result" || kind == "session_list_error" => {
+            Some((session_id.clone(), kind.clone(), payload_json.clone()))
+        }
         _ => None,
     };
-    if let Some((agent_id, sessions_json)) = list_result {
+    if let Some((agent_id, kind, payload_json)) = list_reply {
         if let Some(node_id) = registered.as_deref() {
             let key = format!("{node_id}:{agent_id}");
             match (state.clock)() {
@@ -1711,7 +1732,12 @@ async fn handle_text_frame(
                         guard.insert(
                             key,
                             AgentSessionListCache {
-                                sessions_json,
+                                sessions_json: payload_json.clone(),
+                                error: if kind == "session_list_error" {
+                                    Some(payload_error_message(&payload_json))
+                                } else {
+                                    None
+                                },
                                 updated_at: now,
                             },
                         );
@@ -4016,6 +4042,7 @@ mod tests {
                 "node-2:dsh".to_owned(),
                 AgentSessionListCache {
                     sessions_json: "[{\"sessionId\":\"agent-s1\",\"cwd\":\"/work\"}]".to_owned(),
+                    error: None,
                     updated_at: now + 1000,
                 },
             );
@@ -4514,6 +4541,52 @@ mod tests {
         .expect("encode session list result")
     }
 
+    fn encode_session_list_error(agent_id: &str, payload_json: &str) -> String {
+        protocol::encode(&Command::SessionEvent {
+            session_id: agent_id.to_owned(),
+            seq: 0,
+            kind: "session_list_error".to_owned(),
+            payload_json: payload_json.to_owned(),
+            fd_started_at: None,
+            fd_finished_at: None,
+        })
+        .expect("encode session list error")
+    }
+
+    #[test]
+    fn payload_error_message_reads_error_or_falls_back() {
+        assert_eq!(
+            payload_error_message(r#"{"error":"agent does not support session/list"}"#),
+            "agent does not support session/list"
+        );
+        // Malformed payloads must still tell the user listing failed, rather
+        // than surfacing an empty reason.
+        assert_eq!(
+            payload_error_message("not json"),
+            "session list failed on node"
+        );
+        assert_eq!(
+            payload_error_message(r#"{"other":1}"#),
+            "session list failed on node"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_text_frame_intercepts_session_list_error() {
+        let fixture = fixture();
+        let mut registered = Some("node-1".to_owned());
+        let frame = encode_session_list_error("dsh", r#"{"error":"list boom"}"#);
+        let exit = handle_text_frame(&fixture.state, &mut registered, &frame).await;
+        assert_eq!(exit, SocketExit::Ignored);
+        let cache = fixture
+            .state
+            .agent_session_lists
+            .lock()
+            .expect("cache lock");
+        let entry = cache.get("node-1:dsh").expect("cached error");
+        assert_eq!(entry.error.as_deref(), Some("list boom"));
+    }
+
     #[tokio::test]
     async fn handle_text_frame_intercepts_session_list_result() {
         let fixture = fixture();
@@ -4599,6 +4672,7 @@ mod tests {
                     "node-1:dsh".to_owned(),
                     AgentSessionListCache {
                         sessions_json: "[{\"sessionId\":\"late\",\"cwd\":\"/late\"}]".to_owned(),
+                        error: None,
                         updated_at: now + 1000,
                     },
                 );
@@ -4621,6 +4695,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_sessions_surfaces_node_list_error_instead_of_timing_out() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let _rx = register_live_sender(&fixture, "node-1");
+
+        // The node answers with an error frame shortly after the request
+        // starts; the endpoint must surface that readable cause rather than
+        // waiting out the 5s deadline and returning a generic timeout.
+        let state = fixture.state.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let now = protocol::now_millis().expect("clock");
+            state
+                .agent_session_lists
+                .lock()
+                .expect("cache lock")
+                .insert(
+                    "node-1:dsh".to_owned(),
+                    AgentSessionListCache {
+                        sessions_json: r#"{"error":"agent does not support session/list"}"#
+                            .to_owned(),
+                        error: Some("agent does not support session/list".to_owned()),
+                        updated_at: now + 1000,
+                    },
+                );
+        });
+
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            &session,
+        )
+        .await;
+        handle.await.expect("injector task");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], "agent does not support session/list");
+    }
+
+    #[tokio::test]
     async fn agent_sessions_ignores_stale_cache_and_times_out() {
         let (fixture, session) = signed_in_fixture().await;
         insert_agent_scan(&fixture, "node-1", "dsh");
@@ -4635,6 +4750,7 @@ mod tests {
                 "node-1:dsh".to_owned(),
                 AgentSessionListCache {
                     sessions_json: "[{\"sessionId\":\"stale\",\"cwd\":\"/old\"}]".to_owned(),
+                    error: None,
                     updated_at: 0,
                 },
             );

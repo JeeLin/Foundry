@@ -355,29 +355,26 @@ pub struct SessionResumeParams {
 /// `session/resume` reuses the `session/new` response shape verbatim.
 pub type SessionResumeResult = SessionNewResult;
 
-/// Whether the agent advertises the ACP `session/list` capability.
-///
-/// ACP encodes presence as a non-null value: the real wire shape is
+/// ACP encodes capability presence as a non-null value: the real wire shape is
 /// `{"sessionCapabilities":{"list":{},"resume":{}}}`, where `{}` means
 /// supported and `null` means unsupported. A missing key is unsupported too.
 /// Requiring a boolean `true` here would make every real agent read as false.
-pub fn agent_supports_session_list(capabilities: &AgentCapabilities) -> bool {
+fn agent_supports_session(capabilities: &AgentCapabilities, capability: &str) -> bool {
     capabilities
         .session_capabilities
-        .get("list")
+        .get(capability)
         .map(|value| !value.is_null())
         == Some(true)
 }
 
+/// Whether the agent advertises the ACP `session/list` capability.
+pub fn agent_supports_session_list(capabilities: &AgentCapabilities) -> bool {
+    agent_supports_session(capabilities, "list")
+}
+
 /// Whether the agent advertises the ACP `session/resume` capability.
-///
-/// Uses the same non-null presence convention as `agent_supports_session_list`.
 pub fn agent_supports_session_resume(capabilities: &AgentCapabilities) -> bool {
-    capabilities
-        .session_capabilities
-        .get("resume")
-        .map(|value| !value.is_null())
-        == Some(true)
+    agent_supports_session(capabilities, "resume")
 }
 
 /// Decode one JSON-RPC response line into the initialize result projection.

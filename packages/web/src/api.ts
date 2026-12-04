@@ -501,14 +501,7 @@ export async function importSession(request: ImportSessionRequest): Promise<Sess
     notFoundMessage: '未找到该 agent',
     failure: (status) => status === HTTP_BAD_REQUEST ? SESSION_IMPORT_UNSUPPORTED_MESSAGE : `HTTP ${status}`,
   })
-  const payload: SessionView = await response.json()
-  return {
-    session_id: payload.session_id,
-    node_id: payload.node_id,
-    agent_id: payload.agent_id,
-    created_at: payload.created_at,
-    updated_at: payload.updated_at,
-  }
+  return (await response.json()) as SessionView
 }
 
 /** Create a Hub-owned session and let the node start the ACP session. */

@@ -496,11 +496,11 @@ where
             agent_session_id,
             cwd,
         } => {
-            match sessions.import_session(session_id, agent_session_id, cwd) {
+            match sessions.import_session(session_id.clone(), agent_session_id, cwd) {
                 // The Hub already owns the Hub-side session id; only local
                 // state frames are needed to converge on the imported session.
                 Ok(_hub_session_id) => {}
-                Err(error) => sessions.record_import_error(&error),
+                Err(error) => sessions.record_import_error(&session_id, &error),
             }
             Ok(())
         }
@@ -2402,7 +2402,7 @@ done
                 command,
                 Command::SessionEvent { session_id, kind, payload_json, .. }
                     if session_id == "agent-9"
-                        && kind == "error"
+                        && kind == "session_list_error"
                         && payload_json.contains("does not support session/list")
             )),
             "missing capability must be readable: {commands:?}"
@@ -2521,7 +2521,7 @@ done
             commands.iter().any(|command| matches!(
                 command,
                 Command::SessionEvent { session_id, kind, payload_json, .. }
-                    if session_id == "session/import"
+                    if session_id == "hub-resume-2"
                         && kind == "error"
                         && payload_json.contains("does not support session/resume")
             )),

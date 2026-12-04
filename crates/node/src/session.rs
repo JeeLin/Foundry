@@ -541,10 +541,22 @@ impl SessionManager {
                 )));
             }
         };
-        let resumed: acp::SessionResumeResult =
-            serde_json::from_value(result_value).map_err(|error| {
-                AcpError::DecodeResult(format!("session/resume decode failed: {error}"))
-            })?;
+        let resumed: acp::SessionResumeResult = match serde_json::from_value(result_value) {
+            Ok(resumed) => resumed,
+            Err(error) => {
+                // Decode failure must terminate the freshly spawned agent just
+                // like the RPC-failure arm above — `Child` has no Drop fallback.
+                let cleanup = fail_session::<()>(
+                    &mut session.child,
+                    SessionError::Protocol(format!("session/resume decode failed: {error}")),
+                )
+                .err()
+                .map_or_else(String::new, |error| error.to_string());
+                return Err(AcpError::DecodeResult(format!(
+                    "session/resume decode failed: {cleanup}"
+                )));
+            }
+        };
         session.agent_session_id = resumed.session_id.clone();
         self.sessions.insert(hub_session_id.clone(), session);
         self.push_state(&hub_session_id, SessionState::Idle);
@@ -688,16 +700,35 @@ impl SessionManager {
         self.push_message(hub_session_id, "error", &error.to_string());
     }
 
-    /// Report a list failure on the agent id used as the Hub correlation key.
+    /// Report a list failure as a Hub-internal frame keyed by the agent id.
+    /// The Hub intercepts `session_list_error` and surfaces it through the
+    /// listing endpoint instead of rejecting it via session-owner validation.
     pub fn record_list_error(&mut self, agent_id: &str, error: &AcpError) {
-        self.push_message(agent_id, "error", &error.to_string());
+        self.push_session_list_error(agent_id, &error.to_string());
     }
 
-    /// Report an import failure as a readable error event. The Hub created
-    /// its own session row before dispatching; no Hub-side id is available
-    /// here, so the node uses a synthetic id that carries the readable cause.
-    pub fn record_import_error(&mut self, error: &AcpError) {
-        self.push_message("session/import", "error", &error.to_string());
+    /// Report an import failure against the real Hub session id, so the
+    /// Hub's owner check accepts the event and the user sees the failure.
+    pub fn record_import_error(&mut self, hub_session_id: &str, error: &AcpError) {
+        self.push_message(hub_session_id, "error", &error.to_string());
+    }
+
+    /// Queue a Hub-internal error frame for a `session/list` command. Like
+    /// `session_list_result` it is keyed by agent id, carries no Hub session
+    /// row and uses seq 0; the Hub bypasses ingress and surfaces it through
+    /// the listing endpoint so the real cause reaches the user.
+    pub fn push_session_list_error(&mut self, agent_id: &str, message: &str) {
+        let payload = serde_json::json!({"error": message});
+        let payload_json = serde_json::to_string(&payload)
+            .unwrap_or_else(|_| String::from("{\"error\":\"serialize failed\"}"));
+        self.outbound.push(Command::SessionEvent {
+            session_id: agent_id.to_owned(),
+            seq: 0,
+            kind: "session_list_error".to_owned(),
+            payload_json,
+            fd_started_at: None,
+            fd_finished_at: None,
+        });
     }
 
     fn next_seq(&mut self, hub_session_id: &str) -> u64 {
@@ -1065,6 +1096,35 @@ done
             .replace("@LIST_ID@", &LIST_REQUEST_ID.to_string())
             .replace("@LIST_RESPONSE@", list_response)
             .replace("@RESUME_RESPONSE@", resume_response)
+    }
+
+    /// Import agent whose TERM handler writes a marker. A malformed
+    /// `session/resume` result makes `import_session` take its decode-failure
+    /// cleanup branch, and only `fail_session` sends SIGTERM — so the marker
+    /// distinguishes "child was terminated" from "the function merely returned
+    /// Err and leaked the process".
+    fn import_agent_body_with_cleanup_marker(tmp: &TmpDir, marker: &Path) -> String {
+        let log = tmp.file("resume-decode-cleanup.log");
+        let marker_path = shell_single_quoted_body(&shell_double_quoted(marker));
+        format!(
+            r#"
+trap 'echo cleaned > "{marker_path}"; exit 0' TERM
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "@LOG@" || exit 9
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":@INIT@}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agent-1"}}}}' ;;
+    *'"method":"session/list"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":@LIST_ID@,@LIST_RESPONSE@}}' ;;
+    *'"method":"session/resume"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,@RESUME_RESPONSE@}}' ;;
+  esac
+done
+"#
+        )
+        .replace("@LOG@", &shell_double_quoted(&log))
+        .replace("@INIT@", AGENT_INIT_RESULT_WITH_IMPORT)
+        .replace("@LIST_ID@", &LIST_REQUEST_ID.to_string())
+        .replace("@LIST_RESPONSE@", LIST_RESULT_OK)
+        .replace("@RESUME_RESPONSE@", RESUME_RESULT_BAD)
     }
 
     fn fake_agent_body(log_path: &Path) -> String {
@@ -2579,6 +2639,37 @@ done
         }
     }
 
+    #[test]
+    fn import_session_decode_failure_terminates_the_spawned_agent() {
+        let tmp = TmpDir::new();
+        let marker = tmp.path().join("resume-decode-cleanup.marker");
+        let script = make_script(&tmp, &import_agent_body_with_cleanup_marker(&tmp, &marker));
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        mgr.new_session(
+            "hub-resume-cleanup".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        )
+        .expect("new session");
+        let error = mgr
+            .import_session(
+                "hub-import-decode-cleanup".to_owned(),
+                "agent-external".to_owned(),
+                None,
+            )
+            .expect_err("malformed resume result must fail");
+        assert!(
+            error.to_string().contains("session/resume decode failed"),
+            "error must stay readable: {error}"
+        );
+        assert_eq!(mgr.len(), 1, "a failed resume must not be inserted");
+        assert!(
+            marker.exists(),
+            "decode failure must SIGTERM the spawned agent (marker missing => leaked child)"
+        );
+        mgr.close("hub-resume-cleanup").expect("close");
+    }
+
     #[tokio::test]
     async fn imported_session_answers_permission_locally_without_hub_frames() {
         let tmp = TmpDir::new();
@@ -2649,25 +2740,28 @@ done
             "agent-9",
             &AcpError::InvalidResult("list detail".to_owned()),
         );
-        mgr.record_import_error(&AcpError::InvalidResult("import detail".to_owned()));
+        mgr.record_import_error(
+            "hub-session-1",
+            &AcpError::InvalidResult("import detail".to_owned()),
+        );
         let commands = mgr.take_outbound();
         assert_eq!(commands.len(), 2);
         assert_eq!(
             commands[0],
             Command::SessionEvent {
                 session_id: "agent-9".to_owned(),
-                seq: 1,
-                kind: "error".to_owned(),
-                payload_json: r#"{"message":"invalid initialize result: list detail"}"#.to_owned(),
+                seq: 0,
+                kind: "session_list_error".to_owned(),
+                payload_json: r#"{"error":"invalid initialize result: list detail"}"#.to_owned(),
                 fd_started_at: None,
                 fd_finished_at: None,
             },
-            "list error must be a readable event: {commands:?}"
+            "list error must be a Hub-internal frame the endpoint can surface: {commands:?}"
         );
         assert_eq!(
             commands[1],
             Command::SessionEvent {
-                session_id: "session/import".to_owned(),
+                session_id: "hub-session-1".to_owned(),
                 seq: 1,
                 kind: "error".to_owned(),
                 payload_json: r#"{"message":"invalid initialize result: import detail"}"#
