@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use acp::{
-    decode_response_with_id, encode_request_line, InitializeParams, RequestPermissionParams,
-    RequestPermissionResult, SessionEventKind, SessionNewParams, SessionNewResult,
-    SessionNotification, SessionPromptParams, SessionPromptResult, PROTOCOL_VERSION,
+    agent_supports_session_list, agent_supports_session_resume, decode_response_with_id,
+    encode_request_line, AcpError, InitializeParams, RequestPermissionParams,
+    RequestPermissionResult, SessionEventKind, SessionInfoProjection, SessionListResult,
+    SessionNewParams, SessionNewResult, SessionNotification, SessionPromptParams,
+    SessionPromptResult, SessionResumeParams, PROTOCOL_VERSION,
 };
 use protocol::Command;
 
@@ -28,6 +30,11 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// Budget for a single `session/prompt` response. A real agent turn routinely
 /// outlasts the 2s initialize handshake, so prompts need their own timeout.
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reserved JSON-RPC id for `session/list` requests issued on an existing
+/// session. Keeping it distinct from `next_id` avoids colliding with an
+/// in-flight prompt while the node loop serializes commands.
+const LIST_REQUEST_ID: i64 = i64::MAX - 1;
 
 /// Local policy for `session/request_permission`. It receives the ACP params
 /// and returns the ACP result; it has no access to the Hub channel.
@@ -208,7 +215,7 @@ struct ActiveSession {
 type StdinHandle = Arc<Mutex<dyn Write + Send>>;
 
 impl ActiveSession {
-    fn write_line(&mut self, line: &str) -> Result<(), SessionError> {
+    fn write_line(&self, line: &str) -> Result<(), SessionError> {
         let mut stdin = self
             .stdin
             .lock()
@@ -227,6 +234,21 @@ impl ActiveSession {
     ) -> Result<serde_json::Value, SessionError> {
         let id = self.next_id;
         self.next_id += 1;
+        self.send_request_with_id(method, params, id, timeout)
+    }
+
+    /// Issue a request with an explicit id through a shared session.
+    ///
+    /// `list_agent_sessions` takes `&self` and must not advance `next_id`, so
+    /// it uses this entry point with a reserved id. The node loop serializes
+    /// commands, so no other request can be in flight at the same time.
+    fn send_request_with_id(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+        id: i64,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, SessionError> {
         let line = encode_request_line(method, params, id).map_err(protocol_error)?;
         let mut request = line;
         request.push('\n');
@@ -267,6 +289,14 @@ pub struct SessionManager {
     signals_tx: Sender<SessionSignal>,
     signals_rx: Receiver<SessionSignal>,
     outbound: Vec<Command>,
+    /// Agent binary used by the most recent initialize handshake. Stage 0
+    /// assumes one agent per node, so `agent_id` on imported commands is not
+    /// used to select a different binary.
+    agent_bin: Option<String>,
+    /// `session/list` support from the latest `InitializeResult`.
+    supports_session_list: bool,
+    /// `session/resume` support from the latest `InitializeResult`.
+    supports_session_resume: bool,
 }
 
 impl SessionManager {
@@ -283,6 +313,9 @@ impl SessionManager {
             signals_tx,
             signals_rx,
             outbound: Vec::new(),
+            agent_bin: None,
+            supports_session_list: false,
+            supports_session_resume: false,
         }
     }
 
@@ -294,17 +327,14 @@ impl SessionManager {
         self.sessions.is_empty()
     }
 
-    /// Spawn an agent, finish the 2s initialize handshake, open an ACP
-    /// session and return the agent-side session id.
-    pub fn new_session(
-        &mut self,
-        hub_session_id: String,
-        cwd: String,
-        agent_bin: String,
-    ) -> Result<String, SessionError> {
-        if self.sessions.contains_key(&hub_session_id) {
-            return Err(SessionError::Duplicate(hub_session_id));
-        }
+    /// Spawn an agent and finish the 2s initialize handshake. Shared by
+    /// `new_session` and `import_session` so capability detection and child
+    /// cleanup behave identically on both paths.
+    fn spawn_and_initialize(
+        &self,
+        agent_bin: &str,
+        hub_session_id: &str,
+    ) -> Result<(ActiveSession, acp::InitializeResult), SessionError> {
         let path = path_env();
         let resolved = find_bin(&agent_bin, &path)
             .ok_or_else(|| SessionError::Spawn(format!("{agent_bin} not found on PATH")))?;
@@ -313,7 +343,7 @@ impl SessionManager {
         let (stdin, stdout) = take_agent_io(&mut child)?;
         let (responses_tx, responses_rx) = mpsc::channel();
         spawn_reader(
-            hub_session_id.clone(),
+            hub_session_id.to_owned(),
             stdout,
             responses_tx,
             stdin.clone(),
@@ -346,6 +376,30 @@ impl SessionManager {
             let note = format!("unsupported protocol version {}", init.protocol_version);
             return fail_session(&mut session.child, SessionError::Protocol(note));
         }
+        Ok((session, init))
+    }
+
+    /// Cache the binary and the two ACP capability booleans from the latest
+    /// initialize result. Helper presence (non-null) means supported.
+    fn cache_capabilities(&mut self, agent_bin: &str, init: &acp::InitializeResult) {
+        self.agent_bin = Some(agent_bin.to_owned());
+        self.supports_session_list = agent_supports_session_list(&init.agent_capabilities);
+        self.supports_session_resume = agent_supports_session_resume(&init.agent_capabilities);
+    }
+
+    /// Spawn an agent, finish the 2s initialize handshake, open an ACP
+    /// session and return the agent-side session id.
+    pub fn new_session(
+        &mut self,
+        hub_session_id: String,
+        cwd: String,
+        agent_bin: String,
+    ) -> Result<String, SessionError> {
+        if self.sessions.contains_key(&hub_session_id) {
+            return Err(SessionError::Duplicate(hub_session_id));
+        }
+        let (mut session, init) = self.spawn_and_initialize(&agent_bin, &hub_session_id)?;
+        self.cache_capabilities(&agent_bin, &init);
         let params = SessionNewParams {
             cwd,
             additional_directories: Vec::new(),
@@ -371,6 +425,128 @@ impl SessionManager {
         self.sessions.insert(hub_session_id.clone(), session);
         self.push_state(&hub_session_id, SessionState::Idle);
         Ok(created.session_id)
+    }
+
+    /// Query the agent's ACP `session/list`, project the result and keep only
+    /// sessions whose `cwd` matches the requested workspace. A `None` filter
+    /// keeps every session. Requires a prior initialize that advertised the
+    /// `session/list` capability; a missing capability returns a readable
+    /// error instead of a silent empty list.
+    pub fn list_agent_sessions(
+        &self,
+        cwd: Option<&str>,
+    ) -> Result<Vec<SessionInfoProjection>, AcpError> {
+        if !self.supports_session_list {
+            return Err(AcpError::InvalidResult(
+                "agent does not support session/list".to_owned(),
+            ));
+        }
+        let session = self
+            .sessions
+            .values()
+            .next()
+            .ok_or_else(|| AcpError::InvalidResult("no active session for session/list".to_owned()))?;
+        let params = serde_json::json!({});
+        let reply = session
+            .send_request_with_id("session/list", &params, LIST_REQUEST_ID, INITIALIZE_TIMEOUT)
+            .map_err(|error| AcpError::InvalidResult(format!("session/list failed: {error}")))?;
+        let listed: SessionListResult = serde_json::from_value(reply)
+            .map_err(|error| AcpError::DecodeResult(format!("session/list decode failed: {error}")))?;
+        Ok(listed
+            .sessions
+            .into_iter()
+            .filter(|info| match cwd {
+                Some(expected) => info.cwd.as_deref() == Some(expected),
+                None => true,
+            })
+            .collect())
+    }
+
+    /// Queue the Hub-internal result of a `session/list` command. The Hub
+    /// intercepts this kind by `agent_id` and never persists it as a session
+    /// event, so `seq` is 0 (there is no Hub session sequence to advance).
+    pub fn push_session_list_result(
+        &mut self,
+        agent_id: &str,
+        sessions: Vec<SessionInfoProjection>,
+    ) {
+        // `SessionInfoProjection` contains only strings, so the serde value
+        // is infallible to render; `Value::to_string` avoids an unreachable
+        // Result arm while preserving the exact camelCase payload contract.
+        let sessions_value = serde_json::Value::Array(
+            sessions
+                .into_iter()
+                .map(|info| {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert(
+                        "sessionId".to_owned(),
+                        serde_json::Value::String(info.session_id),
+                    );
+                    if let Some(cwd) = info.cwd {
+                        entry.insert("cwd".to_owned(), serde_json::Value::String(cwd));
+                    }
+                    serde_json::Value::Object(entry)
+                })
+                .collect(),
+        );
+        let payload_json = sessions_value.to_string();
+        self.outbound.push(Command::SessionEvent {
+            session_id: agent_id.to_owned(),
+            seq: 0,
+            kind: "session_list_result".to_owned(),
+            payload_json,
+            fd_started_at: None,
+            fd_finished_at: None,
+        });
+    }
+
+    /// Resume an agent-side ACP session through the same spawn/initialize
+    /// base as `new_session`, then swap only the agent-side id. No
+    /// `session/load` is issued and no historical messages are replayed.
+    /// `hub_session_id` is created by the Hub and used as the wire key so both
+    /// sides agree on the imported session's identity.
+    pub fn import_session(
+        &mut self,
+        hub_session_id: String,
+        agent_session_id: String,
+        cwd: Option<String>,
+    ) -> Result<String, AcpError> {
+        let agent_bin = self
+            .agent_bin
+            .clone()
+            .ok_or_else(|| AcpError::InvalidResult("no agent initialized; cannot import session".to_owned()))?;
+        if !self.supports_session_resume {
+            return Err(AcpError::InvalidResult(
+                "agent does not support session/resume".to_owned(),
+            ));
+        }
+        let (mut session, init) = self
+            .spawn_and_initialize(&agent_bin, &hub_session_id)
+            .map_err(|error| {
+                AcpError::InvalidResult(format!("cannot start agent for session/resume: {error}"))
+            })?;
+        self.cache_capabilities(&agent_bin, &init);
+        let params = SessionResumeParams {
+            session_id: agent_session_id,
+            cwd,
+        };
+        let value = serde_json::to_value(&params).map_err(AcpError::SerializeRequest)?;
+        let result_value = match session.send_request("session/resume", &value, INITIALIZE_TIMEOUT) {
+            Ok(value) => value,
+            Err(error) => {
+                let cleanup = fail_session::<()>(&mut session.child, error)
+                    .err()
+                    .map_or_else(String::new, |error| error.to_string());
+                return Err(AcpError::InvalidResult(format!("session/resume failed: {cleanup}")));
+            }
+        };
+        let resumed: acp::SessionResumeResult = serde_json::from_value(result_value).map_err(|error| {
+            AcpError::DecodeResult(format!("session/resume decode failed: {error}"))
+        })?;
+        session.agent_session_id = resumed.session_id.clone();
+        self.sessions.insert(hub_session_id.clone(), session);
+        self.push_state(&hub_session_id, SessionState::Idle);
+        Ok(hub_session_id)
     }
 
     /// Send one prompt and wait for its ACP result.
@@ -508,6 +684,18 @@ impl SessionManager {
     pub fn record_failure(&mut self, hub_session_id: &str, error: &SessionError) {
         self.push_state(hub_session_id, SessionState::Failed);
         self.push_message(hub_session_id, "error", &error.to_string());
+    }
+
+    /// Report a list failure on the agent id used as the Hub correlation key.
+    pub fn record_list_error(&mut self, agent_id: &str, error: &AcpError) {
+        self.push_message(agent_id, "error", &error.to_string());
+    }
+
+    /// Report an import failure as a readable error event. The Hub created
+    /// its own session row before dispatching; no Hub-side id is available
+    /// here, so the node uses a synthetic id that carries the readable cause.
+    pub fn record_import_error(&mut self, error: &AcpError) {
+        self.push_message("session/import", "error", &error.to_string());
     }
 
     fn next_seq(&mut self, hub_session_id: &str) -> u64 {
@@ -836,6 +1024,50 @@ mod tests {
     }
 
     const AGENT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
+
+    /// Initialize result advertising both import capabilities. Presence of
+    /// `{}` (not boolean `true`) is the ACP wire convention.
+    const AGENT_INIT_RESULT_WITH_IMPORT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{"list":{},"resume":{}},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
+
+    const LIST_RESULT_OK: &str = r#""result":{"sessions":[{"sessionId":"s-work","cwd":"/work"},{"sessionId":"s-other","cwd":"/other"},{"sessionId":"s-any"}]}"#;
+    const LIST_RESULT_BAD: &str = r#""result":{"unexpected":true}"#;
+    const LIST_RESULT_ERROR: &str = r#""error":{"code":-32603,"message":"list boom"}"#;
+    const RESUME_RESULT_OK: &str = r#""result":{"sessionId":"agent-2"}"#;
+    const RESUME_RESULT_BAD: &str = r#""result":{}"#;
+    const RESUME_RESULT_ERROR: &str = r#""error":{"code":-32603,"message":"resume boom"}"#;
+
+    /// Import-capable agent fixture. `list_response` and `resume_response`
+    /// are complete JSON-RPC `result`/`error` members so one script can model
+    /// success, malformed results and RPC failures. Every request is logged
+    /// so tests can prove `session/load` and history prompts are never sent.
+    fn import_agent_body(
+        log_path: &Path,
+        list_response: &str,
+        resume_response: &str,
+    ) -> String {
+        let template = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "@LOG@" || exit 9
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":@INIT@}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
+    *'"method":"session/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":@LIST_ID@,@LIST_RESPONSE@}' ;;
+    *'"method":"session/resume"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,@RESUME_RESPONSE@}' ;;
+    *'"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session_notification","params":{"sessionId":"agent-2","update":{"sessionUpdate":"agent_message_chunk","text":"hello"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/request_permission","id":77,"params":{"sessionId":"agent-2","toolCall":{"toolCallId":"t1","title":"grep","status":"in_progress"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow","description":"d"}]}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#;
+        template
+            .replace("@LOG@", &shell_double_quoted(log_path))
+            .replace("@INIT@", AGENT_INIT_RESULT_WITH_IMPORT)
+            .replace("@LIST_ID@", &LIST_REQUEST_ID.to_string())
+            .replace("@LIST_RESPONSE@", list_response)
+            .replace("@RESUME_RESPONSE@", resume_response)
+    }
 
     fn fake_agent_body(log_path: &Path) -> String {
         fake_agent_body_with_prompt_delay(log_path, 0)
@@ -2049,6 +2281,368 @@ done
             resp_rx.try_recv().map(|(id, _)| id),
             Ok(9),
             "a valid response after ignored lines must still be processed"
+        );
+    }
+
+    // ---- v0.8.0: ACP session list / import ----
+
+    #[test]
+    fn list_agent_sessions_filters_by_cwd_with_matching_and_nonmatching_halves() {
+        let tmp = TmpDir::new();
+        let log = tmp.file("list.log");
+        let script = make_script(
+            &tmp,
+            &import_agent_body(&log, LIST_RESULT_OK, RESUME_RESULT_OK),
+        );
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        mgr.new_session("hub-list".to_owned(), cwd.clone(), script.to_string_lossy().into_owned())
+            .expect("new session");
+
+        let matching = mgr.list_agent_sessions(Some("/work")).expect("list /work");
+        assert_eq!(matching.len(), 1, "only the /work session may survive");
+        assert_eq!(matching[0].session_id, "s-work");
+        assert_eq!(matching[0].cwd.as_deref(), Some("/work"));
+
+        let other = mgr.list_agent_sessions(Some("/other")).expect("list /other");
+        assert_eq!(other.len(), 1, "only the /other session may survive");
+        assert_eq!(other[0].session_id, "s-other");
+        assert_eq!(other[0].cwd.as_deref(), Some("/other"));
+
+        let all = mgr.list_agent_sessions(None).expect("list all");
+        assert_eq!(all.len(), 3, "no filter must keep every projected session");
+        assert!(all
+            .iter()
+            .any(|info| info.session_id == "s-any" && info.cwd.is_none()));
+
+        mgr.close("hub-list").expect("close");
+    }
+
+    #[test]
+    fn list_agent_sessions_without_capability_or_session_is_readable() {
+        let tmp = TmpDir::new();
+        let log = tmp.file("list-no-cap.log");
+        let script = make_script(&tmp, &fake_agent_body(&log));
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        mgr.new_session(
+            "hub-no-list".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        )
+        .expect("new session");
+        let error = mgr.list_agent_sessions(None).expect_err("no list capability");
+        assert!(
+            error.to_string().contains("agent does not support session/list"),
+            "error must stay readable: {error}"
+        );
+        mgr.close("hub-no-list").expect("close");
+
+        let mut fresh = SessionManager::new();
+        fresh.supports_session_list = true;
+        let error = fresh.list_agent_sessions(None).expect_err("no active session");
+        assert!(
+            error.to_string().contains("no active session for session/list"),
+            "error must stay readable: {error}"
+        );
+    }
+
+    #[test]
+    fn list_agent_sessions_reports_rpc_and_decode_errors() {
+        for (response, expected) in [
+            (LIST_RESULT_ERROR, "session/list failed"),
+            (LIST_RESULT_BAD, "session/list decode failed"),
+        ] {
+            let tmp = TmpDir::new();
+            let log = tmp.file("list-error.log");
+            let script = make_script(
+                &tmp,
+                &import_agent_body(&log, response, RESUME_RESULT_OK),
+            );
+            let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+            mgr.new_session(
+                "hub-list-error".to_owned(),
+                tmp.path().to_string_lossy().into_owned(),
+                script.to_string_lossy().into_owned(),
+            )
+            .expect("new session");
+            let error = mgr.list_agent_sessions(None).expect_err("list must fail");
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected}, got {error}"
+            );
+            mgr.close("hub-list-error").expect("close");
+        }
+    }
+
+    #[test]
+    fn session_list_result_event_matches_hub_contract() {
+        let mut mgr = SessionManager::new();
+        let sessions = vec![SessionInfoProjection {
+            session_id: "s-work".to_owned(),
+            cwd: Some("/work".to_owned()),
+        }];
+        mgr.push_session_list_result("agent-7", sessions);
+        let commands = mgr.take_outbound();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            commands[0],
+            Command::SessionEvent {
+                session_id: "agent-7".to_owned(),
+                seq: 0,
+                kind: "session_list_result".to_owned(),
+                payload_json: r#"[{"sessionId":"s-work","cwd":"/work"}]"#.to_owned(),
+                fd_started_at: None,
+                fd_finished_at: None,
+            }
+        );
+    }
+
+    #[test]
+    fn import_session_updates_agent_id_and_keeps_hub_mapping() {
+        let tmp = TmpDir::new();
+        let log = tmp.file("import.log");
+        let script = make_script(
+            &tmp,
+            &import_agent_body(&log, LIST_RESULT_OK, RESUME_RESULT_OK),
+        );
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let original_agent = mgr
+            .new_session(
+                "hub-original".to_owned(),
+                cwd.clone(),
+                script.to_string_lossy().into_owned(),
+            )
+            .expect("new session");
+        assert_eq!(original_agent, "agent-1");
+
+        let imported = mgr
+            .import_session("hub-import-1".to_owned(), "agent-external".to_owned(), Some(cwd))
+            .expect("import session");
+        assert_eq!(imported, "hub-import-1");
+        assert_ne!(imported, "hub-original");
+        assert_eq!(mgr.len(), 2, "import must add a new Hub-side session");
+        assert_eq!(
+            mgr.sessions
+                .get("hub-original")
+                .map(|session| session.agent_session_id.as_str()),
+            Some("agent-1"),
+            "the original Hub id must keep its agent id"
+        );
+        assert_eq!(
+            mgr.sessions
+                .get(&imported)
+                .map(|session| session.agent_session_id.as_str()),
+            Some("agent-2"),
+            "the imported Hub id must map to the resumed agent id"
+        );
+
+        let requests = fs::read_to_string(&log).expect("read request log");
+        assert!(requests.contains("\"method\":\"session/resume\""));
+        assert!(requests.contains("\"sessionId\":\"agent-external\""));
+        assert!(!requests.contains("session/load"), "history load is forbidden");
+        assert!(
+            !requests.contains("session/prompt"),
+            "no historical prompt may be replayed"
+        );
+
+        let commands = drain(&mut mgr);
+        assert!(
+            commands
+                .iter()
+                .all(|command| matches!(command, Command::SessionState { .. })),
+            "resume must emit state frames only, never replay history: {commands:?}"
+        );
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            Command::SessionState { session_id, state }
+                if session_id == &imported && state == "Idle"
+        )));
+        mgr.close("hub-original").expect("close original");
+        mgr.close(&imported).expect("close imported");
+    }
+
+    #[test]
+    fn import_session_reports_precondition_and_spawn_errors() {
+        let mut fresh = SessionManager::new();
+        let error = fresh
+            .import_session("hub-import-no-init".to_owned(), "agent-external".to_owned(), None)
+            .expect_err("no initialized agent");
+        assert!(
+            error.to_string().contains("no agent initialized"),
+            "error must stay readable: {error}"
+        );
+
+        let tmp = TmpDir::new();
+        let log = tmp.file("no-resume.log");
+        let script = make_script(&tmp, &fake_agent_body(&log));
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        mgr.new_session(
+            "hub-no-resume".to_owned(),
+            cwd.clone(),
+            script.to_string_lossy().into_owned(),
+        )
+        .expect("new session");
+        let error = mgr
+            .import_session("hub-import-no-resume".to_owned(), "agent-external".to_owned(), None)
+            .expect_err("no resume capability");
+        assert!(
+            error.to_string().contains("agent does not support session/resume"),
+            "error must stay readable: {error}"
+        );
+        mgr.close("hub-no-resume").expect("close");
+
+        let spawn_script = make_script(
+            &tmp,
+            &import_agent_body(&log, LIST_RESULT_OK, RESUME_RESULT_OK),
+        );
+        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+        mgr.new_session(
+            "hub-spawn-error".to_owned(),
+            cwd.clone(),
+            spawn_script.to_string_lossy().into_owned(),
+        )
+        .expect("new session");
+        fs::remove_file(&spawn_script).expect("remove agent binary");
+        let error = mgr
+            .import_session("hub-import-spawn-err".to_owned(), "agent-external".to_owned(), None)
+            .expect_err("spawn must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot start agent for session/resume"),
+            "error must stay readable: {error}"
+        );
+        mgr.close("hub-spawn-error").expect("close");
+    }
+
+    #[test]
+    fn import_session_reports_resume_rpc_and_decode_errors() {
+        for (response, expected) in [
+            (RESUME_RESULT_ERROR, "session/resume failed"),
+            (RESUME_RESULT_BAD, "session/resume decode failed"),
+        ] {
+            let tmp = TmpDir::new();
+            let log = tmp.file("resume-error.log");
+            let script = make_script(
+                &tmp,
+                &import_agent_body(&log, LIST_RESULT_OK, response),
+            );
+            let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
+            mgr.new_session(
+                "hub-resume-error".to_owned(),
+                tmp.path().to_string_lossy().into_owned(),
+                script.to_string_lossy().into_owned(),
+            )
+            .expect("new session");
+            let error = mgr
+                .import_session("hub-import-resume-err".to_owned(), "agent-external".to_owned(), None)
+                .expect_err("resume must fail");
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected}, got {error}"
+            );
+            assert_eq!(mgr.len(), 1, "a failed resume must not be inserted");
+            mgr.close("hub-resume-error").expect("close");
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_session_answers_permission_locally_without_hub_frames() {
+        let tmp = TmpDir::new();
+        let log = tmp.file("permission.log");
+        let script = make_script(
+            &tmp,
+            &import_agent_body(&log, LIST_RESULT_OK, RESUME_RESULT_OK),
+        );
+        let cwd_file = tmp.file("workspace.txt");
+        fs::write(&cwd_file, b"workspace\0").expect("write cwd file");
+        let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&recorded);
+        let policy: PermissionPolicy = Arc::new(move |params: &RequestPermissionParams| {
+            recorder
+                .lock()
+                .unwrap()
+                .push(params.session_id.clone());
+            deny_policy(params)
+        });
+        let mut mgr = SessionManager::with_policy(policy);
+        let cwd = cwd_file.to_string_lossy().into_owned();
+        mgr.new_session(
+            "hub-permission".to_owned(),
+            cwd.clone(),
+            script.to_string_lossy().into_owned(),
+        )
+        .expect("new session");
+        let imported = mgr
+            .import_session("hub-import-permission".to_owned(), "agent-external".to_owned(), Some(cwd))
+            .expect("import session");
+        mgr.prompt(&imported, "x").expect("prompt imported session");
+        wait_for(|| !recorded.lock().unwrap().is_empty()).await;
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &["agent-2".to_owned()],
+            "permission must be answered locally for the resumed agent id"
+        );
+        let requests = fs::read_to_string(&log).expect("read request log");
+        assert!(
+            requests.contains("\"method\":\"session/request_permission\"")
+                || requests.contains("\"outcome\""),
+            "the permission request must still be observable in the agent stream"
+        );
+        let commands = drain(&mut mgr);
+        assert!(
+            !commands.iter().any(|command| matches!(
+                command,
+                Command::SessionEvent { kind, .. } if kind.contains("permission")
+            )),
+            "permission must not become a Hub event: {commands:?}"
+        );
+        assert!(
+            !commands.iter().any(|command| matches!(
+                command,
+                Command::SessionState { state, .. } if state == "WaitingPermission"
+            )),
+            "permission must not become a Hub state: {commands:?}"
+        );
+        mgr.close("hub-permission").expect("close original");
+        mgr.close(&imported).expect("close imported");
+    }
+
+    #[test]
+    fn list_and_import_errors_are_readable_events() {
+        let mut mgr = SessionManager::new();
+        mgr.record_list_error(
+            "agent-9",
+            &AcpError::InvalidResult("list detail".to_owned()),
+        );
+        mgr.record_import_error(&AcpError::InvalidResult("import detail".to_owned()));
+        let commands = mgr.take_outbound();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(
+            commands[0],
+            Command::SessionEvent {
+                session_id: "agent-9".to_owned(),
+                seq: 1,
+                kind: "error".to_owned(),
+                payload_json: r#"{"message":"invalid initialize result: list detail"}"#.to_owned(),
+                fd_started_at: None,
+                fd_finished_at: None,
+            },
+            "list error must be a readable event: {commands:?}"
+        );
+        assert_eq!(
+            commands[1],
+            Command::SessionEvent {
+                session_id: "session/import".to_owned(),
+                seq: 1,
+                kind: "error".to_owned(),
+                payload_json: r#"{"message":"invalid initialize result: import detail"}"#.to_owned(),
+                fd_started_at: None,
+                fd_finished_at: None,
+            },
+            "import error must be a readable event: {commands:?}"
         );
     }
 }

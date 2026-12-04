@@ -58,6 +58,12 @@ impl From<identity::IdentityError> for NodeError {
     }
 }
 
+impl From<acp::AcpError> for NodeError {
+    fn from(error: acp::AcpError) -> Self {
+        Self::Protocol(error.to_string())
+    }
+}
+
 /// Build a signed hello packet from a device keypair.
 pub fn build_hello(
     key_pair: &KeyPair,
@@ -472,6 +478,29 @@ where
         Command::SessionClose { session_id } => {
             if let Err(error) = sessions.close(&session_id) {
                 sessions.record_failure(&session_id, &error);
+            }
+            Ok(())
+        }
+        Command::SessionList { agent_id } => {
+            // The Hub does not require cwd filtering for the node answer; it
+            // caches the raw projection list and applies its own view logic.
+            match sessions.list_agent_sessions(None) {
+                Ok(listed) => sessions.push_session_list_result(&agent_id, listed),
+                Err(error) => sessions.record_list_error(&agent_id, &error),
+            }
+            Ok(())
+        }
+        Command::SessionResume {
+            session_id,
+            agent_id: _,
+            agent_session_id,
+            cwd,
+        } => {
+            match sessions.import_session(session_id, agent_session_id, cwd) {
+                // The Hub already owns the Hub-side session id; only local
+                // state frames are needed to converge on the imported session.
+                Ok(_hub_session_id) => {}
+                Err(error) => sessions.record_import_error(&error),
             }
             Ok(())
         }
@@ -2200,6 +2229,280 @@ mod tests {
             assert_eq!(report.public_key.len(), 32);
             assert_eq!(report.signature.len(), 64);
         }
+    }
+
+
+    // ---- v0.8.0 subtask3: list / import dispatch ----
+
+    const IMPORT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{"list":{},"resume":{}},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
+
+    fn import_script_body(list_response: &str, resume_response: &str) -> String {
+        r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":@INIT@}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
+    *'"method":"session/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":9223372036854775806,@LIST@}' ;;
+    *'"method":"session/resume"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,@RESUME@}' ;;
+  esac
+done
+"#
+        .replace("@INIT@", IMPORT_INIT_RESULT)
+        .replace("@LIST@", list_response)
+        .replace("@RESUME@", resume_response)
+    }
+
+    async fn collect_session_commands(
+        hub: &mut WebSocketStream<DuplexStream>,
+    ) -> Vec<Command> {
+        let mut commands = Vec::new();
+        while let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_millis(200), hub.next()).await
+        {
+            if let Ok(command) = protocol::decode::<Command>(text.as_str()) {
+                commands.push(command);
+            }
+        }
+        commands
+    }
+
+    #[tokio::test]
+    async fn session_list_dispatch_returns_hub_internal_result_frame() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let tmp = ScanTmp::new();
+        let script = tmp.write_script(
+            "list-agent",
+            &import_script_body(
+                r#""result":{"sessions":[{"sessionId":"s-work","cwd":"/work"}]}"#,
+                r#""result":{"sessionId":"agent-2"}"#,
+            ),
+        );
+        let mut sessions = session::SessionManager::new();
+        let new_frame = protocol::encode(&Command::SessionNew {
+            session_id: "s1".to_owned(),
+            agent_bin: script,
+            cwd: tmp.path(),
+        })
+        .expect("encode SessionNew");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(new_frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch SessionNew");
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("drain initial state");
+        let _ = collect_session_commands(&mut hub).await;
+
+        let list_frame = protocol::encode(&Command::SessionList {
+            agent_id: "agent-9".to_owned(),
+        })
+        .expect("encode SessionList");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(list_frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch SessionList");
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("flush list result");
+        let commands = collect_session_commands(&mut hub).await;
+        assert_eq!(
+            commands,
+            vec![Command::SessionEvent {
+                session_id: "agent-9".to_owned(),
+                seq: 0,
+                kind: "session_list_result".to_owned(),
+                payload_json: r#"[{"sessionId":"s-work","cwd":"/work"}]"#.to_owned(),
+                fd_started_at: None,
+                fd_finished_at: None,
+            }],
+            "list result must use the Hub-internal frame contract: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_list_dispatch_without_capability_reports_readable_error() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let tmp = ScanTmp::new();
+        let script = tmp.write_script("no-list-agent", r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
+  esac
+ done"#);
+        let mut sessions = session::SessionManager::new();
+        for command in [
+            Command::SessionNew {
+                session_id: "s1".to_owned(),
+                agent_bin: script.clone(),
+                cwd: tmp.path(),
+            },
+            Command::SessionList {
+                agent_id: "agent-9".to_owned(),
+            },
+        ] {
+            let frame = protocol::encode(&command).expect("encode command");
+            handle_inbound_command(
+                &mut node,
+                Message::Text(frame.into()),
+                &key_pair,
+                &mut sessions,
+            )
+            .await
+            .expect("dispatch command");
+        }
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("flush error");
+        let commands = collect_session_commands(&mut hub).await;
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                Command::SessionEvent { session_id, kind, payload_json, .. }
+                    if session_id == "agent-9"
+                        && kind == "error"
+                        && payload_json.contains("does not support session/list")
+            )),
+            "missing capability must be readable: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_resume_dispatch_emits_state_without_result_frame() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let tmp = ScanTmp::new();
+        let script = tmp.write_script(
+            "resume-agent",
+            &import_script_body(
+                r#""result":{"sessions":[]}"#,
+                r#""result":{"sessionId":"agent-2"}"#,
+            ),
+        );
+        let mut sessions = session::SessionManager::new();
+        let new_frame = protocol::encode(&Command::SessionNew {
+            session_id: "s1".to_owned(),
+            agent_bin: script,
+            cwd: tmp.path(),
+        })
+        .expect("encode SessionNew");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(new_frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch SessionNew");
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("drain initial state");
+        let _ = collect_session_commands(&mut hub).await;
+
+        let resume_frame = protocol::encode(&Command::SessionResume {
+            session_id: "hub-resume-1".to_owned(),
+            agent_id: "agent-9".to_owned(),
+            agent_session_id: "agent-external".to_owned(),
+            cwd: Some(tmp.path()),
+        })
+        .expect("encode SessionResume");
+        handle_inbound_command(
+            &mut node,
+            Message::Text(resume_frame.into()),
+            &key_pair,
+            &mut sessions,
+        )
+        .await
+        .expect("dispatch SessionResume");
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("flush resume state");
+        let commands = collect_session_commands(&mut hub).await;
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                Command::SessionState { session_id, state }
+                    if session_id == "hub-resume-1" && state == "Idle"
+            )),
+            "resume must converge through SessionState: {commands:?}"
+        );
+        assert!(
+            !commands.iter().any(|command| matches!(
+                command,
+                Command::SessionEvent { kind, .. }
+                    if kind == "session_list_result" || kind == "session_resume_result"
+            )),
+            "resume must not add a result frame: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_resume_dispatch_without_capability_reports_readable_error() {
+        let (mut node, mut hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let tmp = ScanTmp::new();
+        let script = tmp.write_script("no-resume-agent", r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
+    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
+  esac
+ done"#);
+        let mut sessions = session::SessionManager::new();
+        for command in [
+            Command::SessionNew {
+                session_id: "s1".to_owned(),
+                agent_bin: script.clone(),
+                cwd: tmp.path(),
+            },
+            Command::SessionResume {
+                session_id: "hub-resume-2".to_owned(),
+                agent_id: "agent-9".to_owned(),
+                agent_session_id: "agent-external".to_owned(),
+                cwd: None,
+            },
+        ] {
+            let frame = protocol::encode(&command).expect("encode command");
+            handle_inbound_command(
+                &mut node,
+                Message::Text(frame.into()),
+                &key_pair,
+                &mut sessions,
+            )
+            .await
+            .expect("dispatch command");
+        }
+        flush_sessions(&mut node, &mut sessions)
+            .await
+            .expect("flush error");
+        let commands = collect_session_commands(&mut hub).await;
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                Command::SessionEvent { session_id, kind, payload_json, .. }
+                    if session_id == "session/import"
+                        && kind == "error"
+                        && payload_json.contains("does not support session/resume")
+            )),
+            "missing resume capability must be readable: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn acp_error_converts_to_readable_node_protocol_error() {
+        let error: NodeError = acp::AcpError::InvalidResult("import detail".to_owned()).into();
+        assert!(
+            matches!(&error, NodeError::Protocol(message) if message.contains("import detail")),
+            "ACP errors must not collapse into internal: {error:?}"
+        );
     }
 
     // ---- session dispatch arm tests (v0.7.0 subtask2) ----
