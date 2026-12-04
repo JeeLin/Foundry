@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
+### Added
+
+- 会话导入：用 ACP `session/list` + `session/resume` 导入 agent 既有会话（只读列表、不读私有数据库、不回放历史消息），导入入口按 agent 能力三态门槛显示。
+- 轨迹只读视图：查看导入会话的事件流（工具调用卡片五要素、错误事件可读原因），侧栏权限请求 UI 走本机应答。
+- Hub 托管 node 二进制：`/api/node-binary` 端点与 Linux（amd64/arm64 musl）、Windows、macOS 全平台产物，release 构建 `hub-image-inputs` 摄入 `dist/node-binaries/`。
+- 一键安装脚本：Linux/macOS `install.sh` 与 Windows `install.ps1`，从当前 Hub 下载并校验 `X-SHA256`，二进制名统一为 `fsnode`。
+
+### Fixed
+
+- 修复 27 个里程碑 bug（5 轮审查全绿）：导入/列表错误事件带真实 Hub session_id 经 ingress 校验可达用户；`import_session` 解码失败显式终止 agent 子进程；500 错误 body 端到端透传到前端。
+- 一键安装命令由 `sh -s` 改为 `bash -s`（脚本 Bash-only，dash 下必失败）；Dockerfile chmod 精确匹配 `fsnode`/`fsnode.exe`。
+- `hub-image-inputs` artifact 上传 `path: dist/` 与下载 `path: dist` 对齐，修复 build-image 校验必失败、release 链被阻断。
+- Rust 覆盖率 14850/14850 = 100%，前端 370 测试 100% 覆盖。
+
+### English
+
+Added: session import via ACP session/list + session/resume (metadata only, no private DB reads or history replay) gated on agent capabilities, read-only trace view with tool-call cards and side-bar permission UI, Hub-hosted node binaries endpoint with all-platform release artifacts, one-click install scripts for Linux/macOS/Windows with SHA256 verification. Fixed: 27 milestone bugs across 5 review rounds (error events carrying real Hub session_id, decode failures terminating agent child processes, 500 error bodies surfaced end-to-end, `sh -s`→`bash -s`, precise fsnode chmod, artifact path alignment unblocking release); Rust 14850/14850 and frontend 370 tests at 100% coverage.
+
 ## [0.7.0] - 2026-12-04
 
 ### Added
