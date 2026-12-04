@@ -988,9 +988,12 @@ mod tests {
     /// `CreateProcess` resolves the executable by extension, so a suffix-less
     /// file is rejected with `%1 is not a valid Win32 application` (os error
     /// 193) no matter which permissions it has.
+    /// Uppercase `.CMD` matches the case of the PATHEXT candidate returned by
+    /// [`bin_candidates`], so `find_bin("name", path)` resolves to the exact
+    /// written path even on the case-insensitive Windows filesystem.
     #[cfg(windows)]
     fn script_name(name: &str) -> String {
-        format!("{name}.cmd")
+        format!("{name}.CMD")
     }
 
     #[cfg(not(windows))]
@@ -1021,6 +1024,23 @@ mod tests {
 
     #[cfg(not(windows))]
     fn script_body(body: &str) -> String {
+        format!("#!/bin/sh\n{body}\n")
+    }
+
+    /// Fixture body for a long-lived interactive agent that reads JSON-RPC
+    /// requests from stdin and answers on stdout. Unlike the scan-probe
+    /// fixtures, these must NOT drain stdin before the body runs: the drain
+    /// would consume every request and leave the agent silent, which the
+    /// Windows runner reports as "no agent initialized" / "does not support
+    /// session/list" even though the dispatch logic is correct.
+    #[cfg(windows)]
+    fn interactive_script_body(body: &str) -> String {
+        let normalized = body.replace("\r\n", "\n").replace('\n', "\r\n");
+        format!("@echo off\r\n{normalized}\r\n")
+    }
+
+    #[cfg(not(windows))]
+    fn interactive_script_body(body: &str) -> String {
         format!("#!/bin/sh\n{body}\n")
     }
 
@@ -1888,6 +1908,14 @@ mod tests {
             path.to_string_lossy().into_owned()
         }
 
+        /// Write an interactive mock agent that keeps stdin available.
+        fn write_interactive_script(&self, name: &str, body: &str) -> String {
+            let path = self.dir.join(script_name(name));
+            fs::write(&path, interactive_script_body(body)).expect("write script");
+            make_script_executable(&path);
+            path.to_string_lossy().into_owned()
+        }
+
         fn path(&self) -> String {
             self.dir.to_string_lossy().into_owned()
         }
@@ -2271,8 +2299,50 @@ mod tests {
 
     const IMPORT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{"list":{},"resume":{}},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
 
+    const EMPTY_CAPS_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}"#;
+    const NEW_SESSION_RESULT: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}"#;
+
+    /// Mock agent that initializes with empty `sessionCapabilities` and answers
+    /// `session/new`, used to prove the node refuses list/resume with a readable
+    /// message when the agent did not advertise the capability.
+    fn empty_caps_script_body() -> String {
+        #[cfg(windows)]
+        {
+            format!(
+                ":loop\r\nset \"line=\"\r\nset /p \"line=\"\r\nif not defined line exit /b 0\r\necho(%line%|findstr /c:initialize >nul && echo {INIT}\r\necho(%line%|findstr /c:\"session/new\" >nul && echo {NEW}\r\ngoto :loop",
+                INIT = EMPTY_CAPS_INIT,
+                NEW = NEW_SESSION_RESULT,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            format!(
+                "while IFS= read -r line; do\n  case \"$line\" in\n    *'\"id\":1'*) printf '%s\\n' '{INIT}' ;;\n    *'\"id\":2'*) printf '%s\\n' '{NEW}' ;;\n  esac\ndone",
+                INIT = EMPTY_CAPS_INIT,
+                NEW = NEW_SESSION_RESULT,
+            )
+        }
+    }
+
     fn import_script_body(list_response: &str, resume_response: &str) -> String {
-        r#"
+        #[cfg(windows)]
+        {
+            r#":loop
+set "line="
+set /p "line="
+if not defined line exit /b 0
+echo(%line%|findstr /c:initialize >nul && echo {"jsonrpc":"2.0","id":1,"result":@INIT@}
+echo(%line%|findstr /c:"session/new" >nul && echo {"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}
+echo(%line%|findstr /c:"session/list" >nul && echo {"jsonrpc":"2.0","id":9223372036854775806,@LIST@}
+echo(%line%|findstr /c:"session/resume" >nul && echo {"jsonrpc":"2.0","id":2,@RESUME@}
+goto :loop"#
+            .replace("@INIT@", IMPORT_INIT_RESULT)
+            .replace("@LIST@", list_response)
+            .replace("@RESUME@", resume_response)
+        }
+        #[cfg(not(windows))]
+        {
+            r#"
 while IFS= read -r line; do
   case "$line" in
     *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":@INIT@}' ;;
@@ -2285,6 +2355,7 @@ done
         .replace("@INIT@", IMPORT_INIT_RESULT)
         .replace("@LIST@", list_response)
         .replace("@RESUME@", resume_response)
+        }
     }
 
     async fn collect_session_commands(hub: &mut WebSocketStream<DuplexStream>) -> Vec<Command> {
@@ -2304,7 +2375,7 @@ done
         let (mut node, mut hub) = ack_pair().await;
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
-        let script = tmp.write_script(
+        let script = tmp.write_interactive_script(
             "list-agent",
             &import_script_body(
                 r#""result":{"sessions":[{"sessionId":"s-work","cwd":"/work"}]}"#,
@@ -2366,12 +2437,7 @@ done
         let (mut node, mut hub) = ack_pair().await;
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
-        let script = tmp.write_script("no-list-agent", r#"while IFS= read -r line; do
-  case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
-    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
-  esac
- done"#);
+        let script = tmp.write_interactive_script("no-list-agent", &empty_caps_script_body());
         let mut sessions = session::SessionManager::new();
         for command in [
             Command::SessionNew {
@@ -2414,7 +2480,7 @@ done
         let (mut node, mut hub) = ack_pair().await;
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
-        let script = tmp.write_script(
+        let script = tmp.write_interactive_script(
             "resume-agent",
             &import_script_body(
                 r#""result":{"sessions":[]}"#,
@@ -2483,12 +2549,7 @@ done
         let (mut node, mut hub) = ack_pair().await;
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
-        let script = tmp.write_script("no-resume-agent", r#"while IFS= read -r line; do
-  case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
-    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
-  esac
- done"#);
+        let script = tmp.write_interactive_script("no-resume-agent", &empty_caps_script_body());
         let mut sessions = session::SessionManager::new();
         for command in [
             Command::SessionNew {

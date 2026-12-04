@@ -530,8 +530,19 @@ jobs:
       packages: write
     env:
       REGISTRY: ghcr.io
-      IMAGE_NAME: ${{ github.repository_owner }}/fdhub
     steps:
+      # GHCR 镜像名必须全小写；github.repository_owner 保留仓库 owner 的原始大小写
+      # （本仓为 JeeLin），直接用会得到 invalid tag "ghcr.io/JeeLin/fdhub:vX":
+      # repository name must be lowercase，使 build-image 失败、release job 被 skip。
+      # 统一在这里小写化一次，后续 tag 表达式只引用 env.IMAGE_NAME。
+      - name: 小写化 GHCR 镜像名
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          owner_lower="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_NAME=${owner_lower}/fdhub" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.RELEASE_TAG }}

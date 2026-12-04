@@ -2697,6 +2697,19 @@ done
             &["agent-2".to_owned()],
             "permission must be answered locally for the resumed agent id"
         );
+        // The agent appends the node's permission *response* to the log only
+        // after the policy callback above has fired and the reply travelled
+        // back over stdio. Waiting for the callback alone is a race on macOS,
+        // where scheduling can let this thread read the log before that append.
+        wait_for(|| {
+            fs::read_to_string(&log)
+                .map(|requests| {
+                    requests.contains("\"method\":\"session/request_permission\"")
+                        || requests.contains("\"outcome\"")
+                })
+                .unwrap_or(false)
+        })
+        .await;
         let requests = fs::read_to_string(&log).expect("read request log");
         assert!(
             requests.contains("\"method\":\"session/request_permission\"")
