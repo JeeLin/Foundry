@@ -87,6 +87,17 @@ pub enum Command {
     SessionClose {
         session_id: String,
     },
+    /// Hub → node: list an agent's existing ACP sessions (id + cwd only).
+    SessionList {
+        agent_id: String,
+    },
+    /// Hub → node: resume an agent session. `agent_session_id` is the agent's
+    /// own id; the Hub-side session id is generated locally and stays on Hub.
+    SessionResume {
+        agent_id: String,
+        agent_session_id: String,
+        cwd: Option<String>,
+    },
     /// node → Hub: one append-only session event. `fd_*` timestamps mirror the
     /// `event` table in storage; `None` means the duration is unknown and must
     /// never be fabricated by the receiver.
@@ -481,6 +492,31 @@ mod tests {
                 r#"{"command":"session_close","session_id":"s1"}"#,
             ),
             (
+                Command::SessionList {
+                    agent_id: "dsh".to_owned(),
+                },
+                "session_list",
+                r#"{"command":"session_list","agent_id":"dsh"}"#,
+            ),
+            (
+                Command::SessionResume {
+                    agent_id: "dsh".to_owned(),
+                    agent_session_id: "agent-s-42".to_owned(),
+                    cwd: Some("/work/project".to_owned()),
+                },
+                "session_resume",
+                r#"{"command":"session_resume","agent_id":"dsh","agent_session_id":"agent-s-42","cwd":"/work/project"}"#,
+            ),
+            (
+                Command::SessionResume {
+                    agent_id: "dsh".to_owned(),
+                    agent_session_id: "agent-s-43".to_owned(),
+                    cwd: None,
+                },
+                "session_resume",
+                r#"{"command":"session_resume","agent_id":"dsh","agent_session_id":"agent-s-43","cwd":null}"#,
+            ),
+            (
                 Command::SessionEvent {
                     session_id: "s1".to_owned(),
                     seq: 7,
@@ -543,6 +579,17 @@ mod tests {
         let unknown_session: Result<Command, ProtocolError> =
             decode(r#"{"command":"session_unknown"}"#);
         assert!(matches!(unknown_session, Err(ProtocolError::UnknownType)));
+
+        // A future-looking unknown tag carrying session fields is ignored too:
+        // serde rejects the tag before any field is interpreted, so the frame
+        // cannot crash the decoder or leak into a known command.
+        let unknown_with_fields: Result<Command, ProtocolError> = decode(
+            r#"{"command":"session_list_next","agent_id":"dsh","cwd":"/work"}"#,
+        );
+        assert!(matches!(
+            unknown_with_fields,
+            Err(ProtocolError::UnknownType)
+        ));
     }
 
     #[test]

@@ -438,7 +438,9 @@ fn decide_command(
         | Ok(Command::SessionNew { .. })
         | Ok(Command::SessionPrompt { .. })
         | Ok(Command::SessionCancel { .. })
-        | Ok(Command::SessionClose { .. }) => Ok(CommandDecision::Ignore),
+        | Ok(Command::SessionClose { .. })
+        | Ok(Command::SessionList { .. })
+        | Ok(Command::SessionResume { .. }) => Ok(CommandDecision::Ignore),
         Err(error) => {
             eprintln!("ingress ignoring undecodable frame: {error}");
             Ok(CommandDecision::Ignore)
