@@ -588,6 +588,39 @@ pub struct ProbeResult {
     pub note: Option<String>,
 }
 
+/// Candidate file names for a bare `bin` during PATH resolution, in priority order.
+///
+/// On Windows a script is written with an extension (`dsh.cmd`) while users type
+/// `dsh`, so PATH lookup must probe PATHEXT just like `cmd.exe` does. Without it
+/// `find_bin("dsh", path)` never finds `dsh.cmd` — the regression that failed
+/// `test-desktop` on `windows-latest`. The variable may be unset in minimal CI
+/// images, so fall back to the four core extensions.
+#[cfg(windows)]
+fn bin_candidates(bin: &str) -> Vec<String> {
+    let mut names = vec![bin.to_owned()];
+    let raw = std::env::var("PATHEXT").unwrap_or_default();
+    let exts: Vec<&str> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    let exts = if exts.is_empty() {
+        vec![".COM", ".EXE", ".BAT", ".CMD"]
+    } else {
+        exts
+    };
+    for ext in exts {
+        names.push(format!("{bin}{ext}"));
+    }
+    names
+}
+
+/// POSIX PATH lookup: a bare name is a literal filename, no extension probing.
+#[cfg(not(windows))]
+fn bin_candidates(bin: &str) -> Vec<String> {
+    vec![bin.to_owned()]
+}
+
 /// Resolve `bin` against a `PATH` value. A bin containing a path separator is
 /// treated as an explicit path; otherwise the first executable match wins.
 pub fn find_bin(bin: &str, path: &str) -> Option<std::path::PathBuf> {
@@ -595,10 +628,13 @@ pub fn find_bin(bin: &str, path: &str) -> Option<std::path::PathBuf> {
         let candidate = std::path::PathBuf::from(bin);
         return is_executable(&candidate).then_some(candidate);
     }
+    let candidates = bin_candidates(bin);
     for dir in std::env::split_paths(path) {
-        let candidate = dir.join(bin);
-        if is_executable(&candidate) {
-            return Some(candidate);
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None
