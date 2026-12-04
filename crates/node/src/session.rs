@@ -2609,10 +2609,18 @@ done
                     None,
                 )
                 .expect_err("resume must fail");
+            let error_text = error.to_string();
             assert!(
-                error.to_string().contains(expected),
-                "expected {expected}, got {error}"
+                error_text.contains(expected),
+                "expected {expected}, got {error_text}"
             );
+            if expected == "session/resume decode failed" {
+                assert_eq!(
+                    error_text.matches(expected).count(),
+                    1,
+                    "the decode-failure prefix must appear exactly once: {error_text}"
+                );
+            }
             assert_eq!(mgr.len(), 1, "a failed resume must not be inserted");
             mgr.close("hub-resume-error").expect("close");
         }
@@ -2637,9 +2645,11 @@ done
                 None,
             )
             .expect_err("malformed resume result must fail");
-        assert!(
-            error.to_string().contains("session/resume decode failed"),
-            "error must stay readable: {error}"
+        let error_text = error.to_string();
+        assert_eq!(
+            error_text.matches("session/resume decode failed").count(),
+            1,
+            "the decode-failure prefix must appear exactly once: {error_text}"
         );
         assert_eq!(mgr.len(), 1, "a failed resume must not be inserted");
         assert!(

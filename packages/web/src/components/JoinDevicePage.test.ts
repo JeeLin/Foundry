@@ -51,7 +51,7 @@ describe('JoinDevicePage', () => {
     const command = wrapper.get('[data-join-install-command]').text()
 
     expect(command).toBe(
-      'curl -fsSL "https://hub.example:8443/install.sh" | sh -s -- --hub "https://hub.example:8443" --token "plain-token"',
+      'curl -fsSL "https://hub.example:8443/install.sh" | bash -s -- --hub "https://hub.example:8443" --token "plain-token"',
     )
     expect(command.match(/plain-token/g)).toHaveLength(1)
     expect(command).not.toContain('wss://')
@@ -61,7 +61,7 @@ describe('JoinDevicePage', () => {
       props: { ...baseProps, hubUrl: 'ws://127.0.0.1:8080' },
     })
     expect(fresh.get('[data-join-install-command]').text()).toBe(
-      'curl -fsSL "http://127.0.0.1:8080/install.sh" | sh -s -- --hub "http://127.0.0.1:8080" --token "<token>"',
+      'curl -fsSL "http://127.0.0.1:8080/install.sh" | bash -s -- --hub "http://127.0.0.1:8080" --token "<token>"',
     )
   })
 

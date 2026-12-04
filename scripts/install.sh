@@ -5,7 +5,7 @@
 # Hub 是唯一的二进制来源；脚本不含任何 GitHub / 外部 releases fallback。
 #
 # 用法：
-#   curl -fsSL "$HUB/install.sh" | sh -s -- --hub "$HUB" --token "$TOKEN"
+#   curl -fsSL "$HUB/install.sh" | bash -s -- --hub "$HUB" --token "$TOKEN"
 #   bash install.sh --hub http://127.0.0.1:8080 --token <t> [--os linux --arch amd64]
 #
 # 测试钩子：把本文件 source 进 bash 后覆盖 curl / uname / join_device /

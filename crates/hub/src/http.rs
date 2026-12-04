@@ -1009,10 +1009,6 @@ fn cannot_scan() -> Response {
         .into_response()
 }
 
-/// 4xx for an agent that is not registered on the requested node. The
-/// composite `(node_id, agent_id)` lookup never falls through to a different
-/// node's agent, so a wrong `node_id` gets this readable error instead of
-/// routing to another node.
 /// JSON error response with a `{"error": "..."}` body and the given status.
 fn json_error(status: StatusCode, message: &str) -> Response {
     (
@@ -1024,6 +1020,10 @@ fn json_error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+/// 4xx for an agent that is not registered on the requested node. The
+/// composite `(node_id, agent_id)` lookup never falls through to a different
+/// node's agent, so a wrong `node_id` gets this readable error instead of
+/// routing to another node.
 fn agent_not_found() -> Response {
     json_error(StatusCode::NOT_FOUND, "agent not found on node")
 }
@@ -1032,12 +1032,10 @@ fn agent_not_found() -> Response {
 /// `session/resume` capability. Malformed capability metadata is treated as
 /// "no capability" rather than fabricating support.
 fn capability_missing(capability: &'static str) -> Response {
-    (
+    json_error(
         StatusCode::BAD_REQUEST,
-        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
-        format!("{{\"error\":\"agent does not support {capability}\"}}"),
+        &format!("agent does not support {capability}"),
     )
-        .into_response()
 }
 
 /// 504 when a node does not answer a `SessionList` command within the
@@ -1051,25 +1049,25 @@ fn lock_not_found() -> HttpError {
     Box::new(json_not_found())
 }
 
-/// Encoding a rescan command has exactly one possible failure in practice.
-/// Keeping it in a helper lets a direct negative test pin the error mapping
-/// without cheating by poisoning a mutex or injecting a serializer failure.
+/// Encode a Hub → node frame. Serialization has exactly one possible failure
+/// in practice; keeping it in one helper lets a direct negative test pin the
+/// error mapping without poisoning a mutex or injecting a serializer failure.
+fn encode_hub_frame(command: &protocol::Command) -> Result<String, HttpError> {
+    protocol::encode(command)
+        .map_err(|error| ingress_error(IngressError::Protocol(error.to_string())))
+}
+
 fn encode_rescan_frame(bin: Option<String>) -> Result<String, HttpError> {
-    protocol::encode(&protocol::Command::ScanAgents(
+    encode_hub_frame(&protocol::Command::ScanAgents(
         protocol::ScanAgentsRequest {
             agent_id: RESCAN_AGENT_ID.to_owned(),
             bin,
         },
     ))
-    .map_err(|error| ingress_error(IngressError::Protocol(error.to_string())))
 }
 
-/// Encode the same Hub → node frame that the rescan handler sends, but for
-/// session lifecycle commands. Keeping this separate means the test can pin
-/// the error mapping without serializing an impossible `Command`.
 fn encode_session_frame(command: protocol::Command) -> Result<String, HttpError> {
-    protocol::encode(&command)
-        .map_err(|error| ingress_error(IngressError::Protocol(error.to_string())))
+    encode_hub_frame(&command)
 }
 
 /// Queue a frame on the node's already-registered WebSocket. A poisoned

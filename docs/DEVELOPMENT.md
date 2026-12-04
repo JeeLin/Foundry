@@ -124,7 +124,7 @@
   文件缺失返回 404 `arch_not_supported`；成功响应带 `X-SHA256`。设备只从 Hub
 - **一键安装脚本**：接入页按平台显示可复制的一键命令；脚本由 Hub 自身以
    `GET /install.sh` / `GET /install.ps1` 提供（编译期嵌入 `scripts/install.*`）。
-   Unix 用 `sh -s -- --hub "$HUB" --token "$T"`，Windows PowerShell 用
+   Unix 用 `bash -s -- --hub "$HUB" --token "$T"`，Windows PowerShell 用
    `irm "$HUB/install.ps1" | iex; Install-Fsnode -Hub "$HUB" -Token "$T"`；
    脚本探测平台、从 Hub 下载二进制并校验 `X-SHA256`，再执行 `fsnode join`
    与 user 级服务注册（Linux systemd user / macOS LaunchAgent / Windows

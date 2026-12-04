@@ -54,7 +54,7 @@ const installCommand = computed(() => {
   if (installPlatform.value === 'windows') {
     return `irm "${hubHttpUrl.value}/install.ps1" | iex; Install-Fsnode -Hub "${hubHttpUrl.value}" -Token "${token}"`
   }
-  return `curl -fsSL "${hubHttpUrl.value}/install.sh" | sh -s -- --hub "${hubHttpUrl.value}" --token "${token}"`
+  return `curl -fsSL "${hubHttpUrl.value}/install.sh" | bash -s -- --hub "${hubHttpUrl.value}" --token "${token}"`
 })
 function selectInstallPlatform(platform: InstallPlatform): void {
   installPlatform.value = platform
