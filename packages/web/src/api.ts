@@ -48,6 +48,9 @@ export interface AgentView {
 /** Distinguishes Hub answers the UI turns into user-facing wording. */
 export const HTTP_UNAUTHORIZED = 401
 
+/** Capability-only endpoints reject unsupported agents with a plain 400. */
+export const HTTP_BAD_REQUEST = 400
+
 export const HTTP_NOT_FOUND = 404
 
 /** Status constants stay named so callers never compare against a magic number. */
@@ -72,6 +75,12 @@ export const SESSION_NOT_FOUND_MESSAGE = '未找到该会话'
 export const RESCAN_CONFLICT_MESSAGE = '该节点当前不能重扫，请确认设备在线后重试'
 
 export const RESCAN_NOT_FOUND_MESSAGE = '未找到该节点，请刷新设备列表后重试'
+
+/** 4xx reason surfaced when the selected agent cannot list its sessions. */
+export const AGENT_SESSIONS_UNSUPPORTED_MESSAGE = '该 agent 不支持列出会话，请确认它具备 session/list 能力'
+
+/** 4xx reason surfaced when the selected agent cannot resume an imported session. */
+export const SESSION_IMPORT_UNSUPPORTED_MESSAGE = '该 agent 不支持导入会话，请确认它具备 session/list 与 session/resume 能力'
 
 /** Where the setup token comes from; Hub prints it once on `stderr`. */
 export const SETUP_TOKEN_HINT = '首次使用请输入 Hub 启动时打印的 setup token（Hub 控制台 stderr 的 “hub: initial setup token” 一行；该 token 只在首次创建时生成，重启不会更换）'
@@ -372,6 +381,10 @@ export interface ConversationEvent {
   kind: string
   text: string
   tool_call: ToolCallView | null
+  node_id?: string
+  fd_started_at?: number | null
+  fd_finished_at?: number | null
+  payload_json?: string | null
 }
 
 /** Wire shape of one event; `text` is nullable on the wire but never in the view. */
@@ -380,6 +393,10 @@ interface SessionEventPayload {
   kind: string
   text: string | null
   tool_call: ToolCallView | null
+  node_id?: string
+  fd_started_at?: number | null
+  fd_finished_at?: number | null
+  payload_json?: string | null
 }
 
 /** Session row projection shared by the transport layer and the workspace view. */
@@ -389,6 +406,20 @@ export interface SessionView {
   agent_id: string
   created_at: number
   updated_at: number
+}
+
+/** One ACP `session/list` row, projected without reading agent-private state. */
+export interface AgentSessionView {
+  session_id: string
+  cwd: string
+}
+
+/** Body of `POST /api/sessions/import`; `cwd` is copied from the ACP row when present. */
+export interface ImportSessionRequest {
+  node_id: string
+  agent_id: string
+  agent_session_id: string
+  cwd?: string
 }
 
 /**
@@ -416,15 +447,68 @@ export async function fetchSessionEvents(sessionId: string, after = 0): Promise<
   )
   ensureAuthedResponse(response, { notFoundMessage: SESSION_NOT_FOUND_MESSAGE })
   const payload: { events: SessionEventPayload[] } = await response.json()
-  return payload.events.map((event) => ({
-    seq: event.seq,
-    kind: event.kind,
-    // An unknown event kind keeps its raw text instead of being dropped.
-    text: event.text ?? '',
-    // `undefined` would make "no tool call" indistinguishable from "field
-    // absent" for every consumer of ConversationEvent.
-    tool_call: event.tool_call ?? null,
-  }))
+  return payload.events.map((event) => {
+    const view: ConversationEvent = {
+      seq: event.seq,
+      kind: event.kind,
+      // An unknown event kind keeps its raw text instead of being dropped.
+      text: event.text ?? '',
+      // `undefined` would make "no tool call" indistinguishable from "field
+      // absent" for every consumer of ConversationEvent.
+      tool_call: event.tool_call ?? null,
+    }
+    // Older Hubs omit the trace projection; keep those fields absent so the
+    // caller can render `—` instead of inventing a value.
+    if (event.node_id !== undefined) {
+      view.node_id = event.node_id
+    }
+    if (event.fd_started_at !== undefined) {
+      view.fd_started_at = event.fd_started_at
+    }
+    if (event.fd_finished_at !== undefined) {
+      view.fd_finished_at = event.fd_finished_at
+    }
+    if (event.payload_json !== undefined) {
+      view.payload_json = event.payload_json
+    }
+    return view
+  })
+}
+
+/** `session/list` rows for one agent; capability failures stay readable. */
+export async function fetchAgentSessions(nodeId: string, agentId: string): Promise<AgentSessionView[]> {
+  const response = await fetch(
+    `/api/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}/sessions`,
+    { credentials: 'same-origin' },
+  )
+  ensureAuthedResponse(response, {
+    notFoundMessage: '未找到该 agent',
+    failure: (status) => status === HTTP_BAD_REQUEST ? AGENT_SESSIONS_UNSUPPORTED_MESSAGE : `HTTP ${status}`,
+  })
+  const payload: { sessions: AgentSessionView[] } = await response.json()
+  return payload.sessions
+}
+
+/** Resume an ACP session through the Hub; the agent database is never read here. */
+export async function importSession(request: ImportSessionRequest): Promise<SessionView> {
+  const response = await fetch('/api/sessions/import', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  ensureAuthedResponse(response, {
+    notFoundMessage: '未找到该 agent',
+    failure: (status) => status === HTTP_BAD_REQUEST ? SESSION_IMPORT_UNSUPPORTED_MESSAGE : `HTTP ${status}`,
+  })
+  const payload: SessionView = await response.json()
+  return {
+    session_id: payload.session_id,
+    node_id: payload.node_id,
+    agent_id: payload.agent_id,
+    created_at: payload.created_at,
+    updated_at: payload.updated_at,
+  }
 }
 
 /** Create a Hub-owned session and let the node start the ACP session. */

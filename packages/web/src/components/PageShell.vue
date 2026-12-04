@@ -6,6 +6,8 @@ import NavIcon from './NavIcon.vue'
 import BrandMark from './BrandMark.vue'
 import type { Theme } from '../theme'
 import { THEMES, themeLabel } from '../theme'
+import type { ConversationEvent } from '../api'
+import PermissionPanel from './PermissionPanel.vue'
 
 /** One conversation row: `label` is the `agent @ device` shape the spec asks for. */
 export interface SidebarConversation {
@@ -23,6 +25,8 @@ interface Props {
   collapsed?: boolean
   /** Read-only conversation list; empty means the Hub has not reported any yet. */
   conversations?: SidebarConversation[]
+  /** Read-only trace view of the selected session; no remote answers are sent. */
+  permissionEvents?: ConversationEvent[]
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -30,6 +34,7 @@ const props = withDefaults(defineProps<Props>(), {
   refreshBusy: false,
   collapsed: false,
   conversations: () => [],
+  permissionEvents: () => [],
 })
 
 const emit = defineEmits<{
@@ -204,6 +209,9 @@ function navigate(page: PageKey): void {
               </button>
             </li>
           </ul>
+          <div data-group="permissions">
+            <PermissionPanel :events="props.permissionEvents" />
+          </div>
         </div>
         <div
           class="fd-sidenav__group fd-sidenav__group--bottom"

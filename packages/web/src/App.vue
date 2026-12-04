@@ -6,6 +6,7 @@ import {
   createSession,
   createToken,
   EXTERNAL_ACCESS_WARNING,
+  fetchAgentSessions,
   fetchAgents,
   fetchDevices,
   fetchSessionEvents,
@@ -20,7 +21,9 @@ import {
   SESSION_EXPIRED_MESSAGE,
   sendPrompt,
   setup,
+  importSession,
   type AgentView,
+  type AgentSessionView,
   type ConversationEvent,
   type SessionView,
   type TokenView,
@@ -31,6 +34,7 @@ import AgentDetail from './components/AgentDetail.vue'
 import AgentTable from './components/AgentTable.vue'
 import PageShell from './components/PageShell.vue'
 import ConversationWorkspace from './components/ConversationWorkspace.vue'
+import SessionImportDialog from './components/SessionImportDialog.vue'
 import { RESCAN_ERROR_PREFIX, RESCAN_LOADING_TEXT, RESCAN_SUBMITTED_TEXT } from './text'
 import type { DeviceView } from './device-status'
 import { PAGE_LABELS, PAGE_SHORTCUTS, type PageKey } from './page-key'
@@ -102,6 +106,12 @@ const newSessionNodeId = ref('')
 const newSessionCwd = ref('')
 const newSessionError = ref<string | undefined>(undefined)
 const newSessionBusy = ref(false)
+/** Import dialog state is session-scoped and resets with the signed-in state. */
+const importDialogOpen = ref(false)
+const importSessions = ref<AgentSessionView[]>([])
+const importLoading = ref(false)
+const importError = ref<string | undefined>(undefined)
+const importTarget = ref<{ node_id: string, agent_id: string } | undefined>(undefined)
 /** Matches the disabled placeholder while empty, and the exact row when picked. */
 const newSessionSelection = computed(() =>
   newSessionAgentId.value === '' && newSessionNodeId.value === ''
@@ -181,6 +191,11 @@ function clearSessionState(): void {
   newSessionCwd.value = ''
   newSessionError.value = undefined
   newSessionBusy.value = false
+  importDialogOpen.value = false
+  importSessions.value = []
+  importLoading.value = false
+  importError.value = undefined
+  importTarget.value = undefined
   sessionEpoch += 1
   resetSlot(deviceLoad)
   resetSlot(agentLoad)
@@ -438,6 +453,73 @@ function onNewSessionAgentChange(event: Event): void {
   const parsed = JSON.parse(selected) as { node_id: string, agent_id: string }
   newSessionNodeId.value = parsed.node_id
   newSessionAgentId.value = parsed.agent_id
+}
+
+const CAPABILITY_SESSION_LIST = 'session/list'
+const CAPABILITY_SESSION_RESUME = 'session/resume'
+
+/** The import entry appears only when the selected agent can list and resume. */
+const selectedNewSessionAgent = computed<AgentView | undefined>(() =>
+  agents.value.find((agent) =>
+    agent.node_id === newSessionNodeId.value && agent.agent_id === newSessionAgentId.value,
+  ),
+)
+
+const canImportSessions = computed<boolean>(() =>
+  selectedNewSessionAgent.value?.capabilities.includes(CAPABILITY_SESSION_LIST) === true
+  && selectedNewSessionAgent.value?.capabilities.includes(CAPABILITY_SESSION_RESUME) === true,
+)
+
+async function openImportDialog(): Promise<void> {
+  const agent = selectedNewSessionAgent.value
+  if (agent === undefined) {
+    return
+  }
+  importTarget.value = { node_id: agent.node_id, agent_id: agent.agent_id }
+  importDialogOpen.value = true
+  await withLoader(
+    importLoading,
+    importError,
+    '读取 agent 会话失败：',
+    () => fetchAgentSessions(agent.node_id, agent.agent_id),
+    (value) => {
+      importSessions.value = value
+    },
+  )
+}
+
+function closeImportDialog(): void {
+  importDialogOpen.value = false
+  importSessions.value = []
+  importError.value = undefined
+  importLoading.value = false
+  importTarget.value = undefined
+}
+
+/** Import uses the ACP row's cwd only; no history is replayed into the new session. */
+async function confirmSessionImport(sessionId: string): Promise<void> {
+  const target = importTarget.value
+  if (target === undefined) {
+    return
+  }
+  const cwd = importSessions.value.find((row) => row.session_id === sessionId)?.cwd
+  importError.value = undefined
+  await runAuthed(
+    () => importSession({
+      node_id: target.node_id,
+      agent_id: target.agent_id,
+      agent_session_id: sessionId,
+      cwd,
+    }),
+    (caught) => {
+      importError.value = `导入失败：${message(caught)}`
+    },
+    async (created) => {
+      closeImportDialog()
+      await loadSessions()
+      await openSession(created.session_id)
+    },
+  )
 }
 
 /** Creates a session, refreshes the sidebar, and opens the new conversation. */
@@ -870,6 +952,7 @@ onBeforeUnmount(() => {
       :refresh-busy="loading"
       :collapsed="sidebarCollapsed"
       :conversations="sidebarConversations"
+      :permission-events="selectedSessionEvents"
       @toggle-sidebar="toggleSidebar"
       @open-session="openSession($event)"
       @navigate="navigate($event)"
@@ -1029,6 +1112,16 @@ onBeforeUnmount(() => {
             >
               新建
             </button>
+            <button
+              v-if="canImportSessions"
+              class="fd-button fd-button--quiet"
+              type="button"
+              data-action="import-session"
+              :disabled="newSessionBusy"
+              @click="openImportDialog"
+            >
+              导入会话
+            </button>
             <p
               v-if="newSessionError"
               class="fd-error"
@@ -1086,6 +1179,14 @@ onBeforeUnmount(() => {
         />
       </template>
     </PageShell>
+    <SessionImportDialog
+      :open="importDialogOpen"
+      :sessions="importSessions"
+      :loading="importLoading"
+      :error="importError"
+      @close="closeImportDialog"
+      @import="confirmSessionImport($event)"
+    />
     <section
       v-if="helpOpen"
       ref="helpDialog"

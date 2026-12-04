@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { ConversationEvent } from '../api'
 import ToolCallCard from './ToolCallCard.vue'
+import TracePanel from './TracePanel.vue'
 
 interface Props {
   /** Absent = no session picked yet, so the workspace shows the empty guide. */
@@ -38,6 +39,12 @@ const emit = defineEmits<{
 
 const composing = ref(false)
 const canSend = computed(() => props.sendable && props.draft.trim() !== '')
+const view = ref<'conversation' | 'trace'>('conversation')
+
+// Opening another session starts from the conversation, not the previous trace tab.
+watch(() => props.sessionId, () => {
+  view.value = 'conversation'
+})
 
 function onDraftInput(event: Event): void {
   emit('update:draft', (event.target as HTMLTextAreaElement).value)
@@ -81,6 +88,36 @@ function onKeydown(event: KeyboardEvent): void {
       >
         还没有选择会话
       </p>
+      <div
+        v-if="props.sessionId"
+        class="fd-viewswitch"
+        role="tablist"
+        aria-label="会话视图"
+        data-field="view-switch"
+      >
+        <button
+          class="fd-button fd-button--quiet"
+          :class="{ 'fd-viewswitch__tab--active': view === 'conversation' }"
+          type="button"
+          role="tab"
+          :aria-selected="view === 'conversation' ? 'true' : 'false'"
+          data-view="conversation"
+          @click="view = 'conversation'"
+        >
+          对话
+        </button>
+        <button
+          class="fd-button fd-button--quiet"
+          :class="{ 'fd-viewswitch__tab--active': view === 'trace' }"
+          type="button"
+          role="tab"
+          :aria-selected="view === 'trace' ? 'true' : 'false'"
+          data-view="trace"
+          @click="view = 'trace'"
+        >
+          轨迹
+        </button>
+      </div>
     </header>
 
     <template v-if="props.sessionId">
@@ -104,102 +141,108 @@ function onKeydown(event: KeyboardEvent): void {
           重试
         </button>
       </div>
-      <div
-        v-else-if="props.events.length === 0"
-        class="fd-empty"
-        data-state="empty-events"
-      >
-        <p class="fd-empty__title">
-          这个会话还没有事件
-        </p>
-        <p>agent 还没有开始工作。</p>
-      </div>
-      <ol
-        v-else
-        class="fd-conversation__stream"
-      >
-        <li
-          v-for="event in props.events"
-          :key="event.seq"
-          class="fd-conversation__event"
-          :data-kind="event.kind"
+      <template v-if="view === 'conversation'">
+        <div
+          v-if="props.events.length === 0 && !props.loading && !props.error"
+          class="fd-empty"
+          data-state="empty-events"
         >
-          <ToolCallCard
-            v-if="event.tool_call !== null"
-            :call="event.tool_call"
-          />
-          <p
-            v-else-if="event.kind === 'agent_message' || event.kind === 'user_message'"
-            class="fd-conversation__text"
-          >
-            {{ event.text }}
+          <p class="fd-empty__title">
+            这个会话还没有事件
           </p>
-          <p
-            v-else
-            class="fd-conversation__unknown"
+          <p>agent 还没有开始工作。</p>
+        </div>
+        <ol
+          v-else
+          class="fd-conversation__stream"
+        >
+          <li
+            v-for="event in props.events"
+            :key="event.seq"
+            class="fd-conversation__event"
             :data-kind="event.kind"
           >
-            未渲染事件（{{ event.kind }}）
-          </p>
-        </li>
-      </ol>
+            <ToolCallCard
+              v-if="event.tool_call !== null"
+              :call="event.tool_call"
+            />
+            <p
+              v-else-if="event.kind === 'agent_message' || event.kind === 'user_message'"
+              class="fd-conversation__text"
+            >
+              {{ event.text }}
+            </p>
+            <p
+              v-else
+              class="fd-conversation__unknown"
+              :data-kind="event.kind"
+            >
+              未渲染事件（{{ event.kind }}）
+            </p>
+          </li>
+        </ol>
 
-      <form
-        class="fd-conversation__composer"
-        data-field="composer"
-        @submit.prevent="submit"
-      >
-        <label
-          class="fd-visually-hidden"
-          for="fd-conversation-input"
-        >发送给 agent 的消息</label>
-        <textarea
-          id="fd-conversation-input"
-          class="fd-conversation__input"
-          rows="3"
-          placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-          :value="props.draft"
-          :disabled="!props.sendable"
-          data-field="draft"
-          @input="onDraftInput"
-          @keydown="onKeydown"
-          @compositionstart="composing = true"
-          @compositionend="composing = false"
-        />
-        <p
-          v-if="props.sendError"
-          class="fd-error"
-          role="alert"
-          data-field="send-error"
+        <form
+          class="fd-conversation__composer"
+          data-field="composer"
+          @submit.prevent="submit"
         >
-          {{ props.sendError }}
-        </p>
-        <div class="fd-conversation__actions">
-          <p
-            v-if="!props.sendable"
-            class="fd-state-line"
-          >
-            请先选择一个会话
-          </p>
-          <button
-            class="fd-button fd-button--quiet"
-            type="button"
-            data-action="cancel"
+          <label
+            class="fd-visually-hidden"
+            for="fd-conversation-input"
+          >发送给 agent 的消息</label>
+          <textarea
+            id="fd-conversation-input"
+            class="fd-conversation__input"
+            rows="3"
+            placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+            :value="props.draft"
             :disabled="!props.sendable"
-            @click="emit('cancel')"
+            data-field="draft"
+            @input="onDraftInput"
+            @keydown="onKeydown"
+            @compositionstart="composing = true"
+            @compositionend="composing = false"
+          />
+          <p
+            v-if="props.sendError"
+            class="fd-error"
+            role="alert"
+            data-field="send-error"
           >
-            停止
-          </button>
-          <button
-            class="fd-button fd-button--primary"
-            type="submit"
-            data-action="send"
-            :disabled="!canSend"
-          >
-            发送
-          </button>
-        </div>
-      </form>
+            {{ props.sendError }}
+          </p>
+          <div class="fd-conversation__actions">
+            <p
+              v-if="!props.sendable"
+              class="fd-state-line"
+            >
+              请先选择一个会话
+            </p>
+            <button
+              class="fd-button fd-button--quiet"
+              type="button"
+              data-action="cancel"
+              :disabled="!props.sendable"
+              @click="emit('cancel')"
+            >
+              停止
+            </button>
+            <button
+              class="fd-button fd-button--primary"
+              type="submit"
+              data-action="send"
+              :disabled="!canSend"
+            >
+              发送
+            </button>
+          </div>
+        </form>
+      </template>
+      <TracePanel
+        v-else
+        :events="props.events"
+      />
     </template>
 
     <div
@@ -239,3 +282,15 @@ function onKeydown(event: KeyboardEvent): void {
     </div>
   </section>
 </template>
+
+<style scoped>
+.fd-viewswitch {
+  display: flex;
+  gap: var(--fd-space-1);
+}
+
+.fd-viewswitch__tab--active {
+  color: var(--fd-accent);
+  border-color: var(--fd-accent);
+}
+</style>
