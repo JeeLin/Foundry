@@ -69,6 +69,13 @@ const CONTENT_TYPE_CSS: &str = "text/css; charset=utf-8";
 const CONTENT_TYPE_JSON: &str = "application/json; charset=utf-8";
 const CONTENT_TYPE_SVG: &str = "image/svg+xml";
 const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
+/// One-click installers are plain text so a browser can show them and `curl`
+/// can pipe them straight to `sh` / PowerShell.
+const CONTENT_TYPE_PLAIN: &str = "text/plain; charset=utf-8";
+/// Compile-time embedded installers: no runtime filesystem dependency and no
+/// external fetch. Any edit to `scripts/install.{sh,ps1}` is picked up at rebuild.
+const INSTALL_SH_SCRIPT: &str = include_str!("../../../scripts/install.sh");
+const INSTALL_PS1_SCRIPT: &str = include_str!("../../../scripts/install.ps1");
 /// Anonymous endpoints share the router with WebSocket upgrades, so the
 /// explicit cap protects them instead of disabling body limits globally.
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -460,7 +467,9 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         .route("/api/sessions/{session_id}/prompt", post(prompt_session))
         .route("/api/sessions/{session_id}/cancel", post(cancel_session))
         .route("/api/sessions/{session_id}/close", post(close_session))
-        .route("/api/node-binary", get(node_binary));
+        .route("/api/node-binary", get(node_binary))
+        .route("/install.sh", get(install_sh))
+        .route("/install.ps1", get(install_ps1));
     for path in WS_PATHS {
         router = router.route(path, get(websocket_or_page));
     }
@@ -501,6 +510,25 @@ async fn serve_router(addr: SocketAddr, app: Router) -> Result<(), IngressError>
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// Serve the Unix installer from the Hub itself; the device never downloads
+/// the script (or the binary it fetches) from any external release host.
+async fn install_sh() -> Response {
+    (
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_PLAIN)],
+        INSTALL_SH_SCRIPT,
+    )
+        .into_response()
+}
+
+/// Windows counterpart of [`install_sh`], used by the `irm ... | iex` command.
+async fn install_ps1() -> Response {
+    (
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_PLAIN)],
+        INSTALL_PS1_SCRIPT,
+    )
+        .into_response()
 }
 
 /// Build a readable JSON error for a node-binary request. Every failure shares
@@ -2086,6 +2114,19 @@ mod tests {
             std::env::remove_var(NODE_BINARIES_DIR_ENV);
             Self {
                 previous,
+                _lock: lock,
+            }
+        }
+
+        /// Seed a pre-existing ambient value and unset it inside one locked
+        /// window; Drop restores the seeded value. Used to exercise Drop's
+        /// restore branch without ever writing process-global env unlocked.
+        fn seeded_unset(value: std::ffi::OsString) -> Self {
+            let lock = NODE_BIN_ENV_LOCK.lock().expect("node env lock");
+            std::env::set_var(NODE_BINARIES_DIR_ENV, &value);
+            std::env::remove_var(NODE_BINARIES_DIR_ENV);
+            Self {
+                previous: Some(value),
                 _lock: lock,
             }
         }
@@ -6157,18 +6198,17 @@ mod tests {
     async fn node_binary_restores_preexisting_environment_value() {
         let dir = node_bin_dir();
         let original = dir.path().parent().expect("dir parent").as_os_str().to_owned();
-        // Simulate an ambient value from an earlier deployment/test.
-        std::env::set_var(NODE_BINARIES_DIR_ENV, &original);
-        {
-            let _guard = EnvGuard::unset();
-            assert!(std::env::var_os(NODE_BINARIES_DIR_ENV).is_none());
-        }
+        // Simulate an ambient value from an earlier deployment/test. The whole
+        // seed→unset→restore window holds the same lock EnvGuard uses, so a
+        // concurrent node-binary test can never observe the process-global write.
+        let _guard = EnvGuard::seeded_unset(original.clone());
+        assert!(std::env::var_os(NODE_BINARIES_DIR_ENV).is_none());
+        drop(_guard);
         assert_eq!(
             std::env::var_os(NODE_BINARIES_DIR_ENV),
             Some(original),
             "EnvGuard must restore a pre-existing value"
         );
-        std::env::remove_var(NODE_BINARIES_DIR_ENV);
     }
 
     #[tokio::test]
@@ -6190,5 +6230,43 @@ mod tests {
             "node_binary_read_failed",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn install_sh_is_served_as_plain_text() {
+        let fixture = fixture();
+        let response = fixture.request(Method::GET, "/install.sh", "", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .expect("content type"),
+            CONTENT_TYPE_PLAIN
+        );
+        let body = body_text(response).await;
+        assert_eq!(body, INSTALL_SH_SCRIPT);
+        assert!(body.contains("#!/usr/bin/env bash"));
+        assert!(body.contains("--token"));
+        assert!(!body.contains("github.com/"));
+    }
+
+    #[tokio::test]
+    async fn install_ps1_is_served_as_plain_text() {
+        let fixture = fixture();
+        let response = fixture.request(Method::GET, "/install.ps1", "", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .expect("content type"),
+            CONTENT_TYPE_PLAIN
+        );
+        let body = body_text(response).await;
+        assert_eq!(body, INSTALL_PS1_SCRIPT);
+        assert!(body.contains("function Install-Fdcli"));
+        assert!(body.contains("$Token"));
+        assert!(!body.contains("github.com/"));
     }
 }

@@ -122,9 +122,16 @@
   `GET /api/node-binary?os=&arch=`，os 仅接受 `linux|windows|darwin`、arch 仅
   接受 `amd64|arm64|armv7`，拒绝 `..`、绝对路径与大小写变体（400 带错误码）；
   文件缺失返回 404 `arch_not_supported`；成功响应带 `X-SHA256`。设备只从 Hub
-  拉取，Hub 自身绝不 fallback 到 GitHub；如无本地目录，需在启动前放置或挂载。
-- **范围裁剪**：不附安装脚本；当前 develop 没有 `install.sh`，不从
-  `origin/main` 继承对应附件。容器镜像由唯一 workflow 构建并推送到 GHCR，
+- **一键安装脚本**：接入页按平台显示可复制的一键命令；脚本由 Hub 自身以
+   `GET /install.sh` / `GET /install.ps1` 提供（编译期嵌入 `scripts/install.*`）。
+   Unix 用 `sh -s -- --hub "$HUB" --token "$T"`，Windows PowerShell 用
+   `irm "$HUB/install.ps1" | iex; Install-Fdcli -Hub "$HUB" -Token "$T"`；
+   脚本探测平台、从 Hub 下载二进制并校验 `X-SHA256`，再执行 `fdcli join`
+   与 user 级服务注册（Linux systemd user / macOS LaunchAgent / Windows
+   `schtasks /sc onlogon`）。`FDCLI_HOME` 可覆盖安装目录。Hub 不提供任何
+   入站端口，设备全程主动外联；脚本不直连 GitHub。
+- **范围裁剪**：安装脚本是 Hub 提供的小段文本，不作为 Release 附件单独上传，
+   不从 `origin/main` 继承对应附件。容器镜像由唯一 workflow 构建并推送到 GHCR，
   供自托管部署直接拉取。
 - **本地日常守卫**：`mise run -j 1 ci` 仍是本地日常唯一守卫；tag 推送后才触发
   远端唯一 workflow。

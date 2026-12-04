@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Foundry fdcli 一键安装（Linux / macOS）。
+#
+# 从当前 Hub 下载 node 二进制，校验 X-SHA256，join 后注册 user 级服务。
+# Hub 是唯一的二进制来源；脚本不含任何 GitHub / 外部 releases fallback。
+#
+# 用法：
+#   curl -fsSL "$HUB/install.sh" | sh -s -- --hub "$HUB" --token "$TOKEN"
+#   bash install.sh --hub http://127.0.0.1:8080 --token <t> [--os linux --arch amd64]
+#
+# 测试钩子：把本文件 source 进 bash 后覆盖 curl / uname / join_device /
+# register_service 等函数，再调用 main；直接执行时自动 main "$@"。
+set -euo pipefail
+
+HUB_URL=''
+TOKEN=''
+TARGET_OS=''
+TARGET_ARCH=''
+DETECTED_OS=''
+DETECTED_ARCH=''
+
+die() {
+  printf 'fdcli-install: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+用法: install.sh --hub <hub-http-url> --token <join-token> [--os <os>] [--arch <arch>]
+  --hub     Hub 的 HTTP(S) 地址（也接受页面使用的 ws:// / wss://）
+  --token   页面生成的一次性 join token
+  --os/--arch 仅用于测试覆盖；默认按 uname 探测
+EOF
+}
+
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --hub)
+        [ "$#" -ge 2 ] || die '--hub 缺少 Hub 地址'
+        HUB_URL="$2"
+        shift 2
+        ;;
+      --token)
+        [ "$#" -ge 2 ] || die '--token 缺少 join token'
+        TOKEN="$2"
+        shift 2
+        ;;
+      --os)
+        [ "$#" -ge 2 ] || die '--os 缺少操作系统'
+        TARGET_OS="$2"
+        shift 2
+        ;;
+      --arch)
+        [ "$#" -ge 2 ] || die '--arch 缺少架构'
+        TARGET_ARCH="$2"
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "未知参数：$1；用 --help 查看用法"
+        ;;
+    esac
+  done
+  [ -n "$HUB_URL" ] || die '缺少必填参数 --hub <hub-http-url>'
+  [ -n "$TOKEN" ] || die '缺少必填参数 --token <join-token>'
+}
+
+# 页面给的是 ws(s)://；安装脚本用 http(s):// 访问 Hub 的静态资源和下载端点。
+http_base() {
+  local hub="$1"
+  case "$hub" in
+    */) hub="${hub%/}" ;;
+  esac
+  case "$hub" in
+    http://*|https://*) printf '%s' "$hub" ;;
+    ws://*) printf 'http://%s' "${hub#ws://}" ;;
+    wss://*) printf 'https://%s' "${hub#wss://}" ;;
+    *) die "Hub 地址必须是 http://、https://、ws:// 或 wss://，收到：$hub" ;;
+  esac
+}
+
+# fdcli 的 join 把 --hub 原样交给 websocket 客户端（无内部协议转换），
+# 所以这里显式还原成 ws(s)://；join 会把该地址写入 hub.json 供后续 run 使用。
+ws_url() {
+  case "$1" in
+    http://*) printf 'ws://%s' "${1#http://}" ;;
+    https://*) printf 'wss://%s' "${1#https://}" ;;
+    ws://*|wss://*) printf '%s' "$1" ;;
+    *) die "Hub 地址必须是 http://、https://、ws:// 或 wss://，收到：$1" ;;
+  esac
+}
+
+detect_target() {
+  local kernel machine
+  kernel="$(uname -s)" || die '无法探测操作系统：uname -s 失败'
+  machine="$(uname -m)" || die '无法探测 CPU 架构：uname -m 失败'
+  case "$kernel/$machine" in
+    Linux/x86_64) DETECTED_OS='linux'; DETECTED_ARCH='amd64' ;;
+    Linux/aarch64|Linux/arm64) DETECTED_OS='linux'; DETECTED_ARCH='arm64' ;;
+    Darwin/x86_64) DETECTED_OS='darwin'; DETECTED_ARCH='amd64' ;;
+    Darwin/arm64) DETECTED_OS='darwin'; DETECTED_ARCH='arm64' ;;
+    *) die "不支持的平台：$kernel/$machine；请用 --os 与 --arch 指定目标" ;;
+  esac
+}
+
+resolve_target() {
+  if [ -z "$TARGET_OS" ] || [ -z "$TARGET_ARCH" ]; then
+    detect_target
+    TARGET_OS="${TARGET_OS:-$DETECTED_OS}"
+    TARGET_ARCH="${TARGET_ARCH:-$DETECTED_ARCH}"
+  fi
+  case "$TARGET_OS" in
+    linux|darwin|windows) ;;
+    *) die "不支持的 os：$TARGET_OS（允许 linux|darwin|windows）" ;;
+  esac
+  case "$TARGET_ARCH" in
+    amd64|arm64|armv7) ;;
+    *) die "不支持的 arch：$TARGET_ARCH（允许 amd64|arm64|armv7）" ;;
+  esac
+  if [ "$TARGET_OS" = 'windows' ]; then
+    die 'Windows 请使用 install.ps1；install.sh 只支持 Linux/macOS'
+  fi
+}
+
+compute_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  else
+    die '找不到 sha256sum 或 shasum，无法校验下载的二进制'
+  fi
+}
+
+# 下载到临时文件并校验 Hub 响应头；任何失败都删掉临时文件再报错。
+download_and_verify() {
+  local base="$1"
+  local url="${base}/api/node-binary?os=${TARGET_OS}&arch=${TARGET_ARCH}"
+  local tmp header expected actual
+  tmp="$(mktemp "${TMPDIR:-/tmp}/fdcli.XXXXXX")" || die '无法创建临时文件，请检查 TMPDIR'
+  header="${tmp}.headers"
+  if ! curl -fsS -D "$header" -o "$tmp" "$url"; then
+    rm -f -- "$tmp" "$header"
+    die "下载 fdcli 失败：$url；请检查 Hub 地址与 /api/node-binary 是否可用"
+  fi
+  if ! expected="$(grep -i '^x-sha256:' "$header" | tail -n 1 | cut -d: -f2 | tr -d '\r[:space:]')"; then
+    rm -f -- "$tmp" "$header"
+    die 'Hub 响应缺少 X-SHA256 头，拒绝执行未校验的二进制'
+  fi
+  rm -f -- "$header"
+  expected="${expected,,}"
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    rm -f -- "$tmp"
+    die "Hub 返回的 X-SHA256 不是 64 位十六进制摘要：$expected"
+  fi
+  actual="$(compute_sha256 "$tmp")"
+  if [ "$actual" != "$expected" ]; then
+    rm -f -- "$tmp"
+    die "SHA256 校验失败：期望 $expected，实际 $actual；已删除临时文件"
+  fi
+  chmod +x "$tmp" || die "无法给下载的二进制加执行权限：$tmp"
+  printf '%s' "$tmp"
+}
+
+install_binary() {
+  local downloaded="$1"
+  local bin_dir="${FDCLI_HOME:-$HOME/.fdcli/bin}"
+  mkdir -p "$bin_dir" || die "无法创建安装目录：$bin_dir"
+  local bin="${bin_dir}/fdcli"
+  mv -f -- "$downloaded" "$bin" || die "无法把二进制写入：$bin"
+  chmod +x "$bin" || die "无法给 $bin 加执行权限"
+  printf '%s' "$bin"
+}
+
+join_device() {
+  local bin="$1" hub_ws="$2"
+  "$bin" join --hub "$hub_ws" --token "$TOKEN" || die 'fdcli join 失败；请确认 Hub 可达且 token 未被使用'
+}
+
+register_service() {
+  local bin="$1"
+  case "$TARGET_OS" in
+    linux)
+      local unit="${HOME}/.config/systemd/user/fdcli.service"
+      mkdir -p "$(dirname "$unit")" || die "无法创建 systemd 用户目录：$(dirname "$unit")"
+      cat > "$unit" <<EOF
+[Unit]
+Description=Foundry fdcli node
+After=network-online.target
+
+[Service]
+ExecStart=${bin}
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload || die 'systemctl --user daemon-reload 失败'
+      systemctl --user enable --now fdcli || die 'systemctl --user enable --now fdcli 失败'
+      ;;
+    darwin)
+      local plist="${HOME}/Library/LaunchAgents/com.foundry.fdcli.plist"
+      mkdir -p "$(dirname "$plist")" || die "无法创建 LaunchAgents 目录：$(dirname "$plist")"
+      cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.foundry.fdcli</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${bin}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+EOF
+      launchctl load "$plist" || die "launchctl load 失败：$plist"
+      ;;
+    *)
+      die "无法为 os=$TARGET_OS 注册服务；install.sh 只支持 Linux/macOS"
+      ;;
+  esac
+}
+
+main() {
+  parse_args "$@"
+  local base hub_ws tmp bin
+  base="$(http_base "$HUB_URL")"
+  hub_ws="$(ws_url "$base")"
+  resolve_target
+  tmp="$(download_and_verify "$base")"
+  bin="$(install_binary "$tmp")"
+  join_device "$bin" "$hub_ws"
+  register_service "$bin"
+  printf 'fdcli 已安装：%s（已接入并注册 user 级服务）\n' "$bin"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

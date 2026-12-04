@@ -44,6 +44,67 @@ describe('JoinDevicePage', () => {
     expect(reloaded.get('[data-join-command]').text()).not.toContain('plain-token')
   })
 
+  it('offers a one-click installer command with the Hub origin and token embedded once', async () => {
+    const wrapper = mount(JoinDevicePage, {
+      props: { ...baseProps, hubUrl: 'wss://hub.example:8443', feedback: 'plain-token' },
+    })
+    const command = wrapper.get('[data-join-install-command]').text()
+
+    expect(command).toBe(
+      'curl -fsSL "https://hub.example:8443/install.sh" | sh -s -- --hub "https://hub.example:8443" --token "plain-token"',
+    )
+    expect(command.match(/plain-token/g)).toHaveLength(1)
+    expect(command).not.toContain('wss://')
+    expect(wrapper.get('[data-join-token-generated]').text()).toContain('只显示这一次')
+
+    const fresh = mount(JoinDevicePage, {
+      props: { ...baseProps, hubUrl: 'ws://127.0.0.1:8080' },
+    })
+    expect(fresh.get('[data-join-install-command]').text()).toBe(
+      'curl -fsSL "http://127.0.0.1:8080/install.sh" | sh -s -- --hub "http://127.0.0.1:8080" --token "<token>"',
+    )
+  })
+
+  it('switches the one-click command to a PowerShell invocation without leaking the token twice', async () => {
+    const wrapper = mount(JoinDevicePage, {
+      props: { ...baseProps, hubUrl: 'wss://hub.example:8443', feedback: 'plain-token' },
+    })
+    expect(wrapper.get('[data-install-platform-unix]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-install-platform-windows]').attributes('aria-pressed')).toBe('false')
+
+    await wrapper.get('[data-install-platform-windows]').trigger('click')
+    expect(wrapper.get('[data-install-platform-windows]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-install-platform-unix]').attributes('aria-pressed')).toBe('false')
+    const command = wrapper.get('[data-join-install-command]').text()
+    expect(command).toBe(
+      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdcli -Hub "https://hub.example:8443" -Token "plain-token"',
+    )
+    expect(command.match(/plain-token/g)).toHaveLength(1)
+
+    await wrapper.get('[data-install-platform-unix]').trigger('click')
+    expect(wrapper.get('[data-join-install-command]').text()).toContain('/install.sh')
+  })
+
+  it('tracks the installer copy independently from the join and CLI commands', async () => {
+    const writeText = withClipboard(async () => {})
+    const wrapper = mount(JoinDevicePage, {
+      props: { ...baseProps, feedback: 'plain-token' },
+    })
+    const installCommand = wrapper.get('[data-join-install-command]').text()
+
+    await wrapper.get('[data-join-copy-install]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(installCommand)
+    expect(wrapper.get('[data-join-copied="install"]').text()).toBe('已复制')
+    expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
+    expect(wrapper.find('[data-join-copied="cli"]').exists()).toBe(false)
+
+    await wrapper.get('[data-join-copy-join]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-join-copied="install"]').exists()).toBe(false)
+    expect(wrapper.get('[data-join-copied="join"]').text()).toBe('已复制')
+  })
+
   it('copies each command and reports which one happened', async () => {
     const writeText = withClipboard(async () => {})
     const wrapper = mount(JoinDevicePage, { props: baseProps })

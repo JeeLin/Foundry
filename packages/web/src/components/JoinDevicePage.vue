@@ -40,6 +40,25 @@ const cliCommand = CLI_BINARY
 const joinCommand = computed(
   () => `${CLI_BINARY} join --hub ${props.hubUrl} --token ${props.feedback ?? '<token>'}`,
 )
+type InstallPlatform = 'unix' | 'windows'
+const installPlatform = ref<InstallPlatform>('unix')
+/** The page carries ws(s)://; installers need the corresponding http(s):// origin. */
+const hubHttpUrl = computed(() =>
+  props.hubUrl
+    .replace(/\/$/, '')
+    .replace(/^ws:\/\//, 'http://')
+    .replace(/^wss:\/\//, 'https://'),
+)
+const installCommand = computed(() => {
+  const token = props.feedback ?? '<token>'
+  if (installPlatform.value === 'windows') {
+    return `irm "${hubHttpUrl.value}/install.ps1" | iex; Install-Fdcli -Hub "${hubHttpUrl.value}" -Token "${token}"`
+  }
+  return `curl -fsSL "${hubHttpUrl.value}/install.sh" | sh -s -- --hub "${hubHttpUrl.value}" --token "${token}"`
+})
+function selectInstallPlatform(platform: InstallPlatform): void {
+  installPlatform.value = platform
+}
 const unusedCount = computed(() => props.tokens.filter((token) => token.used_at === null).length)
 const hasTokens = computed(() => props.tokens.length > 0)
 
@@ -187,6 +206,58 @@ function confirmRevoke(tokenId: string): void {
             class="fd-hint"
             role="status"
             data-join-copied="cli"
+          >
+            已复制
+          </p>
+        </li>
+
+        <li class="fd-join__step">
+          <p class="fd-join__step-label">
+            第三步：一键安装（可选，含下载校验与服务注册）
+          </p>
+          <div
+            class="fd-join__platforms"
+            role="group"
+            aria-label="一键安装平台"
+          >
+            <button
+              type="button"
+              class="fd-button fd-button--quiet"
+              :aria-pressed="installPlatform === 'unix'"
+              data-install-platform-unix
+              @click="selectInstallPlatform('unix')"
+            >
+              Linux / macOS
+            </button>
+            <button
+              type="button"
+              class="fd-button fd-button--quiet"
+              :aria-pressed="installPlatform === 'windows'"
+              data-install-platform-windows
+              @click="selectInstallPlatform('windows')"
+            >
+              Windows PowerShell
+            </button>
+          </div>
+          <div class="fd-command">
+            <code
+              class="fd-command__code"
+              data-join-install-command
+            >{{ installCommand }}</code>
+            <button
+              type="button"
+              class="fd-button fd-button--quiet fd-command__copy"
+              data-join-copy-install
+              @click="copy(installCommand)"
+            >
+              复制
+            </button>
+          </div>
+          <p
+            v-if="copiedTarget === installCommand"
+            class="fd-hint"
+            role="status"
+            data-join-copied="install"
           >
             已复制
           </p>
