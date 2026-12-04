@@ -92,8 +92,10 @@ pub enum Command {
         agent_id: String,
     },
     /// Hub → node: resume an agent session. `agent_session_id` is the agent's
-    /// own id; the Hub-side session id is generated locally and stays on Hub.
+    /// own id; `session_id` is the Hub-created session id that the node must
+    /// use as the key for every subsequent frame, so both sides agree.
     SessionResume {
+        session_id: String,
         agent_id: String,
         agent_session_id: String,
         cwd: Option<String>,
@@ -500,21 +502,23 @@ mod tests {
             ),
             (
                 Command::SessionResume {
+                    session_id: "hub-s-42".to_owned(),
                     agent_id: "dsh".to_owned(),
                     agent_session_id: "agent-s-42".to_owned(),
                     cwd: Some("/work/project".to_owned()),
                 },
                 "session_resume",
-                r#"{"command":"session_resume","agent_id":"dsh","agent_session_id":"agent-s-42","cwd":"/work/project"}"#,
+                r#"{"command":"session_resume","session_id":"hub-s-42","agent_id":"dsh","agent_session_id":"agent-s-42","cwd":"/work/project"}"#,
             ),
             (
                 Command::SessionResume {
+                    session_id: "hub-s-43".to_owned(),
                     agent_id: "dsh".to_owned(),
                     agent_session_id: "agent-s-43".to_owned(),
                     cwd: None,
                 },
                 "session_resume",
-                r#"{"command":"session_resume","agent_id":"dsh","agent_session_id":"agent-s-43","cwd":null}"#,
+                r#"{"command":"session_resume","session_id":"hub-s-43","agent_id":"dsh","agent_session_id":"agent-s-43","cwd":null}"#,
             ),
             (
                 Command::SessionEvent {

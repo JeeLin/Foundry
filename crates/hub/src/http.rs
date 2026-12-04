@@ -127,6 +127,20 @@ pub struct AppState {
     /// Each sender is cloned briefly while a rescan frame is queued; the map
     /// lock is never held across an await or a socket write.
     live_txs: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    /// In-memory cache of the newest `session_list_result` frame received
+    /// from each `(node_id, agent_id)`. These results have no Hub session row,
+    /// so they bypass event persistence and are served directly to the HTTP
+    /// listing endpoint.
+    agent_session_lists: Arc<Mutex<HashMap<String, AgentSessionListCache>>>,
+}
+
+/// One node's most recent answer to a `SessionList` command. `updated_at`
+/// uses the Hub clock so a request can wait until a strictly newer answer
+/// arrives instead of returning a stale cached list.
+#[derive(Debug, Clone)]
+struct AgentSessionListCache {
+    sessions_json: String,
+    updated_at: i64,
 }
 
 impl AppState {
@@ -164,6 +178,7 @@ impl AppState {
             clock,
             ws_idle_timeout,
             live_txs: Arc::new(Mutex::new(HashMap::new())),
+            agent_session_lists: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -321,7 +336,11 @@ struct SessionListView {
 #[derive(Debug, Serialize)]
 struct SessionEventView {
     seq: i64,
+    node_id: String,
     kind: String,
+    payload_json: String,
+    fd_started_at: Option<i64>,
+    fd_finished_at: Option<i64>,
     text: Option<String>,
     tool_call: Option<serde_json::Value>,
 }
@@ -346,6 +365,32 @@ struct PromptSessionRequest {
 #[derive(Debug, Deserialize)]
 struct SessionEventsQuery {
     after: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionImportRequest {
+    node_id: String,
+    agent_id: String,
+    agent_session_id: String,
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentSessionsView {
+    sessions: Vec<AgentSessionView>,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentSessionView {
+    session_id: String,
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentSessionInfoProjection {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    cwd: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -379,7 +424,12 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         .route("/api/tokens/{token_id}", delete(delete_token))
         .route("/api/agents", get(agents))
         .route("/api/agents/rescan", post(rescan))
+        .route(
+            "/api/agents/{node_id}/{agent_id}/sessions",
+            get(agent_sessions),
+        )
         .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/import", post(import_session))
         .route(
             "/api/sessions/{session_id}/events",
             get(list_session_events),
@@ -780,6 +830,49 @@ fn cannot_scan() -> Response {
         .into_response()
 }
 
+/// 4xx for an agent that is not registered on the requested node. The
+/// composite `(node_id, agent_id)` lookup never falls through to a different
+/// node's agent, so a wrong `node_id` gets this readable error instead of
+/// routing to another node.
+fn agent_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
+        serde_json::to_string(&ErrorPayload {
+            error: "agent not found on node",
+        })
+        .unwrap_or_else(|_| "{\"error\":\"agent not found on node\"}".to_owned()),
+    )
+        .into_response()
+}
+
+/// 4xx for an agent that does not advertise the required `session/list` or
+/// `session/resume` capability. Malformed capability metadata is treated as
+/// "no capability" rather than fabricating support.
+fn capability_missing(capability: &'static str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
+        format!("{{\"error\":\"agent does not support {capability}\"}}"),
+    )
+        .into_response()
+}
+
+/// 504 when a node does not answer a `SessionList` command within the
+/// polling window. The frontend can show a readable retry hint instead of
+/// an empty list that looks like a successful "no sessions" result.
+fn session_list_timeout() -> Response {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
+        serde_json::to_string(&ErrorPayload {
+            error: "session list timed out",
+        })
+        .unwrap_or_else(|_| "{\"error\":\"session list timed out\"}".to_owned()),
+    )
+        .into_response()
+}
+
 fn lock_not_found() -> HttpError {
     Box::new(json_not_found())
 }
@@ -856,6 +949,33 @@ fn session_view(session: Session, storage: &Storage) -> Result<SessionView, Stor
     })
 }
 
+/// Verify that an exact `(node_id, agent_id)` agent scan exists and advertises
+/// the named capability. A wrong `node_id` never matches another node's agent
+/// because the scan lookup is an exact composite comparison.
+fn require_agent_capability(
+    state: &AppState,
+    node_id: &str,
+    agent_id: &str,
+    capability: &'static str,
+) -> Result<(), HttpError> {
+    let scan = with_storage(
+        state.storage.lock(),
+        |storage| storage.list_agent_scans(),
+        storage_error,
+    )?
+    .into_iter()
+    .find(|scan| scan.node_id == node_id && scan.agent_id == agent_id);
+    let Some(scan) = scan else {
+        return Err(Box::new(agent_not_found()));
+    };
+    let capabilities: Vec<String> =
+        serde_json::from_str(&scan.capabilities_json).unwrap_or_default();
+    if !capabilities.iter().any(|name| name == capability) {
+        return Err(Box::new(capability_missing(capability)));
+    }
+    Ok(())
+}
+
 /// Generate a collision-resistant Hub-side session id without a UUID dep.
 /// The node sees this id verbatim in `SessionNew`, so it must be stable for
 /// the whole session and unique across restarts.
@@ -918,7 +1038,11 @@ async fn list_session_events(
                 .unwrap_or((None, None));
             SessionEventView {
                 seq: event.event_seq,
+                node_id: event.node_id,
                 kind: event.kind,
+                payload_json: event.payload_json,
+                fd_started_at: event.fd_started_at,
+                fd_finished_at: event.fd_finished_at,
                 text,
                 tool_call,
             }
@@ -1031,6 +1155,126 @@ where
         return *response;
     }
     Json(AcceptedPayload { accepted: true }).into_response()
+}
+
+/// List the agent's existing ACP sessions. The command is queued to the node
+/// registered under the exact `(node_id, agent_id)` pair; a wrong node id
+/// yields a 404 instead of leaking another node's sessions. Because the
+/// node answers asynchronously with a `session_list_result` frame, the
+/// handler records a clock baseline, then polls the in-memory cache until a
+/// newer answer arrives or the timeout elapses.
+async fn agent_sessions(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path((node_id, agent_id)): Path<(String, String)>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    if let Err(response) = require_agent_capability(&state, &node_id, &agent_id, "session/list") {
+        return *response;
+    }
+    let baseline = now;
+    if let Err(response) = queue_node_frame(
+        &state,
+        &node_id,
+        protocol::Command::SessionList {
+            agent_id: agent_id.clone(),
+        },
+    ) {
+        return *response;
+    }
+    let key = format!("{node_id}:{agent_id}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let cached = match state.agent_session_lists.lock() {
+            Ok(guard) => guard.get(&key).cloned(),
+            Err(error) => return *server_error("session list cache", error.to_string()),
+        };
+        if let Some(entry) = cached {
+            if entry.updated_at >= baseline {
+                let infos: Vec<AgentSessionInfoProjection> =
+                    serde_json::from_str(&entry.sessions_json).unwrap_or_default();
+                let sessions = infos
+                    .into_iter()
+                    .map(|info| AgentSessionView {
+                        session_id: info.session_id,
+                        cwd: info.cwd,
+                    })
+                    .collect();
+                return Json(AgentSessionsView { sessions }).into_response();
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return session_list_timeout();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Import an existing ACP session by resuming it on its original node. A new
+/// Hub-side session id is generated (the agent's own id is never exposed to
+/// the frontend as a Hub id), the row is persisted before the command is
+/// queued, and a failed queue removes the row just like `create_session`.
+async fn import_session(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+    Json(request): Json<SessionImportRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    if let Err(response) =
+        require_agent_capability(&state, &request.node_id, &request.agent_id, "session/resume")
+    {
+        return *response;
+    }
+    let session_id = new_session_id(&request.node_id, &request.agent_id, now);
+    let session = Session {
+        session_id: session_id.clone(),
+        node_id: request.node_id.clone(),
+        agent_id: request.agent_id.clone(),
+        origin: "fd_imported".to_owned(),
+        title: None,
+        cwd: request.cwd.clone().unwrap_or_default(),
+        state: "Idle".to_owned(),
+        created_at: now,
+        last_seq: 0,
+    };
+    if let Err(response) = with_storage(
+        state.storage.lock(),
+        |storage| storage.create_session(&session),
+        storage_error,
+    ) {
+        return *response;
+    }
+    if let Err(response) = queue_node_frame(
+        &state,
+        &request.node_id,
+        protocol::Command::SessionResume {
+            session_id: session_id.clone(),
+            agent_id: request.agent_id,
+            agent_session_id: request.agent_session_id,
+            cwd: request.cwd,
+        },
+    ) {
+        if let Err(cleanup) = with_storage(
+            state.storage.lock(),
+            |storage| storage.delete_session(&session_id),
+            storage_error,
+        ) {
+            return *cleanup;
+        }
+        return *response;
+    }
+    let view = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| session_view(session, storage),
+        storage_error,
+    ));
+    Json(view).into_response()
 }
 
 async fn prompt_session(
@@ -1280,6 +1524,45 @@ async fn handle_text_frame(
     text: &str,
 ) -> SocketExit {
     let result = protocol::decode::<protocol::Command>(text);
+    // `session_list_result` frames are Hub-internal: they carry a node's
+    // answer to a SessionList command, keyed by the agent id in `session_id`.
+    // They have no Hub session row, so they must bypass ingress validation
+    // and event persistence. Inspect by reference, then move into ingress
+    // for every other frame.
+    let list_result = match &result {
+        Ok(protocol::Command::SessionEvent {
+            session_id,
+            kind,
+            payload_json,
+            ..
+        }) if kind == "session_list_result" => {
+            Some((session_id.clone(), payload_json.clone()))
+        }
+        _ => None,
+    };
+    if let Some((agent_id, sessions_json)) = list_result {
+        if let Some(node_id) = registered.as_deref() {
+            let key = format!("{node_id}:{agent_id}");
+            match (state.clock)() {
+                Ok(now) => {
+                    match state.agent_session_lists.lock() {
+                        Ok(mut guard) => {
+                            guard.insert(
+                                key,
+                                AgentSessionListCache {
+                                    sessions_json,
+                                    updated_at: now,
+                                },
+                            );
+                        }
+                        Err(error) => eprintln!("hub session list cache lock poisoned: {error}"),
+                    }
+                }
+                Err(error) => eprintln!("hub session list clock failed: {error}"),
+            }
+        }
+        return SocketExit::Ignored;
+    }
     let outcome = socket_result(socket_storage(state), |storage| {
         ingress::handle_command(result, storage, registered)
     });
@@ -1774,6 +2057,15 @@ mod tests {
     }
 
     fn insert_agent_scan(fixture: &Fixture, node_id: &str, agent_id: &str) {
+        insert_agent_scan_with_caps(fixture, node_id, agent_id, "[\"session/list\",\"session/resume\"]");
+    }
+
+    fn insert_agent_scan_with_caps(
+        fixture: &Fixture,
+        node_id: &str,
+        agent_id: &str,
+        capabilities_json: &str,
+    ) {
         let now = protocol::now_millis().expect("clock");
         fixture
             .state
@@ -1785,7 +2077,7 @@ mod tests {
                 node_id: node_id.to_owned(),
                 agent_id: agent_id.to_owned(),
                 state: "ready".to_owned(),
-                capabilities_json: "[\"session/list\"]".to_owned(),
+                capabilities_json: capabilities_json.to_owned(),
                 note: None,
                 detected_bin: Some("/bin/dsh".to_owned()),
                 is_custom: false,
@@ -3433,6 +3725,624 @@ mod tests {
         );
     }
 
+    // ── Agent session listing ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn agent_sessions_requires_session() {
+        assert_unauthorized_endpoint(
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            "",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_routes_to_exact_node_and_rejects_wrong_node() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        insert_agent_scan(&fixture, "node-2", "dsh");
+        let mut rx1 = register_live_sender(&fixture, "node-1");
+        let mut rx2 = register_live_sender(&fixture, "node-2");
+
+        // Pre-populate the cache for node-2 with a fresh answer so the
+        // handler does not wait for the 5s timeout.
+        let now = protocol::now_millis().expect("clock");
+        fixture
+            .state
+            .agent_session_lists
+            .lock()
+            .expect("cache lock")
+            .insert(
+                "node-2:dsh".to_owned(),
+                AgentSessionListCache {
+                    sessions_json: "[{\"sessionId\":\"agent-s1\",\"cwd\":\"/work\"}]".to_owned(),
+                    updated_at: now + 1000,
+                },
+            );
+
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-2/dsh/sessions",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let sessions = body["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], "agent-s1");
+        assert_eq!(sessions[0]["cwd"], "/work");
+        assert!(sessions[0].get("title").is_none());
+
+        // node-2 received the list command; node-1 did not (no cross-talk).
+        let frame2 = rx2.try_recv().expect("node-2 frame");
+        assert_eq!(decode_session_list_frame(&frame2), "dsh");
+        assert!(rx1.try_recv().is_err());
+
+        // Wrong node id: the agent is not registered there → readable 404.
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-3/dsh/sessions",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], "agent not found on node");
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_returns_4xx_when_capability_missing() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan_with_caps(&fixture, "node-1", "dsh", "[]");
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], "agent does not support session/list");
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_treats_malformed_capabilities_as_missing() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan_with_caps(&fixture, "node-1", "dsh", "not json");
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], "agent does not support session/list");
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_returns_404_when_node_offline() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        // No live sender registered → node cannot receive the command.
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_returns_404_when_scan_missing() {
+        let (fixture, session) = signed_in_fixture().await;
+        // No agent scan stored → exact (node_id, agent_id) lookup misses.
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(response).await["error"],
+            "agent not found on node"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_reports_poisoned_cache_lock() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let _rx = register_live_sender(&fixture, "node-1");
+        poison_lock(&fixture.state.agent_session_lists, "session list cache");
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_json(response).await["error"],
+            "session list cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_reports_storage_error_during_capability_check() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        poison_storage(&fixture.state);
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // ── Session import ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn import_session_requires_session() {
+        assert_unauthorized_endpoint(
+            Method::POST,
+            "/api/sessions/import",
+            r#"{"node_id":"n","agent_id":"a","agent_session_id":"s"}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn import_session_creates_session_and_queues_resume_frame() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let mut rx = register_live_sender(&fixture, "node-1");
+        let body = serde_json::json!({
+            "node_id": "node-1",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-42",
+            "cwd": "/work/imported",
+        })
+        .to_string();
+        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let view = body_json(response).await;
+        assert_eq!(view["node_id"], "node-1");
+        assert_eq!(view["agent_id"], "dsh");
+        let hub_id = view["session_id"].as_str().expect("session_id string");
+        assert!(hub_id.starts_with("fd-node-1-dsh-"));
+
+        let frame = rx.try_recv().expect("resume frame");
+        let (framed_session_id, agent_id, agent_session_id, cwd) = decode_session_resume_frame(&frame);
+        assert_eq!(framed_session_id, hub_id, "node must use the Hub-created session id");
+        assert_eq!(agent_id, "dsh");
+        assert_eq!(agent_session_id, "agent-sess-42");
+        assert_eq!(cwd.as_deref(), Some("/work/imported"));
+
+        // No replay: the imported session has no events yet.
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/sessions/{hub_id}/events"),
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["events"].as_array().map(Vec::len),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn import_session_defaults_cwd_when_absent() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let mut rx = register_live_sender(&fixture, "node-1");
+        let body = serde_json::json!({
+            "node_id": "node-1",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-7",
+        })
+        .to_string();
+        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let frame = rx.try_recv().expect("resume frame");
+        let (_, _, _, cwd) = decode_session_resume_frame(&frame);
+        assert_eq!(cwd, None);
+    }
+
+    #[tokio::test]
+    async fn import_session_routes_to_exact_node_and_rejects_wrong_node() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        insert_agent_scan(&fixture, "node-2", "dsh");
+        let mut rx1 = register_live_sender(&fixture, "node-1");
+        let mut rx2 = register_live_sender(&fixture, "node-2");
+        let body = serde_json::json!({
+            "node_id": "node-2",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-99",
+            "cwd": "/work",
+        })
+        .to_string();
+        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let frame2 = rx2.try_recv().expect("node-2 frame");
+        let (_, _, agent_sid, _) = decode_session_resume_frame(&frame2);
+        assert_eq!(agent_sid, "agent-sess-99");
+        assert!(rx1.try_recv().is_err());
+
+        // Wrong node id: readable 404, no cross-talk.
+        let body = serde_json::json!({
+            "node_id": "node-3",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-99",
+            "cwd": "/work",
+        })
+        .to_string();
+        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], "agent not found on node");
+    }
+
+    #[tokio::test]
+    async fn import_session_returns_4xx_when_capability_missing() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan_with_caps(&fixture, "node-1", "dsh", "[\"session/list\"]");
+        let body = serde_json::json!({
+            "node_id": "node-1",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-42",
+            "cwd": "/work",
+        })
+        .to_string();
+        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(response).await["error"],
+            "agent does not support session/resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_session_removes_row_when_queue_fails() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        // No live sender → queue fails, row must be removed.
+        let body = serde_json::json!({
+            "node_id": "node-1",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-42",
+            "cwd": "/work",
+        })
+        .to_string();
+        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let sessions = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .list_sessions()
+            .expect("list sessions");
+        assert!(sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_session_propagates_storage_write_error() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute_batch("DROP TABLE session")
+            .expect("drop session table");
+        let body = serde_json::json!({
+            "node_id": "node-1",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-42",
+        })
+        .to_string();
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session)
+                .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn import_session_reports_cleanup_failure_when_queue_fails() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute_batch(
+                "CREATE TRIGGER block_session_delete BEFORE DELETE ON session \
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .expect("create delete-blocking trigger");
+        // No live sender → queue fails, then cleanup delete also fails.
+        let body = serde_json::json!({
+            "node_id": "node-1",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-42",
+        })
+        .to_string();
+        let response =
+            with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session)
+                .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "storage error");
+    }
+
+    #[tokio::test]
+    async fn session_events_trace_fields_assert_concrete_values() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_session(&fixture, "s-trace", "node-trace");
+        {
+            let storage = fixture.state.storage.lock().expect("storage lock");
+            storage
+                .append_event(&NewEvent {
+                    session_id: "s-trace".to_owned(),
+                    node_id: "node-trace".to_owned(),
+                    kind: "prompt".to_owned(),
+                    payload_json: "{\"text\":\"hello trace\"}".to_owned(),
+                    fd_started_at: Some(1000),
+                    fd_finished_at: Some(1500),
+                })
+                .expect("append trace event");
+        }
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/sessions/s-trace/events",
+            &session,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let events = body["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event["seq"], 1);
+        assert_eq!(event["node_id"], "node-trace");
+        assert_eq!(event["kind"], "prompt");
+        assert_eq!(event["payload_json"], "{\"text\":\"hello trace\"}");
+        assert_eq!(event["fd_started_at"], 1000);
+        assert_eq!(event["fd_finished_at"], 1500);
+        assert_eq!(event["text"], "hello trace");
+    }
+
+    #[tokio::test]
+    async fn imported_session_event_stream_contains_only_new_events() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let _rx = register_live_sender(&fixture, "node-1");
+        let body = serde_json::json!({
+            "node_id": "node-1",
+            "agent_id": "dsh",
+            "agent_session_id": "agent-sess-42",
+            "cwd": "/work",
+        })
+        .to_string();
+        let response = with_cookie_body(&fixture.app, Method::POST, "/api/sessions/import", &body, &session).await;
+        let view = body_json(response).await;
+        let hub_id = view["session_id"].as_str().expect("session_id string");
+
+        // Append a new event after import; no historical events exist.
+        {
+            let storage = fixture.state.storage.lock().expect("storage lock");
+            storage
+                .append_event(&NewEvent {
+                    session_id: hub_id.to_owned(),
+                    node_id: "node-1".to_owned(),
+                    kind: "text".to_owned(),
+                    payload_json: "{\"text\":\"fresh\"}".to_owned(),
+                    fd_started_at: Some(10),
+                    fd_finished_at: Some(20),
+                })
+                .expect("append new event");
+        }
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/sessions/{hub_id}/events"),
+            &session,
+        )
+        .await;
+        let body = body_json(response).await;
+        let events = body["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["text"], "fresh");
+        assert_eq!(events[0]["node_id"], "node-1");
+    }
+
+    // ── Session list result interception & polling ────────────────────────
+
+    fn encode_session_list_result(
+        agent_id: &str,
+        sessions_json: &str,
+    ) -> String {
+        protocol::encode(&Command::SessionEvent {
+            session_id: agent_id.to_owned(),
+            seq: 0,
+            kind: "session_list_result".to_owned(),
+            payload_json: sessions_json.to_owned(),
+            fd_started_at: None,
+            fd_finished_at: None,
+        })
+        .expect("encode session list result")
+    }
+
+    #[tokio::test]
+    async fn handle_text_frame_intercepts_session_list_result() {
+        let fixture = fixture();
+        let mut registered = Some("node-1".to_owned());
+        let frame = encode_session_list_result(
+            "dsh",
+            "[{\"sessionId\":\"s1\",\"cwd\":\"/a\"},{\"sessionId\":\"s2\",\"cwd\":null}]",
+        );
+        let exit = handle_text_frame(&fixture.state, &mut registered, &frame).await;
+        assert_eq!(exit, SocketExit::Ignored);
+
+        let cache = fixture
+            .state
+            .agent_session_lists
+            .lock()
+            .expect("cache lock");
+        let entry = cache.get("node-1:dsh").expect("cached result");
+        assert_eq!(
+            entry.sessions_json,
+            "[{\"sessionId\":\"s1\",\"cwd\":\"/a\"},{\"sessionId\":\"s2\",\"cwd\":null}]"
+        );
+        assert!(entry.updated_at >= protocol::now_millis().expect("clock") - 1000);
+    }
+
+    #[tokio::test]
+    async fn handle_text_frame_ignores_list_result_without_registered_node() {
+        let fixture = fixture();
+        let mut registered = None;
+        let frame = encode_session_list_result("dsh", "[]");
+        let exit = handle_text_frame(&fixture.state, &mut registered, &frame).await;
+        assert_eq!(exit, SocketExit::Ignored);
+        let cache = fixture
+            .state
+            .agent_session_lists
+            .lock()
+            .expect("cache lock");
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_text_frame_list_result_with_clock_failure_is_ignored() {
+        let mut fixture = fixture_with_clock(clock_failure());
+        let state = fixture.state.clone();
+        fixture.restate(state);
+        let mut registered = Some("node-1".to_owned());
+        let frame = encode_session_list_result("dsh", "[]");
+        let exit = handle_text_frame(&fixture.state, &mut registered, &frame).await;
+        assert_eq!(exit, SocketExit::Ignored);
+        let cache = fixture
+            .state
+            .agent_session_lists
+            .lock()
+            .expect("cache lock");
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_text_frame_list_result_with_poisoned_cache_is_ignored() {
+        let fixture = fixture();
+        poison_lock(&fixture.state.agent_session_lists, "session list cache");
+        let mut registered = Some("node-1".to_owned());
+        let frame = encode_session_list_result("dsh", "[]");
+        let exit = handle_text_frame(&fixture.state, &mut registered, &frame).await;
+        assert_eq!(exit, SocketExit::Ignored);
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_polls_cache_until_fresh_result_arrives() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let _rx = register_live_sender(&fixture, "node-1");
+
+        // Inject a result after a short delay, simulating the node answering.
+        let state = fixture.state.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let now = protocol::now_millis().expect("clock");
+            state
+                .agent_session_lists
+                .lock()
+                .expect("cache lock")
+                .insert(
+                    "node-1:dsh".to_owned(),
+                    AgentSessionListCache {
+                        sessions_json: "[{\"sessionId\":\"late\",\"cwd\":\"/late\"}]".to_owned(),
+                        updated_at: now + 1000,
+                    },
+                );
+        });
+
+        let response = with_cookie(
+            &fixture.app,
+            Method::GET,
+            "/api/agents/node-1/dsh/sessions",
+            &session,
+        )
+        .await;
+        handle.await.expect("injector task");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let sessions = body["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], "late");
+        assert_eq!(sessions[0]["cwd"], "/late");
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_ignores_stale_cache_and_times_out() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_agent_scan(&fixture, "node-1", "dsh");
+        let _rx = register_live_sender(&fixture, "node-1");
+        // Stale result with an old timestamp must not be returned.
+        fixture
+            .state
+            .agent_session_lists
+            .lock()
+            .expect("cache lock")
+            .insert(
+                "node-1:dsh".to_owned(),
+                AgentSessionListCache {
+                    sessions_json: "[{\"sessionId\":\"stale\",\"cwd\":\"/old\"}]".to_owned(),
+                    updated_at: 0,
+                },
+            );
+
+        // Override the clock so the deadline can be reached quickly in the
+        // test: use a fixture whose `ws_idle_timeout` is short for sleep? No,
+        // the deadline is fixed 5s. Instead, we test the timeout with a
+        // `tokio::time::pause` + `advance` under the `test-util` feature if
+        // available; otherwise assert the 504 after the real 5s wait.
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            with_cookie(
+                &fixture.app,
+                Method::GET,
+                "/api/agents/node-1/dsh/sessions",
+                &session,
+            ),
+        )
+        .await
+        .expect("handler did not finish");
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            body_json(response).await["error"],
+            "session list timed out"
+        );
+    }
+
     fn decode_session_new_frame(frame: &str) -> (String, String, String) {
         let command: Command = protocol::decode(frame).expect("decode session new");
         match command {
@@ -3443,6 +4353,47 @@ mod tests {
             } => (session_id, agent_bin, cwd),
             other => panic!("expected SessionNew, got {other:?}"),
         }
+    }
+
+    fn decode_session_list_frame(frame: &str) -> String {
+        let command: Command = protocol::decode(frame).expect("decode session list");
+        match command {
+            Command::SessionList { agent_id } => agent_id,
+            other => panic!("expected SessionList, got {other:?}"),
+        }
+    }
+
+    fn decode_session_resume_frame(frame: &str) -> (String, String, String, Option<String>) {
+        let command: Command = protocol::decode(frame).expect("decode session resume");
+        match command {
+            Command::SessionResume {
+                session_id,
+                agent_id,
+                agent_session_id,
+                cwd,
+            } => (session_id, agent_id, agent_session_id, cwd),
+            other => panic!("expected SessionResume, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "expected SessionList")]
+    fn decode_session_list_frame_rejects_other_commands() {
+        let frame = protocol::encode(&Command::SessionCancel {
+            session_id: "s".to_owned(),
+        })
+        .expect("encode cancel");
+        decode_session_list_frame(&frame);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected SessionResume")]
+    fn decode_session_resume_frame_rejects_other_commands() {
+        let frame = protocol::encode(&Command::SessionCancel {
+            session_id: "s".to_owned(),
+        })
+        .expect("encode cancel");
+        decode_session_resume_frame(&frame);
     }
 
     #[test]
