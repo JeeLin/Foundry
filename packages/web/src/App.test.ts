@@ -2310,7 +2310,7 @@ describe('DeviceTable', () => {
     // 空态必须给出下一步与真实命令，而不是让用户自己猜。
     expect(empty.get('.fd-blank__body').text()).toContain('一次性令牌')
     expect(empty.findAll('.fd-blank__steps li')).toHaveLength(3)
-    expect(empty.text()).toContain('fdcli join')
+    expect(empty.text()).toContain('fsnode join')
     expect(wrapper.find('table').exists()).toBe(false)
 
     await empty.get('[data-empty-join]').trigger('click')

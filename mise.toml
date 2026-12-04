@@ -44,17 +44,17 @@ description = "Frontend production build via bun"
 run = "cd packages/web && bun run build"
 
 [tasks.cli]
-description = "Run the fdcli node process with all arguments passed through"
+description = "Run the fsnode node process with all arguments passed through"
 raw_args = true
-run = "cargo run -p node --bin fdcli --"
+run = "cargo run -p node --bin fsnode --"
 
 [tasks.cli-watch]
-description = "Run the fdcli node process under cargo watch with hot reload (no argument passthrough)"
-run = "cargo watch -w crates/node -w crates/identity -w crates/protocol -x 'run -p node --bin fdcli'"
+description = "Run the fsnode node process under cargo watch with hot reload (no argument passthrough)"
+run = "cargo watch -w crates/node -w crates/identity -w crates/protocol -x 'run -p node --bin fsnode'"
 
 [tasks.cli-scan]
 description = "Run one ACP agent scan on this machine"
-run = "cargo run -p node --bin fdcli -- scan"
+run = "cargo run -p node --bin fsnode -- scan"
 
 [tasks.ci]
 description = "Full gate suite; every gate is a dependency, recorded individually"
@@ -72,7 +72,7 @@ description = "Vite dev server via bun for external access on port 3002 (see vit
 run = "cd packages/web && bun run dev"
 
 [tasks.dev]
-description = "Run dev-hub, dev-fdcli and dev-web in parallel (never a sequential run array)"
+description = "Run dev-hub, dev-fsnode and dev-web in parallel (never a sequential run array)"
 depends = ["dev-hub", "dev-web"]
 
 [tasks.build]

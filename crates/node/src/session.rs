@@ -642,7 +642,7 @@ impl SessionManager {
                 self.push_state(hub_session_id, SessionState::Released);
                 if let Err(error) = cancel_write {
                     eprintln!(
-                        "fdcli: session {hub_session_id} released; cancel notification failed: {error}"
+                        "fsnode: session {hub_session_id} released; cancel notification failed: {error}"
                     );
                 }
                 Ok(())

@@ -77,7 +77,7 @@
 - **依赖**：v0.6.0 前端设计（对话工作区 / 三主题页面已就位）
 - **版本类型**：minor
 - **版本号**：v0.7.0
-- **缺陷池 bug**：1 个（`mise run cli` 不支持透传 fdcli 参数，无法用它执行 join 接入（🟡）——已由本步骤逐条写入新里程碑文档的 `## Bugs` 表）
+- **缺陷池 bug**：1 个（`mise run cli` 不支持透传 fsnode 参数，无法用它执行 join 接入（🟡）——已由本步骤逐条写入新里程碑文档的 `## Bugs` 表）
 - **范围外**：会话导入（`session/list` + `session/resume`）、轨迹查看、插件扩展点——留后续里程碑
 - **前置风险**：ACP 真实会话需在配 `DEEPSEEK_API_KEY` 的环境实机补验；无 key 时只能到协议/落库层闭环，实机对话列为验收条件待补
 
@@ -93,7 +93,7 @@
 
 ### v0.9.0 node 自动更新（占位，v0.8.0 完成后规划）
 - **核心功能**：node 自动从 Hub 获取更新——心跳上报 `node_version` → Hub 比对 → 经 WS 推送更新指令（version / download_url / sha256）→ worker 下载到 `.tmp` + SHA256 校验 → 写 `update-state.json` → exit(42) → supervisor 原子替换（Windows 特殊处理文件锁）+ 健康检查 + 失败回滚。参考 REX 真实代码（`UpdatePhase` 枚举在 `/root/workspace/REX/crates/rex-common/src/update.rs:56`，worker 逻辑在 `crates/rex-agent/src/updater.rs`）：实测 **12 个变体**——`Idle / Downloading / Verifying / Replacing / Restarting / Error / Requested / StartingNew / Committed / RollingBack / RolledBack / Failed`；main 分支文档 `security-and-lifecycle.md:543` 说「13 个阶段」也不精确（它漏列了 `Replacing / Restarting / Error`，把 12 个误数为 13）。规划以源码为准：v0.9.0 落地时逐个阶段实测，不照抄任何文档数字。
-- **依赖**：v0.8.0 Hub 托管 node 二进制（`/api/node-binary` 端点与全平台产物）作为下载源；当前 fdcli 单进程需重构为 supervisor/worker 双层或实现自替换。
+- **依赖**：v0.8.0 Hub 托管 node 二进制（`/api/node-binary` 端点与全平台产物）作为下载源；当前 fsnode 单进程需重构为 supervisor/worker 双层或实现自替换。
 - **状态**：占位，v0.8.0 发布后再走 mdflow 步骤1 规划。
 
 ## 发布流程
@@ -110,13 +110,13 @@
 - **覆盖率与前端门禁**：`gate-coverage` 运行 `bash scripts/cov-gate.sh`，行覆盖率
   硬门槛为 **100%**（Rust 与前端一致）；`gate-web` 依次运行 `web-check`、
   `web-test`、`web-cov`、`web-build`。
-- **构建产物**：Linux 二进制为 musl 静态链接的 `fdhub` / `fdcli`（amd64 与 arm64）；
-  桌面二进制为 `fdcli`（Windows amd64、macOS arm64）。前端 dist 只在编译期嵌入，
+- **构建产物**：Linux 二进制为 musl 静态链接的 `fdhub` / `fsnode`（amd64 与 arm64）；
+  桌面二进制为 `fsnode`（Windows amd64、macOS arm64）。前端 dist 只在编译期嵌入，
   不单独作为附件上传。
 - **Release 附件**：上述 6 个二进制加 `SHA256SUMS`，共 7 个文件；发布说明从
   `CHANGELOG.md` 的当前版本段生成。
 - **Hub 托管 node 二进制**：发布 workflow 把 6 个构建产物归拢到
-  `dist/node-binaries/{os}/{arch}/fdcli[.exe]`，根 `Dockerfile` 将该目录内置到
+  `dist/node-binaries/{os}/{arch}/fsnode[.exe]`，根 `Dockerfile` 将该目录内置到
   `/app/node-binaries` 并设置 `FD_NODE_BINARIES_DIR=/app/node-binaries`。
   二进制部署时，把同一目录放在本地并由环境变量指向即可；Hub 对设备提供
   `GET /api/node-binary?os=&arch=`，os 仅接受 `linux|windows|darwin`、arch 仅
@@ -125,10 +125,10 @@
 - **一键安装脚本**：接入页按平台显示可复制的一键命令；脚本由 Hub 自身以
    `GET /install.sh` / `GET /install.ps1` 提供（编译期嵌入 `scripts/install.*`）。
    Unix 用 `sh -s -- --hub "$HUB" --token "$T"`，Windows PowerShell 用
-   `irm "$HUB/install.ps1" | iex; Install-Fdcli -Hub "$HUB" -Token "$T"`；
-   脚本探测平台、从 Hub 下载二进制并校验 `X-SHA256`，再执行 `fdcli join`
+   `irm "$HUB/install.ps1" | iex; Install-Fsnode -Hub "$HUB" -Token "$T"`；
+   脚本探测平台、从 Hub 下载二进制并校验 `X-SHA256`，再执行 `fsnode join`
    与 user 级服务注册（Linux systemd user / macOS LaunchAgent / Windows
-   `schtasks /sc onlogon`）。`FDCLI_HOME` 可覆盖安装目录。Hub 不提供任何
+   `schtasks /sc onlogon`）。`FSNODE_HOME` 可覆盖安装目录。Hub 不提供任何
    入站端口，设备全程主动外联；脚本不直连 GitHub。
 - **范围裁剪**：安装脚本是 Hub 提供的小段文本，不作为 Release 附件单独上传，
    不从 `origin/main` 继承对应附件。容器镜像由唯一 workflow 构建并推送到 GHCR，

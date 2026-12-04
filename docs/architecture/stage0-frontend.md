@@ -76,7 +76,7 @@
 **职责**：看到哪些设备在线、上面有什么 agent。
 
 - **v0.6.0 起，接入不再挂在设备页上**：它有自己的场景页（侧栏底部「接入设备」，快捷键 `g j`），见 2.6。设备页只留设备与 agent
-- 两条命令分别是 `fdcli join --hub <hubUrl> --token <token>` 与 `fdcli`，每条右侧有「复制」按钮
+- 两条命令分别是 `fsnode join --hub <hubUrl> --token <token>` 与 `fsnode`，每条右侧有「复制」按钮
 - `hubUrl` 由当前页面 origin 推导：`window.location.protocol === 'https:' ? 'wss' : 'ws'` + `window.location.host`，不写死端口
 - 「生成令牌」调用 `POST /api/tokens`；明文 token 只在该次响应出现一次，页面用 `role="status"` 显示「令牌已生成，只显示这一次」，随后只展示 token_id 前 8 位、创建时间与「撤销」按钮
 - 列表用 `used_at === null` 统计「未使用 N 个」；「撤销」调用 `DELETE /api/tokens/{token_id}`，生成/撤销后重新读取列表；401 一律回登录页
@@ -165,7 +165,7 @@
 **职责**：把一台新设备接进来。这是唯一显示令牌明文的页面。
 
 - 侧栏底部「接入设备」，快捷键 `g j`；`packages/web/src/components/JoinDevicePage.vue`
-- 两步式：第一步 `fdcli join --hub <hubUrl> --token <token>`，第二步之后直接 `fdcli`；两条都有「复制」，成功后该条下方出现「已复制」
+- 两步式：第一步 `fsnode join --hub <hubUrl> --token <token>`，第二步之后直接 `fsnode`；两条都有「复制」，成功后该条下方出现「已复制」
 - `hubUrl` 仍由页面 origin 推导，命令文本是**派生**的：换 host 断言命令文本随之改变，不缓存、不写死
 - 一次性语义：明文只来自 `POST /api/tokens` 的那次响应，靠 `feedback` prop 传给本页；刷新页面或重新进入后 `feedback` 为空，命令回落到 `<token>` 占位
 - 撤销二次确认：点「撤销」把该行切成确认态，「确定撤销」才发 `DELETE /api/tokens/{token_id}`，「取消」不发请求

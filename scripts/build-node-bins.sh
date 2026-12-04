@@ -9,7 +9,7 @@
 #
 # 平台集合与 .github/workflows/release.yml 的 6 个发布目标一致：
 #   fdhub: linux/amd64, linux/arm64 (musl)
-#   fdcli: linux/amd64, linux/arm64 (musl), windows/amd64, darwin/arm64
+#   fsnode: linux/amd64, linux/arm64 (musl), windows/amd64, darwin/arm64
 
 set -euo pipefail
 
@@ -23,7 +23,7 @@ declare -A PLATFORMS=(
     ["aarch64-apple-darwin"]="darwin/arm64"
 )
 
-# fdhub 只随 Linux musl 镜像发布；桌面平台只需 fdcli。
+# fdhub 只随 Linux musl 镜像发布；桌面平台只需 fsnode。
 declare -A WITH_HUB=(
     ["x86_64-unknown-linux-musl"]="1"
     ["aarch64-unknown-linux-musl"]="1"
@@ -57,11 +57,11 @@ for rust_target in "${!PLATFORMS[@]}"; do
         unset RUSTFLAGS
     fi
 
-    cargo build --release --bin fdcli --target "$rust_target"
+    cargo build --release --bin fsnode --target "$rust_target"
 
     mkdir -p "$OUT_DIR/$os_arch"
-    src="target/$rust_target/release/fdcli"
-    dst="$OUT_DIR/$os_arch/fdcli"
+    src="target/$rust_target/release/fsnode"
+    dst="$OUT_DIR/$os_arch/fsnode"
     if [[ "$rust_target" == *"windows"* ]]; then
         src="${src}.exe"
         dst="${dst}.exe"
@@ -83,4 +83,4 @@ done
 echo ""
 echo "═══ All node binaries built ═══"
 echo "Output: $OUT_DIR/"
-find "$OUT_DIR" -type f \( -name 'fdcli*' -o -name 'fdhub' \) | sort
+find "$OUT_DIR" -type f \( -name 'fsnode*' -o -name 'fdhub' \) | sort

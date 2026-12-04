@@ -141,7 +141,7 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 颜色仅作冗余提示。加载、空态、错误态也使用明确文案，不只用图标：
 
 - 加载中：`加载中…`（`DeviceTable.vue`，`.fd-empty` 样式）
-- 空态：`还没有设备接入` + 三步引导（在「接入设备」生成令牌 → 设备上执行 `fdcli join --hub … --token …` → 回来确认在线），见 `DeviceTable.vue` 的 `.fd-blank`。对话页与 agent 页空态沿用同一引导框。
+- 空态：`还没有设备接入` + 三步引导（在「接入设备」生成令牌 → 设备上执行 `fsnode join --hub … --token …` → 回来确认在线），见 `DeviceTable.vue` 的 `.fd-blank`。对话页与 agent 页空态沿用同一引导框。
 - 错误：`读取设备失败：{{ error }}`（`DeviceTable.vue` 的 `.fd-error-block`；
   文案用 `读取设备失败：` 前缀，`role="alert"`，`.fd-error` 样式；
   原因来自服务端或网络错误，不自行编造）——**同一块内紧随「重试」按钮**
@@ -263,8 +263,8 @@ Foundry · 阶段 0 · 接入与对话                    ← .fd-topbar
 │ 设备     │ 设备                                          │
 │         │ 接入一台设备                                   │
 │         │ 1) 在这台设备上执行（令牌只显示一次）：         │
-│         │ fdcli join --hub ws://host --token <token> [复制]│
-│         │ 2) 之后直接运行：fdcli                    [复制]│
+│         │ fsnode join --hub ws://host --token <token> [复制]│
+│         │ 2) 之后直接运行：fsnode                    [复制]│
 │         │ 令牌：<未使用 2 个>                 [生成令牌] │
 │         │ 01234567  创建 2026-11-28T01:02:03Z   [撤销]    │
 │ agent    │ 设备              状态    agent    最近心跳  │

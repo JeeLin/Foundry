@@ -10,7 +10,7 @@ use std::fmt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Default Hub bind address, shared by the Hub listener and the fdcli client.
+/// Default Hub bind address, shared by the Hub listener and the fsnode client.
 /// One source of truth so the bind side and the connect side cannot drift.
 pub const DEFAULT_HUB_BIND: &str = "0.0.0.0:8080";
 
@@ -46,7 +46,7 @@ pub fn millis_since_epoch(time: std::time::SystemTime) -> Result<i64, ClockError
 }
 
 /// Current Unix time in milliseconds, with a typed error on clock failure.
-/// Shared by the Hub (hello timestamps) and fdcli (heartbeat timestamps) so the
+/// Shared by the Hub (hello timestamps) and fsnode (heartbeat timestamps) so the
 /// conversion has one implementation.
 pub fn now_millis() -> Result<i64, ClockError> {
     millis_since_epoch(std::time::SystemTime::now())

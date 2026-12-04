@@ -399,7 +399,7 @@ stale_tokens = (
     "mise run web-ci", "v0.7.", "REX", "ConPTY",
     "rust-toolchain@stable",
 )
-expected_tokens = ("fdhub", "fdcli")
+expected_tokens = ("fdhub", "fsnode")
 
 
 def as_str_list(value):
@@ -1185,7 +1185,7 @@ jobs:
     steps:
       - name: publish release
         run: |
-          echo fdhub fdcli release
+          echo fdhub fsnode release
           gh release create "$RELEASE_TAG" out/* --title "$RELEASE_TAG" --notes-file release-body.md --verify-tag
           gh release edit "$RELEASE_TAG" --notes-file release-body.md
 EOF
@@ -1218,7 +1218,7 @@ neg_c7_unverified_install_sh_setup() {
   c7_valid_fixture_setup "$1"
   cat > "$1/install.sh" <<'EOF'
 #!/usr/bin/env sh
-curl -fsSL https://example.invalid/fdcli | sh
+curl -fsSL https://example.invalid/fsnode | sh
 EOF
   python3 - "$1/.github/workflows/release.yml" <<'PY'
 import sys
@@ -1465,7 +1465,7 @@ neg_c8_github_fallback_setup() {
   neg_c8_valid_fixture_setup "$1"
   cat >> "$1/crates/hub/src/http.rs" <<'EOF'
 fn fallback() {
-    let url = "https://github.com/example/repo/releases/download/v1/fdcli";
+    let url = "https://github.com/example/repo/releases/download/v1/fsnode";
 }
 EOF
 }
