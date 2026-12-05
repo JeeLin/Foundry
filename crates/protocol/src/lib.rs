@@ -136,6 +136,152 @@ pub enum Command {
     Shutdown,
 }
 
+/// Worker → supervisor handoff exit code. A worker that has staged a verified
+/// update exits with this code so the supervisor knows to replace the binary.
+/// Deliberately distinct from REX's contradictory 10/42: this is Foundry's own
+/// contract, referenced by both sides through this single constant so neither
+/// can drift. 99 sits in the application-defined range (79–125), clear of
+/// sysexits (64–78) and the shell's 126+ reservations.
+pub const NODE_UPDATE_EXIT_CODE: i32 = 99;
+
+/// Update progress phase. Projected from REX's 12-variant enum; variant names
+/// and wire form are copied verbatim, so no `fd_` prefix applies (we add no
+/// fields beyond the source). `as_str` is the single stable wire spelling
+/// shared by Hub, worker and supervisor.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Downloading,
+    Verifying,
+    Replacing,
+    Restarting,
+    Error,
+    /// Worker has written update-state and asks the supervisor to replace.
+    Requested,
+    /// Supervisor is replacing the binary and starting the new worker.
+    StartingNew,
+    /// New version passed its health check; update complete.
+    Committed,
+    /// New version failed health check; supervisor is restoring the old one.
+    RollingBack,
+    /// Rollback complete; old worker is running again.
+    RolledBack,
+    /// Repeated start failures; update terminated.
+    Failed,
+}
+
+impl UpdatePhase {
+    /// Stable snake_case wire form; identical to serde's renamed form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Downloading => "downloading",
+            Self::Verifying => "verifying",
+            Self::Replacing => "replacing",
+            Self::Restarting => "restarting",
+            Self::Error => "error",
+            Self::Requested => "requested",
+            Self::StartingNew => "starting_new",
+            Self::Committed => "committed",
+            Self::RollingBack => "rolling_back",
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Worker → Hub progress projection. Mirrors REX's `UpdateProgress`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpdateProgress {
+    pub phase: UpdatePhase,
+    #[serde(default)]
+    pub progress: f64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `update-state.json` — written by the worker, read by the supervisor.
+/// Field-for-field mirror of REX's `UpdateStateFile`; every field except
+/// `target_version` defaults so a partial file still deserializes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UpdateStateFile {
+    #[serde(default)]
+    pub phase: UpdatePhase,
+    pub target_version: String,
+    #[serde(default)]
+    pub old_version: String,
+    #[serde(default)]
+    pub staged_path: String,
+    #[serde(default)]
+    pub rollback_path: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub attempt: u32,
+}
+
+/// Why two dotted version strings could not be compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionError {
+    /// One side was an empty string.
+    Empty,
+    /// The two versions have different segment counts.
+    SegmentCount { current: usize, target: usize },
+    /// A segment was empty or not a base-10 integer.
+    NonNumeric { version: String, segment: String },
+}
+
+impl fmt::Display for VersionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("version is empty"),
+            Self::SegmentCount { current, target } => {
+                write!(f, "version segment count differs: {current} vs {target}")
+            }
+            Self::NonNumeric { version, segment } => {
+                write!(f, "version {version} has non-numeric segment {segment:?}")
+            }
+        }
+    }
+}
+
+impl Error for VersionError {}
+
+fn parse_version_segments(version: &str) -> Result<Vec<u64>, VersionError> {
+    if version.is_empty() {
+        return Err(VersionError::Empty);
+    }
+    version
+        .split('.')
+        .map(|segment| {
+            segment
+                .parse::<u64>()
+                .map_err(|_| VersionError::NonNumeric {
+                    version: version.to_owned(),
+                    segment: segment.to_owned(),
+                })
+        })
+        .collect()
+}
+
+/// Compare dotted numeric versions segment by segment. Returns `true` only
+/// when `current` is strictly lower than `target`; malformed or unequal-length
+/// versions return a readable error rather than guessing or panicking. No
+/// semver dependency — Cargo versions here are plain `major.minor.patch`.
+pub fn version_is_lower(current: &str, target: &str) -> Result<bool, VersionError> {
+    let current_segments = parse_version_segments(current)?;
+    let target_segments = parse_version_segments(target)?;
+    if current_segments.len() != target_segments.len() {
+        return Err(VersionError::SegmentCount {
+            current: current_segments.len(),
+            target: target_segments.len(),
+        });
+    }
+    Ok(current_segments < target_segments)
+}
+
 /// Join request carrying the raw one-time token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinRequest {
@@ -767,6 +913,175 @@ mod tests {
         assert!(
             before <= now && now <= after,
             "now_millis must land around the current time: {before} <= {now} <= {after}"
+        );
+    }
+
+    #[test]
+    fn update_phase_as_str_and_serde_round_trip_preserve_all_twelve_variants() {
+        use super::UpdatePhase;
+
+        let cases: [(UpdatePhase, &str, &str); 12] = [
+            (UpdatePhase::Idle, "idle", r#""idle""#),
+            (UpdatePhase::Downloading, "downloading", r#""downloading""#),
+            (UpdatePhase::Verifying, "verifying", r#""verifying""#),
+            (UpdatePhase::Replacing, "replacing", r#""replacing""#),
+            (UpdatePhase::Restarting, "restarting", r#""restarting""#),
+            (UpdatePhase::Error, "error", r#""error""#),
+            (UpdatePhase::Requested, "requested", r#""requested""#),
+            (
+                UpdatePhase::StartingNew,
+                "starting_new",
+                r#""starting_new""#,
+            ),
+            (UpdatePhase::Committed, "committed", r#""committed""#),
+            (
+                UpdatePhase::RollingBack,
+                "rolling_back",
+                r#""rolling_back""#,
+            ),
+            (UpdatePhase::RolledBack, "rolled_back", r#""rolled_back""#),
+            (UpdatePhase::Failed, "failed", r#""failed""#),
+        ];
+
+        let mut seen = std::collections::BTreeSet::new();
+        for (phase, expected_str, expected_json) in cases {
+            assert_eq!(phase.as_str(), expected_str);
+            let frame = serde_json::to_string(&phase).expect("encode phase");
+            assert_eq!(frame, expected_json, "wire form must stay snake_case");
+            let decoded: UpdatePhase = serde_json::from_str(&frame).expect("decode phase");
+            assert_eq!(decoded, phase);
+            assert!(
+                seen.insert(expected_str),
+                "duplicate wire spelling {expected_str}"
+            );
+        }
+        assert_eq!(seen.len(), 12, "all twelve distinct phases must round-trip");
+    }
+
+    #[test]
+    fn update_state_file_defaults_missing_fields_but_requires_target_version() {
+        use super::UpdateStateFile;
+
+        let minimal = r#"{"target_version":"0.9.0"}"#;
+        let parsed: UpdateStateFile = serde_json::from_str(minimal).expect("minimal state file");
+        assert_eq!(parsed.phase, super::UpdatePhase::Idle);
+        assert_eq!(parsed.target_version, "0.9.0");
+        assert_eq!(parsed.old_version, "");
+        assert_eq!(parsed.staged_path, "");
+        assert_eq!(parsed.rollback_path, "");
+        assert_eq!(parsed.sha256, "");
+        assert_eq!(parsed.attempt, 0);
+
+        let full = r#"{"phase":"requested","target_version":"0.9.0","old_version":"0.8.0","staged_path":"/tmp/fsnode.next.tmp","rollback_path":"/tmp/fsnode.bak","sha256":"deadbeef","attempt":2}"#;
+        let parsed: UpdateStateFile = serde_json::from_str(full).expect("full state file");
+        assert_eq!(parsed.phase, super::UpdatePhase::Requested);
+        assert_eq!(parsed.target_version, "0.9.0");
+        assert_eq!(parsed.old_version, "0.8.0");
+        assert_eq!(parsed.staged_path, "/tmp/fsnode.next.tmp");
+        assert_eq!(parsed.rollback_path, "/tmp/fsnode.bak");
+        assert_eq!(parsed.sha256, "deadbeef");
+        assert_eq!(parsed.attempt, 2);
+
+        let no_target = r#"{"phase":"idle"}"#;
+        assert!(
+            serde_json::from_str::<UpdateStateFile>(no_target).is_err(),
+            "target_version is the one required field"
+        );
+    }
+
+    #[test]
+    fn update_progress_round_trip_and_defaults() {
+        use super::{UpdatePhase, UpdateProgress};
+
+        let full = UpdateProgress {
+            phase: UpdatePhase::Error,
+            progress: 0.5,
+            error: Some("sha256 mismatch".to_owned()),
+        };
+        let frame = serde_json::to_string(&full).expect("encode progress");
+        assert_eq!(
+            frame,
+            r#"{"phase":"error","progress":0.5,"error":"sha256 mismatch"}"#
+        );
+        let decoded: UpdateProgress = serde_json::from_str(&frame).expect("decode progress");
+        assert_eq!(decoded, full);
+
+        let minimal: UpdateProgress =
+            serde_json::from_str(r#"{"phase":"downloading"}"#).expect("minimal progress");
+        assert_eq!(minimal.phase, UpdatePhase::Downloading);
+        assert_eq!(minimal.progress, 0.0);
+        assert_eq!(minimal.error, None);
+    }
+
+    #[test]
+    fn version_is_lower_compares_numeric_segments_and_rejects_malformed() {
+        use super::{version_is_lower, VersionError};
+
+        assert_eq!(version_is_lower("0.8.0", "0.9.0"), Ok(true));
+        assert_eq!(version_is_lower("0.9.0", "0.8.0"), Ok(false));
+        assert_eq!(version_is_lower("0.9.0", "0.9.0"), Ok(false));
+        assert_eq!(version_is_lower("1.0.0", "0.9.9"), Ok(false));
+        assert_eq!(version_is_lower("0.9.9", "1.0.0"), Ok(true));
+
+        assert_eq!(version_is_lower("", "0.9.0"), Err(VersionError::Empty));
+        assert_eq!(version_is_lower("0.8.0", ""), Err(VersionError::Empty));
+        assert_eq!(
+            version_is_lower("0.9", "0.9.0"),
+            Err(VersionError::SegmentCount {
+                current: 2,
+                target: 3
+            })
+        );
+        assert_eq!(
+            version_is_lower("0.9.0", "0.9"),
+            Err(VersionError::SegmentCount {
+                current: 3,
+                target: 2
+            })
+        );
+        assert_eq!(
+            version_is_lower("0.9.x", "0.9.0"),
+            Err(VersionError::NonNumeric {
+                version: "0.9.x".to_owned(),
+                segment: "x".to_owned()
+            })
+        );
+        assert_eq!(
+            version_is_lower("0.9.", "0.9.0"),
+            Err(VersionError::NonNumeric {
+                version: "0.9.".to_owned(),
+                segment: "".to_owned()
+            })
+        );
+
+        // Display must be readable for every error variant (dimension 18).
+        assert!(VersionError::Empty.to_string().contains("empty"));
+        assert!(VersionError::SegmentCount {
+            current: 1,
+            target: 2
+        }
+        .to_string()
+        .contains("1 vs 2"));
+        assert!(VersionError::NonNumeric {
+            version: "0.9.x".to_owned(),
+            segment: "x".to_owned()
+        }
+        .to_string()
+        .contains("x"));
+    }
+
+    #[test]
+    fn node_update_exit_code_is_distinct_from_rex_doc_values() {
+        use super::NODE_UPDATE_EXIT_CODE;
+
+        assert_eq!(NODE_UPDATE_EXIT_CODE, 99);
+        assert_ne!(
+            NODE_UPDATE_EXIT_CODE, 10,
+            "must not copy REX update.rs comment"
+        );
+        assert_ne!(
+            NODE_UPDATE_EXIT_CODE, 42,
+            "must not copy REX updater.rs comment"
         );
     }
 }
