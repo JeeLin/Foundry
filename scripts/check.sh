@@ -1433,6 +1433,7 @@ use protocol::NODE_UPDATE_SHA256_FROM_HEADER;
 
 fn handler() {
     let _header = http::HeaderName::from_static(NODE_UPDATE_SHA256_FROM_HEADER);
+    // GET /api/node-binary serves a local file; missing -> arch_not_supported.
 }
 
 fn validate() {
@@ -1442,10 +1443,6 @@ fn validate() {
     if !NODE_BINARY_ARCHES.contains(&query.arch.as_str()) {
         return Err("invalid_arch");
     }
-}
-
-fn handler() {
-    // GET /api/node-binary serves a local file; missing -> arch_not_supported.
 }
 EOF
 }
