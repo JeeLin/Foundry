@@ -1520,9 +1520,8 @@ fn device_status(device: &Device, now: i64) -> &'static str {
 /// hold malformed JSON; in that case the page shows no version or phase rather
 /// than failing the whole device list.
 fn device_update_meta(meta_json: &str) -> (Option<String>, Option<String>) {
-    let meta = serde_json::from_str::<serde_json::Value>(meta_json).ok();
-    let read =
-        |key: &str| -> Option<String> { meta.as_ref()?.get(key)?.as_str().map(str::to_owned) };
+    let meta = ingress::parse_meta_object(meta_json);
+    let read = |key: &str| -> Option<String> { meta.get(key)?.as_str().map(str::to_owned) };
     (read("node_version"), read("update_phase"))
 }
 
@@ -2935,6 +2934,7 @@ mod tests {
             (Some("0.9.0".to_owned()), Some("verifying".to_owned()))
         );
         assert_eq!(device_update_meta("not json"), (None, None));
+        assert_eq!(device_update_meta(r#"["not","an","object"]"#), (None, None));
         assert_eq!(
             device_update_meta(r#"{"node_version":42,"update_phase":null}"#),
             (None, None)

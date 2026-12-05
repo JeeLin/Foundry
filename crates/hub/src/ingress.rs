@@ -30,36 +30,78 @@ const AGENT_SCAN_REJECTED: &str = "agent scan identity or signature rejected";
 /// sessions belonging to other devices.
 const SESSION_REJECTED: &str = "session report rejected";
 
-/// Capability a node declares to opt in to receiving node updates. It is
-/// advertised by the worker (a later task) and checked on every heartbeat
-/// before an `UpdateRequest` is offered; a node that does not understand the
-/// update protocol is never sent a frame it cannot decode safely.
-const UPDATE_CAPABILITY: &str = "update";
-
 /// Version the Hub will update nodes to. The Hub and fdnode ship from the same
 /// workspace, so its own crate version is the target version.
 const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Update phases that permit a fresh `UpdateRequest`. Anything in progress or
-/// already committed must not be re-sent; only a node that is idle, rolled
-/// back from a failed attempt, or failed outright may be offered another try.
-fn update_phase_allows_request(phase: &str) -> bool {
-    matches!(phase, "" | "idle" | "rolled_back" | "failed")
+/// How long a `requested` phase is trusted before the Hub may offer the same
+/// update again. A command written to storage can still fail to reach the
+/// node; without this expiry such a node would sit in `requested` forever.
+const UPDATE_REQUEST_TTL_MS: i64 = 120_000;
+
+/// Whether a stored `requested` phase has outlived its request. A missing
+/// timestamp is deliberately *not* stale: we cannot prove the node abandoned
+/// the update, so fail safe and never emit a speculative duplicate.
+fn requested_is_stale(requested_at: Option<i64>, now: i64, ttl_ms: i64) -> bool {
+    requested_at.is_some_and(|at| now.saturating_sub(at) >= ttl_ms)
 }
 
-/// Read `update_phase` from a device's `meta_json`. A missing key or malformed
-/// JSON is treated as `idle` so a bad stored value can never wedge updates
-/// permanently; the caller never panics on device-supplied or legacy data.
-fn meta_update_phase(meta_json: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(meta_json)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("update_phase")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
+/// Whether a phase permits a fresh `UpdateRequest`. Terminal/idle phases do;
+/// `committed` only when it targeted a different Hub version (a Hub upgrade
+/// must re-push), and every in-flight phase is left alone. Unknown phase
+/// strings stay blocked rather than being guessed as idle.
+fn update_phase_allows_request(
+    phase: &str,
+    stored_target: Option<&str>,
+    hub_version: &str,
+) -> bool {
+    match phase {
+        "" | "idle" | "rolled_back" | "failed" => true,
+        "committed" => stored_target != Some(hub_version),
+        _ => false,
+    }
+}
+
+/// The single best-effort reader for device `meta_json`. Malformed JSON and
+/// non-object JSON degrade to an empty map (the legacy behaviour) but are now
+/// reported instead of being silently swallowed at every call site.
+pub(crate) fn parse_meta_object(meta_json: &str) -> serde_json::Map<String, serde_json::Value> {
+    match serde_json::from_str::<serde_json::Value>(meta_json) {
+        Ok(serde_json::Value::Object(map)) => map,
+        Ok(_) => {
+            eprintln!("hub: device meta_json is not a JSON object; using empty metadata");
+            serde_json::Map::new()
+        }
+        Err(error) => {
+            eprintln!("hub: cannot parse device meta_json: {error}; using empty metadata");
+            serde_json::Map::new()
+        }
+    }
+}
+
+/// Read `update_phase` from a parsed device meta object. A missing or
+/// non-string key is treated as `idle` so a bad stored value can never wedge
+/// updates permanently; the caller never panics on legacy data.
+fn meta_update_phase(meta: &serde_json::Map<String, serde_json::Value>) -> String {
+    meta.get("update_phase")
+        .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
+        .to_owned()
+}
+
+/// Compare a node version with the Hub version without discarding the reason
+/// a comparison failed. The returned message is emitted by the caller; tests
+/// can assert it directly without capturing stderr.
+fn version_behind_with_error(node_version: &str) -> (bool, Option<String>) {
+    match protocol::version_is_lower(node_version, HUB_VERSION) {
+        Ok(lower) => (lower, None),
+        Err(error) => (
+            false,
+            Some(format!(
+                "fdnode: cannot compare node version {node_version}: {error}"
+            )),
+        ),
+    }
 }
 
 /// One shared rejection message for every failed join attempt, so an attacker
@@ -236,22 +278,37 @@ pub fn handle_heartbeat(
     // A signed timestamp can be replayed; the receive time cannot be forged by
     // the node and is what "is this device still alive?" must be based on.
     let received_at = now_millis()?;
-    let prior_phase = meta_update_phase(&existing.meta_json);
+    let prior_meta = parse_meta_object(&existing.meta_json);
+    let prior_phase = meta_update_phase(&prior_meta);
+    let prior_target = prior_meta
+        .get("update_target_version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let prior_requested_at = prior_meta
+        .get("update_requested_at")
+        .and_then(serde_json::Value::as_i64);
     // An unparseable node version is not worth tearing down the connection
     // for; it simply means we cannot prove the node is behind, so no update
-    // is offered. The heartbeat itself is still recorded as normal.
-    let version_behind =
-        protocol::version_is_lower(&hb.node_version, HUB_VERSION).unwrap_or_default();
+    // is offered. The failure is reported so operators can spot bad nodes.
+    let (version_behind, compare_error) = version_behind_with_error(&hb.node_version);
+    if let Some(message) = compare_error {
+        eprintln!("{message}");
+    }
+    let phase_allows =
+        update_phase_allows_request(&prior_phase, prior_target.as_deref(), HUB_VERSION);
+    let stale_request = prior_phase == UpdatePhase::Requested.as_str()
+        && requested_is_stale(prior_requested_at, received_at, UPDATE_REQUEST_TTL_MS);
     let should_update = version_behind
-        && hb.capabilities.iter().any(|cap| cap == UPDATE_CAPABILITY)
-        && update_phase_allows_request(&prior_phase);
+        && hb
+            .capabilities
+            .iter()
+            .any(|cap| cap == protocol::CAPABILITY_UPDATE)
+        && (phase_allows || stale_request);
     // Preserve keys written by UpdateStatus frames (update_phase/update_error)
     // and any future metadata; a heartbeat refreshes only the fields it owns.
     // Owned keys are removed and re-inserted in a fixed order so the stored
     // JSON is stable regardless of the order they appeared in the old value.
-    let mut meta =
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&existing.meta_json)
-            .unwrap_or_default();
+    let mut meta = prior_meta;
     for owned in ["node_version", "capabilities", "load", "sessions"] {
         meta.remove(owned);
     }
@@ -259,6 +316,14 @@ pub fn handle_heartbeat(
         meta.insert(
             "update_phase".to_owned(),
             serde_json::json!(UpdatePhase::Requested.as_str()),
+        );
+        meta.insert(
+            "update_requested_at".to_owned(),
+            serde_json::json!(received_at),
+        );
+        meta.insert(
+            "update_target_version".to_owned(),
+            serde_json::json!(HUB_VERSION),
         );
         meta.remove("update_error");
     }
@@ -469,9 +534,7 @@ fn handle_update_status(
             "update status from unregistered device".into(),
         ));
     };
-    let mut meta =
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&device.meta_json)
-            .unwrap_or_default();
+    let mut meta = parse_meta_object(&device.meta_json);
     meta.insert("update_phase".to_owned(), serde_json::json!(report.phase));
     match &report.error {
         Some(error) => {
@@ -1001,6 +1064,113 @@ mod tests {
             .expect("device exists")
             .meta_json;
         serde_json::from_str(&meta).expect("meta is json")
+    }
+
+    #[test]
+    fn parse_meta_object_accepts_objects_and_degrades_bad_and_non_object_json() {
+        let parsed = parse_meta_object(r#"{"update_phase":"idle","extra":7}"#);
+        assert_eq!(parsed["update_phase"], serde_json::json!("idle"));
+        assert_eq!(parsed["extra"], serde_json::json!(7));
+
+        assert!(
+            parse_meta_object("not json").is_empty(),
+            "malformed JSON must degrade to an empty map"
+        );
+        assert!(
+            parse_meta_object(r#"["not","an","object"]"#).is_empty(),
+            "non-object JSON must degrade to an empty map"
+        );
+    }
+
+    #[test]
+    fn version_behind_with_error_reports_malformed_version_and_fails_safe() {
+        let (behind, error) = version_behind_with_error("0.2.0");
+        assert!(behind, "a lower version must be reported as behind");
+        assert_eq!(error, None, "a valid comparison produces no error text");
+
+        let (behind, error) = version_behind_with_error(HUB_VERSION);
+        assert!(!behind, "the Hub's own version is never behind");
+        assert_eq!(error, None);
+
+        let (behind, error) = version_behind_with_error("not-a-version");
+        assert!(!behind, "an unparseable version must not trigger an update");
+        let message = error.expect("malformed version produces observable text");
+        assert!(
+            message.starts_with("fdnode: cannot compare node version not-a-version: "),
+            "unexpected diagnostic: {message}"
+        );
+        assert!(
+            message.contains("non-numeric"),
+            "the underlying VersionError must be included: {message}"
+        );
+    }
+
+    #[test]
+    fn requested_is_stale_requires_a_timestamp_and_the_full_ttl() {
+        const NOW: i64 = 1_000_000;
+
+        // Missing timestamp: never speculative.
+        assert!(!requested_is_stale(None, NOW, UPDATE_REQUEST_TTL_MS));
+        // Control half: a fresh request and a skewed future timestamp are trusted.
+        assert!(!requested_is_stale(
+            Some(NOW - UPDATE_REQUEST_TTL_MS + 1),
+            NOW,
+            UPDATE_REQUEST_TTL_MS
+        ));
+        assert!(!requested_is_stale(
+            Some(NOW + 5_000),
+            NOW,
+            UPDATE_REQUEST_TTL_MS
+        ));
+        // Experimental half: the boundary and an extreme old timestamp are stale.
+        assert!(requested_is_stale(
+            Some(NOW - UPDATE_REQUEST_TTL_MS),
+            NOW,
+            UPDATE_REQUEST_TTL_MS
+        ));
+        assert!(requested_is_stale(
+            Some(i64::MIN),
+            NOW,
+            UPDATE_REQUEST_TTL_MS
+        ));
+    }
+
+    #[test]
+    fn update_phase_allows_request_dedups_by_phase_and_target_version() {
+        for phase in ["", "idle", "rolled_back", "failed"] {
+            assert!(
+                update_phase_allows_request(phase, None, HUB_VERSION),
+                "phase {phase} must allow a fresh request"
+            );
+        }
+        assert!(
+            !update_phase_allows_request("committed", Some(HUB_VERSION), HUB_VERSION),
+            "committed against the current Hub version must not be re-sent"
+        );
+        assert!(
+            update_phase_allows_request("committed", Some("0.7.0"), HUB_VERSION),
+            "committed against an older Hub version must be re-sent"
+        );
+        assert!(
+            update_phase_allows_request("committed", None, HUB_VERSION),
+            "a legacy committed record has no evidence it targeted this Hub version"
+        );
+        for phase in [
+            "requested",
+            "downloading",
+            "verifying",
+            "replacing",
+            "restarting",
+            "rolling_back",
+            "starting_new",
+            "error",
+            "unknown_phase",
+        ] {
+            assert!(
+                !update_phase_allows_request(phase, Some("0.7.0"), HUB_VERSION),
+                "in-flight or unknown phase {phase} must not be interrupted"
+            );
+        }
     }
 
     fn sample_storage() -> (TempDb, Storage) {
@@ -1970,6 +2140,15 @@ mod tests {
             device_meta(&storage, &packet.hello.node_id)["update_phase"],
             serde_json::json!("requested")
         );
+        let meta = device_meta(&storage, &packet.hello.node_id);
+        assert!(
+            meta["update_requested_at"].as_i64().is_some(),
+            "a request must carry a timestamp for stale self-healing: {meta}"
+        );
+        assert_eq!(
+            meta["update_target_version"],
+            serde_json::json!(HUB_VERSION)
+        );
 
         // Repeating the same heartbeat must not offer a second request:
         // offering wrote `update_phase = requested`, which gates further offers.
@@ -2044,9 +2223,10 @@ mod tests {
         .expect("unparseable version");
         assert!(reply.is_none(), "unparseable version gets no update");
 
-        // In-progress and committed phases block a fresh offer; idle,
-        // rolled_back and failed phases permit one.
-        for phase in ["downloading", "verifying", "replacing", "committed"] {
+        // In-progress phases block a fresh offer; idle, rolled_back and failed
+        // phases permit one. `committed` is covered separately below because
+        // its decision also depends on the stored target version.
+        for phase in ["downloading", "verifying", "replacing", "requested"] {
             set_device_meta(
                 &storage,
                 &node,
@@ -2096,6 +2276,157 @@ mod tests {
         )
         .expect("malformed meta");
         assert!(reply.is_some(), "malformed meta must not wedge updates");
+    }
+
+    #[test]
+    fn update_heartbeat_repushes_committed_nodes_whose_target_version_changed() {
+        let (_db, storage) = sample_storage();
+        let key_pair = KeyPair::generate();
+        let hello = valid_packet(&key_pair);
+        let node = hello.hello.node_id.clone();
+        handle_hello(&hello, &storage, 100).expect("register device");
+        let mut registered = Some(node.clone());
+
+        // Control half: committed against this Hub version is deduplicated.
+        set_device_meta(
+            &storage,
+            &node,
+            serde_json::json!({
+                "update_phase": "committed",
+                "update_target_version": HUB_VERSION,
+            }),
+        );
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 71, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("committed at current target");
+        assert!(reply.is_none(), "same target must not be re-pushed");
+
+        // Experimental half: a Hub upgrade makes the old commitment stale.
+        set_device_meta(
+            &storage,
+            &node,
+            serde_json::json!({
+                "update_phase": "committed",
+                "update_target_version": "0.7.0",
+            }),
+        );
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 72, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("committed at older target");
+        assert!(reply.is_some(), "a new Hub version must be re-pushed");
+
+        // In-flight phases stay untouched even when the Hub version changed.
+        for phase in ["requested", "downloading", "verifying", "rolling_back"] {
+            set_device_meta(
+                &storage,
+                &node,
+                serde_json::json!({
+                    "update_phase": phase,
+                    "update_target_version": "0.7.0",
+                }),
+            );
+            let (reply, _) = handle_command(
+                Ok(Command::Heartbeat(update_heartbeat_packet(
+                    &key_pair, 73, "0.2.0",
+                ))),
+                &storage,
+                &mut registered,
+            )
+            .expect("in-flight phase");
+            assert!(reply.is_none(), "phase {phase} must not be interrupted");
+        }
+    }
+
+    #[test]
+    fn update_heartbeat_self_heals_stale_requested_but_not_fresh_ones() {
+        let (_db, storage) = sample_storage();
+        let key_pair = KeyPair::generate();
+        let hello = valid_packet(&key_pair);
+        let node = hello.hello.node_id.clone();
+        handle_hello(&hello, &storage, 100).expect("register device");
+        let mut registered = Some(node.clone());
+        let now = now_millis().expect("clock");
+
+        // A legacy `requested` without a timestamp cannot be proven stale.
+        set_device_meta(
+            &storage,
+            &node,
+            serde_json::json!({ "update_phase": "requested" }),
+        );
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 80, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("requested without timestamp");
+        assert!(reply.is_none(), "no timestamp means no speculative re-send");
+
+        // Control half: a fresh request is still trusted.
+        set_device_meta(
+            &storage,
+            &node,
+            serde_json::json!({
+                "update_phase": "requested",
+                "update_requested_at": now,
+            }),
+        );
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 81, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("fresh requested");
+        assert!(reply.is_none(), "a fresh request must not be repeated");
+
+        // Experimental half: a request older than the TTL is re-sent, and the
+        // retry refreshes the timestamp so it does not loop on every heartbeat.
+        set_device_meta(
+            &storage,
+            &node,
+            serde_json::json!({
+                "update_phase": "requested",
+                "update_requested_at": now - UPDATE_REQUEST_TTL_MS,
+            }),
+        );
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 82, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("stale requested");
+        assert!(reply.is_some(), "a stale request must be re-sent");
+        let meta = device_meta(&storage, &node);
+        assert!(
+            meta["update_requested_at"]
+                .as_i64()
+                .is_some_and(|at| at >= now),
+            "a retry must refresh its timestamp: {meta}"
+        );
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 83, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("heartbeat after retry");
+        assert!(reply.is_none(), "the retry must suppress further offers");
     }
 
     #[test]
