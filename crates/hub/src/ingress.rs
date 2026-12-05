@@ -646,11 +646,14 @@ fn decide_command(
                 error,
             }))
         }
-        // UpdateRequest, ScanAgents, JoinAck and the Session* commands are
-        // Hub → node only. A node sending one of those to the Hub is ignored
-        // rather than treated as fatal, matching the "unknown message does
-        // not crash" contract.
-        Ok(Command::UpdateRequest { .. }) => Ok(CommandDecision::Ignore),
+        // UpdateRequest, ScanAgents, JoinAck, the Session* commands and the
+        // task-dispatch commands are Hub → node only. A node sending one of
+        // those to the Hub is ignored rather than treated as fatal, matching
+        // the "unknown message does not crash" contract.
+        Ok(Command::UpdateRequest { .. })
+        | Ok(Command::TaskAssign(_))
+        | Ok(Command::TaskStateReport(_))
+        | Ok(Command::ProjectArchiveAck { .. }) => Ok(CommandDecision::Ignore),
         // A node sending one to the Hub is ignored rather than treated as
         // fatal, matching the "unknown message does not crash" contract.
         Ok(Command::ScanAgents(_))

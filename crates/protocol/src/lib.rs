@@ -143,6 +143,21 @@ pub enum Command {
         phase: String,
         error: Option<String>,
     },
+    /// Hub → node: dispatch one task execution to a specific node/agent.
+    /// `node_id` is a routing target chosen by the Hub, not a trust anchor;
+    /// the node still verifies the connection identity during hello.
+    TaskAssign(TaskAssignRequest),
+    /// node → Hub: state (and optional result) of a dispatched execution.
+    /// `node_id` is an identity claim: the Hub compares it with the identity
+    /// derived from the connection's signed hello and rejects a mismatch.
+    TaskStateReport(TaskStateReportPacket),
+    /// Hub → node: acknowledgement after a project archive request is
+    /// processed, so a node can release that project's local worktrees.
+    ProjectArchiveAck {
+        project_id: String,
+        ok: bool,
+        error: Option<String>,
+    },
     Shutdown,
 }
 
@@ -424,6 +439,79 @@ pub struct HelloPacket {
     pub public_key: Vec<u8>,
 }
 
+/// Wire (de)serialization for the shared task-state vocabulary.
+///
+/// `TaskState` is defined in `stage1` as the single source of truth for the six
+/// state strings. Implementing serde here (in the same crate) keeps the wire
+/// spelling tied to `as_str`/`from_wire` instead of a second hardcoded table,
+/// and makes an unknown state a normal decode error rather than a panic.
+impl Serialize for stage1::TaskState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for stage1::TaskState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match Self::from_wire(&value) {
+            Some(state) => Ok(state),
+            None => Err(serde::de::Error::custom(stage1::UnknownStateError {
+                kind: "task state",
+                value,
+            })),
+        }
+    }
+}
+
+/// Hub → node: dispatch one task execution to a node and agent.
+///
+/// Every field is carried verbatim from the task/execution rows so the node
+/// needs no second lookup. `node_id` is the Hub's routing decision, not a
+/// claimed identity; `done_when_*` and `needs_human_acceptance` describe when
+/// the execution is complete and whether a human must accept the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskAssignRequest {
+    pub execution_id: String,
+    pub task_id: String,
+    pub project_id: String,
+    pub node_id: String,
+    pub agent_id: String,
+    pub cwd: String,
+    pub worktree_path: String,
+    pub prompt: String,
+    pub done_when_criteria: Option<String>,
+    pub done_when_description: String,
+    pub needs_human_acceptance: bool,
+}
+
+/// node → Hub: report the state and optional output of a dispatched execution.
+///
+/// `state` is the shared `TaskState` vocabulary; an unknown wire value is
+/// rejected by deserialization. `node_id` is an unverified identity claim:
+/// the Hub must compare it with the node id established at hello and reject a
+/// mismatch (integration test in subtask 8). `reason`, `output_json` and
+/// `finished_at` are absent until the node actually has a value to report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStateReportPacket {
+    pub execution_id: String,
+    pub task_id: String,
+    pub node_id: String,
+    pub state: stage1::TaskState,
+    pub reason: Option<String>,
+    pub output_json: Option<String>,
+    pub finished_at: Option<i64>,
+}
+
+impl TaskStateReportPacket {
+    /// Compare the frame's identity claim with the trusted node id derived
+    /// from the connection's signed hello. `true` means the claim is
+    /// consistent; it never establishes identity on its own.
+    pub fn node_id_matches(&self, trusted_node_id: &str) -> bool {
+        self.node_id == trusted_node_id
+    }
+}
+
 /// Heartbeat body: capabilities are reported here, not inferred from a version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Heartbeat {
@@ -443,6 +531,61 @@ pub struct HeartbeatPacket {
     pub heartbeat: Heartbeat,
     pub signature: Vec<u8>,
     pub public_key: Vec<u8>,
+}
+
+/// Keys for the optional, comparable load signals inside `Heartbeat.load`.
+///
+/// They live in the existing `load` object rather than as extra struct fields
+/// so every pre-v0.10.0 `Heartbeat` literal and frame keeps working unchanged:
+/// a frame without them decodes to `None` for all three signals.
+pub const HEARTBEAT_LOAD_AVG: &str = "load_avg";
+/// Key for the fraction of memory still free, in `[0, 1]`.
+pub const HEARTBEAT_MEMORY_FREE_RATIO: &str = "memory_free_ratio";
+/// Key for the CPU usage ratio, in `[0, 1]`.
+pub const HEARTBEAT_CPU_USAGE: &str = "cpu_usage";
+
+/// Validated, comparable load signals read from a heartbeat.
+///
+/// Each value is a ratio in `[0, 1]` (`load_avg` is the load average
+/// normalised per core). `None` means "not reported, or invalid" and is the
+/// most conservative value when a scheduler ranks nodes: the receiver never
+/// fabricates a number the node did not report.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LoadMetrics {
+    pub load_avg: Option<f64>,
+    pub memory_free_ratio: Option<f64>,
+    pub cpu_usage: Option<f64>,
+}
+
+/// Keep only finite ratios in `[0, 1]`; everything else is treated as absent.
+fn valid_load_ratio(value: Option<f64>) -> Option<f64> {
+    value.filter(|ratio| ratio.is_finite() && *ratio >= 0.0 && *ratio <= 1.0)
+}
+
+impl Heartbeat {
+    /// Read the optional load signals from this heartbeat's `load` object.
+    ///
+    /// A missing key, a non-numeric value, a negative value, a value above
+    /// `1.0`, or a non-finite number yields `None` for that signal. This never
+    /// panics on a malformed frame, so a buggy or hostile node cannot crash the
+    /// Hub or inject a nonsense ranking value.
+    pub fn load_metrics(&self) -> LoadMetrics {
+        let load = self.load.as_object();
+        LoadMetrics {
+            load_avg: valid_load_ratio(
+                load.and_then(|map| map.get(HEARTBEAT_LOAD_AVG))
+                    .and_then(serde_json::Value::as_f64),
+            ),
+            memory_free_ratio: valid_load_ratio(
+                load.and_then(|map| map.get(HEARTBEAT_MEMORY_FREE_RATIO))
+                    .and_then(serde_json::Value::as_f64),
+            ),
+            cpu_usage: valid_load_ratio(
+                load.and_then(|map| map.get(HEARTBEAT_CPU_USAGE))
+                    .and_then(serde_json::Value::as_f64),
+            ),
+        }
+    }
 }
 
 /// Errors returned by the frame codec.
@@ -559,6 +702,34 @@ mod tests {
         }
     }
 
+    fn sample_task_assign() -> TaskAssignRequest {
+        TaskAssignRequest {
+            execution_id: "exec-1".to_owned(),
+            task_id: "task-1".to_owned(),
+            project_id: "proj-1".to_owned(),
+            node_id: "node-a".to_owned(),
+            agent_id: "dsh".to_owned(),
+            cwd: "/work/proj".to_owned(),
+            worktree_path: "/work/proj/.worktrees/task-1".to_owned(),
+            prompt: "implement feature".to_owned(),
+            done_when_criteria: Some("tests pass".to_owned()),
+            done_when_description: "all checks green".to_owned(),
+            needs_human_acceptance: true,
+        }
+    }
+
+    fn sample_task_state_report() -> TaskStateReportPacket {
+        TaskStateReportPacket {
+            execution_id: "exec-1".to_owned(),
+            task_id: "task-1".to_owned(),
+            node_id: "node-a".to_owned(),
+            state: stage1::TaskState::Running,
+            reason: None,
+            output_json: None,
+            finished_at: None,
+        }
+    }
+
     fn sample_scan_report() -> AgentScanReportPacket {
         AgentScanReportPacket {
             node_id: "node-a".to_owned(),
@@ -634,6 +805,13 @@ mod tests {
             Command::UpdateStatus {
                 node_id: "node-a".to_owned(),
                 phase: "downloading".to_owned(),
+                error: None,
+            },
+            Command::TaskAssign(sample_task_assign()),
+            Command::TaskStateReport(sample_task_state_report()),
+            Command::ProjectArchiveAck {
+                project_id: "proj-1".to_owned(),
+                ok: true,
                 error: None,
             },
             Command::Shutdown,
@@ -1057,6 +1235,249 @@ mod tests {
     fn capability_constants_are_stable_wire_tokens() {
         assert_eq!(super::CAPABILITY_ACP, "acp");
         assert_eq!(super::CAPABILITY_UPDATE, "update");
+    }
+
+    #[test]
+    fn task_assign_wire_tag_and_fields_round_trip() {
+        let cases: Vec<(TaskAssignRequest, &str)> = vec![
+            (
+                sample_task_assign(),
+                r#"{"command":"task_assign","execution_id":"exec-1","task_id":"task-1","project_id":"proj-1","node_id":"node-a","agent_id":"dsh","cwd":"/work/proj","worktree_path":"/work/proj/.worktrees/task-1","prompt":"implement feature","done_when_criteria":"tests pass","done_when_description":"all checks green","needs_human_acceptance":true}"#,
+            ),
+            (
+                TaskAssignRequest {
+                    done_when_criteria: None,
+                    needs_human_acceptance: false,
+                    ..sample_task_assign()
+                },
+                r#"{"command":"task_assign","execution_id":"exec-1","task_id":"task-1","project_id":"proj-1","node_id":"node-a","agent_id":"dsh","cwd":"/work/proj","worktree_path":"/work/proj/.worktrees/task-1","prompt":"implement feature","done_when_criteria":null,"done_when_description":"all checks green","needs_human_acceptance":false}"#,
+            ),
+        ];
+
+        for (request, expected_frame) in cases {
+            let frame = encode(&Command::TaskAssign(request.clone())).expect("encode task assign");
+            assert!(
+                frame.contains(r#""command":"task_assign""#),
+                "task_assign must use snake_case tag: {frame}"
+            );
+            assert_eq!(
+                frame, expected_frame,
+                "task_assign wire shape must stay exact"
+            );
+            let decoded: Command = decode(&frame).expect("decode task assign");
+            assert_eq!(decoded, Command::TaskAssign(request));
+        }
+    }
+
+    #[test]
+    fn task_state_report_wire_tag_and_fields_round_trip() {
+        use stage1::{TaskState, TASK_STATE_FAILED, TASK_STATE_REVIEW};
+
+        let finished = TaskStateReportPacket {
+            state: TaskState::from_wire(TASK_STATE_REVIEW).expect("review state"),
+            reason: None,
+            output_json: Some(r#"{"summary":"ok"}"#.to_owned()),
+            finished_at: Some(1_700_000_999),
+            ..sample_task_state_report()
+        };
+        let failed = TaskStateReportPacket {
+            state: TaskState::from_wire(TASK_STATE_FAILED).expect("failed state"),
+            reason: Some("build failed".to_owned()),
+            ..sample_task_state_report()
+        };
+        let cases: Vec<(TaskStateReportPacket, &str)> = vec![
+            (
+                sample_task_state_report(),
+                r#"{"command":"task_state_report","execution_id":"exec-1","task_id":"task-1","node_id":"node-a","state":"running","reason":null,"output_json":null,"finished_at":null}"#,
+            ),
+            (
+                finished,
+                r#"{"command":"task_state_report","execution_id":"exec-1","task_id":"task-1","node_id":"node-a","state":"review","reason":null,"output_json":"{\"summary\":\"ok\"}","finished_at":1700000999}"#,
+            ),
+            (
+                failed,
+                r#"{"command":"task_state_report","execution_id":"exec-1","task_id":"task-1","node_id":"node-a","state":"failed","reason":"build failed","output_json":null,"finished_at":null}"#,
+            ),
+        ];
+
+        for (report, expected_frame) in cases {
+            let frame = encode(&Command::TaskStateReport(report.clone())).expect("encode report");
+            assert!(
+                frame.contains(r#""command":"task_state_report""#),
+                "task_state_report must use snake_case tag: {frame}"
+            );
+            assert_eq!(
+                frame, expected_frame,
+                "task_state_report wire shape must stay exact"
+            );
+            let decoded: Command = decode(&frame).expect("decode report");
+            assert_eq!(decoded, Command::TaskStateReport(report));
+        }
+    }
+
+    #[test]
+    fn unknown_task_state_is_a_decode_error_not_a_panic() {
+        let frame = r#"{"command":"task_state_report","execution_id":"exec-1","task_id":"task-1","node_id":"node-a","state":"cancelled","reason":null,"output_json":null,"finished_at":null}"#;
+        let result: Result<Command, ProtocolError> = decode(frame);
+        let error = result.expect_err("unknown task state must fail");
+        assert!(
+            matches!(error, ProtocolError::Decode(_)),
+            "unknown state must be a decode error, not UnknownType: {error}"
+        );
+        assert!(
+            error.to_string().contains("cancelled"),
+            "error must name the rejected state: {error}"
+        );
+
+        let non_string = r#"{"command":"task_state_report","execution_id":"e","task_id":"t","node_id":"n","state":42,"reason":null,"output_json":null,"finished_at":null}"#;
+        let result: Result<Command, ProtocolError> = decode(non_string);
+        assert!(matches!(result, Err(ProtocolError::Decode(_))));
+    }
+
+    #[test]
+    fn task_state_report_node_id_is_only_an_identity_claim() {
+        let report = sample_task_state_report();
+        assert!(report.node_id_matches("node-a"));
+        assert!(
+            !report.node_id_matches("node-b"),
+            "a claim never establishes identity"
+        );
+    }
+
+    #[test]
+    fn project_archive_ack_wire_tag_and_round_trip() {
+        for ack in [
+            Command::ProjectArchiveAck {
+                project_id: "proj-1".to_owned(),
+                ok: true,
+                error: None,
+            },
+            Command::ProjectArchiveAck {
+                project_id: "proj-1".to_owned(),
+                ok: false,
+                error: Some("project is busy".to_owned()),
+            },
+        ] {
+            let frame = encode(&ack).expect("encode archive ack");
+            assert!(
+                frame.contains(r#""command":"project_archive_ack""#),
+                "project_archive_ack must use snake_case tag: {frame}"
+            );
+            let decoded: Command = decode(&frame).expect("decode archive ack");
+            assert_eq!(decoded, ack);
+        }
+    }
+
+    #[test]
+    fn heartbeat_load_defaults_when_missing() {
+        for load in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({ "cpu": 0.25 }),
+        ] {
+            let heartbeat = Heartbeat {
+                load,
+                ..sample_heartbeat()
+            };
+            assert_eq!(heartbeat.load_metrics(), LoadMetrics::default());
+        }
+    }
+
+    #[test]
+    fn heartbeat_load_reads_present_values() {
+        let heartbeat = Heartbeat {
+            load: serde_json::json!({
+                HEARTBEAT_LOAD_AVG: 0.5,
+                HEARTBEAT_MEMORY_FREE_RATIO: 0.75,
+                HEARTBEAT_CPU_USAGE: 0.25,
+            }),
+            ..sample_heartbeat()
+        };
+        assert_eq!(
+            heartbeat.load_metrics(),
+            LoadMetrics {
+                load_avg: Some(0.5),
+                memory_free_ratio: Some(0.75),
+                cpu_usage: Some(0.25),
+            }
+        );
+        let frame = encode(&heartbeat).expect("encode heartbeat with load");
+        let decoded: Heartbeat = decode(&frame).expect("decode heartbeat with load");
+        assert_eq!(decoded.load_metrics(), heartbeat.load_metrics());
+    }
+
+    #[test]
+    fn heartbeat_load_rejects_abnormal_values_without_panicking() {
+        let heartbeat = Heartbeat {
+            load: serde_json::json!({
+                HEARTBEAT_LOAD_AVG: -0.1,
+                HEARTBEAT_MEMORY_FREE_RATIO: 1.5,
+                HEARTBEAT_CPU_USAGE: "hot",
+            }),
+            ..sample_heartbeat()
+        };
+        assert_eq!(heartbeat.load_metrics(), LoadMetrics::default());
+        assert_eq!(super::valid_load_ratio(Some(f64::NAN)), None);
+        assert_eq!(super::valid_load_ratio(Some(f64::INFINITY)), None);
+        assert_eq!(super::valid_load_ratio(Some(-0.01)), None);
+        assert_eq!(super::valid_load_ratio(Some(1.01)), None);
+        assert_eq!(super::valid_load_ratio(Some(0.0)), Some(0.0));
+        assert_eq!(super::valid_load_ratio(Some(1.0)), Some(1.0));
+        assert_eq!(super::valid_load_ratio(None), None);
+    }
+
+    #[test]
+    fn stage1_wire_constants_and_task_state_mapping_are_shared() {
+        use stage1::{
+            TaskState, EXECUTION_STATE_DONE, EXECUTION_STATE_FAILED, EXECUTION_STATE_PENDING,
+            EXECUTION_STATE_QUEUED, EXECUTION_STATE_REVIEW, EXECUTION_STATE_RUNNING,
+            TASK_STATE_DONE, TASK_STATE_FAILED, TASK_STATE_PENDING, TASK_STATE_QUEUED,
+            TASK_STATE_REVIEW, TASK_STATE_RUNNING,
+        };
+
+        let states = [
+            TASK_STATE_PENDING,
+            TASK_STATE_QUEUED,
+            TASK_STATE_RUNNING,
+            TASK_STATE_REVIEW,
+            TASK_STATE_DONE,
+            TASK_STATE_FAILED,
+        ];
+        assert_eq!(
+            states,
+            ["pending", "queued", "running", "review", "done", "failed"]
+        );
+        assert_eq!(
+            [
+                EXECUTION_STATE_PENDING,
+                EXECUTION_STATE_QUEUED,
+                EXECUTION_STATE_RUNNING,
+                EXECUTION_STATE_REVIEW,
+                EXECUTION_STATE_DONE,
+                EXECUTION_STATE_FAILED,
+            ],
+            states,
+            "execution wire values mirror task states"
+        );
+
+        let expected: [(TaskState, &str); 6] = [
+            (TaskState::Pending, TASK_STATE_PENDING),
+            (TaskState::Queued, TASK_STATE_QUEUED),
+            (TaskState::Running, TASK_STATE_RUNNING),
+            (TaskState::Review, TASK_STATE_REVIEW),
+            (TaskState::Done, TASK_STATE_DONE),
+            (TaskState::Failed, TASK_STATE_FAILED),
+        ];
+        for (state, wire) in expected {
+            assert_eq!(state.as_str(), wire);
+            assert_eq!(TaskState::from_wire(wire), Some(state));
+            assert_eq!(
+                serde_json::to_string(&state).expect("encode state"),
+                format!(r#""{wire}""#)
+            );
+        }
+        assert_eq!(TaskState::from_wire("cancelled"), None);
+        assert_eq!(TASK_STATE_FAILED, "failed");
     }
 
     #[test]
