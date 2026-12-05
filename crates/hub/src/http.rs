@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::ws::{
-    Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
+    rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
 };
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{self, StatusCode};
@@ -25,8 +25,8 @@ use storage::{
     AgentScan, Binding, Device, Execution, Project, Session, Storage, StorageError, Task,
 };
 use tokio::sync::mpsc;
-use tower_cookies::cookie::SameSite;
 use tower_cookies::cookie::time::Duration;
+use tower_cookies::cookie::SameSite;
 use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
 
 use crate::auth::{AuthError, AuthState};
@@ -286,6 +286,10 @@ struct DevicePayload {
     node_version: Option<String>,
     /// Last discrete update stage, read from the same metadata object.
     update_phase: Option<String>,
+    /// Latest validated load ratios from the node heartbeat metadata.
+    load_avg: Option<f64>,
+    memory_free_ratio: Option<f64>,
+    cpu_usage: Option<f64>,
     last_heartbeat: Option<i64>,
     created_at: i64,
 }
@@ -318,7 +322,9 @@ struct TaskRequest {
     /// Structured completion rule; absent or blank means human acceptance.
     done_when_criteria: Option<String>,
     done_when_description: String,
+    #[serde(default)]
     allowed_node_ids: Vec<String>,
+    #[serde(default)]
     allowed_agent_ids: Vec<String>,
 }
 
@@ -917,6 +923,8 @@ async fn devices(
                 .into_iter()
                 .map(|device| {
                     let (node_version, update_phase) = device_update_meta(&device.meta_json);
+                    let (load_avg, memory_free_ratio, cpu_usage) =
+                        device_load_meta(&device.meta_json);
                     DevicePayload {
                         status: device_status(&device, now).to_string(),
                         node_id: device.node_id,
@@ -924,6 +932,9 @@ async fn devices(
                         display_name: device.display_name,
                         node_version,
                         update_phase,
+                        load_avg,
+                        memory_free_ratio,
+                        cpu_usage,
                         last_heartbeat: device.last_heartbeat,
                         created_at: device.created_at,
                     }
@@ -1147,8 +1158,8 @@ async fn archive_project(
             archived_at: Some(now),
         })
         .into_response(),
-        Ok(Some(Some(None))) => json_error(StatusCode::CONFLICT, ARCHIVE_CONFLICT),
-        Ok(Some(None)) => json_error(StatusCode::CONFLICT, STAGE1_STATUS_INVALID),
+        Ok(Some(Some(None))) => json_error(StatusCode::CONFLICT, STAGE1_STATUS_INVALID),
+        Ok(Some(None)) => json_error(StatusCode::CONFLICT, ARCHIVE_CONFLICT),
         Ok(None) => json_error(StatusCode::NOT_FOUND, PROJECT_NOT_FOUND),
         Err(response) => *response,
     }
@@ -2687,11 +2698,11 @@ fn server_error(prefix: &str, detail: impl std::fmt::Display) -> HttpError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Method, Request, header};
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request};
     use futures_util::{SinkExt, StreamExt};
     use identity::{
-        KeyPair, canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes,
+        canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
     };
     use protocol::{AgentState, ClockError, Command, Hello, HelloPacket};
     use std::io::Error as IoError;
@@ -2744,11 +2755,9 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["error"], code, "uri={uri}");
         assert_eq!(body["err"]["code"], code, "uri={uri}");
-        assert!(
-            body["err"]["detail"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-        );
+        assert!(body["err"]["detail"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
     }
 
     /// Restore the previous environment value even when an assertion fails.
@@ -3148,6 +3157,38 @@ mod tests {
         .to_string()
     }
 
+    fn set_project_status(fixture: &Fixture, project_id: &str, status: &str) {
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute(
+                &format!(
+                    "UPDATE project SET status = '{status}' WHERE project_id = '{project_id}'"
+                ),
+                [],
+            )
+            .expect("set project status");
+    }
+
+    fn sample_execution(task_id: &str) -> Execution {
+        Execution {
+            execution_id: "execution-1".to_owned(),
+            task_id: task_id.to_owned(),
+            project_id: "project-owned".to_owned(),
+            node_id: "node-a".to_owned(),
+            agent_id: "dsh".to_owned(),
+            state: protocol::stage1::EXECUTION_STATE_DONE.to_owned(),
+            reason: Some("finished".to_owned()),
+            output_json: Some(r#"{"summary":"ok"}"#.to_owned()),
+            created_at: 1_700_000_000_000,
+            started_at: Some(1_700_000_001_000),
+            finished_at: Some(1_700_000_002_000),
+        }
+    }
+
     async fn assert_stage1_unauthorized(method: Method, uri: &str, body: &str) {
         assert_unauthorized_endpoint(method, uri, body).await;
     }
@@ -3230,11 +3271,9 @@ mod tests {
             )
             .await;
         assert_eq!(executions.status(), StatusCode::OK);
-        assert!(
-            body_json(executions).await["executions"]
-                .as_array()
-                .is_some()
-        );
+        assert!(body_json(executions).await["executions"]
+            .as_array()
+            .is_some());
 
         let archive = fixture
             .request(
@@ -3280,6 +3319,144 @@ mod tests {
             .await;
         assert_stage1_unauthorized(Method::POST, &format!("/api/tasks/{task_id}/assign"), "").await;
         assert_stage1_unauthorized(Method::POST, &format!("/api/tasks/{task_id}/retry"), "").await;
+    }
+
+    #[tokio::test]
+    async fn stage1_create_and_archive_validation_covers_invalid_inputs() {
+        let (fixture, session) = signed_in_fixture().await;
+        let empty_name = serde_json::json!({ "name": "   ", "shape": "center" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/projects", &empty_name, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], TASK_NAME_REQUIRED);
+
+        let invalid_shape = serde_json::json!({ "name": "Atlas", "shape": "triangle" }).to_string();
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects",
+                &invalid_shape,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], SHAPE_INVALID);
+
+        insert_project_row(&fixture, &sample_project("project-invalid"));
+        set_project_status(&fixture, "project-invalid", "bogus");
+        let task_body = stage1_task_payload("project-invalid", "blocked");
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-invalid/tasks",
+                &task_body,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-missing/tasks",
+                &task_body,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], PROJECT_NOT_FOUND);
+
+        let invalid_title = serde_json::json!({
+            "title": "  ",
+            "prompt": "work",
+            "done_when_description": "check"
+        })
+        .to_string();
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-invalid/tasks",
+                &invalid_title,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], TASK_TITLE_REQUIRED);
+
+        let invalid_prompt = serde_json::json!({
+            "title": "task",
+            "prompt": "",
+            "done_when_description": "check"
+        })
+        .to_string();
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-invalid/tasks",
+                &invalid_prompt,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], TASK_PROMPT_REQUIRED);
+
+        let invalid_done = serde_json::json!({
+            "title": "task",
+            "prompt": "work",
+            "done_when_description": "   "
+        })
+        .to_string();
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-invalid/tasks",
+                &invalid_done,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], TASK_DONE_WHEN_REQUIRED);
+
+        let archived = Project {
+            status: protocol::stage1::PROJECT_STATUS_ARCHIVED.to_owned(),
+            archived_at: Some(1_700_000_001_000),
+            ..sample_project("project-archived")
+        };
+        insert_project_row(&fixture, &archived);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-archived/archive",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], ARCHIVE_CONFLICT);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-invalid/archive",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-archive-missing/archive",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], PROJECT_NOT_FOUND);
     }
 
     #[tokio::test]
@@ -3424,23 +3601,21 @@ mod tests {
         assert!(execution_id.starts_with(STAGE1_ID_PREFIX));
 
         let frame = receiver.recv().await.expect("task assign frame");
-        let command: Command = protocol::decode(&frame).expect("decode command");
-        match command {
-            Command::TaskAssign(request) => {
-                assert_eq!(request.execution_id, execution_id);
-                assert_eq!(request.task_id, "task-assign");
-                assert_eq!(request.project_id, "project-owned");
-                assert_eq!(request.node_id, "node-a");
-                assert_eq!(request.agent_id, "dsh");
-                assert_eq!(request.cwd, "/workspace");
-                assert_eq!(request.worktree_path, "/workspace/.worktrees/task-assign");
-                assert_eq!(request.prompt, "Implement the endpoints");
-                assert_eq!(request.done_when_criteria.as_deref(), Some("tests pass"));
-                assert_eq!(request.done_when_description, "All targeted checks pass");
-                assert_eq!(request.needs_human_acceptance, false);
-            }
-            other => panic!("expected TaskAssign, got {other:?}"),
-        }
+        let value: serde_json::Value = serde_json::from_str(&frame).expect("decode command frame");
+        assert_eq!(value["command"], "task_assign");
+        let request: protocol::TaskAssignRequest =
+            serde_json::from_value(value).expect("decode task assign request");
+        assert_eq!(request.execution_id, execution_id);
+        assert_eq!(request.task_id, "task-assign");
+        assert_eq!(request.project_id, "project-owned");
+        assert_eq!(request.node_id, "node-a");
+        assert_eq!(request.agent_id, "dsh");
+        assert_eq!(request.cwd, "/workspace");
+        assert_eq!(request.worktree_path, "/workspace/.worktrees/task-assign");
+        assert_eq!(request.prompt, "Implement the endpoints");
+        assert_eq!(request.done_when_criteria.as_deref(), Some("tests pass"));
+        assert_eq!(request.done_when_description, "All targeted checks pass");
+        assert!(!request.needs_human_acceptance);
 
         let stored = fixture
             .state
@@ -3538,6 +3713,128 @@ mod tests {
         assert_eq!(body_json(response).await["error"], TASK_CANDIDATE_INVALID);
     }
 
+    #[tokio::test]
+    async fn stage1_assignment_failure_paths_cover_missing_and_send_failures() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_project_row(&fixture, &sample_project("project-owned"));
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-missing/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], TASK_NOT_FOUND);
+
+        insert_task_row(&fixture, &sample_task("project-owned", "task-no-binding"));
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-no-binding/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], TASK_BINDING_REQUIRED);
+
+        let no_node = Task {
+            allowed_node_ids_json: "[]".to_owned(),
+            ..sample_task("project-owned", "task-no-node")
+        };
+        insert_task_row(&fixture, &no_node);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-no-node/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(response).await["error"],
+            TASK_CANDIDATE_NODE_REQUIRED
+        );
+
+        insert_task_row(&fixture, &sample_task("project-owned", "task-send-fail"));
+        insert_binding_row(
+            &fixture,
+            &Binding {
+                binding_id: "binding-send-fail".to_owned(),
+                project_id: "project-owned".to_owned(),
+                node_id: "node-a".to_owned(),
+                cwd: "/workspace".to_owned(),
+                created_at: 1_700_000_000_000,
+            },
+        );
+        drop(register_live_sender(&fixture, "node-a"));
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-send-fail/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], NODE_OFFLINE);
+        let executions = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .list_executions("task-send-fail")
+            .expect("list executions");
+        assert!(
+            executions.is_empty(),
+            "failed send must not leave phantom work"
+        );
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-missing/retry",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], TASK_NOT_FOUND);
+
+        insert_task_row(&fixture, &sample_task("project-owned", "task-live-poison"));
+        poison_lock(&fixture.state.live_txs, "live senders");
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-live-poison/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "state lock poisoned");
+    }
+
+    #[test]
+    fn execution_payload_projects_all_stored_fields() {
+        let payload = execution_payload(sample_execution("task-projection"));
+        assert_eq!(payload.execution_id, "execution-1");
+        assert_eq!(payload.task_id, "task-projection");
+        assert_eq!(payload.project_id, "project-owned");
+        assert_eq!(payload.node_id, "node-a");
+        assert_eq!(payload.agent_id, "dsh");
+        assert_eq!(payload.state, protocol::stage1::EXECUTION_STATE_DONE);
+        assert_eq!(payload.reason.as_deref(), Some("finished"));
+        assert_eq!(payload.output_json.as_deref(), Some(r#"{"summary":"ok"}"#));
+        assert_eq!(payload.created_at, 1_700_000_000_000);
+        assert_eq!(payload.started_at, Some(1_700_000_001_000));
+        assert_eq!(payload.finished_at, Some(1_700_000_002_000));
+    }
+
     #[test]
     fn select_initial_candidate_uses_first_allow_list_entries() {
         let task = sample_task("project-owned", "task-candidate");
@@ -3589,7 +3886,7 @@ mod tests {
 
     #[tokio::test]
     async fn stage1_endpoints_return_clock_and_storage_errors() {
-        let fixture = fixture_with_clock(clock_failure());
+        let fixture = fixture();
         let body =
             serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
         let response = fixture
@@ -3597,17 +3894,35 @@ mod tests {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_from(&response);
-        for (method, uri) in [
-            (Method::GET, "/api/projects"),
-            (Method::POST, "/api/projects"),
-            (Method::GET, "/api/projects/p/tasks"),
-            (Method::POST, "/api/projects/p/tasks"),
-            (Method::POST, "/api/projects/p/archive"),
-            (Method::GET, "/api/tasks/t/executions"),
-            (Method::POST, "/api/tasks/t/assign"),
-            (Method::POST, "/api/tasks/t/retry"),
+        let failing_clock_state = AppState {
+            auth: Arc::clone(&fixture.state.auth),
+            storage: Arc::clone(&fixture.state.storage),
+            external_access: false,
+            clock: clock_failure(),
+            ws_idle_timeout: fixture.state.ws_idle_timeout,
+            live_txs: Arc::clone(&fixture.state.live_txs),
+            agent_session_lists: Arc::clone(&fixture.state.agent_session_lists),
+        };
+        let failing_clock_app = router_with_web_source(failing_clock_state, WebSource::embedded());
+        for (method, uri, body) in [
+            (Method::GET, "/api/projects", ""),
+            (
+                Method::POST,
+                "/api/projects",
+                r#"{"name":"Clock","shape":"center"}"#,
+            ),
+            (Method::GET, "/api/projects/p/tasks", ""),
+            (
+                Method::POST,
+                "/api/projects/p/tasks",
+                r#"{"title":"Clock","prompt":"work","done_when_description":"check"}"#,
+            ),
+            (Method::POST, "/api/projects/p/archive", ""),
+            (Method::GET, "/api/tasks/task-owned/executions", ""),
+            (Method::POST, "/api/tasks/t/assign", ""),
+            (Method::POST, "/api/tasks/t/retry", ""),
         ] {
-            let response = with_cookie_body(&fixture.app, method, uri, "{}", &session).await;
+            let response = with_cookie_body(&failing_clock_app, method, uri, body, &session).await;
             assert_eq!(
                 response.status(),
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3619,36 +3934,32 @@ mod tests {
         let (fixture, session) = signed_in_fixture().await;
         insert_project_row(&fixture, &sample_project("project-owned"));
         insert_task_row(&fixture, &sample_task("project-owned", "task-owned"));
-        {
-            let _guard = fixture.state.storage.lock().expect("storage lock");
-            let storage = Arc::clone(&fixture.state.storage);
-            std::thread::spawn(move || {
-                let poisoned = match storage.lock() {
-                    Ok(_) => panic!("expected poisoned lock"),
-                    Err(error) => error,
-                };
-                let _guard = poisoned.into_inner();
-            })
-            .join()
-            .expect("poison thread");
-        }
-        for (method, uri) in [
-            (Method::GET, "/api/projects"),
-            (Method::POST, "/api/projects"),
-            (Method::GET, "/api/projects/project-owned/tasks"),
-            (Method::POST, "/api/projects/project-owned/tasks"),
-            (Method::POST, "/api/projects/project-owned/archive"),
-            (Method::GET, "/api/tasks/task-owned/executions"),
-            (Method::POST, "/api/tasks/task-owned/assign"),
-            (Method::POST, "/api/tasks/task-owned/retry"),
+        poison_storage(&fixture.state);
+        for (method, uri, body) in [
+            (Method::GET, "/api/projects", ""),
+            (
+                Method::POST,
+                "/api/projects",
+                r#"{"name":"Storage","shape":"center"}"#,
+            ),
+            (Method::GET, "/api/projects/project-owned/tasks", ""),
+            (
+                Method::POST,
+                "/api/projects/project-owned/tasks",
+                r#"{"title":"Storage","prompt":"work","done_when_description":"check"}"#,
+            ),
+            (Method::POST, "/api/projects/project-owned/archive", ""),
+            (Method::GET, "/api/tasks/task-owned/executions", ""),
+            (Method::POST, "/api/tasks/task-owned/assign", ""),
+            (Method::POST, "/api/tasks/task-owned/retry", ""),
         ] {
-            let response = with_cookie_body(&fixture.app, method, uri, "{}", &session).await;
+            let response = with_cookie_body(&fixture.app, method, uri, body, &session).await;
             assert_eq!(
                 response.status(),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "{uri}"
             );
-            assert_eq!(body_json(response).await["error"], "storage error");
+            assert_eq!(body_json(response).await["error"], "state lock poisoned");
         }
     }
 
@@ -4728,6 +5039,32 @@ mod tests {
 
     fn poison_storage(state: &AppState) {
         poison_lock(&state.storage, "storage");
+    }
+
+    #[tokio::test]
+    async fn stage1_executions_reports_storage_failure_after_task_lookup() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_project_row(&fixture, &sample_project("project-owned"));
+        insert_task_row(&fixture, &sample_task("project-owned", "task-owned"));
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute_batch("DROP TABLE execution")
+            .expect("drop execution table");
+
+        let response = fixture
+            .request(
+                Method::GET,
+                "/api/tasks/task-owned/executions",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "storage error");
     }
 
     #[tokio::test]
@@ -6612,14 +6949,12 @@ mod tests {
         assert_eq!(command, expected);
         stream.close(None).await.expect("close socket");
         tokio::time::sleep(StdDuration::from_millis(100)).await;
-        assert!(
-            fixture
-                .state
-                .live_txs
-                .lock()
-                .expect("lock live sockets")
-                .is_empty()
-        );
+        assert!(fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("lock live sockets")
+            .is_empty());
         task.abort();
     }
 
@@ -6779,14 +7114,12 @@ mod tests {
         let fixture = fixture();
         let (rescan_tx, _rescan_rx) = mpsc::unbounded_channel::<String>();
         register_live_socket(&fixture.state, &None, &rescan_tx);
-        assert!(
-            fixture
-                .state
-                .live_txs
-                .lock()
-                .expect("lock live sockets")
-                .is_empty()
-        );
+        assert!(fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("lock live sockets")
+            .is_empty());
         poison_lock(&fixture.state.live_txs, "live sockets");
         register_live_socket(&fixture.state, &Some("node-1".to_owned()), &rescan_tx);
         fixture.state.live_txs.clear_poison();
@@ -7285,14 +7618,12 @@ mod tests {
         assert_eq!(devices[0].node_id, device.node_id);
         assert_eq!(devices[0].status, storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(devices[0].last_heartbeat, None);
-        assert!(
-            fixture
-                .state
-                .live_txs
-                .lock()
-                .expect("lock live sockets")
-                .is_empty()
-        );
+        assert!(fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("lock live sockets")
+            .is_empty());
     }
 
     #[test]

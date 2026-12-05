@@ -2176,7 +2176,10 @@ mod tests {
         let query = StorageError::Query(rusqlite::Error::ExecuteReturnedResults);
         assert!(query.to_string().contains("storage query failed"));
         let business = invalid("readable reason");
-        assert!(invalid_reason(&StorageError::Query(rusqlite::Error::ExecuteReturnedResults)).is_none());
+        assert!(invalid_reason(&StorageError::Query(
+            rusqlite::Error::ExecuteReturnedResults
+        ))
+        .is_none());
         assert!(business.to_string().contains("readable reason"));
         // Keep the Error impl reachable for trait-object use.
         let as_error: &dyn std::error::Error = &business;
