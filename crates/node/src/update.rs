@@ -31,6 +31,8 @@ pub const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 pub const HEALTH_MAX_ATTEMPTS: u32 = 30;
 /// Poll interval for the supervisor's local health file.
 pub const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Consecutive failed update attempts before the supervisor gives up.
+pub const UPDATE_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
 /// What a supervisor should do with a worker's exit code.
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +52,15 @@ pub enum HealthOutcome {
     Retry,
     /// Attempt budget exhausted without a commit; roll back.
     Failed,
+}
+
+/// What the supervisor should do after restoring the previous binary.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RollbackOutcome {
+    /// Bring the old worker back and keep supervising.
+    RetryWithOldWorker,
+    /// Consecutive failure budget exhausted; record terminal failure.
+    Fail,
 }
 
 /// Decide the supervisor action from a worker exit code. Pure function: all
@@ -75,12 +86,21 @@ pub fn health_outcome(phase: &str, attempt: u32, max_attempts: u32) -> HealthOut
     }
 }
 
+/// Decide whether a restored update should be retried with the old worker or
+/// marked terminally failed. Pure function: all state and process effects stay
+/// in the caller.
+pub fn rollback_action(consecutive_failures: u32, max: u32) -> RollbackOutcome {
+    if consecutive_failures >= max {
+        RollbackOutcome::Fail
+    } else {
+        RollbackOutcome::RetryWithOldWorker
+    }
+}
+
 /// Worker phases in which a successful hello proves the new binary is healthy.
 pub fn should_commit_locally(phase: &str) -> bool {
-    matches!(
-        phase,
-        "requested" | "starting_new" | "replacing" | "restarting"
-    )
+    protocol::UpdatePhase::from_wire(phase)
+        .is_some_and(protocol::UpdatePhase::is_local_commit_phase)
 }
 
 /// Decide whether the worker at `path` should write its local commit signal.
@@ -127,13 +147,24 @@ pub fn write_state(path: &Path, state: &UpdateStateFile) -> Result<(), NodeError
         .map_err(|error| NodeError::Update(format!("cannot write update state: {error}")))
 }
 
+/// Lowercase hex SHA256 digest shared by the staging gate and the download
+/// gate, so the two implementations cannot drift apart.
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Case-insensitive digest comparison shared by both SHA256 gates.
+fn digest_matches(digest: &str, expected: &str) -> bool {
+    digest.eq_ignore_ascii_case(expected)
+}
+
 /// Hash the staged binary and compare it with the expected digest (case
 /// insensitive). Returns the computed lowercase digest.
 pub fn verify_staged(path: &Path, expected_sha: &str) -> Result<String, NodeError> {
     let bytes = fs::read(path)
         .map_err(|error| NodeError::Update(format!("cannot read staged binary: {error}")))?;
-    let digest = hex::encode(Sha256::digest(&bytes));
-    if !digest.eq_ignore_ascii_case(expected_sha) {
+    let digest = sha256_hex(&bytes);
+    if !digest_matches(&digest, expected_sha) {
         return Err(NodeError::Update(format!(
             "staged sha256 mismatch: expected {expected_sha}, got {digest}"
         )));
@@ -183,6 +214,14 @@ pub fn commit_state(path: &Path) -> Result<(), NodeError> {
     write_state(path, &state)
 }
 
+/// Record `RollingBack` before any filesystem change, so the phase is visible
+/// to the supervisor and to the Hub even if restoration fails midway.
+pub fn begin_rollback(path: &Path) -> Result<(), NodeError> {
+    let mut state = read_state(path)?;
+    state.phase = UpdatePhase::RollingBack;
+    write_state(path, &state)
+}
+
 /// Restore the backup executable and record `RolledBack`.
 pub fn rollback(current_exe: &Path, old_exe: &Path, path: &Path) -> Result<(), NodeError> {
     match fs::remove_file(current_exe) {
@@ -205,11 +244,6 @@ pub fn mark_failed(path: &Path) -> Result<(), NodeError> {
     let mut state = read_state(path)?;
     state.phase = UpdatePhase::Failed;
     write_state(path, &state)
-}
-
-/// The single source of truth for the worker → supervisor handoff exit code.
-pub fn update_exit_code() -> i32 {
-    protocol::NODE_UPDATE_EXIT_CODE
 }
 
 /// Normalise the Hub's WebSocket base URL to the HTTP base used for downloads.
@@ -343,7 +377,7 @@ pub async fn run_worker_update(
     fs::write(&tmp_path, &body)
         .map_err(|error| NodeError::Update(format!("cannot stage update binary: {error}")))?;
 
-    let digest = hex::encode(Sha256::digest(&body));
+    let digest = sha256_hex(&body);
     let expected_sha = if sha256
         .trim()
         .eq_ignore_ascii_case(NODE_UPDATE_SHA256_FROM_HEADER)
@@ -355,7 +389,7 @@ pub async fn run_worker_update(
         sha256.trim().to_lowercase()
     };
 
-    if !expected_sha.eq_ignore_ascii_case(&digest) {
+    if !digest_matches(&digest, &expected_sha) {
         // Cleanup is best-effort: the mismatch is the actionable error. The
         // staged file is untrusted and must never reach the supervisor.
         remove_staged_file(&tmp_path);
@@ -531,6 +565,23 @@ mod tests {
     }
 
     #[test]
+    fn rollback_action_retries_until_the_consecutive_budget_is_exhausted() {
+        assert_eq!(UPDATE_MAX_CONSECUTIVE_FAILURES, 3);
+        // Control: below the budget the old worker must be brought back.
+        assert_eq!(rollback_action(0, 3), RollbackOutcome::RetryWithOldWorker);
+        assert_eq!(rollback_action(2, 3), RollbackOutcome::RetryWithOldWorker);
+        // Experiment: once the budget is reached (or exceeded) we give up.
+        assert_eq!(
+            rollback_action(
+                UPDATE_MAX_CONSECUTIVE_FAILURES,
+                UPDATE_MAX_CONSECUTIVE_FAILURES
+            ),
+            RollbackOutcome::Fail
+        );
+        assert_eq!(rollback_action(4, 3), RollbackOutcome::Fail);
+    }
+
+    #[test]
     fn should_commit_locally_accepts_in_flight_phases_only() {
         for phase in ["requested", "starting_new", "replacing", "restarting"] {
             assert!(should_commit_locally(phase), "{phase} must commit locally");
@@ -538,6 +589,30 @@ mod tests {
         for phase in ["committed", "failed", "rolled_back", "idle", ""] {
             assert!(!should_commit_locally(phase), "{phase} must not commit");
         }
+        // The projection rejects spellings outside the protocol table.
+        assert!(!should_commit_locally("REQUESTED"));
+        assert!(!should_commit_locally("unknown"));
+    }
+
+    #[test]
+    fn sha256_hex_and_digest_matches_share_one_case_insensitive_gate() {
+        // Known SHA256("abc") vector: the expectation is independent of the
+        // implementation under test.
+        let digest = sha256_hex(b"abc");
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Control half: uppercase spelling must still match.
+        assert!(digest_matches(
+            &digest,
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        ));
+        // Experiment half: a one-digit change must be rejected.
+        assert!(!digest_matches(
+            &digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae"
+        ));
     }
 
     #[test]
@@ -636,6 +711,23 @@ mod tests {
             verify_staged(&staged, &expected.to_uppercase()).expect("matching digest"),
             expected
         );
+    }
+
+    #[test]
+    fn begin_rollback_records_rolling_back_and_preserves_every_other_field() {
+        let exe = TestExe::new("begin-rollback");
+        let mut state = exe.state(&exe.staged_path(), "abc123");
+        state.rollback_path = "/tmp/fdnode.old".to_owned();
+        write_state(&exe.state_path(), &state).expect("write state");
+        begin_rollback(&exe.state_path()).expect("begin rollback");
+        let mut expected = state;
+        expected.phase = UpdatePhase::RollingBack;
+        let rolled = read_state(&exe.state_path()).expect("rolling back state");
+        assert_eq!(rolled, expected);
+        assert_eq!(rolled.phase, UpdatePhase::RollingBack);
+
+        let missing = begin_rollback(&exe.dir.join("missing.json")).expect_err("missing state");
+        assert!(missing.to_string().contains("cannot read update state"));
     }
 
     #[test]
@@ -762,6 +854,59 @@ mod tests {
     }
 
     #[test]
+    fn failed_health_poll_stays_rolled_back_until_budget_is_exhausted() {
+        let exe = TestExe::new("rollback-budget");
+        fs::write(exe.staged_path(), b"new fdnode").expect("write staged");
+        let digest = hex::encode(Sha256::digest(b"new fdnode"));
+        let state = exe.state(&exe.staged_path(), &digest);
+        let backup = replace_and_stage(&exe.exe, &state).expect("replace binary");
+        assert_eq!(
+            health_outcome(
+                UpdatePhase::Replacing.as_str(),
+                HEALTH_MAX_ATTEMPTS,
+                HEALTH_MAX_ATTEMPTS
+            ),
+            HealthOutcome::Failed
+        );
+        begin_rollback(&exe.state_path()).expect("begin rollback");
+        assert_eq!(
+            read_state(&exe.state_path())
+                .expect("rolling back state")
+                .phase,
+            UpdatePhase::RollingBack
+        );
+        rollback(&exe.exe, &backup, &exe.state_path()).expect("rollback");
+        assert_eq!(
+            read_state(&exe.state_path())
+                .expect("rolled back state")
+                .phase,
+            UpdatePhase::RolledBack
+        );
+        assert_eq!(
+            rollback_action(0, UPDATE_MAX_CONSECUTIVE_FAILURES),
+            RollbackOutcome::RetryWithOldWorker
+        );
+        assert_eq!(
+            read_state(&exe.state_path())
+                .expect("still rolled back on retry")
+                .phase,
+            UpdatePhase::RolledBack
+        );
+        assert_eq!(
+            rollback_action(
+                UPDATE_MAX_CONSECUTIVE_FAILURES,
+                UPDATE_MAX_CONSECUTIVE_FAILURES
+            ),
+            RollbackOutcome::Fail
+        );
+        mark_failed(&exe.state_path()).expect("mark failed");
+        assert_eq!(
+            read_state(&exe.state_path()).expect("failed state").phase,
+            UpdatePhase::Failed
+        );
+    }
+
+    #[test]
     fn rollback_handles_missing_exe_and_reports_unremovable_exe() {
         let exe = TestExe::new("rollback-errors");
         let backup = old_path(&exe.exe);
@@ -791,12 +936,6 @@ mod tests {
             read_state(&exe.state_path()).expect("failed state").phase,
             UpdatePhase::Failed
         );
-    }
-
-    #[test]
-    fn update_exit_code_is_protocol_constant() {
-        assert_eq!(update_exit_code(), 99);
-        assert_eq!(update_exit_code(), protocol::NODE_UPDATE_EXIT_CODE);
     }
 
     #[test]
@@ -997,7 +1136,7 @@ mod tests {
         // Worker → supervisor handoff: the signal and the exit code are two
         // views of one contract, and the supervisor maps it to replacement.
         assert!(is_update_handoff(&NodeError::UpdateStaged));
-        let exit_code = update_exit_code();
+        let exit_code = protocol::NODE_UPDATE_EXIT_CODE;
         assert_eq!(exit_code, 99);
         assert_eq!(supervisor_action(exit_code), SupervisorAction::ApplyUpdate);
 
@@ -1103,7 +1242,7 @@ mod tests {
         );
 
         assert_eq!(
-            supervisor_action(update_exit_code()),
+            supervisor_action(protocol::NODE_UPDATE_EXIT_CODE),
             SupervisorAction::ApplyUpdate
         );
         fs::write(bad.staged_path(), b"untrusted").expect("write unverified staged binary");

@@ -53,6 +53,15 @@ fn join_failure_hint(error: &NodeError) -> String {
     format!("join 失败：{message}。下一步：{next}")
 }
 
+/// Capabilities advertised by every fdnode process, from the protocol-level
+/// wire tokens so the node and Hub gates cannot drift apart.
+fn node_capabilities() -> Vec<String> {
+    vec![
+        protocol::CAPABILITY_ACP.to_owned(),
+        protocol::CAPABILITY_UPDATE.to_owned(),
+    ]
+}
+
 fn parse_join_args<I>(args: &mut I) -> Result<(String, String), String>
 where
     I: Iterator<Item = String>,
@@ -94,7 +103,7 @@ async fn run_key_join(
     hub: &str,
     token: &str,
 ) -> Result<(), NodeError> {
-    let capabilities = vec!["acp".to_owned(), "update".to_owned()];
+    let capabilities = node_capabilities();
     let mut stream = connect(hub).await?;
     perform_join(&mut stream, token, Duration::from_secs(5)).await?;
     send_hello_and_wait_ack(&mut stream, key_pair, &capabilities).await?;
@@ -119,7 +128,7 @@ where
         Some(config) if !config.hub_url.trim().is_empty() => config.hub_url,
         _ => hub_url_from(get_bind)?,
     };
-    let capabilities = vec!["acp".to_owned(), "update".to_owned()];
+    let capabilities = node_capabilities();
     let current_exe = std::env::current_exe()
         .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))?;
     let mut stream = connect(&url).await?;
@@ -148,7 +157,7 @@ async fn run_worker_session(key_pair: &KeyPair, path: &Path) -> Result<(), NodeE
         Some(config) if !config.hub_url.trim().is_empty() => config.hub_url,
         _ => hub_url_from(|name| std::env::var(name))?,
     };
-    let capabilities = vec!["acp".to_owned(), "update".to_owned()];
+    let capabilities = node_capabilities();
     let current_exe = std::env::current_exe()
         .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))?;
     let mut stream = connect(&url).await?;
@@ -229,6 +238,7 @@ fn run_supervisor(path: &Path) -> Result<(), NodeError> {
     let exe = current_exe_path()?;
     let state_file = update::state_path(&exe);
     let mut active = Some(spawn_worker(&exe, path)?);
+    let mut consecutive = 0u32;
     loop {
         let mut worker = active.take().ok_or_else(|| {
             NodeError::Update("supervisor lost its worker before wait".to_owned())
@@ -242,7 +252,36 @@ fn run_supervisor(path: &Path) -> Result<(), NodeError> {
             update::SupervisorAction::ApplyUpdate => {
                 let state = update::read_state(&state_file)?;
                 let backup = update::replace_and_stage(&exe, &state)?;
-                let mut new_worker = spawn_worker(&exe, path)?;
+                let mut new_worker = match spawn_worker(&exe, path) {
+                    Ok(worker) => worker,
+                    Err(spawn_error) => {
+                        // The binary is already replaced: restore it before
+                        // giving up, and bring the old worker back on retry so
+                        // the device never sits without a worker.
+                        update::begin_rollback(&state_file)?;
+                        update::rollback(&exe, &backup, &state_file)?;
+                        match update::rollback_action(
+                            consecutive,
+                            update::UPDATE_MAX_CONSECUTIVE_FAILURES,
+                        ) {
+                            update::RollbackOutcome::RetryWithOldWorker => {
+                                consecutive += 1;
+                                active = Some(spawn_worker(&exe, path).map_err(|error| {
+                                    NodeError::Update(format!(
+                                        "cannot restart old worker after update spawn failure ({spawn_error}): {error}"
+                                    ))
+                                })?);
+                                continue;
+                            }
+                            update::RollbackOutcome::Fail => {
+                                update::mark_failed(&state_file)?;
+                                return Err(NodeError::Update(format!(
+                                    "cannot start updated worker after {consecutive} consecutive failures; rolled back: {spawn_error}"
+                                )));
+                            }
+                        }
+                    }
+                };
                 let mut attempt = 0u32;
                 let committed = loop {
                     let phase = update::read_state(&state_file)?.phase.as_str();
@@ -257,14 +296,26 @@ fn run_supervisor(path: &Path) -> Result<(), NodeError> {
                 };
                 if committed {
                     active = Some(new_worker);
+                    consecutive = 0;
                     continue;
                 }
                 stop_worker(&mut new_worker);
+                update::begin_rollback(&state_file)?;
                 update::rollback(&exe, &backup, &state_file)?;
-                update::mark_failed(&state_file)?;
-                return Err(NodeError::Update(
-                    "update health check failed; rolled back".to_owned(),
-                ));
+                match update::rollback_action(consecutive, update::UPDATE_MAX_CONSECUTIVE_FAILURES)
+                {
+                    update::RollbackOutcome::RetryWithOldWorker => {
+                        consecutive += 1;
+                        active = Some(spawn_worker(&exe, path)?);
+                        continue;
+                    }
+                    update::RollbackOutcome::Fail => {
+                        update::mark_failed(&state_file)?;
+                        return Err(NodeError::Update(format!(
+                            "update health check failed after {consecutive} consecutive failures; rolled back"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -503,10 +554,7 @@ mod tests {
             })
         );
         let packet = decode_hello_packet(&hello);
-        assert_eq!(
-            packet.hello.capabilities,
-            vec!["acp".to_owned(), "update".to_owned()]
-        );
+        assert_eq!(packet.hello.capabilities, node_capabilities());
         assert_eq!(
             load_hub_config(&tmp.key_path()).expect("saved config"),
             Some(HubConfig {
@@ -542,10 +590,7 @@ mod tests {
         assert!(result.is_err(), "closed hub must end the session");
         let hello = hub.await.expect("fake hub task");
         let packet = decode_hello_packet(&hello);
-        assert_eq!(
-            packet.hello.capabilities,
-            vec!["acp".to_owned(), "update".to_owned()]
-        );
+        assert_eq!(packet.hello.capabilities, node_capabilities());
     }
 
     #[tokio::test]
@@ -571,10 +616,17 @@ mod tests {
         assert!(result.is_err(), "closed hub must end the session");
         let hello = hub.await.expect("fake hub task");
         let packet = decode_hello_packet(&hello);
+        assert_eq!(packet.hello.capabilities, node_capabilities());
+    }
+
+    #[test]
+    fn node_capabilities_uses_protocol_wire_tokens() {
         assert_eq!(
-            packet.hello.capabilities,
+            node_capabilities(),
             vec!["acp".to_owned(), "update".to_owned()]
         );
+        assert_eq!(protocol::CAPABILITY_ACP, "acp");
+        assert_eq!(protocol::CAPABILITY_UPDATE, "update");
     }
 
     #[test]
