@@ -841,7 +841,7 @@ c8_offenders() {
   if ! grep -q 'arch_not_supported' "$http"; then
     printf 'missing 404 arch_not_supported error code; '
   fi
-  if ! grep -q 'HeaderName::from_static(NODE_UPDATE_SHA256_FROM_HEADER)\|HeaderName::from_static("x-sha256")\|HeaderName::from_static("X-SHA256")' "$http"; then
+  if ! grep -q 'HeaderName::from_static(NODE_UPDATE_SHA256_FROM_HEADER)' "$http"; then
     printf 'missing X-SHA256 response header; '
   fi
   if ! grep -q 'NODE_BINARY_OSES.*linux.*windows.*darwin' "$http"; then
@@ -1429,7 +1429,11 @@ neg_c8_valid_fixture_setup() {
 const NODE_BINARIES_DIR_ENV: &str = "FD_NODE_BINARIES_DIR";
 const NODE_BINARY_OSES: [&str; 3] = ["linux", "windows", "darwin"];
 const NODE_BINARY_ARCHES: [&str; 3] = ["amd64", "arm64", "armv7"];
-const NODE_BINARY_SHA256_HEADER: &str = "x-sha256";
+use protocol::NODE_UPDATE_SHA256_FROM_HEADER;
+
+fn handler() {
+    let _header = http::HeaderName::from_static(NODE_UPDATE_SHA256_FROM_HEADER);
+}
 
 fn validate() {
     if !NODE_BINARY_OSES.contains(&query.os.as_str()) {
@@ -1444,6 +1448,11 @@ fn handler() {
     // GET /api/node-binary serves a local file; missing -> arch_not_supported.
 }
 EOF
+}
+
+neg_c8_hardcoded_header_setup() {
+  neg_c8_valid_fixture_setup "$1"
+  sed -i 's|HeaderName::from_static(NODE_UPDATE_SHA256_FROM_HEADER)|HeaderName::from_static("x-sha256")|' "$1/crates/hub/src/http.rs"
 }
 
 neg_c8_missing_endpoint_setup() {
@@ -1533,6 +1542,7 @@ run_negative C7 'existing release body not updated in release.yml' check_c7 neg_
 run_negative C7 'missing gate task in release.yml' check_c7 neg_c7_missing_gate_task_setup
 run_negative C7 'downstream missing gate dependency in release.yml' check_c7 neg_c7_downstream_missing_gate_setup
 run_negative C8 'node-binary endpoint removed' check_c8 neg_c8_missing_endpoint_setup
+run_negative C8 'hardcoded x-sha256 header instead of protocol constant' check_c8 neg_c8_hardcoded_header_setup
 run_negative C8 'node-binary whitelist removed' check_c8 neg_c8_no_whitelist_setup
 run_negative C8 'production GitHub release fallback' check_c8 neg_c8_github_fallback_setup
 
