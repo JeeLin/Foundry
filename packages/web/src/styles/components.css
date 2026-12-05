@@ -467,6 +467,7 @@ body {
 
 .fd-table-wrap {
   overflow-x: auto;
+  max-width: 100%;
   border: var(--fd-border-width) solid var(--fd-border);
   border-radius: var(--fd-radius);
   background: var(--fd-surface);
@@ -990,6 +991,7 @@ body {
 /* Login has no nav column, so it keeps the shared slot with its own padding. */
 .fd-workspace__main {
   min-width: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   /* 主区比侧栏亮一档：读内容的地方是"工作台"，导航是"墙"。 */
   background: var(--fd-bg);
@@ -1003,10 +1005,17 @@ body {
    margin-inline:auto 让宽屏下左右留白对称，窄屏下自动退化成全宽。 */
 .fd-page {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--fd-space-5);
   width: 100%;
   max-width: var(--fd-content-max);
   margin-inline: auto;
+}
+
+/* Grid items must be allowed to shrink below their content's min-content size,
+   otherwise a wide nested table pushes the page into a horizontal scroll. */
+.fd-page > * {
+  min-width: 0;
 }
 
 .fd-page__header {

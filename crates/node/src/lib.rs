@@ -574,7 +574,27 @@ fn now_millis() -> Result<i64, NodeError> {
 
 /// ACP-capable binaries compiled into the binary. This list ships with a
 /// release; scanning never fetches it from the network and never updates it.
-pub const ACP_SUPPORT_LIST: &[&str] = &["dsh", "opencode", "claude"];
+///
+/// `claude` is intentionally absent: the Claude Code CLI has no native ACP
+/// mode (verified with `claude --help`). Its ACP adapter binary
+/// `claude-agent-acp` is listed instead; users install it themselves — the
+/// node never downloads or installs anything (stage-0 decision 4).
+pub const ACP_SUPPORT_LIST: &[&str] = &["dsh", "opencode", "claude-agent-acp"];
+
+/// Arguments required to launch a known agent directly in ACP mode.
+///
+/// ACP-capable CLIs disagree on how to enter ACP mode: dsh needs a profile,
+/// opencode needs a subcommand. A *custom* bin is assumed to already speak
+/// ACP when launched with no arguments. Deriving from the resolved file stem
+/// (not the raw user string) keeps manual absolute paths working on both
+/// POSIX and Windows (`dsh.cmd` → `dsh`).
+pub fn launch_args_for_bin(bin: &std::path::Path) -> &'static [&'static str] {
+    match bin.file_stem().and_then(|name| name.to_str()) {
+        Some("dsh") => &["--profile", "acp"],
+        Some("opencode") => &["acp"],
+        _ => &[],
+    }
+}
 
 /// Timeout applied to every ACP initialize handshake.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -663,7 +683,11 @@ fn probe_by_path(bin: &str, path: &str, timeout: Duration) -> ProbeResult {
         None => ProbeResult {
             state: AgentState::Missing,
             capabilities: Vec::new(),
-            note: Some(format!("{bin} not found on PATH")),
+            note: Some(if bin == "claude-agent-acp" {
+                "claude-agent-acp not found; Claude Code needs the ACP adapter installed. See https://github.com/agentclientprotocol/claude-agent-acp".to_owned()
+            } else {
+                format!("{bin} not found on PATH")
+            }),
         },
     }
 }
@@ -717,6 +741,7 @@ fn probe_path_result_with_write(
 /// benign variables are passed to a scanned binary.
 fn spawn_probe(path: &std::path::Path) -> Result<std::process::Child, String> {
     std::process::Command::new(path)
+        .args(launch_args_for_bin(path))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -1973,8 +1998,69 @@ mod tests {
         assert_eq!(ACP_SUPPORT_LIST.len(), 3);
         assert!(ACP_SUPPORT_LIST.contains(&"dsh"));
         assert!(ACP_SUPPORT_LIST.contains(&"opencode"));
-        assert!(ACP_SUPPORT_LIST.contains(&"claude"));
+        assert!(ACP_SUPPORT_LIST.contains(&"claude-agent-acp"));
+        assert!(!ACP_SUPPORT_LIST.contains(&"claude"));
         assert_eq!(INITIALIZE_TIMEOUT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn launch_args_for_bin_maps_known_agents_and_leaves_custom_bins_alone() {
+        assert_eq!(
+            launch_args_for_bin(std::path::Path::new("dsh")),
+            &["--profile", "acp"]
+        );
+        assert_eq!(
+            launch_args_for_bin(std::path::Path::new("/opt/bin/opencode")),
+            &["acp"]
+        );
+        assert!(launch_args_for_bin(std::path::Path::new("claude-agent-acp")).is_empty());
+        assert!(launch_args_for_bin(std::path::Path::new("/opt/bin/my-agent")).is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn launch_args_for_bin_strips_windows_extension() {
+        assert_eq!(
+            launch_args_for_bin(std::path::Path::new(r"C:\Tools\dsh.CMD")),
+            &["--profile", "acp"]
+        );
+    }
+
+    #[test]
+    fn spawn_probe_passes_launch_args_to_a_known_agent() {
+        let tmp = ScanTmp::new();
+        let args_file = tmp.dir.join("args.txt");
+        // A fixture named `dsh` must receive `--profile acp` before the
+        // initialize request. Without the args it writes only `none` and the
+        // probe fails — this proves the wiring, not just the mapping table.
+        #[cfg(not(windows))]
+        let body = format!(
+            "printf '%s ' \"$@\" > '{}'; cat >/dev/null; echo '{}'",
+            args_file.display(),
+            READY_RESPONSE
+        );
+        #[cfg(windows)]
+        let body = format!(
+            "echo %* > \"{}\"\r\necho {}",
+            args_file.display(),
+            READY_RESPONSE
+        );
+        let bin = tmp.write_script("dsh", &body);
+        let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
+        assert_eq!(result.state, AgentState::Ready);
+        let written = fs::read_to_string(&args_file).expect("args file");
+        assert!(written.contains("--profile"), "actual args: {written}");
+        assert!(written.contains("acp"), "actual args: {written}");
+    }
+
+    #[test]
+    fn missing_claude_adapter_explains_how_to_install_it() {
+        let tmp = ScanTmp::new();
+        let result = probe_by_path("claude-agent-acp", &tmp.path(), Duration::from_millis(10));
+        assert_eq!(result.state, AgentState::Missing);
+        let note = result.note.as_deref().unwrap_or("");
+        assert!(note.contains("ACP adapter"), "actual note: {note}");
+        assert!(note.contains("claude-agent-acp"), "actual note: {note}");
     }
 
     #[test]
