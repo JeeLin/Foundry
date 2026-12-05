@@ -116,6 +116,23 @@ pub enum Command {
         session_id: String,
         state: String,
     },
+    /// Hub → node: ask a node to download and apply a new fsnode version.
+    /// `download_url` is deliberately opaque here — the protocol layer never
+    /// validates it; the worker rejects unsafe schemes before fetching (see
+    /// the node update task).
+    UpdateRequest {
+        version: String,
+        download_url: String,
+        sha256: String,
+    },
+    /// node → Hub: progress of an in-flight update. `node_id` comes from the
+    /// connection's hello, never from the frame's self-report, matching the
+    /// same-origin rule used by `SessionEventReport`.
+    UpdateStatus {
+        node_id: String,
+        phase: String,
+        error: Option<String>,
+    },
     Shutdown,
 }
 
@@ -409,6 +426,16 @@ mod tests {
             }),
             Command::ScanAgents(sample_scan_request()),
             Command::AgentScanReport(sample_scan_report()),
+            Command::UpdateRequest {
+                version: "0.9.0".to_owned(),
+                download_url: "https://example.test/fsnode-0.9.0".to_owned(),
+                sha256: "deadbeef".to_owned(),
+            },
+            Command::UpdateStatus {
+                node_id: "node-a".to_owned(),
+                phase: "downloading".to_owned(),
+                error: None,
+            },
             Command::Shutdown,
         ] {
             let frame = encode(&command).expect("encode command");
@@ -573,6 +600,63 @@ mod tests {
     }
 
     #[test]
+    fn update_command_wire_tags_and_round_trip() {
+        // Exact frames pin the snake_case tags and every field name/value. The
+        // protocol layer never inspects `download_url` — an unsafe scheme must
+        // survive the round trip byte-for-byte so the worker (not serde) is the
+        // single place that rejects it.
+        let cases: Vec<(Command, &str, &str)> = vec![
+            (
+                Command::UpdateRequest {
+                    version: "0.9.0".to_owned(),
+                    download_url: "https://example.test/fsnode-0.9.0".to_owned(),
+                    sha256: "deadbeef".to_owned(),
+                },
+                "update_request",
+                r#"{"command":"update_request","version":"0.9.0","download_url":"https://example.test/fsnode-0.9.0","sha256":"deadbeef"}"#,
+            ),
+            (
+                Command::UpdateRequest {
+                    version: "0.9.0".to_owned(),
+                    download_url: "file:///etc/passwd".to_owned(),
+                    sha256: "deadbeef".to_owned(),
+                },
+                "update_request",
+                r#"{"command":"update_request","version":"0.9.0","download_url":"file:///etc/passwd","sha256":"deadbeef"}"#,
+            ),
+            (
+                Command::UpdateStatus {
+                    node_id: "node-a".to_owned(),
+                    phase: "downloading".to_owned(),
+                    error: None,
+                },
+                "update_status",
+                r#"{"command":"update_status","node_id":"node-a","phase":"downloading","error":null}"#,
+            ),
+            (
+                Command::UpdateStatus {
+                    node_id: "node-b".to_owned(),
+                    phase: "error".to_owned(),
+                    error: Some("sha256 mismatch".to_owned()),
+                },
+                "update_status",
+                r#"{"command":"update_status","node_id":"node-b","phase":"error","error":"sha256 mismatch"}"#,
+            ),
+        ];
+
+        for (command, tag, expected_frame) in cases {
+            let frame = encode(&command).expect("encode update command");
+            assert!(
+                frame.contains(&format!(r#""command":"{tag}""#)),
+                "{tag} frame must carry the command tag: {frame}"
+            );
+            assert_eq!(frame, expected_frame, "{tag} wire shape must stay exact");
+            let decoded: Command = decode(&frame).expect("decode update command");
+            assert_eq!(decoded, command);
+        }
+    }
+
+    #[test]
     fn unknown_type_is_error_not_panic() {
         let result: Result<Command, ProtocolError> = decode(r#"{"command":"__unknown__"}"#);
         let error = result.expect_err("unknown command must fail");
@@ -593,6 +677,13 @@ mod tests {
             unknown_with_fields,
             Err(ProtocolError::UnknownType)
         ));
+
+        // An unknown update-shaped tag is ignored the same way — adding the two
+        // update variants must not make a future/unknown update command decode
+        // into a known one or crash the decoder.
+        let unknown_update: Result<Command, ProtocolError> =
+            decode(r#"{"command":"update_rollback","version":"1.0.0"}"#);
+        assert!(matches!(unknown_update, Err(ProtocolError::UnknownType)));
     }
 
     #[test]

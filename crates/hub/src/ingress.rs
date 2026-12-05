@@ -430,7 +430,13 @@ fn decide_command(
             }))
         }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
-        // ScanAgents, JoinAck and the Session* commands are Hub → node only.
+        // UpdateStatus arrives from a node and is handled in a later task;
+        // UpdateRequest, ScanAgents, JoinAck and the Session* commands are
+        // Hub → node only. A node sending one of those to the Hub is ignored
+        // rather than treated as fatal, matching the "unknown message does
+        // not crash" contract.
+        Ok(Command::UpdateStatus { .. }) => Ok(CommandDecision::Ignore),
+        Ok(Command::UpdateRequest { .. }) => Ok(CommandDecision::Ignore),
         // A node sending one to the Hub is ignored rather than treated as
         // fatal, matching the "unknown message does not crash" contract.
         Ok(Command::ScanAgents(_))
@@ -1386,6 +1392,33 @@ mod tests {
             &mut registered,
         )
         .expect("join ack ignored on ingress");
+        assert!(reply.is_none());
+        assert!(!stop);
+        // The two update commands are ignored on the ingress side in this
+        // milestone: UpdateRequest is Hub → node, and UpdateStatus handling
+        // lands with the Hub update task. Neither may be treated as fatal.
+        let (reply, stop) = handle_command(
+            Ok(Command::UpdateRequest {
+                version: "0.9.0".to_owned(),
+                download_url: "https://example.test/fsnode".to_owned(),
+                sha256: "deadbeef".to_owned(),
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect("update request ignored on ingress");
+        assert!(reply.is_none());
+        assert!(!stop);
+        let (reply, stop) = handle_command(
+            Ok(Command::UpdateStatus {
+                node_id: "node-a".to_owned(),
+                phase: "downloading".to_owned(),
+                error: None,
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect("update status ignored on ingress");
         assert!(reply.is_none());
         assert!(!stop);
         let scan_report = valid_scan_packet(&key_pair, &packet.hello.node_id);
