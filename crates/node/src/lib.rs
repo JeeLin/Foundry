@@ -34,6 +34,8 @@ pub enum NodeError {
     Protocol(String),
     /// Node update download, verification or state staging failed.
     Update(String),
+    /// Worker staged a verified update and handed off to the supervisor.
+    UpdateStaged,
 }
 
 impl std::fmt::Display for NodeError {
@@ -44,6 +46,7 @@ impl std::fmt::Display for NodeError {
             | Self::Transport(msg)
             | Self::Protocol(msg)
             | Self::Update(msg) => write!(f, "{msg}"),
+            Self::UpdateStaged => write!(f, "node update staged; supervisor handoff"),
         }
     }
 }
@@ -519,7 +522,13 @@ where
             // it against the connected Hub base before the worker validates
             // the scheme. `run_worker_update` owns the rest of the download
             // pipeline and never exits the process itself.
-            update::run_worker_update(&version, &download_url, &sha256, current_exe, hub_base).await
+            update::run_worker_update(&version, &download_url, &sha256, current_exe, hub_base)
+                .await?;
+            // A successful stage is an intentional worker→supervisor handoff,
+            // not a transport error. The main process maps this signal to
+            // NODE_UPDATE_EXIT_CODE and exits so the supervisor can replace
+            // the binary. `main.rs` owns that process exit side effect.
+            Err(NodeError::UpdateStaged)
         }
         _ => Ok(()),
     }
@@ -1542,6 +1551,65 @@ mod tests {
         .await
         .expect_err("unsafe update URL rejected");
         assert!(error.to_string().contains("unsafe update download URL"));
+    }
+
+    #[tokio::test]
+    async fn update_request_success_signals_worker_handoff() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut node, _hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let mut sessions = session::SessionManager::new();
+        let tmp = ScanTmp::new();
+        let exe = tmp.dir.join("fdnode");
+        fs::write(&exe, b"old fdnode").expect("write fake exe");
+        let body = b"new fdnode";
+        let digest = hex::encode(Sha256::digest(body));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake update hub");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let response_digest = digest.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept update request");
+            let mut request = vec![0u8; 4096];
+            let used = socket.read(&mut request).await.expect("read request");
+            assert!(used > 0, "request must not be empty");
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-SHA256: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+                response_digest
+            );
+            socket
+                .write_all(headers.as_bytes())
+                .await
+                .expect("write headers");
+            socket.write_all(body).await.expect("write body");
+            socket.flush().await.expect("flush response");
+        });
+        let frame = protocol::encode(&Command::UpdateRequest {
+            version: "0.9.0".to_owned(),
+            download_url: url,
+            sha256: digest,
+        })
+        .expect("encode UpdateRequest");
+        let error = handle_inbound_command(
+            &mut node,
+            Message::Text(frame.into()),
+            &key_pair,
+            &mut sessions,
+            &exe,
+            "http://127.0.0.1:1",
+        )
+        .await
+        .expect_err("successful stage must hand off to supervisor");
+        assert!(matches!(error, NodeError::UpdateStaged));
+        assert_eq!(error.to_string(), "node update staged; supervisor handoff");
+        server.await.expect("fake hub task");
     }
 
     #[test]

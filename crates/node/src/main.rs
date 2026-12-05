@@ -11,12 +11,14 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 #[cfg(not(test))]
+use node::update;
+#[cfg(not(test))]
 use node::{
     connect, hub_config_path, load_hub_config, perform_join, run_node_session, save_hub_config,
     scan_agents, HubConfig,
 };
 #[cfg(not(test))]
-use protocol::ScanAgentsRequest;
+use protocol::{ScanAgentsRequest, UpdatePhase};
 
 #[cfg(test)]
 use node::{connect, load_hub_config, perform_join, run_node_session, save_hub_config, HubConfig};
@@ -104,6 +106,7 @@ async fn run_key_join(
     )
 }
 
+#[cfg(test)]
 async fn run_default_session_with<F>(
     key_pair: &KeyPair,
     path: &Path,
@@ -132,8 +135,160 @@ where
     .await
 }
 
+#[cfg(test)]
 async fn run_default_session(key_pair: &KeyPair, path: &Path) -> Result<(), NodeError> {
     run_default_session_with(key_pair, path, |name| std::env::var(name)).await
+}
+
+/// Worker path: connect, prove health, publish the local commit signal and
+/// stay in the normal session loop until Hub closure or an update handoff.
+#[cfg(not(test))]
+async fn run_worker_session(key_pair: &KeyPair, path: &Path) -> Result<(), NodeError> {
+    let url = match load_hub_config(path)? {
+        Some(config) if !config.hub_url.trim().is_empty() => config.hub_url,
+        _ => hub_url_from(|name| std::env::var(name))?,
+    };
+    let capabilities = vec!["acp".to_owned(), "update".to_owned()];
+    let current_exe = std::env::current_exe()
+        .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))?;
+    let mut stream = connect(&url).await?;
+    send_hello_and_wait_ack(&mut stream, key_pair, &capabilities).await?;
+
+    // The supervisor starts a new worker only after replacing the binary.
+    // A successful hello is the local health signal; the WS frame is the
+    // Hub-facing projection of the same event.
+    let state_file = update::state_path(&current_exe);
+    if update::should_commit_state(&state_file)? {
+        update::commit_state(&state_file)?;
+        let status = protocol::encode(&Command::UpdateStatus {
+            node_id: identity::node_id(&key_pair.public_key()),
+            phase: UpdatePhase::Committed.as_str().to_owned(),
+            error: None,
+        })?;
+        stream
+            .send(Message::Text(status.into()))
+            .await
+            .map_err(|error| NodeError::Transport(format!("update status send failed: {error}")))?;
+    }
+
+    run_node_session(
+        &mut stream,
+        key_pair,
+        &capabilities,
+        Duration::from_secs(protocol::HEARTBEAT_INTERVAL_SECS),
+        &current_exe,
+        &url,
+    )
+    .await
+}
+
+#[cfg(not(test))]
+fn worker_mode() -> bool {
+    matches!(std::env::var("FDNODE_WORKER"), Ok(value) if value == "1")
+}
+
+#[cfg(not(test))]
+fn current_exe_path() -> Result<PathBuf, NodeError> {
+    std::env::current_exe()
+        .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))
+}
+
+#[cfg(not(test))]
+fn spawn_worker(exe: &Path, key_path: &Path) -> Result<std::process::Child, NodeError> {
+    std::process::Command::new(exe)
+        .env("FDNODE_WORKER", "1")
+        .env("FDNODE_KEY", key_path)
+        .spawn()
+        .map_err(|error| {
+            NodeError::Update(format!("cannot spawn worker {}: {error}", exe.display()))
+        })
+}
+
+#[cfg(not(test))]
+fn worker_exit_code(child: &mut std::process::Child) -> Result<i32, NodeError> {
+    let status = child
+        .wait()
+        .map_err(|error| NodeError::Update(format!("cannot wait for worker: {error}")))?;
+    status
+        .code()
+        .ok_or_else(|| NodeError::Update(format!("worker terminated without exit code: {status}")))
+}
+
+#[cfg(not(test))]
+fn stop_worker(child: &mut std::process::Child) {
+    if let Err(error) = child.kill() {
+        eprintln!("fdnode: 无法终止待回滚 worker：{error}。下一步：手动检查 fdnode 进程");
+    }
+    if let Err(error) = child.wait() {
+        eprintln!("fdnode: 无法回收待回滚 worker：{error}。下一步：手动检查 fdnode 进程");
+    }
+}
+
+#[cfg(not(test))]
+fn run_supervisor(path: &Path) -> Result<(), NodeError> {
+    let exe = current_exe_path()?;
+    let state_file = update::state_path(&exe);
+    let mut active = Some(spawn_worker(&exe, path)?);
+    loop {
+        let mut worker = active.take().ok_or_else(|| {
+            NodeError::Update("supervisor lost its worker before wait".to_owned())
+        })?;
+        let code = worker_exit_code(&mut worker)?;
+        match update::supervisor_action(code) {
+            update::SupervisorAction::Propagate(code) => {
+                eprintln!("fdnode: worker 退出码 {code}，交由服务管理器重启");
+                std::process::exit(code);
+            }
+            update::SupervisorAction::ApplyUpdate => {
+                let state = update::read_state(&state_file)?;
+                let backup = update::replace_and_stage(&exe, &state)?;
+                let mut new_worker = spawn_worker(&exe, path)?;
+                let mut attempt = 0u32;
+                let committed = loop {
+                    let phase = update::read_state(&state_file)?.phase.as_str();
+                    match update::health_outcome(phase, attempt, update::HEALTH_MAX_ATTEMPTS) {
+                        update::HealthOutcome::Committed => break true,
+                        update::HealthOutcome::Retry => {
+                            std::thread::sleep(update::HEALTH_POLL_INTERVAL);
+                            attempt += 1;
+                        }
+                        update::HealthOutcome::Failed => break false,
+                    }
+                };
+                if committed {
+                    active = Some(new_worker);
+                    continue;
+                }
+                stop_worker(&mut new_worker);
+                update::rollback(&exe, &backup, &state_file)?;
+                update::mark_failed(&state_file)?;
+                return Err(NodeError::Update(
+                    "update health check failed; rolled back".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn report_supervisor_error(error: &NodeError) {
+    eprintln!("fdnode: {error}。下一步：检查 Hub 可达性与 update-state.json");
+}
+
+/// The only place that turns the worker's staged-update signal into a process
+/// exit code. All decision logic lives in already-tested `node::update`.
+#[cfg(not(test))]
+fn exit_for_worker_result(result: Result<(), NodeError>) -> std::process::ExitCode {
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) if update::is_update_handoff(&error) => {
+            std::process::ExitCode::from(protocol::NODE_UPDATE_EXIT_CODE as u8)
+        }
+        Err(error) => {
+            eprintln!("fdnode: 连接 Hub 失败：{error}。下一步：运行 fdnode join 重新接入");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// Binary entry point. All logic under test lives in the `node` library crate;
@@ -178,7 +333,7 @@ fn main() -> std::process::ExitCode {
         };
     }
 
-    let result = if first.as_deref() == Some("join") {
+    if first.as_deref() == Some("join") {
         let (hub, token) = match parse_join_args(&mut args) {
             Ok(args) => args,
             Err(error) => {
@@ -188,32 +343,36 @@ fn main() -> std::process::ExitCode {
         };
         match tokio::runtime::Runtime::new() {
             Ok(runtime) => match runtime.block_on(run_key_join(&key_pair, &path, &hub, &token)) {
-                Ok(()) => return std::process::ExitCode::SUCCESS,
+                Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("fdnode: {}", join_failure_hint(&error));
-                    return std::process::ExitCode::FAILURE;
+                    std::process::ExitCode::FAILURE
                 }
             },
             Err(error) => {
                 eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试 join 命令");
-                return std::process::ExitCode::FAILURE;
+                std::process::ExitCode::FAILURE
             }
         }
     } else {
-        match tokio::runtime::Runtime::new() {
-            Ok(runtime) => runtime.block_on(run_default_session(&key_pair, &path)),
-            Err(error) => {
-                eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试启动");
-                return std::process::ExitCode::FAILURE;
+        if worker_mode() {
+            match tokio::runtime::Runtime::new() {
+                Ok(runtime) => {
+                    exit_for_worker_result(runtime.block_on(run_worker_session(&key_pair, &path)))
+                }
+                Err(error) => {
+                    eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试启动");
+                    std::process::ExitCode::FAILURE
+                }
             }
-        }
-    };
-
-    match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("fdnode: 连接 Hub 失败：{error}。下一步：运行 fdnode join 重新接入");
-            std::process::ExitCode::FAILURE
+        } else {
+            match run_supervisor(&path) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    report_supervisor_error(&error);
+                    std::process::ExitCode::FAILURE
+                }
+            }
         }
     }
 }

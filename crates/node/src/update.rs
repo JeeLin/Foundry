@@ -1,4 +1,4 @@
-//! Worker-side node update staging: download, SHA256 verification, state file.
+//! Node update staging and supervisor-side replacement primitives.
 //!
 //! Data flow: the Hub sends `UpdateRequest { download_url, sha256, .. }` where
 //! `download_url` is normally the root-relative `NODE_UPDATE_DOWNLOAD_PATH`
@@ -8,16 +8,17 @@
 //! `ws://` → `http://` and `wss://` → `https://`, then validates that the final
 //! URL is an absolute `http://` or `https://` URL before any network access.
 //! Absolute `http(s)://` URLs are accepted as-is; `file://`, `javascript:` and
-//! other relative paths are rejected. The worker never executes the binary and
-//! never exits the process: it stages a verified `<exe>.next.tmp` plus
-//! `update-state.json`, and the supervisor (subtask 5) acts on
-//! `NODE_UPDATE_EXIT_CODE`.
+//! other relative paths are rejected. The worker stages a verified
+//! `<exe>.next.tmp` plus `update-state.json` and exits with
+//! `NODE_UPDATE_EXIT_CODE`; the supervisor acts on that code, replaces the
+//! binary atomically, starts the new worker and watches the same state file
+//! for its local `Committed` health signal.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use protocol::{UpdatePhase, NODE_UPDATE_SHA256_FROM_HEADER};
+use protocol::{UpdatePhase, UpdateStateFile, NODE_UPDATE_SHA256_FROM_HEADER};
 use sha2::{Digest, Sha256};
 
 use crate::NodeError;
@@ -26,6 +27,185 @@ use crate::NodeError;
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upper bound on a staged binary, preventing an unbounded download.
 pub const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
+/// How many 500 ms polls a new worker gets to write `Committed`.
+pub const HEALTH_MAX_ATTEMPTS: u32 = 30;
+/// Poll interval for the supervisor's local health file.
+pub const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What a supervisor should do with a worker's exit code.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SupervisorAction {
+    /// Worker staged a verified update: replace the binary and start it.
+    ApplyUpdate,
+    /// Any other code: exit the supervisor with the same code.
+    Propagate(i32),
+}
+
+/// Outcome of one supervisor health-file poll.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HealthOutcome {
+    /// The new worker committed locally; the update is complete.
+    Committed,
+    /// Keep polling; the attempt budget is not exhausted yet.
+    Retry,
+    /// Attempt budget exhausted without a commit; roll back.
+    Failed,
+}
+
+/// Decide the supervisor action from a worker exit code. Pure function: all
+/// process effects (spawn/wait/exit) stay in `main.rs`.
+pub fn supervisor_action(exit_code: i32) -> SupervisorAction {
+    if exit_code == protocol::NODE_UPDATE_EXIT_CODE {
+        SupervisorAction::ApplyUpdate
+    } else {
+        SupervisorAction::Propagate(exit_code)
+    }
+}
+
+/// Decide the next health-polling step. `Committed` takes priority over the
+/// attempt budget: a commit observed on the last allowed poll is still a
+/// success.
+pub fn health_outcome(phase: &str, attempt: u32, max_attempts: u32) -> HealthOutcome {
+    if phase == UpdatePhase::Committed.as_str() {
+        HealthOutcome::Committed
+    } else if attempt >= max_attempts {
+        HealthOutcome::Failed
+    } else {
+        HealthOutcome::Retry
+    }
+}
+
+/// Worker phases in which a successful hello proves the new binary is healthy.
+pub fn should_commit_locally(phase: &str) -> bool {
+    matches!(
+        phase,
+        "requested" | "starting_new" | "replacing" | "restarting"
+    )
+}
+
+/// Decide whether the worker at `path` should write its local commit signal.
+/// A missing state file means no update is in flight.
+pub fn should_commit_state(path: &Path) -> Result<bool, NodeError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let state = read_state(path)?;
+    Ok(should_commit_locally(state.phase.as_str()))
+}
+
+/// Match the worker→supervisor handoff signal without exposing its payload.
+pub fn is_update_handoff(error: &NodeError) -> bool {
+    matches!(error, NodeError::UpdateStaged)
+}
+
+/// Fixed state-file name next to the active executable.
+pub fn state_path(current_exe: &Path) -> PathBuf {
+    let dir = current_exe.parent().unwrap_or_else(|| Path::new("."));
+    dir.join("update-state.json")
+}
+
+/// Backup path for the active executable, `<exe>.old`.
+pub fn old_path(current_exe: &Path) -> PathBuf {
+    let mut name = current_exe.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    current_exe.with_file_name(name)
+}
+
+/// Read and parse `update-state.json`.
+pub fn read_state(path: &Path) -> Result<UpdateStateFile, NodeError> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| NodeError::Update(format!("cannot read update state: {error}")))?;
+    serde_json::from_str(&text)
+        .map_err(|error| NodeError::Update(format!("cannot parse update state: {error}")))
+}
+
+/// Write `update-state.json` as pretty JSON.
+pub fn write_state(path: &Path, state: &UpdateStateFile) -> Result<(), NodeError> {
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|error| NodeError::Update(format!("cannot encode update state: {error}")))?;
+    fs::write(path, json)
+        .map_err(|error| NodeError::Update(format!("cannot write update state: {error}")))
+}
+
+/// Hash the staged binary and compare it with the expected digest (case
+/// insensitive). Returns the computed lowercase digest.
+pub fn verify_staged(path: &Path, expected_sha: &str) -> Result<String, NodeError> {
+    let bytes = fs::read(path)
+        .map_err(|error| NodeError::Update(format!("cannot read staged binary: {error}")))?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    if !digest.eq_ignore_ascii_case(expected_sha) {
+        return Err(NodeError::Update(format!(
+            "staged sha256 mismatch: expected {expected_sha}, got {digest}"
+        )));
+    }
+    Ok(digest)
+}
+
+/// Rename one binary path with a readable, path-bearing error.
+fn rename_binary(from: &Path, to: &Path) -> Result<(), NodeError> {
+    let context = format!("cannot rename {} to {}", from.display(), to.display());
+    fs::rename(from, to).map_err(|error| NodeError::Update(format!("{context}: {error}")))
+}
+
+/// Atomically replace the running binary with the verified staged file.
+///
+/// Cross-platform single strategy: rename the active exe to `<exe>.old`,
+/// then rename `<exe>.next.tmp` into its place. On Unix this is two atomic
+/// renames in the same directory; on Windows a running exe can be renamed
+/// but not overwritten in place, so the same sequence works there too.
+/// Any failure after the first rename restores `<exe>.old` before returning.
+pub fn replace_and_stage(
+    current_exe: &Path,
+    state: &UpdateStateFile,
+) -> Result<PathBuf, NodeError> {
+    let staged = PathBuf::from(&state.staged_path);
+    verify_staged(&staged, &state.sha256)?;
+    let backup = old_path(current_exe);
+    rename_binary(current_exe, &backup)?;
+    if let Err(error) = rename_binary(&staged, current_exe) {
+        rename_binary(&backup, current_exe)?;
+        return Err(error);
+    }
+    let mut next = state.clone();
+    next.rollback_path = backup.to_string_lossy().into_owned();
+    next.phase = UpdatePhase::Replacing;
+    if let Err(error) = write_state(&state_path(current_exe), &next) {
+        rename_binary(&backup, current_exe)?;
+        return Err(error);
+    }
+    Ok(backup)
+}
+
+/// Record the local health signal: the new worker connected and is healthy.
+pub fn commit_state(path: &Path) -> Result<(), NodeError> {
+    let mut state = read_state(path)?;
+    state.phase = UpdatePhase::Committed;
+    write_state(path, &state)
+}
+
+/// Restore the backup executable and record `RolledBack`.
+pub fn rollback(current_exe: &Path, old_exe: &Path, path: &Path) -> Result<(), NodeError> {
+    match fs::remove_file(current_exe) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(NodeError::Update(format!(
+                "cannot remove failed executable: {error}"
+            )))
+        }
+    }
+    rename_binary(old_exe, current_exe)?;
+    let mut state = read_state(path)?;
+    state.phase = UpdatePhase::RolledBack;
+    write_state(path, &state)
+}
+
+/// Record terminal update failure after the attempt budget is exhausted.
+pub fn mark_failed(path: &Path) -> Result<(), NodeError> {
+    let mut state = read_state(path)?;
+    state.phase = UpdatePhase::Failed;
+    write_state(path, &state)
+}
 
 /// The single source of truth for the worker → supervisor handoff exit code.
 pub fn update_exit_code() -> i32 {
@@ -193,12 +373,7 @@ pub async fn run_worker_update(
         sha256: digest,
         attempt: 0,
     };
-    let state_dir = current_exe.parent().unwrap_or_else(|| Path::new("."));
-    let state_path = state_dir.join("update-state.json");
-    let state_json = serde_json::to_string_pretty(&state)
-        .map_err(|error| NodeError::Update(format!("cannot encode update state: {error}")))?;
-    fs::write(&state_path, state_json)
-        .map_err(|error| NodeError::Update(format!("cannot write update state: {error}")))?;
+    write_state(&state_path(current_exe), &state)?;
 
     Ok(())
 }
@@ -206,14 +381,13 @@ pub async fn run_worker_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::UpdateStateFile;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 
-    static NEXT_PORT: AtomicU64 = AtomicU64::new(0);
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
     struct TestExe {
         dir: PathBuf,
@@ -222,8 +396,15 @@ mod tests {
 
     impl TestExe {
         fn new(name: &str) -> Self {
-            let seq = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("fdnode-update-{name}-{seq}"));
+            // Dimension 21: process id plus an in-process monotonic counter,
+            // never a human-readable label as the sole uniqueness key.
+            let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "fdnode-update-{}-{}-{}",
+                std::process::id(),
+                name,
+                seq
+            ));
             fs::create_dir_all(&dir).expect("create update test dir");
             let exe = dir.join("fdnode");
             fs::write(&exe, b"fake fdnode").expect("create fake executable");
@@ -236,6 +417,18 @@ mod tests {
 
         fn staged_path(&self) -> PathBuf {
             self.dir.join("fdnode.next.tmp")
+        }
+
+        fn state(&self, staged: &Path, digest: &str) -> UpdateStateFile {
+            UpdateStateFile {
+                phase: UpdatePhase::Requested,
+                target_version: "0.9.0".to_owned(),
+                old_version: "0.8.0".to_owned(),
+                staged_path: staged.to_string_lossy().into_owned(),
+                rollback_path: String::new(),
+                sha256: digest.to_owned(),
+                attempt: 7,
+            }
         }
     }
 
@@ -291,6 +484,313 @@ mod tests {
     fn state_from(path: &Path) -> UpdateStateFile {
         let text = fs::read_to_string(path).expect("read update state file");
         serde_json::from_str(&text).expect("parse update state file")
+    }
+
+    // -----------------------------------------------------------------------
+    // Pure decision functions (dimension: 100% branch coverage)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn supervisor_action_applies_update_for_protocol_exit_code() {
+        assert_eq!(protocol::NODE_UPDATE_EXIT_CODE, 99);
+        assert_eq!(
+            supervisor_action(protocol::NODE_UPDATE_EXIT_CODE),
+            SupervisorAction::ApplyUpdate
+        );
+    }
+
+    #[test]
+    fn supervisor_action_propagates_every_other_code() {
+        for code in [0, 1, 42] {
+            assert_eq!(supervisor_action(code), SupervisorAction::Propagate(code));
+        }
+    }
+
+    #[test]
+    fn health_outcome_committed_wins_over_exhausted_budget() {
+        assert_eq!(
+            health_outcome(UpdatePhase::Committed.as_str(), 30, 30),
+            HealthOutcome::Committed
+        );
+        assert_eq!(
+            health_outcome(UpdatePhase::Committed.as_str(), 31, 30),
+            HealthOutcome::Committed
+        );
+    }
+
+    #[test]
+    fn health_outcome_retries_below_budget_and_fails_at_budget() {
+        assert_eq!(
+            health_outcome(UpdatePhase::StartingNew.as_str(), 29, 30),
+            HealthOutcome::Retry
+        );
+        assert_eq!(
+            health_outcome(UpdatePhase::Replacing.as_str(), 30, 30),
+            HealthOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn should_commit_locally_accepts_in_flight_phases_only() {
+        for phase in ["requested", "starting_new", "replacing", "restarting"] {
+            assert!(should_commit_locally(phase), "{phase} must commit locally");
+        }
+        for phase in ["committed", "failed", "rolled_back", "idle", ""] {
+            assert!(!should_commit_locally(phase), "{phase} must not commit");
+        }
+    }
+
+    #[test]
+    fn should_commit_state_handles_missing_in_flight_and_terminal_states() {
+        let exe = TestExe::new("commit-decision");
+        assert!(!should_commit_state(&exe.state_path()).expect("missing state"));
+        for phase in ["requested", "starting_new", "replacing", "restarting"] {
+            let mut state = exe.state(&exe.staged_path(), "abc");
+            state.phase = serde_json::from_str(&format!("\"{phase}\"")).expect("parse phase");
+            write_state(&exe.state_path(), &state).expect("write state");
+            assert!(should_commit_state(&exe.state_path()).expect("in-flight state"));
+        }
+        let mut terminal = exe.state(&exe.staged_path(), "abc");
+        terminal.phase = UpdatePhase::Failed;
+        write_state(&exe.state_path(), &terminal).expect("write terminal state");
+        assert!(!should_commit_state(&exe.state_path()).expect("terminal state"));
+        fs::write(exe.state_path(), b"not json").expect("write malformed state");
+        assert!(should_commit_state(&exe.state_path())
+            .expect_err("malformed state")
+            .to_string()
+            .contains("cannot parse update state"));
+    }
+
+    #[test]
+    fn is_update_handoff_matches_only_worker_staged_signal() {
+        assert!(is_update_handoff(&NodeError::UpdateStaged));
+        assert!(!is_update_handoff(&NodeError::Update("other".to_owned())));
+        assert!(!is_update_handoff(&NodeError::Transport(
+            "closed".to_owned()
+        )));
+    }
+
+    // -----------------------------------------------------------------------
+    // Filesystem primitives (real tempdirs)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn state_and_old_paths_are_derived_from_executable_path() {
+        let exe = TestExe::new("paths");
+        assert_eq!(state_path(&exe.exe), exe.dir.join("update-state.json"));
+        assert_eq!(old_path(&exe.exe), exe.dir.join("fdnode.old"));
+        // A path with no parent falls back to the current directory.
+        assert_eq!(
+            state_path(Path::new("")),
+            PathBuf::from("./update-state.json")
+        );
+        assert_eq!(old_path(Path::new("")), PathBuf::from(".old"));
+    }
+
+    #[test]
+    fn write_state_then_read_state_round_trips_every_field() {
+        let exe = TestExe::new("roundtrip");
+        let staged = exe.staged_path();
+        let state = exe.state(&staged, "abcdef");
+        write_state(&exe.state_path(), &state).expect("write state");
+        let read = read_state(&exe.state_path()).expect("read state");
+        assert_eq!(read, state);
+        assert_eq!(read.phase, UpdatePhase::Requested);
+        assert_eq!(read.target_version, "0.9.0");
+        assert_eq!(read.old_version, "0.8.0");
+        assert_eq!(read.staged_path, staged.to_string_lossy());
+        assert_eq!(read.rollback_path, "");
+        assert_eq!(read.sha256, "abcdef");
+        assert_eq!(read.attempt, 7);
+    }
+
+    #[test]
+    fn read_state_reports_missing_and_malformed_files() {
+        let exe = TestExe::new("read-state-errors");
+        let missing = read_state(&exe.state_path()).expect_err("missing state file");
+        assert!(missing.to_string().contains("cannot read update state"));
+        fs::write(exe.state_path(), b"not json").expect("write malformed state");
+        let malformed = read_state(&exe.state_path()).expect_err("malformed state file");
+        assert!(malformed.to_string().contains("cannot parse update state"));
+    }
+
+    #[test]
+    fn write_state_reports_unwritable_path() {
+        let exe = TestExe::new("write-state-error");
+        fs::create_dir(exe.dir.join("blocked")).expect("create blocking directory");
+        let error = write_state(
+            &exe.dir.join("blocked"),
+            &exe.state(&exe.staged_path(), "abc"),
+        )
+        .expect_err("directory is not a state file");
+        assert!(error.to_string().contains("cannot write update state"));
+    }
+
+    #[test]
+    fn verify_staged_accepts_matching_digest_ignoring_case() {
+        let exe = TestExe::new("verify-ok");
+        let staged = exe.staged_path();
+        fs::write(&staged, b"new fdnode binary").expect("write staged binary");
+        let expected = hex::encode(Sha256::digest(b"new fdnode binary"));
+        assert_eq!(
+            verify_staged(&staged, &expected.to_uppercase()).expect("matching digest"),
+            expected
+        );
+    }
+
+    #[test]
+    fn verify_staged_reports_mismatch_and_missing_file() {
+        let exe = TestExe::new("verify-errors");
+        let staged = exe.staged_path();
+        fs::write(&staged, b"new fdnode binary").expect("write staged binary");
+        let digest = hex::encode(Sha256::digest(b"new fdnode binary"));
+        let error = verify_staged(
+            &staged,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .expect_err("mismatched digest");
+        let message = error.to_string();
+        assert!(message
+            .contains("expected 0000000000000000000000000000000000000000000000000000000000000000"));
+        assert!(message.contains(&format!("got {digest}")));
+        let missing =
+            verify_staged(&exe.dir.join("missing.bin"), &digest).expect_err("staged file missing");
+        assert!(missing.to_string().contains("cannot read staged binary"));
+    }
+
+    #[test]
+    fn replace_and_stage_installs_new_binary_and_records_backup() {
+        let exe = TestExe::new("replace-ok");
+        let staged = exe.staged_path();
+        fs::write(&staged, b"new fdnode").expect("write staged binary");
+        let digest = hex::encode(Sha256::digest(b"new fdnode"));
+        let state = exe.state(&staged, &digest);
+        let backup = replace_and_stage(&exe.exe, &state).expect("replace binary");
+        assert_eq!(backup, exe.dir.join("fdnode.old"));
+        assert_eq!(fs::read(&exe.exe).expect("new exe"), b"new fdnode");
+        assert_eq!(fs::read(&backup).expect("backup exe"), b"fake fdnode");
+        let after = read_state(&exe.state_path()).expect("updated state");
+        assert_eq!(after.phase, UpdatePhase::Replacing);
+        assert_eq!(after.rollback_path, backup.to_string_lossy());
+        assert_eq!(after.target_version, "0.9.0");
+        assert_eq!(after.sha256, digest);
+        assert_eq!(after.attempt, 7);
+    }
+
+    #[test]
+    fn replace_and_stage_rejects_unverified_binary_without_touching_exe() {
+        let exe = TestExe::new("replace-unverified");
+        let staged = exe.staged_path();
+        fs::write(&staged, b"untrusted").expect("write staged binary");
+        let state = exe.state(&staged, "0000");
+        let error = replace_and_stage(&exe.exe, &state).expect_err("digest mismatch");
+        assert!(error.to_string().contains("staged sha256 mismatch"));
+        assert_eq!(fs::read(&exe.exe).expect("exe unchanged"), b"fake fdnode");
+        assert!(!old_path(&exe.exe).exists());
+        assert!(!exe.state_path().exists());
+    }
+
+    #[test]
+    fn replace_and_stage_reports_missing_exe_without_backup() {
+        let exe = TestExe::new("replace-missing-exe");
+        let staged = exe.staged_path();
+        fs::write(&staged, b"new fdnode").expect("write staged binary");
+        let digest = hex::encode(Sha256::digest(b"new fdnode"));
+        let state = exe.state(&staged, &digest);
+        let missing_exe = exe.dir.join("no-such-exe");
+        let error = replace_and_stage(&missing_exe, &state).expect_err("exe missing");
+        assert!(error.to_string().contains("cannot rename"));
+        assert!(!old_path(&missing_exe).exists());
+    }
+
+    #[test]
+    fn replace_and_stage_rolls_back_when_second_rename_fails() {
+        let exe = TestExe::new("replace-second-rename");
+        // Point staged at the live exe: after the first rename the staged
+        // path no longer exists, exercising the second-rename failure and
+        // its restore side without any OS-specific file lock.
+        let digest = hex::encode(Sha256::digest(b"fake fdnode"));
+        let state = exe.state(&exe.exe, &digest);
+        let error = replace_and_stage(&exe.exe, &state).expect_err("staged vanished");
+        assert!(error.to_string().contains("cannot rename"));
+        assert_eq!(fs::read(&exe.exe).expect("exe restored"), b"fake fdnode");
+        assert!(!old_path(&exe.exe).exists());
+    }
+
+    #[test]
+    fn replace_and_stage_rolls_back_when_state_write_fails() {
+        let exe = TestExe::new("replace-state-write");
+        let staged = exe.staged_path();
+        fs::write(&staged, b"new fdnode").expect("write staged binary");
+        fs::create_dir(exe.state_path()).expect("block state file with a directory");
+        let digest = hex::encode(Sha256::digest(b"new fdnode"));
+        let state = exe.state(&staged, &digest);
+        let error = replace_and_stage(&exe.exe, &state).expect_err("state write failed");
+        assert!(error.to_string().contains("cannot write update state"));
+        assert_eq!(fs::read(&exe.exe).expect("exe restored"), b"fake fdnode");
+        assert!(!old_path(&exe.exe).exists());
+    }
+
+    #[test]
+    fn commit_state_preserves_all_other_fields() {
+        let exe = TestExe::new("commit");
+        let mut state = exe.state(&exe.staged_path(), "abc123");
+        state.rollback_path = "/tmp/fdnode.old".to_owned();
+        write_state(&exe.state_path(), &state).expect("write requested state");
+        commit_state(&exe.state_path()).expect("commit state");
+        let committed = read_state(&exe.state_path()).expect("read committed state");
+        state.phase = UpdatePhase::Committed;
+        assert_eq!(committed, state);
+    }
+
+    #[test]
+    fn rollback_restores_old_exe_and_records_phase() {
+        let exe = TestExe::new("rollback");
+        fs::write(&exe.exe, b"failed new fdnode").expect("write failed exe");
+        let backup = old_path(&exe.exe);
+        fs::write(&backup, b"fake fdnode").expect("write backup");
+        write_state(&exe.state_path(), &exe.state(&exe.staged_path(), "abc")).expect("write state");
+        rollback(&exe.exe, &backup, &exe.state_path()).expect("rollback");
+        assert_eq!(fs::read(&exe.exe).expect("restored exe"), b"fake fdnode");
+        assert!(!backup.exists());
+        assert_eq!(
+            read_state(&exe.state_path())
+                .expect("rolled-back state")
+                .phase,
+            UpdatePhase::RolledBack
+        );
+    }
+
+    #[test]
+    fn rollback_handles_missing_exe_and_reports_unremovable_exe() {
+        let exe = TestExe::new("rollback-errors");
+        let backup = old_path(&exe.exe);
+        fs::write(&backup, b"fake fdnode").expect("write backup");
+        write_state(&exe.state_path(), &exe.state(&exe.staged_path(), "abc")).expect("write state");
+        // No live exe: the NotFound branch is a no-op and the backup restores.
+        fs::remove_file(&exe.exe).expect("remove exe");
+        rollback(&exe.exe, &backup, &exe.state_path()).expect("rollback missing exe");
+        assert_eq!(fs::read(&exe.exe).expect("restored exe"), b"fake fdnode");
+
+        // A directory at the exe path cannot be removed as a file; rollback
+        // must report that instead of swallowing it.
+        fs::remove_file(&exe.exe).expect("remove restored exe");
+        fs::create_dir(&exe.exe).expect("create directory at exe path");
+        let error = rollback(&exe.exe, &backup, &exe.state_path()).expect_err("unremovable exe");
+        assert!(error
+            .to_string()
+            .contains("cannot remove failed executable"));
+    }
+
+    #[test]
+    fn mark_failed_records_terminal_phase() {
+        let exe = TestExe::new("mark-failed");
+        write_state(&exe.state_path(), &exe.state(&exe.staged_path(), "abc")).expect("write state");
+        mark_failed(&exe.state_path()).expect("mark failed");
+        assert_eq!(
+            read_state(&exe.state_path()).expect("failed state").phase,
+            UpdatePhase::Failed
+        );
     }
 
     #[test]
