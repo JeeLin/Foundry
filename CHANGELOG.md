@@ -23,9 +23,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hub-image-inputs` artifact 上传 `path: dist/` 与下载 `path: dist` 对齐，修复 build-image 校验必失败、release 链被阻断。
 - Rust 覆盖率 14850/14850 = 100%，前端 370 测试 100% 覆盖。
 
-### English
+### Added
 
-Added: session import via ACP session/list + session/resume (metadata only, no private DB reads or history replay) gated on agent capabilities, read-only trace view with tool-call cards and side-bar permission UI, Hub-hosted node binaries endpoint with all-platform release artifacts, one-click install scripts for Linux/macOS/Windows with SHA256 verification. Fixed: 27 milestone bugs across 5 review rounds (error events carrying real Hub session_id, decode failures terminating agent child processes, 500 error bodies surfaced end-to-end, `sh -s`→`bash -s`, precise fsnode chmod, artifact path alignment unblocking release); Rust 14850/14850 and frontend 370 tests at 100% coverage.
+- Session import: import an agent's existing sessions via ACP `session/list` + `session/resume` (list metadata is read-only, no private database reads, no history replay); the import entry is gated on the agent's capability three-state check.
+- Read-only trace view: inspect an imported session's event stream (tool-call cards with all five elements, human-readable causes on error events); side-bar permission requests are answered locally.
+- Hub-hosted node binaries: the `/api/node-binary` endpoint with all-platform artifacts for Linux (amd64/arm64 musl), Windows and macOS; the release build's `hub-image-inputs` ingests `dist/node-binaries/`.
+- One-click install scripts: `install.sh` for Linux/macOS and `install.ps1` for Windows, downloading from the current Hub with `X-SHA256` verification; the binary name is unified as `fdnode`.
+
+### Fixed
+
+- Fixed 27 milestone bugs across five review rounds: import/list error events carry the real Hub `session_id` after ingress validation and reach the user; `import_session` decode failures explicitly terminate the agent child process; 500 error bodies surface end-to-end to the frontend.
+- The one-click install command changes from `sh -s` to `bash -s` (the script is Bash-only and always fails under dash); the Dockerfile chmod matches `fdnode`/`fdnode.exe` precisely.
+- The `hub-image-inputs` artifact's upload `path: dist/` and download `path: dist` are aligned, fixing the build-image verification failure that blocked the release chain.
+- Rust coverage stands at 14850/14850 = 100%, and all 370 frontend tests pass at 100% coverage.
 
 ## [0.7.0] - 2026-12-04
 
@@ -48,9 +58,24 @@ Added: session import via ACP session/list + session/resume (metadata only, no p
 - mise run cli 参数原样透传给 fdcli，热更新拆为独立 cli-watch。
 - Rust 覆盖率 12697/12697 = 100%，前端 337 测试 100% 覆盖。
 
-### English
+### Added
 
-Added: ACP session methods, protocol session frames, Hub session API with SQLite persistence, conversation workspace wired to live sessions with HTTP polling, tool call cards, multi-node routing, login password toggle and first-run guidance. Changed: local permission policy with string optionId, cancel as notification, HTTP polling instead of WebSocket. Fixed: 68 review bugs including the v0.6.0 CI Windows timeout blocking releases; mise run cli passthrough.
+- Sessions and conversation: ACP `session/new` / `session/prompt` / `session/cancel` method projections, protocol session command frames, Hub session API (create / prompt / cancel / close / event stream), SQLite session and event persistence.
+- Conversation page wiring: real session creation, incremental polling every 800 ms via `after=seq`, Enter to send / Shift+Enter for newline / IME interception, tool-call cards with all five elements (name / input / output / duration / outcome; a missing duration shows "—").
+- Precise multi-node routing: new sessions carry `node_id`, Hub routes by `(node_id, agent_id)`, orphaned sessions are compensating-deleted if queueing fails.
+- Login page improvements: password visibility toggle (reusing `PasswordToggle`), Enter-to-submit hint, bordered alert error block, single source for first-run token guidance, simplified repeated branding on the card.
+
+### Changed
+
+- Permission confirmation goes through a local injection policy; `default_policy`'s `optionId` uses a string ID; cancel is a notification and does not fabricate a response.
+- The new-session form hides and points to the device overview when no agent exists; the conversation empty-state copy points only to device onboarding.
+- Incremental fetch changes from WebSocket to HTTP polling (user decision: single-user self-host reuses cookie auth, `/ws` is reserved for node traffic).
+
+### Fixed
+
+- Fixed 68 review bugs (including the v0.6.0 CI Windows test-desktop 20-minute timeout that blocked release).
+- `mise run cli` passes arguments through to the node binary verbatim; hot reload is split into a separate `cli-watch` task.
+- Rust coverage stands at 12697/12697 = 100%, and all 337 frontend tests pass at 100% coverage.
 
 ## [0.6.0] - 2026-12-03
 
