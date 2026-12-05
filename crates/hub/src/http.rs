@@ -22,7 +22,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use storage::{
-    AgentScan, Binding, Device, Execution, Project, Session, Storage, StorageError, Task,
+    AgentScan, Binding, Device, Execution, NewEvent, Project, Session, Storage, StorageError, Task,
 };
 use tokio::sync::mpsc;
 use tower_cookies::cookie::time::Duration;
@@ -105,8 +105,7 @@ const NODE_BINARY_FILENAME_WINDOWS: &str = "fdnode.exe";
 /// Deterministic prefix for Hub-generated stage-1 resource ids. The nanosecond
 /// component keeps ids unique within one millisecond without a UUID dependency.
 const STAGE1_ID_PREFIX: &str = "fd-stage1";
-/// Directory inside a project's fixed root that holds per-task worktrees until
-/// subtask 4 defines the final binding layout.
+/// Directory inside a project's fixed root that holds per-execution worktrees.
 const WORKTREE_DIR: &str = ".worktrees";
 const PROJECT_NOT_FOUND: &str = "项目不存在";
 const PROJECT_ARCHIVED: &str = "项目已归档，不能继续写入";
@@ -127,6 +126,15 @@ const NODE_OFFLINE: &str = "目标设备不在线，任务未下发";
 const SHAPE_INVALID: &str = "项目形态无效";
 const ARCHIVE_CONFLICT: &str = "项目已归档，不能重复归档";
 const STAGE1_STATUS_INVALID: &str = "项目状态无效";
+const BINDING_NODE_REQUIRED: &str = "设备 node_id 不能为空";
+const BINDING_ROOT_REQUIRED: &str = "固定根目录不能为空";
+const BINDING_NODE_NOT_FOUND: &str = "设备不存在";
+const BINDING_NODE_OFFLINE: &str = "目标设备不在线，不能绑定";
+const BINDING_CONFLICT: &str = "该设备已绑定到其他固定目录";
+const PUSHED_COMMIT_REQUIRED: &str = "迁移到中心式必须记录已推送 commit";
+const SHAPE_MIGRATION_NOT_ALLOWED: &str = "只有隔离式项目可以迁移到中心式";
+const SHAPE_EVENT_KIND: &str = "project_shape_migrated";
+const SHAPE_EVENT_NODE: &str = "hub";
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
 
@@ -380,6 +388,50 @@ struct ExecutionListPayload {
     executions: Vec<ExecutionPayload>,
 }
 
+#[derive(Debug, Deserialize)]
+struct BindingRequest {
+    node_id: String,
+    root_path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct BindingPayload {
+    binding_id: String,
+    project_id: String,
+    node_id: String,
+    root_path: String,
+    created_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct BindingListPayload {
+    bindings: Vec<BindingPayload>,
+}
+
+enum BindingWrite {
+    Created(Binding),
+    Unchanged(Binding),
+    Conflict,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShapeRequest {
+    #[serde(default)]
+    shape: String,
+    pushed_commit: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ShapeMigrationPayload {
+    project_id: String,
+    name: String,
+    shape: String,
+    status: String,
+    created_at: i64,
+    archived_at: Option<i64>,
+    pushed_commit: String,
+}
+
 #[derive(Serialize)]
 struct AgentListPayload {
     agents: Vec<AgentPayload>,
@@ -587,6 +639,11 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
             get(project_tasks).post(create_task),
         )
         .route("/api/projects/{project_id}/archive", post(archive_project))
+        .route(
+            "/api/projects/{project_id}/bindings",
+            get(project_bindings).post(create_binding),
+        )
+        .route("/api/projects/{project_id}/shape", post(migrate_shape))
         .route("/api/tasks/{task_id}/assign", post(assign_task))
         .route("/api/tasks/{task_id}/retry", post(retry_task))
         .route("/api/tasks/{task_id}/executions", get(task_executions))
@@ -1165,6 +1222,159 @@ async fn archive_project(
     }
 }
 
+/// List the fixed `(project, node)` roots. The project is resolved through the
+/// same active-project gate as task creation, so archived or malformed projects
+/// cannot expose configuration through a secondary route.
+async fn project_bindings(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(project_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    if let Err(response) = active_project(&state, &project_id) {
+        return *response;
+    }
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| storage.list_bindings(&project_id),
+        storage_error,
+    );
+    match result {
+        Ok(bindings) => Json(BindingListPayload {
+            bindings: bindings.into_iter().map(binding_payload).collect(),
+        })
+        .into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// Bind an online device to one immutable root for this project. A repeated
+/// request with the same root is idempotent; a different root is rejected
+/// instead of moving an existing worktree base under running tasks.
+async fn create_binding(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(project_id): Path<String>,
+    cookies: Cookies,
+    Json(request): Json<BindingRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    if let Err(response) = active_project(&state, &project_id) {
+        return *response;
+    }
+    let node_id = request.node_id.trim();
+    if node_id.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, BINDING_NODE_REQUIRED);
+    }
+    let root_path = request.root_path.trim();
+    if root_path.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, BINDING_ROOT_REQUIRED);
+    }
+    http_try!(visible_device(&state, now, node_id));
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| match storage.get_binding(&project_id, node_id)? {
+            Some(existing) if existing.cwd == root_path => Ok(BindingWrite::Unchanged(existing)),
+            Some(_) => Ok(BindingWrite::Conflict),
+            None => {
+                let binding = Binding {
+                    binding_id: stage1_id("binding", now),
+                    project_id: project_id.clone(),
+                    node_id: node_id.to_owned(),
+                    cwd: root_path.to_owned(),
+                    created_at: now,
+                };
+                storage.insert_binding(&binding)?;
+                Ok(BindingWrite::Created(binding))
+            }
+        },
+        storage_error,
+    );
+    match result {
+        Ok(BindingWrite::Created(binding)) => Json(binding_payload(binding)).into_response(),
+        Ok(BindingWrite::Unchanged(binding)) => Json(binding_payload(binding)).into_response(),
+        Ok(BindingWrite::Conflict) => json_error(StatusCode::CONFLICT, BINDING_CONFLICT),
+        Err(response) => *response,
+    }
+}
+
+/// Allow `isolated -> center` only when the caller can name the commit it has
+/// already pushed. The commit is written as an event before the shape column
+/// changes, so a migration without an audit record is impossible.
+async fn migrate_shape(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(project_id): Path<String>,
+    cookies: Cookies,
+    Json(request): Json<ShapeRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let project = http_try!(active_project(&state, &project_id));
+    if request.shape != protocol::stage1::PROJECT_SHAPE_CENTER {
+        return json_error(StatusCode::BAD_REQUEST, SHAPE_INVALID);
+    }
+    let pushed_commit = request
+        .pushed_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(pushed_commit) = pushed_commit else {
+        return json_error(StatusCode::BAD_REQUEST, PUSHED_COMMIT_REQUIRED);
+    };
+    if project.shape != protocol::stage1::PROJECT_SHAPE_ISOLATED {
+        return json_error(StatusCode::CONFLICT, SHAPE_MIGRATION_NOT_ALLOWED);
+    }
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| {
+            let event = NewEvent {
+                session_id: project_id.clone(),
+                node_id: SHAPE_EVENT_NODE.to_owned(),
+                kind: SHAPE_EVENT_KIND.to_owned(),
+                payload_json: serde_json::json!({
+                    "project_id": project_id,
+                    "from": protocol::stage1::PROJECT_SHAPE_ISOLATED,
+                    "to": request.shape,
+                    "pushed_commit": pushed_commit,
+                })
+                .to_string(),
+                fd_started_at: Some(now),
+                fd_finished_at: Some(now),
+            };
+            storage.append_event(&event)?;
+            storage
+                .storage_conn()
+                .execute(
+                    "UPDATE project SET shape = ?1 WHERE project_id = ?2",
+                    [request.shape.as_str(), project_id.as_str()],
+                )
+                .map_err(storage::StorageError::Query)?;
+            Ok(())
+        },
+        storage_error,
+    );
+    match result {
+        Ok(()) => Json(ShapeMigrationPayload {
+            project_id: project.project_id,
+            name: project.name,
+            shape: request.shape,
+            status: project.status,
+            created_at: project.created_at,
+            archived_at: project.archived_at,
+            pushed_commit: pushed_commit.to_owned(),
+        })
+        .into_response(),
+        Err(response) => *response,
+    }
+}
+
 /// Find a task without trusting a client-supplied project id. Storage exposes
 /// ownership-scoped reads but no bare `get_task`, so the project list is the
 /// authoritative index; a task can only be found through its real owner.
@@ -1339,6 +1549,63 @@ fn project_payload(project: Project) -> ProjectPayload {
         status: project.status,
         created_at: project.created_at,
         archived_at: project.archived_at,
+    }
+}
+
+fn binding_payload(binding: Binding) -> BindingPayload {
+    BindingPayload {
+        binding_id: binding.binding_id,
+        project_id: binding.project_id,
+        node_id: binding.node_id,
+        root_path: binding.cwd,
+        created_at: binding.created_at,
+    }
+}
+
+/// Resolve a project through the one active-status gate shared by all stage-1
+/// writes. Unknown, archived and malformed rows get distinct, stable errors.
+fn active_project(state: &AppState, project_id: &str) -> Result<Project, HttpError> {
+    let project = with_storage(
+        state.storage.lock(),
+        |storage| storage.get_project(project_id),
+        storage_error,
+    )?;
+    match project {
+        None => Err(Box::new(json_error(
+            StatusCode::NOT_FOUND,
+            PROJECT_NOT_FOUND,
+        ))),
+        Some(project) if project.status == protocol::stage1::PROJECT_STATUS_ARCHIVED => {
+            Err(Box::new(json_error(StatusCode::CONFLICT, PROJECT_ARCHIVED)))
+        }
+        Some(project) if protocol::stage1::ProjectStatus::from_wire(&project.status).is_none() => {
+            Err(Box::new(json_error(
+                StatusCode::CONFLICT,
+                STAGE1_STATUS_INVALID,
+            )))
+        }
+        Some(project) => Ok(project),
+    }
+}
+
+/// Verify a binding target from storage, never from the request alone. This
+/// mirrors the devices list: the node must exist and have a recent heartbeat.
+fn visible_device(state: &AppState, now: i64, node_id: &str) -> Result<(), HttpError> {
+    let devices = with_storage(
+        state.storage.lock(),
+        |storage| storage.list_devices(),
+        storage_error,
+    )?;
+    match devices.into_iter().find(|device| device.node_id == node_id) {
+        Some(device) if device_status(&device, now) == storage::DEVICE_STATUS_ONLINE => Ok(()),
+        Some(_) => Err(Box::new(json_error(
+            StatusCode::CONFLICT,
+            BINDING_NODE_OFFLINE,
+        ))),
+        None => Err(Box::new(json_error(
+            StatusCode::NOT_FOUND,
+            BINDING_NODE_NOT_FOUND,
+        ))),
     }
 }
 
@@ -3565,6 +3832,401 @@ mod tests {
             .expect("get task");
         assert_eq!(stored.state, protocol::stage1::TASK_STATE_FAILED);
         assert_eq!(stored.failure_reason.as_deref(), Some("node lost"));
+    }
+
+    #[tokio::test]
+    async fn binding_endpoints_cover_fixed_root_and_project_isolation() {
+        let now = 1_700_000_100_000;
+        let fixture = fixture_with_clock(Arc::new(move || Ok(now)));
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        let online = setup_online_device(&fixture, now, &["copilot"]).await;
+        insert_project_row(&fixture, &sample_project("project-bound"));
+        insert_project_row(&fixture, &sample_project("project-other"));
+        let unknown = Device {
+            node_id: "node-missing".to_owned(),
+            ..online.clone()
+        };
+        let mut offline = online.clone();
+        offline.node_id = "node-offline".to_owned();
+        offline.status = storage::DEVICE_STATUS_OFFLINE.to_owned();
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .upsert_device(&offline)
+            .expect("upsert offline");
+
+        const URI: &str = "/api/projects/project-bound/bindings";
+        const OTHER_URI: &str = "/api/projects/project-other/bindings";
+
+        let response = fixture.request(Method::GET, URI, "", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"node_id": online.node_id, "root_path": "/srv/atlas"})
+                    .to_string(),
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = fixture.request(Method::GET, URI, "", Some(&session)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["bindings"], serde_json::json!([]));
+
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"node_id": "  ", "root_path": "/srv/atlas"}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], BINDING_NODE_REQUIRED);
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"node_id": online.node_id, "root_path": "   "}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], BINDING_ROOT_REQUIRED);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"node_id": unknown.node_id, "root_path": "/srv/atlas"})
+                    .to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], BINDING_NODE_NOT_FOUND);
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"node_id": offline.node_id, "root_path": "/srv/atlas"})
+                    .to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], BINDING_NODE_OFFLINE);
+
+        let body = serde_json::json!({
+            "node_id": format!("  {}  ", online.node_id),
+            "root_path": "  /srv/atlas  ",
+        })
+        .to_string();
+        let response = fixture
+            .request(Method::POST, URI, &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created = body_json(response).await;
+        assert_eq!(created["project_id"], "project-bound");
+        assert_eq!(created["node_id"], "node-1");
+        assert_eq!(created["root_path"], "/srv/atlas");
+        assert!(created["binding_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        assert_eq!(created["created_at"], now);
+
+        let response = fixture
+            .request(Method::POST, URI, &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await, created);
+
+        let response = fixture.request(Method::GET, URI, "", Some(&session)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["bindings"],
+            serde_json::json!([created])
+        );
+
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"node_id": online.node_id, "root_path": "/srv/moved"})
+                    .to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], BINDING_CONFLICT);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                OTHER_URI,
+                &serde_json::json!({"node_id": online.node_id, "root_path": "/srv/other"})
+                    .to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["project_id"], "project-other");
+        let response = fixture
+            .request(Method::GET, OTHER_URI, "", Some(&session))
+            .await;
+        assert_eq!(
+            body_json(response).await["bindings"][0]["root_path"],
+            "/srv/other"
+        );
+        let response = fixture.request(Method::GET, URI, "", Some(&session)).await;
+        assert_eq!(
+            body_json(response).await["bindings"][0]["root_path"],
+            "/srv/atlas"
+        );
+
+        let response = fixture
+            .request(
+                Method::GET,
+                "/api/projects/project-missing/bindings",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], PROJECT_NOT_FOUND);
+        set_project_status(
+            &fixture,
+            "project-bound",
+            protocol::stage1::PROJECT_STATUS_ARCHIVED,
+        );
+        let response = fixture.request(Method::GET, URI, "", Some(&session)).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], PROJECT_ARCHIVED);
+        let response = fixture
+            .request(Method::POST, URI, &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], PROJECT_ARCHIVED);
+        set_project_status(&fixture, "project-bound", "quarantined");
+        let response = fixture.request(Method::GET, URI, "", Some(&session)).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
+        let response = fixture
+            .request(Method::POST, URI, &body, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
+    }
+
+    #[tokio::test]
+    async fn shape_migration_records_pushed_commit_and_rejects_invalid_transitions() {
+        let now = 1_700_000_100_000;
+        let fixture = fixture_with_clock(Arc::new(move || Ok(now)));
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        let mut isolated = sample_project("project-isolated");
+        isolated.shape = protocol::stage1::PROJECT_SHAPE_ISOLATED.to_owned();
+        insert_project_row(&fixture, &isolated);
+        insert_project_row(&fixture, &sample_project("project-centered"));
+        const URI: &str = "/api/projects/project-isolated/shape";
+        let valid = serde_json::json!({
+            "shape": protocol::stage1::PROJECT_SHAPE_CENTER,
+            "pushed_commit": "abc123",
+        })
+        .to_string();
+
+        let response = fixture.request(Method::POST, URI, &valid, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = fixture
+            .request(Method::POST, URI, &valid, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let migrated = body_json(response).await;
+        assert_eq!(migrated["project_id"], "project-isolated");
+        assert_eq!(migrated["name"], "Atlas");
+        assert_eq!(migrated["shape"], "center");
+        assert_eq!(migrated["status"], "active");
+        assert_eq!(migrated["created_at"], isolated.created_at);
+        assert!(migrated["archived_at"].is_null());
+        assert_eq!(migrated["pushed_commit"], "abc123");
+
+        let stored = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .get_project("project-isolated")
+            .expect("get project")
+            .expect("project exists");
+        assert_eq!(stored.shape, protocol::stage1::PROJECT_SHAPE_CENTER);
+        assert_eq!(stored.status, protocol::stage1::PROJECT_STATUS_ACTIVE);
+
+        let events = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .events_after("project-isolated", 0)
+            .expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].node_id, "hub");
+        assert_eq!(events[0].kind, SHAPE_EVENT_KIND);
+        assert_eq!(events[0].fd_started_at, Some(now));
+        assert_eq!(events[0].fd_finished_at, Some(now));
+        let payload: serde_json::Value =
+            serde_json::from_str(&events[0].payload_json).expect("event payload");
+        assert_eq!(payload["project_id"], "project-isolated");
+        assert_eq!(payload["from"], "isolated");
+        assert_eq!(payload["to"], "center");
+        assert_eq!(payload["pushed_commit"], "abc123");
+
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"shape": "center"}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], PUSHED_COMMIT_REQUIRED);
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"shape": "center", "pushed_commit": "   "}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], PUSHED_COMMIT_REQUIRED);
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"shape": "isolated", "pushed_commit": "abc123"}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], SHAPE_INVALID);
+        let response = fixture
+            .request(Method::POST, URI, &valid, Some(&session))
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(response).await["error"],
+            SHAPE_MIGRATION_NOT_ALLOWED
+        );
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-centered/shape",
+                &valid,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(response).await["error"],
+            SHAPE_MIGRATION_NOT_ALLOWED
+        );
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-missing/shape",
+                &valid,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], PROJECT_NOT_FOUND);
+
+        set_project_status(
+            &fixture,
+            "project-centered",
+            protocol::stage1::PROJECT_STATUS_ARCHIVED,
+        );
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-centered/shape",
+                &valid,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], PROJECT_ARCHIVED);
+        set_project_status(&fixture, "project-centered", "quarantined");
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-centered/shape",
+                &valid,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
+    }
+
+    #[tokio::test]
+    async fn binding_and_shape_routes_report_poisoned_storage() {
+        let mut fixture = fixture();
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        let session = session_from(&response);
+        poison_storage(&fixture.state);
+        fixture.restate(fixture.state.clone());
+
+        let response = fixture
+            .request(
+                Method::GET,
+                "/api/projects/project-any/bindings",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "state lock poisoned");
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-any/bindings",
+                &serde_json::json!({"node_id": "node-1", "root_path": "/srv/atlas"}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-any/shape",
+                &serde_json::json!({"shape": "center", "pushed_commit": "abc123"}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
