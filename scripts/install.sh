@@ -243,6 +243,10 @@ main() {
   printf 'fdnode 已安装：%s（已接入并注册 user 级服务）\n' "$bin"
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+# Run main only when executed (file or stdin), not when sourced by tests.
+# Under `curl ... | bash -s`, BASH_SOURCE is empty (len 0), so `${BASH_SOURCE[0]}`
+# would abort under `set -u`; the `:-` default keeps the stdin path working.
+_src="${BASH_SOURCE[0]:-}"
+if [[ -z "$_src" || "$_src" == "$0" ]]; then
   main "$@"
 fi
