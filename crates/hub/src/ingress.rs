@@ -39,6 +39,15 @@ const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// node; without this expiry such a node would sit in `requested` forever.
 const UPDATE_REQUEST_TTL_MS: i64 = 120_000;
 
+fn heartbeat_owned_meta(hb: &protocol::Heartbeat) -> [(&'static str, serde_json::Value); 4] {
+    [
+        ("node_version", serde_json::json!(hb.node_version)),
+        ("capabilities", serde_json::json!(hb.capabilities)),
+        ("load", hb.load.clone()),
+        ("sessions", serde_json::json!(hb.sessions)),
+    ]
+}
+
 /// Whether a stored `requested` phase has outlived its request. A missing
 /// timestamp is deliberately *not* stale: we cannot prove the node abandoned
 /// the update, so fail safe and never emit a speculative duplicate.
@@ -312,8 +321,9 @@ pub fn handle_heartbeat(
     // Owned keys are removed and re-inserted in a fixed order so the stored
     // JSON is stable regardless of the order they appeared in the old value.
     let mut meta = prior_meta;
-    for owned in ["node_version", "capabilities", "load", "sessions"] {
-        meta.remove(owned);
+    let owned_meta = heartbeat_owned_meta(hb);
+    for (key, _) in &owned_meta {
+        meta.remove(*key);
     }
     if should_update {
         meta.insert(
@@ -330,16 +340,9 @@ pub fn handle_heartbeat(
         );
         meta.remove("update_error");
     }
-    meta.insert(
-        "node_version".to_owned(),
-        serde_json::json!(hb.node_version),
-    );
-    meta.insert(
-        "capabilities".to_owned(),
-        serde_json::json!(hb.capabilities),
-    );
-    meta.insert("load".to_owned(), hb.load.clone());
-    meta.insert("sessions".to_owned(), serde_json::json!(hb.sessions));
+    for (key, value) in owned_meta {
+        meta.insert(key.to_owned(), value);
+    }
     storage.upsert_device(&Device {
         node_id: hb.node_id.clone(),
         fingerprint: existing.fingerprint,

@@ -5,7 +5,6 @@ use identity::KeyPair;
 use node::{build_hello, hub_url_from, wait_for_hello_ack, NodeError};
 use protocol::Command;
 use std::path::Path;
-#[cfg(not(test))]
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -19,6 +18,11 @@ use node::{
 };
 #[cfg(not(test))]
 use protocol::{ScanAgentsRequest, UpdatePhase};
+
+fn current_exe_path() -> Result<PathBuf, NodeError> {
+    std::env::current_exe()
+        .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))
+}
 
 #[cfg(test)]
 use node::{connect, load_hub_config, perform_join, run_node_session, save_hub_config, HubConfig};
@@ -129,8 +133,7 @@ where
         _ => hub_url_from(get_bind)?,
     };
     let capabilities = node_capabilities();
-    let current_exe = std::env::current_exe()
-        .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))?;
+    let current_exe = current_exe_path()?;
     let mut stream = connect(&url).await?;
     send_hello_and_wait_ack(&mut stream, key_pair, &capabilities).await?;
     run_node_session(
@@ -158,8 +161,7 @@ async fn run_worker_session(key_pair: &KeyPair, path: &Path) -> Result<(), NodeE
         _ => hub_url_from(|name| std::env::var(name))?,
     };
     let capabilities = node_capabilities();
-    let current_exe = std::env::current_exe()
-        .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))?;
+    let current_exe = current_exe_path()?;
     let mut stream = connect(&url).await?;
     send_hello_and_wait_ack(&mut stream, key_pair, &capabilities).await?;
 
@@ -194,12 +196,6 @@ async fn run_worker_session(key_pair: &KeyPair, path: &Path) -> Result<(), NodeE
 #[cfg(not(test))]
 fn worker_mode() -> bool {
     matches!(std::env::var("FDNODE_WORKER"), Ok(value) if value == "1")
-}
-
-#[cfg(not(test))]
-fn current_exe_path() -> Result<PathBuf, NodeError> {
-    std::env::current_exe()
-        .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))
 }
 
 #[cfg(not(test))]
@@ -565,6 +561,13 @@ mod tests {
                 hub_url: url.clone()
             })
         );
+    }
+
+    #[test]
+    fn current_exe_path_returns_the_runtime_executable() {
+        let from_helper = current_exe_path().expect("locate current executable");
+        let direct = std::env::current_exe().expect("runtime executable");
+        assert_eq!(from_helper, direct);
     }
 
     #[tokio::test]

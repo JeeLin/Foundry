@@ -841,7 +841,7 @@ c8_offenders() {
   if ! grep -q 'arch_not_supported' "$http"; then
     printf 'missing 404 arch_not_supported error code; '
   fi
-  if ! grep -q 'x-sha256\|X-SHA256' "$http"; then
+  if ! grep -q 'HeaderName::from_static(NODE_UPDATE_SHA256_FROM_HEADER)\|HeaderName::from_static("x-sha256")\|HeaderName::from_static("X-SHA256")' "$http"; then
     printf 'missing X-SHA256 response header; '
   fi
   if ! grep -q 'NODE_BINARY_OSES.*linux.*windows.*darwin' "$http"; then

@@ -29,6 +29,7 @@ use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
 
 use crate::auth::{AuthError, AuthState};
 use crate::ingress::{self, IngressError};
+use protocol::NODE_UPDATE_SHA256_FROM_HEADER;
 
 const SESSION_COOKIE: &str = "fd_session";
 /// Nodes connect to `protocol::DEFAULT_HUB_BIND` (unless `FDHUB_BIND`
@@ -99,10 +100,6 @@ const NODE_BINARY_OSES: [&str; 3] = ["linux", "windows", "darwin"];
 const NODE_BINARY_ARCHES: [&str; 3] = ["amd64", "arm64", "armv7"];
 const NODE_BINARY_FILENAME: &str = "fdnode";
 const NODE_BINARY_FILENAME_WINDOWS: &str = "fdnode.exe";
-/// Response header carrying the lowercase hex SHA-256 of the served bytes.
-/// Clients must verify it before executing the binary.
-const NODE_BINARY_SHA256_HEADER: &str = "x-sha256";
-
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
 
@@ -641,7 +638,7 @@ async fn node_binary(Query(query): Query<NodeBinaryQuery>) -> Response {
                 [
                     (http::header::CONTENT_TYPE, CONTENT_TYPE_BINARY),
                     (
-                        http::HeaderName::from_static(NODE_BINARY_SHA256_HEADER),
+                        http::HeaderName::from_static(NODE_UPDATE_SHA256_FROM_HEADER),
                         digest.as_str(),
                     ),
                 ],
@@ -6335,7 +6332,7 @@ mod tests {
             CONTENT_TYPE_BINARY
         );
         assert_eq!(
-            response.headers()[NODE_BINARY_SHA256_HEADER],
+            response.headers()[NODE_UPDATE_SHA256_FROM_HEADER],
             hex::encode(Sha256::digest(bytes))
         );
         let body = to_bytes(response.into_body(), usize::MAX)
