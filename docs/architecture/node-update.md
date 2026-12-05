@@ -29,8 +29,12 @@ systemd / launchd / schtasks
         │ ◀──────────── exit code ──────────┘
         ├─ 非 99：同码退出，交给服务管理器按 Restart=on-failure 重启
         └─ 99：读 state → 原子替换 → spawn 新版 worker → 轮询本地 health
-                 ├─ committed：继续监督这个新版 worker
-                 └─ 超时：终止新版 worker → 回滚 → mark_failed → 失败退出
+                 ├─ committed：继续监督这个新版 worker（连续失败计数清零）
+                 └─ 超时 / 替换后 spawn 失败：
+                      写 rolling_back → 恢复旧二进制 → 按连续失败预算决定
+                      ├─ 未耗尽：拉起旧 worker、phase 停在 rolled_back、继续监督
+                      └─ 耗尽（UPDATE_MAX_CONSECUTIVE_FAILURES=3）：
+                         mark_failed（phase=failed）→ 失败退出
 ```
 
 `join` 与 `scan` 子命令是单人的一次性 CLI 流程，不进入 supervisor 分叉。
@@ -79,9 +83,13 @@ main 以协议常量 `NODE_UPDATE_EXIT_CODE`（实测值 99）退出。superviso
 文件，最多 `HEALTH_MAX_ATTEMPTS = 30` 次，每次间隔
 `HEALTH_POLL_INTERVAL = 500ms`。
 
-`Command::UpdateStatus` 是 Hub -facing 的 WS 帧投影：新 worker 在本地 commit
+`Command::UpdateStatus` 是 Hub-facing 的 WS 帧投影：新 worker 在本地 commit
 成功后另发一帧 `phase=committed`。`run_node_session` 不代发该帧，因此不存在
 重复发送。Hub 不能作为健康判据——本地文件才是 supervisor 的判据。
+
+下发方向：`UpdateRequest` 走**心跳响应命令**——`handle_heartbeat` 判定版本落后
+且节流通过后返回 `Some(Command::UpdateRequest{..})`，编码后随心跳回帧下发。
+不引入独立 `SocketEvent` 变体；Hub 无入站端口、设备主动外联的契约不变。
 
 ## 统一原子替换与回滚
 
@@ -99,12 +107,21 @@ main 以协议常量 `NODE_UPDATE_EXIT_CODE`（实测值 99）退出。superviso
 与回滚代码。
 
 回滚路径先删除失败的现役 `<exe>`（不存在视为可恢复），再
-`rename(<exe>.old → <exe>)`，最后把 state 写为 `rolled_back`。健康检查耗尽
-时，supervisor 先终止新版 worker，再回滚并 `mark_failed`（`phase=failed`），
-以失败退出，让服务管理器按既有重启策略接管。
+`rename(<exe>.old → <exe>)`。回滚前显式写 `rolling_back`，恢复后写 `rolled_back`。
+健康检查耗尽或替换后 spawn 失败时，supervisor 先写 `rolling_back`、恢复旧二进制，
+再按连续失败预算（`UPDATE_MAX_CONSECUTIVE_FAILURES = 3`）决定：未耗尽则拉起旧
+worker、停在 `rolled_back` 继续监督；耗尽则 `mark_failed`（`phase=failed`）并
+以失败退出，让服务管理器按既有重启策略接管。成功提交时连续失败计数清零。
 
 ## 测试边界
 
 `node::update` 的单测使用 `std::process::id()` + 进程内 `AtomicU64` 生成唯一
 tempdir；纯决策函数覆盖所有分支，文件系统原语覆盖成功、边界与失败回滚路径。
 `main.rs` 的 `cfg(not(test))` 代码只要求编译通过和 C2 门禁通过。
+
+端到端验证是**进程内调用各原语**的整链覆盖，不 spawn 真实两版本 `fdnode`
+二进制（cov-gate `--all-targets` 并行下真实二进制会争 `target/debug/deps`
+造成假失败）。两侧契约用协议常量钉死（`NODE_UPDATE_EXIT_CODE` /
+`UpdatePhase::as_str` / `CAPABILITY_UPDATE`），断言逐字段核对而非只看形状。
+须诚实标注：此覆盖**未跨真实进程边界**；supervisor/worker 编排在
+`#[cfg(not(test))]` 下仅由编译与 C2 门禁守护，不进入行覆盖率。
