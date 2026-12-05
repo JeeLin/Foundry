@@ -1,6 +1,7 @@
 //! `fdnode` node process: device identity, hub connection and heartbeat loop.
 
 pub mod session;
+pub mod update;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -31,6 +32,8 @@ pub enum NodeError {
     Transport(String),
     /// Frame encoding or decoding failed.
     Protocol(String),
+    /// Node update download, verification or state staging failed.
+    Update(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -39,7 +42,8 @@ impl std::fmt::Display for NodeError {
             Self::Identity(msg)
             | Self::Address(msg)
             | Self::Transport(msg)
-            | Self::Protocol(msg) => write!(f, "{msg}"),
+            | Self::Protocol(msg)
+            | Self::Update(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -423,6 +427,8 @@ async fn handle_inbound_command<S>(
     frame: Message,
     key_pair: &KeyPair,
     sessions: &mut session::SessionManager,
+    current_exe: &Path,
+    hub_base: &str,
 ) -> Result<(), NodeError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -504,6 +510,17 @@ where
             }
             Ok(())
         }
+        Command::UpdateRequest {
+            version,
+            download_url,
+            sha256,
+        } => {
+            // The Hub sends an opaque path such as `/api/node-binary`; resolve
+            // it against the connected Hub base before the worker validates
+            // the scheme. `run_worker_update` owns the rest of the download
+            // pipeline and never exits the process itself.
+            update::run_worker_update(&version, &download_url, &sha256, current_exe, hub_base).await
+        }
         _ => Ok(()),
     }
 }
@@ -539,6 +556,8 @@ pub async fn run_node_session<S>(
     key_pair: &KeyPair,
     capabilities: &[String],
     interval: Duration,
+    current_exe: &Path,
+    hub_base: &str,
 ) -> Result<(), NodeError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -548,7 +567,15 @@ where
         tokio::select! {
             inbound = stream.next() => {
                 let frame = inbound_step(inbound)?;
-                handle_inbound_command(stream, frame, key_pair, &mut sessions).await?;
+                handle_inbound_command(
+                    stream,
+                    frame,
+                    key_pair,
+                    &mut sessions,
+                    current_exe,
+                    hub_base,
+                )
+                .await?;
                 flush_sessions(stream, &mut sessions).await?;
             }
             _ = tokio::time::sleep(interval) => {
@@ -984,6 +1011,7 @@ mod tests {
     use futures_util::StreamExt;
     use protocol::JoinAckPacket;
     use std::net::TcpListener as StdTcpListener;
+    use std::path::PathBuf;
     use tokio::io::{duplex, DuplexStream};
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
@@ -1429,9 +1457,16 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // The worker update branch needs an executable path and a Hub base; tests
+    // use a throwaway path and loopback base because no update frame is sent.
+    fn test_update_context() -> (PathBuf, &'static str) {
+        (PathBuf::from("/tmp/fdnode-test"), "http://127.0.0.1:1")
+    }
+
     #[tokio::test]
     async fn run_node_session_answers_hub_scan_and_stops_on_close() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let tmp = ScanTmp::new();
         let bin = tmp.write_script(
             "hub-agent",
@@ -1454,6 +1489,8 @@ mod tests {
                 &session_keys,
                 &["acp".to_owned()],
                 Duration::from_secs(3600),
+                &test_exe,
+                test_hub,
             )
             .await
         });
@@ -1478,6 +1515,33 @@ mod tests {
             .expect("session must stop after close")
             .expect("session task must not panic");
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn update_request_dispatch_routes_to_worker_update() {
+        // An unsafe URL exercises the branch without any network access: the
+        // worker rejects it before attempting a download.
+        let (mut node, _hub) = ack_pair().await;
+        let key_pair = KeyPair::generate();
+        let mut sessions = session::SessionManager::new();
+        let (test_exe, test_hub) = test_update_context();
+        let frame = protocol::encode(&Command::UpdateRequest {
+            version: "0.9.0".to_owned(),
+            download_url: "file:///etc/passwd".to_owned(),
+            sha256: "x-sha256".to_owned(),
+        })
+        .expect("encode UpdateRequest");
+        let error = handle_inbound_command(
+            &mut node,
+            Message::Text(frame.into()),
+            &key_pair,
+            &mut sessions,
+            &test_exe,
+            test_hub,
+        )
+        .await
+        .expect_err("unsafe update URL rejected");
+        assert!(error.to_string().contains("unsafe update download URL"));
     }
 
     #[test]
@@ -1518,6 +1582,7 @@ mod tests {
     #[tokio::test]
     async fn run_node_session_handles_close_frame_and_non_text_frames() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         hub.send(Message::Binary(
             tokio_tungstenite::tungstenite::Bytes::from_static(&[1, 2, 3]),
@@ -1532,6 +1597,8 @@ mod tests {
             &key_pair,
             &["acp".to_owned()],
             Duration::from_secs(3600),
+            &test_exe,
+            test_hub,
         )
         .await
         .expect_err("close frame stops session");
@@ -1541,6 +1608,7 @@ mod tests {
     #[tokio::test]
     async fn run_node_session_reports_invalid_command() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         hub.send(Message::Text("not-json".into()))
             .await
             .expect("send invalid command");
@@ -1549,6 +1617,8 @@ mod tests {
             &KeyPair::generate(),
             &["acp".to_owned()],
             Duration::from_secs(3600),
+            &test_exe,
+            test_hub,
         )
         .await
         .expect_err("invalid command stops session");
@@ -1558,6 +1628,7 @@ mod tests {
     #[tokio::test]
     async fn run_node_session_ignores_unknown_command() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let frame = protocol::encode(&Command::Shutdown).expect("encode unknown command");
         hub.send(Message::Text(frame.into()))
             .await
@@ -1570,6 +1641,8 @@ mod tests {
             &KeyPair::generate(),
             &["acp".to_owned()],
             Duration::from_secs(3600),
+            &test_exe,
+            test_hub,
         )
         .await
         .expect_err("close stops session after ignored command");
@@ -1579,6 +1652,7 @@ mod tests {
     #[tokio::test]
     async fn run_node_session_sends_heartbeat_on_interval() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         let session_keys = key_pair.clone();
         let session = tokio::spawn(async move {
@@ -1587,6 +1661,8 @@ mod tests {
                 &session_keys,
                 &["acp".to_owned()],
                 Duration::from_millis(20),
+                &test_exe,
+                test_hub,
             )
             .await
         });
@@ -1613,12 +1689,15 @@ mod tests {
     #[tokio::test]
     async fn run_node_session_returns_error_when_hub_stops_reading() {
         let (mut node, hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         drop(hub);
         let error = run_node_session(
             &mut node,
             &KeyPair::generate(),
             &["acp".to_owned()],
             Duration::from_secs(3600),
+            &test_exe,
+            test_hub,
         )
         .await
         .expect_err("closed socket stops session");
@@ -1906,7 +1985,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     use std::fs;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
@@ -2459,6 +2537,7 @@ done
     #[tokio::test]
     async fn session_list_dispatch_returns_hub_internal_result_frame() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
         let script = tmp.write_interactive_script(
@@ -2480,6 +2559,8 @@ done
             Message::Text(new_frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch SessionNew");
@@ -2497,6 +2578,8 @@ done
             Message::Text(list_frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch SessionList");
@@ -2521,6 +2604,7 @@ done
     #[tokio::test]
     async fn session_list_dispatch_without_capability_reports_readable_error() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
         let script = tmp.write_interactive_script("no-list-agent", &empty_caps_script_body());
@@ -2541,6 +2625,8 @@ done
                 Message::Text(frame.into()),
                 &key_pair,
                 &mut sessions,
+                &test_exe,
+                test_hub,
             )
             .await
             .expect("dispatch command");
@@ -2564,6 +2650,7 @@ done
     #[tokio::test]
     async fn session_resume_dispatch_emits_state_without_result_frame() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
         let script = tmp.write_interactive_script(
@@ -2585,6 +2672,8 @@ done
             Message::Text(new_frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch SessionNew");
@@ -2605,6 +2694,8 @@ done
             Message::Text(resume_frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch SessionResume");
@@ -2633,6 +2724,7 @@ done
     #[tokio::test]
     async fn session_resume_dispatch_without_capability_reports_readable_error() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
         let script = tmp.write_interactive_script("no-resume-agent", &empty_caps_script_body());
@@ -2656,6 +2748,8 @@ done
                 Message::Text(frame.into()),
                 &key_pair,
                 &mut sessions,
+                &test_exe,
+                test_hub,
             )
             .await
             .expect("dispatch command");
@@ -2690,6 +2784,7 @@ done
     #[tokio::test]
     async fn session_dispatch_arms_and_flush_emit_frames() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         let tmp = ScanTmp::new();
         let script = tmp.write_script("agent", r#"while IFS= read -r line; do
@@ -2713,6 +2808,8 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch new");
@@ -2727,6 +2824,8 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch prompt");
@@ -2740,6 +2839,8 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch cancel");
@@ -2753,6 +2854,8 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch close");
@@ -2787,6 +2890,7 @@ done
     #[tokio::test]
     async fn session_dispatch_arms_report_errors_on_unknown_ids() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         let mut sessions = session::SessionManager::new();
         for command in [
@@ -2807,6 +2911,8 @@ done
                 Message::Text(frame.into()),
                 &key_pair,
                 &mut sessions,
+                &test_exe,
+                test_hub,
             )
             .await
             .expect("dispatch");
@@ -2832,6 +2938,7 @@ done
     #[tokio::test]
     async fn session_dispatch_new_failure_records_failure() {
         let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
         let key_pair = KeyPair::generate();
         let mut sessions = session::SessionManager::new();
         let frame = protocol::encode(&Command::SessionNew {
@@ -2845,6 +2952,8 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &test_exe,
+            test_hub,
         )
         .await
         .expect("dispatch new bad");

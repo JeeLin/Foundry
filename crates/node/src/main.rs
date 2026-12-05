@@ -92,7 +92,7 @@ async fn run_key_join(
     hub: &str,
     token: &str,
 ) -> Result<(), NodeError> {
-    let capabilities = vec!["acp".to_owned()];
+    let capabilities = vec!["acp".to_owned(), "update".to_owned()];
     let mut stream = connect(hub).await?;
     perform_join(&mut stream, token, Duration::from_secs(5)).await?;
     send_hello_and_wait_ack(&mut stream, key_pair, &capabilities).await?;
@@ -116,7 +116,9 @@ where
         Some(config) if !config.hub_url.trim().is_empty() => config.hub_url,
         _ => hub_url_from(get_bind)?,
     };
-    let capabilities = vec!["acp".to_owned()];
+    let capabilities = vec!["acp".to_owned(), "update".to_owned()];
+    let current_exe = std::env::current_exe()
+        .map_err(|error| NodeError::Update(format!("cannot locate current executable: {error}")))?;
     let mut stream = connect(&url).await?;
     send_hello_and_wait_ack(&mut stream, key_pair, &capabilities).await?;
     run_node_session(
@@ -124,6 +126,8 @@ where
         key_pair,
         &capabilities,
         Duration::from_secs(protocol::HEARTBEAT_INTERVAL_SECS),
+        &current_exe,
+        &url,
     )
     .await
 }
@@ -340,7 +344,10 @@ mod tests {
             })
         );
         let packet = decode_hello_packet(&hello);
-        assert_eq!(packet.hello.capabilities, vec!["acp".to_owned()]);
+        assert_eq!(
+            packet.hello.capabilities,
+            vec!["acp".to_owned(), "update".to_owned()]
+        );
         assert_eq!(
             load_hub_config(&tmp.key_path()).expect("saved config"),
             Some(HubConfig {
@@ -376,7 +383,10 @@ mod tests {
         assert!(result.is_err(), "closed hub must end the session");
         let hello = hub.await.expect("fake hub task");
         let packet = decode_hello_packet(&hello);
-        assert_eq!(packet.hello.capabilities, vec!["acp".to_owned()]);
+        assert_eq!(
+            packet.hello.capabilities,
+            vec!["acp".to_owned(), "update".to_owned()]
+        );
     }
 
     #[tokio::test]
@@ -402,7 +412,10 @@ mod tests {
         assert!(result.is_err(), "closed hub must end the session");
         let hello = hub.await.expect("fake hub task");
         let packet = decode_hello_packet(&hello);
-        assert_eq!(packet.hello.capabilities, vec!["acp".to_owned()]);
+        assert_eq!(
+            packet.hello.capabilities,
+            vec!["acp".to_owned(), "update".to_owned()]
+        );
     }
 
     #[test]
