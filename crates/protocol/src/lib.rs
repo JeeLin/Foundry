@@ -144,6 +144,18 @@ pub enum Command {
 /// sysexits (64–78) and the shell's 126+ reservations.
 pub const NODE_UPDATE_EXIT_CODE: i32 = 99;
 
+/// Relative path a worker appends to the Hub base URL to fetch its binary.
+/// The worker supplies its own `os`/`arch` query values (the Hub learns no
+/// platform info from the heartbeat), matching `scripts/install.sh`'s URL.
+pub const NODE_UPDATE_DOWNLOAD_PATH: &str = "/api/node-binary";
+
+/// Sentinel for `UpdateRequest.sha256`: the Hub cannot know a per-platform
+/// digest before the worker reports its os/arch, so it tells the worker to
+/// verify the download against the endpoint's `X-SHA256` response header —
+/// the same single source the install script uses. Any other value is a
+/// pinned digest the worker compares directly.
+pub const NODE_UPDATE_SHA256_FROM_HEADER: &str = "x-sha256";
+
 /// Update progress phase. Projected from REX's 12-variant enum; variant names
 /// and wire form are copied verbatim, so no `fd_` prefix applies (we add no
 /// fields beyond the source). `as_str` is the single stable wire spelling

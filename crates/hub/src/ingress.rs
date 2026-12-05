@@ -15,7 +15,7 @@ use crate::auth;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
     AgentScanReportPacket, Command, HeartbeatPacket, HelloAck, HelloPacket, JoinAckPacket,
-    JoinRequest,
+    JoinRequest, UpdatePhase,
 };
 use storage::{AgentScan, ConsumeOutcome, Device, Storage, DEVICE_STATUS_ONLINE};
 use tokio::net::TcpListener;
@@ -29,6 +29,38 @@ const AGENT_SCAN_REJECTED: &str = "agent scan identity or signature rejected";
 /// The same message is used for every failure so a node cannot enumerate
 /// sessions belonging to other devices.
 const SESSION_REJECTED: &str = "session report rejected";
+
+/// Capability a node declares to opt in to receiving node updates. It is
+/// advertised by the worker (a later task) and checked on every heartbeat
+/// before an `UpdateRequest` is offered; a node that does not understand the
+/// update protocol is never sent a frame it cannot decode safely.
+const UPDATE_CAPABILITY: &str = "update";
+
+/// Version the Hub will update nodes to. The Hub and fsnode ship from the same
+/// workspace, so its own crate version is the target version.
+const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Update phases that permit a fresh `UpdateRequest`. Anything in progress or
+/// already committed must not be re-sent; only a node that is idle, rolled
+/// back from a failed attempt, or failed outright may be offered another try.
+fn update_phase_allows_request(phase: &str) -> bool {
+    matches!(phase, "" | "idle" | "rolled_back" | "failed")
+}
+
+/// Read `update_phase` from a device's `meta_json`. A missing key or malformed
+/// JSON is treated as `idle` so a bad stored value can never wedge updates
+/// permanently; the caller never panics on device-supplied or legacy data.
+fn meta_update_phase(meta_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(meta_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("update_phase")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
 
 /// One shared rejection message for every failed join attempt, so an attacker
 /// cannot distinguish an unknown token from one that was already redeemed.
@@ -164,7 +196,16 @@ pub fn handle_join(
 /// Record a signed heartbeat, refreshing the device's online status and
 /// metadata. The claimed node_id/fingerprint are re-derived from the packet's
 /// public key; an unregistered or spoofed device is rejected.
-pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(), IngressError> {
+///
+/// Returns an `UpdateRequest` when this heartbeat makes the node eligible for
+/// a Node update: its version is behind the Hub's, it declared the `update`
+/// capability, and its stored `update_phase` allows a fresh request. Every
+/// other case returns `None`; the decision is idempotent because offering an
+/// update writes `update_phase = requested`, which suppresses further offers.
+pub fn handle_heartbeat(
+    packet: &HeartbeatPacket,
+    storage: &Storage,
+) -> Result<Option<Command>, IngressError> {
     let hb = &packet.heartbeat;
     let valid = identity::verify_heartbeat_claim(&identity::HeartbeatClaim {
         public_key_bytes: &packet.public_key,
@@ -195,22 +236,60 @@ pub fn handle_heartbeat(packet: &HeartbeatPacket, storage: &Storage) -> Result<(
     // A signed timestamp can be replayed; the receive time cannot be forged by
     // the node and is what "is this device still alive?" must be based on.
     let received_at = now_millis()?;
+    let prior_phase = meta_update_phase(&existing.meta_json);
+    // An unparseable node version is not worth tearing down the connection
+    // for; it simply means we cannot prove the node is behind, so no update
+    // is offered. The heartbeat itself is still recorded as normal.
+    let version_behind =
+        protocol::version_is_lower(&hb.node_version, HUB_VERSION).unwrap_or_default();
+    let should_update = version_behind
+        && hb.capabilities.iter().any(|cap| cap == UPDATE_CAPABILITY)
+        && update_phase_allows_request(&prior_phase);
+    // Preserve keys written by UpdateStatus frames (update_phase/update_error)
+    // and any future metadata; a heartbeat refreshes only the fields it owns.
+    // Owned keys are removed and re-inserted in a fixed order so the stored
+    // JSON is stable regardless of the order they appeared in the old value.
+    let mut meta =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&existing.meta_json)
+            .unwrap_or_default();
+    for owned in ["node_version", "capabilities", "load", "sessions"] {
+        meta.remove(owned);
+    }
+    if should_update {
+        meta.insert(
+            "update_phase".to_owned(),
+            serde_json::json!(UpdatePhase::Requested.as_str()),
+        );
+        meta.remove("update_error");
+    }
+    meta.insert(
+        "node_version".to_owned(),
+        serde_json::json!(hb.node_version),
+    );
+    meta.insert(
+        "capabilities".to_owned(),
+        serde_json::json!(hb.capabilities),
+    );
+    meta.insert("load".to_owned(), hb.load.clone());
+    meta.insert("sessions".to_owned(), serde_json::json!(hb.sessions));
     storage.upsert_device(&Device {
         node_id: hb.node_id.clone(),
         fingerprint: existing.fingerprint,
         display_name: existing.display_name,
         status: DEVICE_STATUS_ONLINE.into(),
         last_heartbeat: Some(received_at),
-        meta_json: serde_json::json!({
-            "node_version": hb.node_version,
-            "capabilities": hb.capabilities,
-            "load": hb.load,
-            "sessions": hb.sessions,
-        })
-        .to_string(),
+        meta_json: serde_json::Value::Object(meta).to_string(),
         created_at: existing.created_at,
     })?;
-    Ok(())
+    Ok(if should_update {
+        Some(Command::UpdateRequest {
+            version: HUB_VERSION.to_owned(),
+            download_url: protocol::NODE_UPDATE_DOWNLOAD_PATH.to_owned(),
+            sha256: protocol::NODE_UPDATE_SHA256_FROM_HEADER.to_owned(),
+        })
+    } else {
+        None
+    })
 }
 
 /// Verify a signed agent-scan report and persist it. The node must already
@@ -304,6 +383,7 @@ enum CommandDecision {
     AgentScan(AgentScanReportPacket),
     SessionEvent(SessionEventReport),
     SessionState(SessionStateReport),
+    UpdateStatus(UpdateStatusReport),
     Shutdown,
     Ignore,
 }
@@ -326,6 +406,16 @@ struct SessionStateReport {
     node_id: String,
     session_id: String,
     state: String,
+}
+
+/// An update-progress report accepted from the registered node. `node_id`
+/// comes from the connection's hello — the frame's self-reported `node_id`
+/// is checked against it in `decide_command` and never trusted on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpdateStatusReport {
+    node_id: String,
+    phase: String,
+    error: Option<String>,
 }
 
 /// Verify that a session belongs to the reporting node before any write.
@@ -362,6 +452,39 @@ fn handle_session_state(
         return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
     }
     storage.update_session_state(&report.session_id, &report.state)?;
+    Ok(())
+}
+
+/// Store an accepted update-progress report in the device's `meta_json`.
+/// The node identity was already verified in `decide_command`; this function
+/// only merges the two update keys and preserves all other metadata. A
+/// missing/malformed stored value is replaced with an empty object, so a bad
+/// legacy value cannot block status writes or crash the ingress.
+fn handle_update_status(
+    report: &UpdateStatusReport,
+    storage: &Storage,
+) -> Result<(), IngressError> {
+    let Some(device) = storage.get_device(&report.node_id)? else {
+        return Err(IngressError::Unauthorized(
+            "update status from unregistered device".into(),
+        ));
+    };
+    let mut meta =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&device.meta_json)
+            .unwrap_or_default();
+    meta.insert("update_phase".to_owned(), serde_json::json!(report.phase));
+    match &report.error {
+        Some(error) => {
+            meta.insert("update_error".to_owned(), serde_json::json!(error));
+        }
+        None => {
+            meta.remove("update_error");
+        }
+    }
+    storage.upsert_device(&storage::Device {
+        meta_json: serde_json::Value::Object(meta).to_string(),
+        ..device
+    })?;
     Ok(())
 }
 
@@ -430,12 +553,34 @@ fn decide_command(
             }))
         }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
-        // UpdateStatus arrives from a node and is handled in a later task;
+        // UpdateStatus is node → Hub. The frame's self-reported node_id is
+        // checked against the identity established at hello: a mismatch is
+        // rejected so a node cannot write another device's update phase.
+        Ok(Command::UpdateStatus {
+            node_id,
+            phase,
+            error,
+        }) => {
+            let Some(connected) = registered.clone() else {
+                return Err(IngressError::Unauthorized(
+                    "update status requires a prior hello on this connection".into(),
+                ));
+            };
+            if node_id != connected {
+                return Err(IngressError::Unauthorized(
+                    "update status node_id does not match this connection".into(),
+                ));
+            }
+            Ok(CommandDecision::UpdateStatus(UpdateStatusReport {
+                node_id: connected,
+                phase,
+                error,
+            }))
+        }
         // UpdateRequest, ScanAgents, JoinAck and the Session* commands are
         // Hub → node only. A node sending one of those to the Hub is ignored
         // rather than treated as fatal, matching the "unknown message does
         // not crash" contract.
-        Ok(Command::UpdateStatus { .. }) => Ok(CommandDecision::Ignore),
         Ok(Command::UpdateRequest { .. }) => Ok(CommandDecision::Ignore),
         // A node sending one to the Hub is ignored rather than treated as
         // fatal, matching the "unknown message does not crash" contract.
@@ -476,8 +621,12 @@ pub fn handle_command(
             Ok((Some(text), false))
         }
         CommandDecision::Heartbeat(packet) => {
-            handle_heartbeat(&packet, storage)?;
-            Ok((None, false))
+            let update = handle_heartbeat(&packet, storage)?;
+            let reply = match update {
+                Some(command) => Some(protocol::encode(&command)?),
+                None => None,
+            };
+            Ok((reply, false))
         }
         CommandDecision::AgentScan(packet) => {
             handle_agent_scan(&packet, storage)?;
@@ -489,6 +638,10 @@ pub fn handle_command(
         }
         CommandDecision::SessionState(report) => {
             handle_session_state(&report, storage)?;
+            Ok((None, false))
+        }
+        CommandDecision::UpdateStatus(report) => {
+            handle_update_status(&report, storage)?;
             Ok((None, false))
         }
         CommandDecision::Shutdown => Ok((None, true)),
@@ -536,12 +689,16 @@ impl StorageActor {
                 Ok((Some(text), false))
             }
             CommandDecision::Heartbeat(packet) => {
-                self.apply(move |storage| {
-                    handle_heartbeat(&packet, storage)?;
-                    Ok(String::new())
-                })
-                .await?;
-                Ok((None, false))
+                let reply = self
+                    .apply(move |storage| {
+                        let update = handle_heartbeat(&packet, storage)?;
+                        match update {
+                            Some(command) => protocol::encode(&command).map_err(IngressError::from),
+                            None => Ok(String::new()),
+                        }
+                    })
+                    .await?;
+                Ok(((!reply.is_empty()).then_some(reply), false))
             }
             CommandDecision::AgentScan(packet) => {
                 self.apply(move |storage| {
@@ -562,6 +719,14 @@ impl StorageActor {
             CommandDecision::SessionState(report) => {
                 self.apply(move |storage| {
                     handle_session_state(&report, storage)?;
+                    Ok(String::new())
+                })
+                .await?;
+                Ok((None, false))
+            }
+            CommandDecision::UpdateStatus(report) => {
+                self.apply(move |storage| {
+                    handle_update_status(&report, storage)?;
                     Ok(String::new())
                 })
                 .await?;
@@ -768,9 +933,22 @@ mod tests {
         let id = node_id(&vk);
         let fp = fingerprint(&vk);
         let heartbeat = sample_heartbeat(&id, timestamp);
+        sign_heartbeat(key_pair, &id, &fp, heartbeat)
+    }
+
+    /// Sign an arbitrary heartbeat with `key_pair`'s identity. Used by the
+    /// update tests to vary node_version/capabilities while keeping the
+    /// signature valid, so an update decision is isolated from identity checks.
+    fn sign_heartbeat(
+        key_pair: &KeyPair,
+        node_id: &str,
+        fingerprint: &str,
+        heartbeat: Heartbeat,
+    ) -> HeartbeatPacket {
+        let vk = key_pair.public_key();
         let msg = identity::canonical_heartbeat(
-            &id,
-            &fp,
+            node_id,
+            fingerprint,
             heartbeat.timestamp,
             &heartbeat.node_version,
             &heartbeat.capabilities,
@@ -783,6 +961,46 @@ mod tests {
             signature: signature_bytes(&signature),
             public_key: public_key_bytes(&vk),
         }
+    }
+
+    /// A heartbeat claiming a lower version and the `update` capability — the
+    /// exact combination that makes the Hub offer an `UpdateRequest`.
+    fn update_heartbeat_packet(
+        key_pair: &KeyPair,
+        timestamp: i64,
+        version: &str,
+    ) -> HeartbeatPacket {
+        let vk = key_pair.public_key();
+        let id = node_id(&vk);
+        let fp = fingerprint(&vk);
+        let mut heartbeat = sample_heartbeat(&id, timestamp);
+        heartbeat.node_version = version.to_owned();
+        heartbeat.capabilities = vec!["acp".to_owned(), "update".to_owned()];
+        sign_heartbeat(key_pair, &id, &fp, heartbeat)
+    }
+
+    /// Set a device's `meta_json`, preserving its other fields, so update
+    /// tests can seed a specific `update_phase` before sending a heartbeat.
+    fn set_device_meta(storage: &Storage, node_id: &str, meta: serde_json::Value) {
+        let device = storage
+            .get_device(node_id)
+            .expect("get device")
+            .expect("device exists");
+        storage
+            .upsert_device(&storage::Device {
+                meta_json: meta.to_string(),
+                ..device
+            })
+            .expect("set device meta");
+    }
+
+    fn device_meta(storage: &Storage, node_id: &str) -> serde_json::Value {
+        let meta = storage
+            .get_device(node_id)
+            .expect("get device")
+            .expect("device exists")
+            .meta_json;
+        serde_json::from_str(&meta).expect("meta is json")
     }
 
     fn sample_storage() -> (TempDb, Storage) {
@@ -1394,9 +1612,8 @@ mod tests {
         .expect("join ack ignored on ingress");
         assert!(reply.is_none());
         assert!(!stop);
-        // The two update commands are ignored on the ingress side in this
-        // milestone: UpdateRequest is Hub → node, and UpdateStatus handling
-        // lands with the Hub update task. Neither may be treated as fatal.
+        // UpdateRequest is Hub → node and is ignored on the ingress side; an
+        // UpdateStatus from the connected node is recorded in its meta_json.
         let (reply, stop) = handle_command(
             Ok(Command::UpdateRequest {
                 version: "0.9.0".to_owned(),
@@ -1409,18 +1626,23 @@ mod tests {
         .expect("update request ignored on ingress");
         assert!(reply.is_none());
         assert!(!stop);
+        let node = packet.hello.node_id.clone();
         let (reply, stop) = handle_command(
             Ok(Command::UpdateStatus {
-                node_id: "node-a".to_owned(),
+                node_id: node.clone(),
                 phase: "downloading".to_owned(),
                 error: None,
             }),
             &storage,
             &mut registered,
         )
-        .expect("update status ignored on ingress");
+        .expect("update status accepted on ingress");
         assert!(reply.is_none());
         assert!(!stop);
+        assert_eq!(
+            device_meta(&storage, &node)["update_phase"],
+            serde_json::json!("downloading")
+        );
         let scan_report = valid_scan_packet(&key_pair, &packet.hello.node_id);
         let (reply, stop) = handle_command(
             Ok(Command::AgentScanReport(scan_report)),
@@ -1709,6 +1931,324 @@ mod tests {
         )
         .expect_err("state storage error");
         assert!(matches!(state_error, IngressError::Storage(_)));
+    }
+
+    #[test]
+    fn update_heartbeat_offers_request_once_then_suppresses_repeats() {
+        let db = ingress_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        let mut registered = Some(packet.hello.node_id.clone());
+        handle_command(
+            Ok(Command::Hello(packet.clone())),
+            &storage,
+            &mut registered,
+        )
+        .expect("hello");
+
+        let (reply, stop) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 50, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("eligible heartbeat");
+        assert!(!stop);
+        let frame = reply.expect("an UpdateRequest is offered");
+        let command = protocol::decode::<Command>(&frame).expect("decode update request");
+        assert_eq!(
+            command,
+            Command::UpdateRequest {
+                version: HUB_VERSION.to_owned(),
+                download_url: protocol::NODE_UPDATE_DOWNLOAD_PATH.to_owned(),
+                sha256: protocol::NODE_UPDATE_SHA256_FROM_HEADER.to_owned(),
+            }
+        );
+        assert_eq!(
+            device_meta(&storage, &packet.hello.node_id)["update_phase"],
+            serde_json::json!("requested")
+        );
+
+        // Repeating the same heartbeat must not offer a second request:
+        // offering wrote `update_phase = requested`, which gates further offers.
+        let (reply, stop) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 51, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("repeated heartbeat");
+        assert!(reply.is_none(), "no duplicate UpdateRequest");
+        assert!(!stop);
+    }
+
+    #[test]
+    fn update_heartbeat_gate_checks_version_capability_and_phase() {
+        let db = ingress_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        let mut registered = Some(packet.hello.node_id.clone());
+        handle_command(
+            Ok(Command::Hello(packet.clone())),
+            &storage,
+            &mut registered,
+        )
+        .expect("hello");
+        let node = packet.hello.node_id.clone();
+
+        // A current-version node is not behind, even with the capability.
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair,
+                52,
+                HUB_VERSION,
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("current version");
+        assert!(reply.is_none(), "current version gets no update");
+
+        // A lower-version node without the `update` capability is never sent
+        // a frame it cannot decode.
+        let vk = key_pair.public_key();
+        let id = node_id(&vk);
+        let fp = fingerprint(&vk);
+        let mut no_cap = sample_heartbeat(&id, 53);
+        no_cap.node_version = "0.2.0".to_owned();
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(sign_heartbeat(
+                &key_pair, &id, &fp, no_cap,
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("no update capability");
+        assert!(reply.is_none(), "node without update cap gets no update");
+
+        // An unparseable version cannot prove the node is behind: fail-safe
+        // keeps the connection but offers no update.
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair,
+                54,
+                "not-a-version",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("unparseable version");
+        assert!(reply.is_none(), "unparseable version gets no update");
+
+        // In-progress and committed phases block a fresh offer; idle,
+        // rolled_back and failed phases permit one.
+        for phase in ["downloading", "verifying", "replacing", "committed"] {
+            set_device_meta(
+                &storage,
+                &node,
+                serde_json::json!({ "update_phase": phase }),
+            );
+            let (reply, _) = handle_command(
+                Ok(Command::Heartbeat(update_heartbeat_packet(
+                    &key_pair, 60, "0.2.0",
+                ))),
+                &storage,
+                &mut registered,
+            )
+            .expect("blocked phase");
+            assert!(reply.is_none(), "phase {phase} must block a new offer");
+        }
+        for phase in ["idle", "rolled_back", "failed"] {
+            set_device_meta(
+                &storage,
+                &node,
+                serde_json::json!({ "update_phase": phase }),
+            );
+            let (reply, _) = handle_command(
+                Ok(Command::Heartbeat(update_heartbeat_packet(
+                    &key_pair, 61, "0.2.0",
+                ))),
+                &storage,
+                &mut registered,
+            )
+            .expect("allowed phase");
+            assert!(reply.is_some(), "phase {phase} must allow a new offer");
+        }
+
+        // A malformed stored meta_json is treated as idle, not as a wedge.
+        let device = storage.get_device(&node).expect("get").expect("exists");
+        storage
+            .upsert_device(&storage::Device {
+                meta_json: "not json".to_owned(),
+                ..device
+            })
+            .expect("seed malformed meta");
+        let (reply, _) = handle_command(
+            Ok(Command::Heartbeat(update_heartbeat_packet(
+                &key_pair, 62, "0.2.0",
+            ))),
+            &storage,
+            &mut registered,
+        )
+        .expect("malformed meta");
+        assert!(reply.is_some(), "malformed meta must not wedge updates");
+    }
+
+    #[test]
+    fn update_status_requires_matching_connection_and_records_progress() {
+        let db = ingress_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        let mut registered = None;
+
+        // No prior hello: rejected before any storage write.
+        let error = handle_command(
+            Ok(Command::UpdateStatus {
+                node_id: "node-a".to_owned(),
+                phase: "downloading".to_owned(),
+                error: None,
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("update status without hello");
+        assert!(error.to_string().contains("prior hello"));
+
+        handle_command(
+            Ok(Command::Hello(packet.clone())),
+            &storage,
+            &mut registered,
+        )
+        .expect("hello");
+        let node = packet.hello.node_id.clone();
+
+        // A frame claiming another device's id is rejected — no write.
+        let error = handle_command(
+            Ok(Command::UpdateStatus {
+                node_id: "00000000000000000000000000000000".to_owned(),
+                phase: "committed".to_owned(),
+                error: None,
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect_err("spoofed update status");
+        assert!(error.to_string().contains("does not match this connection"));
+        assert_eq!(
+            device_meta(&storage, &node).get("update_phase"),
+            None,
+            "spoofed status must not pollute the victim's meta"
+        );
+
+        // A registered id with no device row is rejected by the handler.
+        let mut ghost = Some("11111111111111111111111111111111".to_owned());
+        let error = handle_command(
+            Ok(Command::UpdateStatus {
+                node_id: "11111111111111111111111111111111".to_owned(),
+                phase: "downloading".to_owned(),
+                error: None,
+            }),
+            &storage,
+            &mut ghost,
+        )
+        .expect_err("update status for a device missing from storage");
+        assert!(error.to_string().contains("unregistered device"));
+
+        // Malformed stored meta_json does not block a status write.
+        let device = storage.get_device(&node).expect("get").expect("exists");
+        storage
+            .upsert_device(&storage::Device {
+                meta_json: "not json".to_owned(),
+                ..device
+            })
+            .expect("seed malformed meta");
+        handle_command(
+            Ok(Command::UpdateStatus {
+                node_id: node.clone(),
+                phase: "downloading".to_owned(),
+                error: Some("connection reset".to_owned()),
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect("status over malformed meta");
+        let meta = device_meta(&storage, &node);
+        assert_eq!(meta["update_phase"], serde_json::json!("downloading"));
+        assert_eq!(meta["update_error"], serde_json::json!("connection reset"));
+
+        // A later error-free report clears the stale error key.
+        handle_command(
+            Ok(Command::UpdateStatus {
+                node_id: node.clone(),
+                phase: "verifying".to_owned(),
+                error: None,
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect("error-free status");
+        let meta = device_meta(&storage, &node);
+        assert_eq!(meta["update_phase"], serde_json::json!("verifying"));
+        assert_eq!(meta.get("update_error"), None, "stale error cleared");
+    }
+
+    #[tokio::test]
+    async fn storage_actor_update_path_offers_and_records_status() {
+        let db = ingress_temp_db();
+        let (actor, task) = start_actor(Storage::open(&db.path()).expect("open storage"));
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        let mut registered = None;
+        actor
+            .handle_command(Ok(Command::Hello(packet.clone())), &mut registered)
+            .await
+            .expect("hello through actor");
+        let node = packet.hello.node_id.clone();
+
+        // Eligible heartbeat through the actor path returns an encoded reply.
+        let (reply, stop) = actor
+            .handle_command(
+                Ok(Command::Heartbeat(update_heartbeat_packet(
+                    &key_pair, 70, "0.2.0",
+                ))),
+                &mut registered,
+            )
+            .await
+            .expect("update heartbeat through actor");
+        assert!(!stop);
+        let frame = reply.expect("actor offers update");
+        let command = protocol::decode::<Command>(&frame).expect("decode");
+        assert!(matches!(command, Command::UpdateRequest { .. }));
+
+        // UpdateStatus through the actor writes meta_json like the sync path.
+        actor
+            .handle_command(
+                Ok(Command::UpdateStatus {
+                    node_id: node.clone(),
+                    phase: "downloading".to_owned(),
+                    error: None,
+                }),
+                &mut registered,
+            )
+            .await
+            .expect("status through actor");
+        let storage = Storage::open(&db.path()).expect("reopen storage");
+        assert_eq!(
+            device_meta(&storage, &node)["update_phase"],
+            serde_json::json!("downloading")
+        );
+
+        actor
+            .handle_command(Ok(Command::Shutdown), &mut registered)
+            .await
+            .expect("shutdown through actor");
+        drop(actor);
+        task.await.expect("actor task");
     }
 
     #[tokio::test]
