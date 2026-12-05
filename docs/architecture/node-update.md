@@ -2,7 +2,7 @@
 
 本文记录 v0.9.0 的 node 自动更新实现。代码事实以 `crates/node/src/update.rs`
 和 `crates/node/src/main.rs` 为准；里程碑文档里的历史名 `fsnode` /
-`FSNODE_WORKER` 已废弃，实际二进制名是 `fdnode`，分叉变量是
+`FDNODE_WORKER` 是当前分叉变量，实际二进制名是 `fdnode`，变量是
 `FDNODE_WORKER=1`。
 
 ## 分层

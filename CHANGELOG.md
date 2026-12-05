@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-05
+
+### Added
+
+- node 自动更新：worker 从 Hub 下载新版本并按 SHA-256 校验后暂存，新版本经 supervisor 原子替换、健康检查通过后提交；失败按阶段回滚，更新阶段在设备页只读展示。
+- supervisor/worker 进程模型：默认启动 supervisor（持有身份、负责替换和回滚），`FDNODE_WORKER=1` 启动 worker 连接 Hub；两者通过本地 `update-state.json` 传递健康信号，不借 Hub 中转权限或健康判据。
+- 设备页新增 node 版本与更新阶段：Hub 从心跳 meta 读取 `node_version` / `update_phase`，前端以离散徽标展示，不编造进度百分比。
+- ACP agent 启动参数：内置支持清单按 agent 注入启动参数（`dsh --profile acp`、`opencode acp`），Claude Code 改用需用户自装的 ACP 适配器；不支持的 agent 不伪装可用。
+- 架构文档 `docs/architecture/node-update.md`：钉死下载校验、原子替换、阶段状态、健康判据、回滚预算与失败语义。
+
+### Changed
+
+- node 二进制名统一为 `fdnode`；安装脚本、服务定义、release 产物与页面文案同步，历史 CHANGELOG 条目保留当时名称。
+- C8 门禁校验改以协议层 `NODE_UPDATE_SHA256_FROM_HEADER` 为唯一真值，合法夹具与四个负样本全部可证伪。
+- 版本升到 0.9.0；Rust 工作区与 Web 包版本一致，`Cargo.lock` 同步。
+
+### Fixed
+
+- 修复 30 个里程碑 bug（6 轮审查全绿）：回滚预算先计当前失败再判终态、wire 阶段字符串统一走协议枚举、C8 负样本不再空转。
+- 修复 ACP 扫描在三台机器上全部不可用的问题：`dsh` / `opencode` 裸启动不进入 ACP 模式，Claude 需要适配器；页面备注不再把内部错误原文当友好文案展示。
+- 修复设备页 agent 扫描结果过长导致整页横向滚动：表格在自身容器内滚动，外层 grid/flex 允许收缩到 min-content 以下。
+- 修复重命名设备后 ID 紧贴显示的问题：名称与 ID 分行，ID 弱化展示。
+- Rust 覆盖率 17056/17056 = 100%，前端 382 测试 100% 覆盖。
+
+### Added
+
+- Automatic node updates: the worker downloads a new Hub build, verifies its SHA-256, and stages it; the supervisor atomically replaces the running binary, commits only after a local health check, and rolls back on failure. Update phases are shown read-only on the devices page.
+- Supervisor/worker process model: the default process is the supervisor (identity, replacement, rollback); `FDNODE_WORKER=1` starts a worker connected to the Hub. Both use a local `update-state.json` for health handoff, with no Hub-mediated permission or health decision.
+- Device page now shows node version and update phase: the Hub reads `node_version` / `update_phase` from heartbeat metadata, and the frontend renders them as discrete badges without inventing progress percentages.
+- ACP launch arguments: the built-in support list passes required startup flags (`dsh --profile acp`, `opencode acp`); Claude Code uses a user-installed ACP adapter instead of pretending a native ACP mode.
+- Architecture document `docs/architecture/node-update.md`: pins download verification, atomic replacement, phase state, health criteria, rollback budget, and failure semantics.
+
+### Changed
+
+- The node binary is named `fdnode`; install scripts, service definitions, release artifacts, and UI copy are aligned. Historical CHANGELOG entries keep their original names.
+- C8 gate validation now uses `NODE_UPDATE_SHA256_FROM_HEADER` as the single source of truth; the legal fixture and all four negative samples are falsifiable.
+- Version bumped to 0.9.0; the Rust workspace and web package versions match and `Cargo.lock` is synchronized.
+
+### Fixed
+
+- Fixed 30 milestone bugs across six review rounds: rollback budget counts the current failure before deciding the terminal state, wire phase strings go through the protocol enum, and C8 negative samples no longer spin without validating their target.
+- Fixed ACP scanning being unusable on all three machines: bare `dsh` / `opencode` do not enter ACP mode and Claude requires an adapter; internal error text is no longer presented as a friendly note.
+- Fixed page-level horizontal scrolling after long agent scan results: tables scroll within their container and outer grid/flex items can shrink below min-content.
+- Fixed a renamed device showing its ID glued to the name: the ID is now on a separate, dimmed line.
+- Rust coverage stands at 17056/17056 = 100%, and all 382 frontend tests pass at 100% coverage.
+
 ## [0.8.0] - 2026-12-04
 
 ### Added

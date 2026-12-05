@@ -91,7 +91,7 @@
 - **范围外**：插件扩展点（用户 m11494 裁定暂不做，保留在 `docs/PRODUCT.md`「阶段 0 待规划 TODO」）；阶段 1 项目与任务；**node 自动从 Hub 获取更新**（用户裁定拆到 v0.9.0 独立里程碑——需进程模型重构 supervisor/worker 或 Windows 自替换 + UpdatePhase 状态机，REX 源码实测 12 变体、文档误述 13 阶段，规划时以源码为准）
 - **前置风险**：会话导入的 `session/list`/`session/resume` 能力需在配 `DEEPSEEK_API_KEY` 的环境实机补验（DSH 已实测支持 `session/list|resume|close`，不支持 `session/load`）；无 key 时只能到协议 / 落库 / UI 层闭环，实机导入列为验收条件待补
 
-### v0.9.0 node 自动更新 🔄 当前
+### v0.9.0 node 自动更新 ✅ 已完成
 - **核心功能**：node 自动从 Hub 获取更新——心跳上报 `node_version`（`protocol::Heartbeat.node_version` 已存在，`crates/protocol/src/lib.rs:215`）→ Hub 比对 → 经 WS 推送更新指令（version / download_url / sha256）→ worker 从 Hub `/api/node-binary`（`crates/hub/src/http.rs:615`）下载到 `.tmp` + SHA256 校验 → 写 `update-state.json` → 以 `protocol::NODE_UPDATE_EXIT_CODE`（v0.9.0 钉死的唯一值，worker/supervisor 共享同一常量）退出 → supervisor 原子替换（Windows 处理文件锁）+ 健康检查 + 失败回滚。参考 REX 真实代码（`UpdatePhase` 枚举 `/root/workspace/REX/crates/rex-common/src/update.rs:56`、worker `crates/rex-agent/src/updater.rs`）：实测 **12 个变体**——`Idle / Downloading / Verifying / Replacing / Restarting / Error / Requested / StartingNew / Committed / RollingBack / RolledBack / Failed`；REX 自身文档矛盾：`update.rs:88` 注释写 exit(10)、`updater.rs:3,21` 写 exit(42)，main 分支文档又误述 13 阶段——**三处均不照抄**，v0.9.0 落地时逐个实测确定。
 - **子任务预估**：7 个（protocol 更新命令帧、更新状态类型投影、Hub 版本比对与 WS 下发、node worker 下载/校验/状态落盘、supervisor/worker 进程模型重构与原子替换回滚、Web 设备页更新状态展示、端到端联调与 Rust/前端 100% 覆盖）
 - **依赖**：v0.8.0 Hub 托管 node 二进制（`/api/node-binary` 下载源）；当前 fdnode 单进程（`crates/node/src/main.rs:107 run_default_session_with`）需重构为 supervisor/worker 双层，服务定义（systemd/launchd/schtasks）由拉 worker 改为拉 supervisor。
