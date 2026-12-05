@@ -97,6 +97,16 @@ pub fn rollback_action(consecutive_failures: u32, max: u32) -> RollbackOutcome {
     }
 }
 
+/// Record one failed update attempt and decide the next supervisor action.
+/// The caller must pass the count *before* this failure; the returned count
+/// already includes it, so a budget of 3 fails on the third consecutive
+/// failure (not the fourth). Pure function: process/state effects stay in
+/// `main.rs`.
+pub fn next_rollback_decision(consecutive_before: u32, max: u32) -> (u32, RollbackOutcome) {
+    let consecutive = consecutive_before.saturating_add(1);
+    (consecutive, rollback_action(consecutive, max))
+}
+
 /// Worker phases in which a successful hello proves the new binary is healthy.
 pub fn should_commit_locally(phase: &str) -> bool {
     protocol::UpdatePhase::from_wire(phase)
@@ -579,6 +589,28 @@ mod tests {
             RollbackOutcome::Fail
         );
         assert_eq!(rollback_action(4, 3), RollbackOutcome::Fail);
+    }
+
+    #[test]
+    fn next_rollback_decision_counts_the_current_failure_before_checking_budget() {
+        assert_eq!(
+            next_rollback_decision(0, UPDATE_MAX_CONSECUTIVE_FAILURES),
+            (1, RollbackOutcome::RetryWithOldWorker)
+        );
+        assert_eq!(
+            next_rollback_decision(1, UPDATE_MAX_CONSECUTIVE_FAILURES),
+            (2, RollbackOutcome::RetryWithOldWorker)
+        );
+        // The third consecutive failure must terminate; the previous caller
+        // passed 2 here and retried a fourth time.
+        assert_eq!(
+            next_rollback_decision(2, UPDATE_MAX_CONSECUTIVE_FAILURES),
+            (3, RollbackOutcome::Fail)
+        );
+        assert_eq!(
+            next_rollback_decision(u32::MAX, UPDATE_MAX_CONSECUTIVE_FAILURES),
+            (u32::MAX, RollbackOutcome::Fail)
+        );
     }
 
     #[test]

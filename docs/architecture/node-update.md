@@ -111,7 +111,8 @@ main 以协议常量 `NODE_UPDATE_EXIT_CODE`（实测值 99）退出。superviso
 健康检查耗尽或替换后 spawn 失败时，supervisor 先写 `rolling_back`、恢复旧二进制，
 再按连续失败预算（`UPDATE_MAX_CONSECUTIVE_FAILURES = 3`）决定：未耗尽则拉起旧
 worker、停在 `rolled_back` 继续监督；耗尽则 `mark_failed`（`phase=failed`）并
-以失败退出，让服务管理器按既有重启策略接管。成功提交时连续失败计数清零。
+以失败退出，让服务管理器按既有重启策略接管。计数在判据前递增：预算为 3 时，第 3
+次连续失败即进入 `failed`，不再重试第 4 次。成功提交时连续失败计数清零。
 
 ## 测试边界
 

@@ -55,10 +55,13 @@ fn update_phase_allows_request(
     stored_target: Option<&str>,
     hub_version: &str,
 ) -> bool {
-    match phase {
-        "" | "idle" | "rolled_back" | "failed" => true,
-        "committed" => stored_target != Some(hub_version),
-        _ => false,
+    if phase.is_empty() {
+        return true;
+    }
+    match UpdatePhase::from_wire(phase) {
+        Some(UpdatePhase::Idle | UpdatePhase::RolledBack | UpdatePhase::Failed) => true,
+        Some(UpdatePhase::Committed) => stored_target != Some(hub_version),
+        Some(_) | None => false,
     }
 }
 

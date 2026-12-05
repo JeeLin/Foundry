@@ -260,12 +260,13 @@ fn run_supervisor(path: &Path) -> Result<(), NodeError> {
                         // the device never sits without a worker.
                         update::begin_rollback(&state_file)?;
                         update::rollback(&exe, &backup, &state_file)?;
-                        match update::rollback_action(
+                        let (next_consecutive, rollback_outcome) = update::next_rollback_decision(
                             consecutive,
                             update::UPDATE_MAX_CONSECUTIVE_FAILURES,
-                        ) {
+                        );
+                        consecutive = next_consecutive;
+                        match rollback_outcome {
                             update::RollbackOutcome::RetryWithOldWorker => {
-                                consecutive += 1;
                                 active = Some(spawn_worker(&exe, path).map_err(|error| {
                                     NodeError::Update(format!(
                                         "cannot restart old worker after update spawn failure ({spawn_error}): {error}"
@@ -302,10 +303,13 @@ fn run_supervisor(path: &Path) -> Result<(), NodeError> {
                 stop_worker(&mut new_worker);
                 update::begin_rollback(&state_file)?;
                 update::rollback(&exe, &backup, &state_file)?;
-                match update::rollback_action(consecutive, update::UPDATE_MAX_CONSECUTIVE_FAILURES)
-                {
+                let (next_consecutive, rollback_outcome) = update::next_rollback_decision(
+                    consecutive,
+                    update::UPDATE_MAX_CONSECUTIVE_FAILURES,
+                );
+                consecutive = next_consecutive;
+                match rollback_outcome {
                     update::RollbackOutcome::RetryWithOldWorker => {
-                        consecutive += 1;
                         active = Some(spawn_worker(&exe, path)?);
                         continue;
                     }
