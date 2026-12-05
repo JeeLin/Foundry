@@ -245,8 +245,13 @@ function agentSummary(nodeId: string): string {
                   </button>
                 </template>
                 <template v-else>
-                  <strong>{{ device.display_name || device.node_id }}</strong>
-                  <code v-if="device.display_name">{{ device.node_id }}</code>
+                  <span class="fd-device-name">
+                    <strong class="fd-device-name__label">{{ device.display_name || device.node_id }}</strong>
+                    <code
+                      v-if="device.display_name"
+                      class="fd-device-name__id"
+                    >{{ device.node_id }}</code>
+                  </span>
                 </template>
               </td>
               <td>

@@ -507,6 +507,19 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* Named devices show the label and internal id on separate lines; the id is
+   dimmer and smaller so it never reads as part of the chosen name. */
+.fd-device-name {
+  display: grid;
+  gap: var(--fd-space-1);
+}
+
+.fd-device-name__id {
+  color: var(--fd-text-faint);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-xs);
+}
+
 /* Counts ("2 个 · 可用 1") must not wrap and shove the row taller. */
 .fd-table__agents {
   font-variant-numeric: tabular-nums;

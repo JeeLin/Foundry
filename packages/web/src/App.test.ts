@@ -390,6 +390,40 @@ describe('App', () => {
     expect(wrapper.findAll('.fd-status--offline').length).toBe(1)
   })
 
+  it('renders a renamed device as a name line plus a separate dimmed id line', async () => {
+    const longId = 'self-f11422d5adfdcbae26d380fade29bc4db4'
+    mockedFetch.mockResolvedValue([
+      {
+        node_id: longId,
+        fingerprint: 'ab:cd:ef:01',
+        display_name: 'self-1',
+        status: DEVICE_STATUS_ONLINE,
+        last_heartbeat: '刚刚',
+        created_at: '2026-11-27T22:10:00.000Z',
+      },
+      {
+        node_id: 'node-unknown',
+        fingerprint: '12:34:56:78',
+        display_name: '',
+        status: DEVICE_STATUS_ONLINE,
+        last_heartbeat: '刚刚',
+        created_at: '2026-11-27T22:14:00.000Z',
+      },
+    ])
+    const wrapper = await login()
+    const rows = wrapper.findAll('tbody tr')
+    // Named device: the chosen name and the internal id are distinct elements,
+    // never concatenated into one text node that reads as a garbled string.
+    const named = rows[0]!.get('.fd-device-name')
+    expect(named.get('.fd-device-name__label').text()).toBe('self-1')
+    expect(named.get('.fd-device-name__id').text()).toBe(longId)
+    expect(named.get('.fd-device-name__label').text()).not.toContain(longId)
+    // Unnamed device (control): no separate id line; the id is the label itself.
+    const unnamed = rows[1]!.get('.fd-device-name')
+    expect(unnamed.get('.fd-device-name__label').text()).toBe('node-unknown')
+    expect(unnamed.find('.fd-device-name__id').exists()).toBe(false)
+  })
+
   it('shows the device read error after a successful login', async () => {
     mockedFetch.mockRejectedValue(new Error('HTTP 500'))
     const wrapper = await login()
