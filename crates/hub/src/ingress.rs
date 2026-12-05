@@ -2127,7 +2127,27 @@ mod tests {
         .expect("hello");
         let node = packet.hello.node_id.clone();
 
-        // A frame claiming another device's id is rejected — no write.
+        // Control half: a status from the connection's own hello identity
+        // really reaches storage. This prevents the spoof case below from
+        // passing merely because status writes are always rejected.
+        handle_command(
+            Ok(Command::UpdateStatus {
+                node_id: node.clone(),
+                phase: "downloading".to_owned(),
+                error: None,
+            }),
+            &storage,
+            &mut registered,
+        )
+        .expect("own update status");
+        let control_meta = device_meta(&storage, &node);
+        assert_eq!(
+            control_meta["update_phase"],
+            serde_json::json!("downloading")
+        );
+
+        // Experimental half: a frame claiming another device's id is
+        // rejected, leaving the control metadata untouched.
         let error = handle_command(
             Ok(Command::UpdateStatus {
                 node_id: "00000000000000000000000000000000".to_owned(),
@@ -2140,8 +2160,8 @@ mod tests {
         .expect_err("spoofed update status");
         assert!(error.to_string().contains("does not match this connection"));
         assert_eq!(
-            device_meta(&storage, &node).get("update_phase"),
-            None,
+            device_meta(&storage, &node),
+            control_meta,
             "spoofed status must not pollute the victim's meta"
         );
 

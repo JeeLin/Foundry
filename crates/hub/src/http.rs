@@ -3269,6 +3269,20 @@ mod tests {
         assert_eq!(with_values[0]["node_version"], "0.9.0");
         assert_eq!(with_values[0]["update_phase"], "downloading");
 
+        // Terminal success is the state the Web table renders after the
+        // supervisor reports a healthy new worker; pin the Hub API contract
+        // for that exact phase string.
+        let committed = authenticated_devices_with_meta(
+            now,
+            storage::DEVICE_STATUS_OFFLINE,
+            Some(1234),
+            5678,
+            r#"{"node_version":"0.9.0","update_phase":"committed"}"#,
+        )
+        .await;
+        assert_eq!(committed[0]["node_version"], "0.9.0");
+        assert_eq!(committed[0]["update_phase"], "committed");
+
         let malformed = authenticated_devices_with_meta(
             now,
             storage::DEVICE_STATUS_OFFLINE,

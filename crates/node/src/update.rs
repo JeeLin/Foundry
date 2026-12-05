@@ -966,6 +966,219 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn end_to_end_update_chain_stages_exits_replaces_commits_and_emits_status() {
+        // In-process chain across the same primitives the binary uses. The
+        // real cross-process WebSocket/exe handoff is intentionally not
+        // spawned here; its two sides are pinned by protocol frames and the
+        // exit-code constant asserted below.
+        let exe = TestExe::new("e2e-chain");
+        let old_exe = fs::read(&exe.exe).expect("read old exe");
+        let body = b"new fdnode e2e binary".to_vec();
+        let digest = hex::encode(Sha256::digest(&body));
+        let (base, server) =
+            spawn_responder(body.clone(), Some(digest.clone()), "HTTP/1.1 200 OK").await;
+        let ws_base = format!("ws://{}", base.strip_prefix("http://").expect("http base"));
+
+        run_worker_update(
+            "0.9.0",
+            protocol::NODE_UPDATE_DOWNLOAD_PATH,
+            protocol::NODE_UPDATE_SHA256_FROM_HEADER,
+            &exe.exe,
+            &ws_base,
+        )
+        .await
+        .expect("worker staged verified update");
+        server.await.expect("fake hub finished");
+        assert_eq!(fs::read(exe.staged_path()).expect("staged bytes"), body);
+        let staged_state = state_from(&exe.state_path());
+        assert_eq!(staged_state.phase, UpdatePhase::Requested);
+        assert_eq!(staged_state.sha256, digest);
+
+        // Worker → supervisor handoff: the signal and the exit code are two
+        // views of one contract, and the supervisor maps it to replacement.
+        assert!(is_update_handoff(&NodeError::UpdateStaged));
+        let exit_code = update_exit_code();
+        assert_eq!(exit_code, 99);
+        assert_eq!(supervisor_action(exit_code), SupervisorAction::ApplyUpdate);
+
+        let backup = replace_and_stage(&exe.exe, &staged_state).expect("replace binary");
+        assert_eq!(fs::read(&exe.exe).expect("new exe"), body);
+        assert_eq!(fs::read(&backup).expect("backup exe"), old_exe);
+        assert_eq!(
+            read_state(&exe.state_path())
+                .expect("replacing state")
+                .phase,
+            UpdatePhase::Replacing
+        );
+
+        // New worker hello is represented by its local commit signal; the
+        // supervisor's health gate sees the same file and the Hub-facing
+        // frame carries the exact phase string.
+        assert!(should_commit_state(&exe.state_path()).expect("commit decision"));
+        commit_state(&exe.state_path()).expect("commit state");
+        let committed = state_from(&exe.state_path());
+        assert_eq!(committed.phase, UpdatePhase::Committed);
+        assert_eq!(committed.rollback_path, backup.to_string_lossy());
+        assert_eq!(
+            health_outcome(
+                committed.phase.as_str(),
+                HEALTH_MAX_ATTEMPTS,
+                HEALTH_MAX_ATTEMPTS
+            ),
+            HealthOutcome::Committed
+        );
+
+        let status = protocol::Command::UpdateStatus {
+            node_id: "node-e2e".to_owned(),
+            phase: UpdatePhase::Committed.as_str().to_owned(),
+            error: None,
+        };
+        let frame = protocol::encode(&status).expect("encode committed status");
+        assert_eq!(
+            frame,
+            r#"{"command":"update_status","node_id":"node-e2e","phase":"committed","error":null}"#
+        );
+        let decoded: protocol::Command = protocol::decode(&frame).expect("decode committed status");
+        assert_eq!(decoded, status);
+    }
+
+    #[tokio::test]
+    async fn negative_sha_mismatch_blocks_replacement_while_control_replaces() {
+        let body = b"sha-negative-body".to_vec();
+        let digest = hex::encode(Sha256::digest(&body));
+
+        // Control half: a correct header stages and replaces the exe.
+        let control = TestExe::new("sha-neg-control");
+        let (base, server) =
+            spawn_responder(body.clone(), Some(digest.clone()), "HTTP/1.1 200 OK").await;
+        let ws_base = format!("ws://{}", base.strip_prefix("http://").expect("http base"));
+        run_worker_update(
+            "0.9.0",
+            protocol::NODE_UPDATE_DOWNLOAD_PATH,
+            protocol::NODE_UPDATE_SHA256_FROM_HEADER,
+            &control.exe,
+            &ws_base,
+        )
+        .await
+        .expect("control staged");
+        server.await.expect("control responder finished");
+        let control_state = state_from(&control.state_path());
+        let control_backup =
+            replace_and_stage(&control.exe, &control_state).expect("control replaced");
+        assert_eq!(fs::read(&control.exe).expect("control new exe"), body);
+        assert_eq!(
+            fs::read(control_backup).expect("control backup"),
+            b"fake fdnode"
+        );
+
+        // Experimental half: the same body with a wrong header must never
+        // reach the supervisor, and even a forged state must fail the second
+        // SHA256 gate inside replace_and_stage.
+        let bad = TestExe::new("sha-neg-experiment");
+        let (base, server) = spawn_responder(
+            body,
+            Some("0000000000000000000000000000000000000000000000000000000000000000".to_owned()),
+            "HTTP/1.1 200 OK",
+        )
+        .await;
+        let ws_base = format!("ws://{}", base.strip_prefix("http://").expect("http base"));
+        let error = run_worker_update(
+            "0.9.0",
+            protocol::NODE_UPDATE_DOWNLOAD_PATH,
+            protocol::NODE_UPDATE_SHA256_FROM_HEADER,
+            &bad.exe,
+            &ws_base,
+        )
+        .await
+        .expect_err("wrong digest rejected");
+        server.await.expect("bad responder finished");
+        assert!(error.to_string().contains("sha256 mismatch"));
+        assert!(
+            !bad.staged_path().exists(),
+            "unverified tmp must be removed"
+        );
+        assert!(
+            !bad.state_path().exists(),
+            "no supervisor state on mismatch"
+        );
+
+        assert_eq!(
+            supervisor_action(update_exit_code()),
+            SupervisorAction::ApplyUpdate
+        );
+        fs::write(bad.staged_path(), b"untrusted").expect("write unverified staged binary");
+        let forged = bad.state(&bad.staged_path(), "0000");
+        let error = replace_and_stage(&bad.exe, &forged).expect_err("forged state rejected");
+        assert!(error.to_string().contains("staged sha256 mismatch"));
+        assert_eq!(
+            fs::read(&bad.exe).expect("bad exe unchanged"),
+            b"fake fdnode"
+        );
+        assert!(!old_path(&bad.exe).exists());
+        assert!(!bad.state_path().exists());
+    }
+
+    #[test]
+    fn negative_health_timeout_rolls_back_while_control_commits() {
+        // Control half: a committed state keeps the new binary and satisfies
+        // the supervisor health gate even on the final allowed poll.
+        let control = TestExe::new("health-neg-control");
+        fs::write(control.staged_path(), b"new control fdnode").expect("write control staged");
+        let control_digest = hex::encode(Sha256::digest(b"new control fdnode"));
+        let control_state = control.state(&control.staged_path(), &control_digest);
+        let control_backup =
+            replace_and_stage(&control.exe, &control_state).expect("control replaced");
+        commit_state(&control.state_path()).expect("control commit");
+        let control_phase = state_from(&control.state_path()).phase;
+        assert_eq!(control_phase, UpdatePhase::Committed);
+        assert_eq!(
+            health_outcome(
+                control_phase.as_str(),
+                HEALTH_MAX_ATTEMPTS,
+                HEALTH_MAX_ATTEMPTS
+            ),
+            HealthOutcome::Committed
+        );
+        assert_eq!(
+            fs::read(&control.exe).expect("control new exe"),
+            b"new control fdnode"
+        );
+        assert_eq!(
+            fs::read(control_backup).expect("control backup"),
+            b"fake fdnode"
+        );
+
+        // Experimental half: no commit before the budget runs out; the
+        // supervisor rolls back and records terminal failure.
+        let timeout = TestExe::new("health-neg-experiment");
+        fs::write(timeout.staged_path(), b"new timeout fdnode").expect("write timeout staged");
+        let timeout_digest = hex::encode(Sha256::digest(b"new timeout fdnode"));
+        let timeout_state = timeout.state(&timeout.staged_path(), &timeout_digest);
+        let timeout_backup =
+            replace_and_stage(&timeout.exe, &timeout_state).expect("timeout replaced");
+        let timeout_phase = state_from(&timeout.state_path()).phase;
+        assert_eq!(timeout_phase, UpdatePhase::Replacing);
+        assert_eq!(
+            health_outcome(
+                timeout_phase.as_str(),
+                HEALTH_MAX_ATTEMPTS,
+                HEALTH_MAX_ATTEMPTS
+            ),
+            HealthOutcome::Failed
+        );
+        rollback(&timeout.exe, &timeout_backup, &timeout.state_path()).expect("timeout rollback");
+        mark_failed(&timeout.state_path()).expect("timeout mark failed");
+        assert_eq!(
+            fs::read(&timeout.exe).expect("restored old exe"),
+            b"fake fdnode"
+        );
+        assert!(!timeout_backup.exists());
+        let failed = state_from(&timeout.state_path());
+        assert_eq!(failed.phase, UpdatePhase::Failed);
+        assert_eq!(failed.rollback_path, timeout_backup.to_string_lossy());
+    }
+
+    #[tokio::test]
     async fn explicit_pinned_digest_is_used_instead_of_header() {
         let exe = TestExe::new("pinned");
         let body = b"pinned-fdnode-binary".to_vec();
