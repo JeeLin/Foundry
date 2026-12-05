@@ -91,10 +91,15 @@
 - **范围外**：插件扩展点（用户 m11494 裁定暂不做，保留在 `docs/PRODUCT.md`「阶段 0 待规划 TODO」）；阶段 1 项目与任务；**node 自动从 Hub 获取更新**（用户裁定拆到 v0.9.0 独立里程碑——需进程模型重构 supervisor/worker 或 Windows 自替换 + UpdatePhase 状态机，REX 源码实测 12 变体、文档误述 13 阶段，规划时以源码为准）
 - **前置风险**：会话导入的 `session/list`/`session/resume` 能力需在配 `DEEPSEEK_API_KEY` 的环境实机补验（DSH 已实测支持 `session/list|resume|close`，不支持 `session/load`）；无 key 时只能到协议 / 落库 / UI 层闭环，实机导入列为验收条件待补
 
-### v0.9.0 node 自动更新（占位，v0.8.0 完成后规划）
-- **核心功能**：node 自动从 Hub 获取更新——心跳上报 `node_version` → Hub 比对 → 经 WS 推送更新指令（version / download_url / sha256）→ worker 下载到 `.tmp` + SHA256 校验 → 写 `update-state.json` → exit(42) → supervisor 原子替换（Windows 特殊处理文件锁）+ 健康检查 + 失败回滚。参考 REX 真实代码（`UpdatePhase` 枚举在 `/root/workspace/REX/crates/rex-common/src/update.rs:56`，worker 逻辑在 `crates/rex-agent/src/updater.rs`）：实测 **12 个变体**——`Idle / Downloading / Verifying / Replacing / Restarting / Error / Requested / StartingNew / Committed / RollingBack / RolledBack / Failed`；main 分支文档 `security-and-lifecycle.md:543` 说「13 个阶段」也不精确（它漏列了 `Replacing / Restarting / Error`，把 12 个误数为 13）。规划以源码为准：v0.9.0 落地时逐个阶段实测，不照抄任何文档数字。
-- **依赖**：v0.8.0 Hub 托管 node 二进制（`/api/node-binary` 端点与全平台产物）作为下载源；当前 fsnode 单进程需重构为 supervisor/worker 双层或实现自替换。
-- **状态**：占位，v0.8.0 发布后再走 mdflow 步骤1 规划。
+### v0.9.0 node 自动更新 🔄 当前
+- **核心功能**：node 自动从 Hub 获取更新——心跳上报 `node_version`（`protocol::Heartbeat.node_version` 已存在，`crates/protocol/src/lib.rs:215`）→ Hub 比对 → 经 WS 推送更新指令（version / download_url / sha256）→ worker 从 Hub `/api/node-binary`（`crates/hub/src/http.rs:615`）下载到 `.tmp` + SHA256 校验 → 写 `update-state.json` → `exit(42)` → supervisor 原子替换（Windows 处理文件锁）+ 健康检查 + 失败回滚。参考 REX 真实代码（`UpdatePhase` 枚举 `/root/workspace/REX/crates/rex-common/src/update.rs:56`、worker `crates/rex-agent/src/updater.rs`）：实测 **12 个变体**——`Idle / Downloading / Verifying / Replacing / Restarting / Error / Requested / StartingNew / Committed / RollingBack / RolledBack / Failed`；REX 自身文档矛盾：`update.rs:88` 注释写 exit(10)、`updater.rs:3,21` 写 exit(42)，main 分支文档又误述 13 阶段——**三处均不照抄**，v0.9.0 落地时逐个实测确定。
+- **子任务预估**：7 个（protocol 更新命令帧、更新状态类型投影、Hub 版本比对与 WS 下发、node worker 下载/校验/状态落盘、supervisor/worker 进程模型重构与原子替换回滚、Web 设备页更新状态展示、端到端联调与 Rust/前端 100% 覆盖）
+- **依赖**：v0.8.0 Hub 托管 node 二进制（`/api/node-binary` 下载源）；当前 fsnode 单进程（`crates/node/src/main.rs:107 run_default_session_with`）需重构为 supervisor/worker 双层，服务定义（systemd/launchd/schtasks）由拉 worker 改为拉 supervisor。
+- **版本类型**：minor
+- **版本号**：v0.9.0
+- **缺陷池 bug**：0 个（缺陷池为空）
+- **范围外**：**agent 自动升级 / 代装 agent / 安装环境检查**——阶段 0 硬约束，agent ≠ node；本里程碑只做 node（fsnode 设备进程）更新，不碰 agent；不照抄 REX 的 exit code（10 vs 42 矛盾，实测确定）；不做设备级多资源管理台、不做进度百分比；阶段 1 项目与任务（本里程碑完成后再做）；插件扩展点（用户 m11494 裁定保留不做）。
+- **前置风险**：① supervisor/worker 是重大进程模型变更，Windows 自替换受文件锁限制，需实机验证（Windows CI 已有，但跨版本自替换需额外 e2e）；② exit code 语义 REX 自身矛盾，须在 worker/supervisor 两端实测钉死；③ 跨版本升级需构造两个版本二进制，覆盖率 100% 门禁下每个新分支必须有可证伪用例，不可达分支不得用 fallback 硬凑。
 
 ## 发布流程
 
