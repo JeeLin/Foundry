@@ -3846,6 +3846,16 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_from(&response);
         let online = setup_online_device(&fixture, now, &["copilot"]).await;
+        let mut stale = online.clone();
+        stale.node_id = "node-stale".to_owned();
+        stale.last_heartbeat = Some(now - 60_001);
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .upsert_device(&stale)
+            .expect("upsert stale");
         insert_project_row(&fixture, &sample_project("project-bound"));
         insert_project_row(&fixture, &sample_project("project-other"));
         let unknown = Device {
@@ -3920,6 +3930,17 @@ mod tests {
                 Method::POST,
                 URI,
                 &serde_json::json!({"node_id": offline.node_id, "root_path": "/srv/atlas"})
+                    .to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], BINDING_NODE_OFFLINE);
+        let response = fixture
+            .request(
+                Method::POST,
+                URI,
+                &serde_json::json!({"node_id": stale.node_id, "root_path": "/srv/atlas"})
                     .to_string(),
                 Some(&session),
             )
@@ -5727,6 +5748,103 @@ mod tests {
             .await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body_json(response).await["error"], "storage error");
+    }
+
+    #[tokio::test]
+    async fn stage1_binding_and_shape_routes_report_storage_failures_after_guards() {
+        let now = 1_700_000_100_000;
+        let fixture = fixture_with_clock(Arc::new(move || Ok(now)));
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        setup_online_device(&fixture, now, &["copilot"]).await;
+        insert_project_row(&fixture, &sample_project("project-bound"));
+        let mut isolated = sample_project("project-isolated");
+        isolated.shape = protocol::stage1::PROJECT_SHAPE_ISOLATED.to_owned();
+        insert_project_row(&fixture, &isolated);
+
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute_batch("DROP TABLE binding")
+            .expect("drop binding table");
+        let response = fixture
+            .request(
+                Method::GET,
+                "/api/projects/project-bound/bindings",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "storage error");
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-bound/bindings",
+                &serde_json::json!({"node_id": "node-1", "root_path": "/srv/atlas"}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "storage error");
+
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute_batch("DROP TABLE event")
+            .expect("drop event table");
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-isolated/shape",
+                &serde_json::json!({"shape": "center", "pushed_commit": "abc123"}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "storage error");
+
+        let mut fresh = fixture_with_clock(Arc::new(move || Ok(now)));
+        let setup = serde_json::json!({ "token": fresh.setup_token, "password": "pw" }).to_string();
+        let response = fresh
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        poison_storage(&fresh.state);
+        fresh.restate(fresh.state.clone());
+        let response = fresh
+            .request(
+                Method::POST,
+                "/api/projects/project-bound/bindings",
+                &serde_json::json!({"node_id": "node-1", "root_path": "/srv/atlas"}).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "state lock poisoned");
+    }
+
+    #[test]
+    fn visible_device_reports_poisoned_storage_lock() {
+        let fixture = fixture();
+        poison_storage(&fixture.state);
+        let now = 1_700_000_100_000;
+        let error = visible_device(&fixture.state, now, "node-1").expect_err("poisoned");
+        let response = (*error).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
