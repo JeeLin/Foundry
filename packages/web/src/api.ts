@@ -16,6 +16,8 @@ interface DevicePayload {
   fingerprint: string
   display_name: string
   status: string
+  node_version?: string | null
+  update_phase?: string | null
   last_heartbeat: number | null
   created_at: number
 }
@@ -194,6 +196,8 @@ export async function fetchDevices(): Promise<DeviceView[]> {
     fingerprint: device.fingerprint,
     display_name: device.display_name,
     status: device.status === DEVICE_STATUS_ONLINE ? DEVICE_STATUS_ONLINE : DEVICE_STATUS_OFFLINE,
+    node_version: device.node_version ?? undefined,
+    update_phase: device.update_phase ?? undefined,
     last_heartbeat: formatDeviceTime(device.last_heartbeat),
     created_at: formatDeviceTime(device.created_at),
   }))

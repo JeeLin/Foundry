@@ -527,6 +527,71 @@ body {
   white-space: nowrap;
 }
 
+/* Read-only node metadata. Both fields are text badges: no progress bar and
+   no percentage is invented for stages that carry no numeric information. */
+.fd-table__version {
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-sm);
+  color: var(--fd-text-body);
+}
+
+.fd-update-phase {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--fd-space-2);
+  border: var(--fd-border-width) solid var(--fd-border-strong);
+  border-radius: var(--fd-radius-sm);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  white-space: nowrap;
+}
+
+.fd-update-phase--active {
+  color: var(--fd-accent);
+  border-color: var(--fd-accent);
+  background: var(--fd-accent-soft);
+}
+
+.fd-update-phase--committed {
+  color: var(--fd-success);
+  border-color: var(--fd-success);
+}
+
+.fd-update-phase--error {
+  color: var(--fd-danger);
+  border-color: var(--fd-danger);
+}
+
+.fd-update-phase--rollback {
+  color: var(--fd-text-body);
+  border-color: var(--fd-border-strong);
+}
+
+.fd-update-phase--unknown {
+  color: var(--fd-text-muted);
+}
+
+.fd-device-update-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--fd-space-3);
+  margin-bottom: var(--fd-space-3);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+}
+
+.fd-device-update-strip code {
+  font-family: var(--fd-font-mono);
+  color: var(--fd-text-body);
+}
+
+.fd-device-update-strip__empty {
+  color: var(--fd-text-faint);
+}
+
 .fd-empty {
   margin: 0;
   padding: var(--fd-space-4) 0;

@@ -11,6 +11,29 @@ const STATUS_PRESENTATION = {
   [DEVICE_STATUS_OFFLINE]: { label: '离线', className: 'fd-status--offline' },
 } as const
 
+const IDLE_UPDATE_PHASE = { label: '', className: '' }
+
+/** Discrete stages only: no fabricated percentages or animated progress. */
+const UPDATE_PHASE_PRESENTATION: Readonly<Record<string, { label: string, className: string }>> = {
+  requested: { label: '检查更新中', className: 'fd-update-phase--active' },
+  downloading: { label: '下载中', className: 'fd-update-phase--active' },
+  verifying: { label: '校验中', className: 'fd-update-phase--active' },
+  replacing: { label: '替换中', className: 'fd-update-phase--active' },
+  committed: { label: '已是最新', className: 'fd-update-phase--committed' },
+  rolling_back: { label: '回滚中', className: 'fd-update-phase--rollback' },
+  rolled_back: { label: '已回滚', className: 'fd-update-phase--rollback' },
+  failed: { label: '更新失败', className: 'fd-update-phase--error' },
+  error: { label: '错误', className: 'fd-update-phase--error' },
+}
+
+function updatePhasePresentation(phase?: string): { label: string, className: string } {
+  if (phase === undefined || phase === 'idle') {
+    return IDLE_UPDATE_PHASE
+  }
+  return UPDATE_PHASE_PRESENTATION[phase]
+    ?? { label: `未知阶段：${phase}`, className: 'fd-update-phase--unknown' }
+}
+
 const props = defineProps<{
   devices: DeviceView[]
   loading: boolean
@@ -199,6 +222,12 @@ function agentSummary(nodeId: string): string {
               状态
             </th>
             <th scope="col">
+              版本
+            </th>
+            <th scope="col">
+              更新阶段
+            </th>
+            <th scope="col">
               agent
             </th>
             <th scope="col">
@@ -266,6 +295,17 @@ function agentSummary(nodeId: string): string {
                   <span>{{ STATUS_PRESENTATION[device.status].label }}</span>
                 </span>
               </td>
+              <td class="fd-table__version">
+                <code data-device-version>{{ device.node_version ?? '—' }}</code>
+              </td>
+              <td class="fd-table__phase">
+                <span
+                  v-if="updatePhasePresentation(device.update_phase).label"
+                  class="fd-update-phase"
+                  :class="updatePhasePresentation(device.update_phase).className"
+                  data-update-phase
+                >{{ updatePhasePresentation(device.update_phase).label }}</span>
+              </td>
               <td
                 class="fd-table__agents"
                 data-device-agents
@@ -303,7 +343,22 @@ function agentSummary(nodeId: string): string {
               v-if="isExpanded(device.node_id)"
               class="fd-device-expand-row"
             >
-              <td colspan="6">
+              <td colspan="8">
+                <div class="fd-device-update-strip">
+                  <span class="fd-device-update-strip__label">node 版本 / 更新阶段</span>
+                  <code data-expanded-version>{{ device.node_version ?? '—' }}</code>
+                  <span
+                    v-if="updatePhasePresentation(device.update_phase).label"
+                    class="fd-update-phase"
+                    :class="updatePhasePresentation(device.update_phase).className"
+                    data-expanded-phase
+                  >{{ updatePhasePresentation(device.update_phase).label }}</span>
+                  <span
+                    v-else
+                    class="fd-device-update-strip__empty"
+                    data-expanded-phase
+                  >—</span>
+                </div>
                 <AgentTable
                   :id="`fd-agents-${device.node_id}`"
                   :agents="agentsFor(device.node_id)"

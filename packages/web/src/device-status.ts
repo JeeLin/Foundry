@@ -9,6 +9,10 @@ export interface DeviceView {
   /** User-editable label; empty means the UI falls back to `node_id`. */
   display_name: string
   status: typeof DEVICE_STATUS_ONLINE | typeof DEVICE_STATUS_OFFLINE
+  /** Last node-reported version from device metadata; absent until first heartbeat. */
+  node_version?: string
+  /** Last discrete update stage from device metadata; `idle` is not displayed. */
+  update_phase?: string
   last_heartbeat: string
   created_at: string
 }

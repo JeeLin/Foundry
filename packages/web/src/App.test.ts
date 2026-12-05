@@ -361,7 +361,7 @@ describe('App', () => {
     expect(wrapper.get('.fd-brand strong').text()).toBe('Foundry')
   })
 
-  it('renders real device rows after login in four columns', async () => {
+  it('renders real device rows after login in eight columns', async () => {
     const devices: DeviceRecord[] = [
       {
         node_id: 'node-01',
@@ -383,7 +383,16 @@ describe('App', () => {
     mockedFetch.mockResolvedValue(devices)
     const wrapper = await login()
     const headers = wrapper.findAll('th').map((header) => header.text())
-    expect(headers).toEqual(['设备', '状态', 'agent', '最近心跳', '首次接入', '操作'])
+    expect(headers).toEqual([
+      '设备',
+      '状态',
+      '版本',
+      '更新阶段',
+      'agent',
+      '最近心跳',
+      '首次接入',
+      '操作',
+    ])
     expect(wrapper.get('tbody tr:first-child .fd-table__id').text()).toBe('node-01')
     expect(wrapper.get('tbody tr:first-child .fd-table__time').text()).toBe('2026-11-28T01:02:03.000Z')
     expect(wrapper.findAll('.fd-status--online').length).toBe(1)

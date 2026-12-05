@@ -258,6 +258,10 @@ struct DevicePayload {
     fingerprint: String,
     display_name: String,
     status: String,
+    /// Last node-reported version, read from the device's metadata object.
+    node_version: Option<String>,
+    /// Last discrete update stage, read from the same metadata object.
+    update_phase: Option<String>,
     last_heartbeat: Option<i64>,
     created_at: i64,
 }
@@ -799,13 +803,18 @@ async fn devices(
         Ok(devices) => Json(DeviceListPayload {
             devices: devices
                 .into_iter()
-                .map(|device| DevicePayload {
-                    status: device_status(&device, now).to_string(),
-                    node_id: device.node_id,
-                    fingerprint: device.fingerprint,
-                    display_name: device.display_name,
-                    last_heartbeat: device.last_heartbeat,
-                    created_at: device.created_at,
+                .map(|device| {
+                    let (node_version, update_phase) = device_update_meta(&device.meta_json);
+                    DevicePayload {
+                        status: device_status(&device, now).to_string(),
+                        node_id: device.node_id,
+                        fingerprint: device.fingerprint,
+                        display_name: device.display_name,
+                        node_version,
+                        update_phase,
+                        last_heartbeat: device.last_heartbeat,
+                        created_at: device.created_at,
+                    }
                 })
                 .collect::<Vec<_>>(),
         })
@@ -1504,6 +1513,17 @@ fn device_status(device: &Device, now: i64) -> &'static str {
     } else {
         storage::DEVICE_STATUS_OFFLINE
     }
+}
+
+/// Read the two read-only update fields from `meta_json`. Metadata is written
+/// by heartbeats and update-status frames, but legacy or hand-edited rows can
+/// hold malformed JSON; in that case the page shows no version or phase rather
+/// than failing the whole device list.
+fn device_update_meta(meta_json: &str) -> (Option<String>, Option<String>) {
+    let meta = serde_json::from_str::<serde_json::Value>(meta_json).ok();
+    let read =
+        |key: &str| -> Option<String> { meta.as_ref()?.get(key)?.as_str().map(str::to_owned) };
+    (read("node_version"), read("update_phase"))
 }
 
 /// Prefix that marks a request as API traffic (used to keep unknown API
@@ -2856,11 +2876,12 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    async fn authenticated_devices(
+    async fn authenticated_devices_with_meta(
         now: i64,
         status: &str,
         last_heartbeat: Option<i64>,
         created_at: i64,
+        meta_json: &str,
     ) -> serde_json::Value {
         let clock = Arc::new(move || Ok(now));
         let fixture = fixture_with_clock(clock);
@@ -2876,7 +2897,7 @@ mod tests {
             display_name: String::new(),
             status: status.to_owned(),
             last_heartbeat,
-            meta_json: "{}".to_owned(),
+            meta_json: meta_json.to_owned(),
             created_at,
         };
         fixture
@@ -2896,6 +2917,28 @@ mod tests {
             .get("devices")
             .expect("devices field")
             .clone()
+    }
+
+    async fn authenticated_devices(
+        now: i64,
+        status: &str,
+        last_heartbeat: Option<i64>,
+        created_at: i64,
+    ) -> serde_json::Value {
+        authenticated_devices_with_meta(now, status, last_heartbeat, created_at, "{}").await
+    }
+
+    #[test]
+    fn device_update_meta_reads_strings_and_tolerates_bad_metadata() {
+        assert_eq!(
+            device_update_meta(r#"{"node_version":"0.9.0","update_phase":"verifying"}"#),
+            (Some("0.9.0".to_owned()), Some("verifying".to_owned()))
+        );
+        assert_eq!(device_update_meta("not json"), (None, None));
+        assert_eq!(
+            device_update_meta(r#"{"node_version":42,"update_phase":null}"#),
+            (None, None)
+        );
     }
 
     #[tokio::test]
@@ -3210,6 +3253,43 @@ mod tests {
         assert_eq!(devices[0]["status"], storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(devices[0]["last_heartbeat"], 1234);
         assert_eq!(devices[0]["created_at"], 5678);
+    }
+
+    #[tokio::test]
+    async fn devices_reads_node_version_and_update_phase_from_meta_json() {
+        let now = 60_000;
+        let with_values = authenticated_devices_with_meta(
+            now,
+            storage::DEVICE_STATUS_OFFLINE,
+            Some(1234),
+            5678,
+            r#"{"node_version":"0.9.0","update_phase":"downloading"}"#,
+        )
+        .await;
+        assert_eq!(with_values[0]["node_version"], "0.9.0");
+        assert_eq!(with_values[0]["update_phase"], "downloading");
+
+        let malformed = authenticated_devices_with_meta(
+            now,
+            storage::DEVICE_STATUS_OFFLINE,
+            Some(1234),
+            5678,
+            "not json",
+        )
+        .await;
+        assert!(malformed[0]["node_version"].is_null());
+        assert!(malformed[0]["update_phase"].is_null());
+
+        let missing = authenticated_devices_with_meta(
+            now,
+            storage::DEVICE_STATUS_OFFLINE,
+            Some(1234),
+            5678,
+            r#"{"other":"value"}"#,
+        )
+        .await;
+        assert!(missing[0]["node_version"].is_null());
+        assert!(missing[0]["update_phase"].is_null());
     }
 
     #[tokio::test]

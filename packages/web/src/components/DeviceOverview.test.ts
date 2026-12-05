@@ -6,6 +6,7 @@ import { AGENT_STATE_MISSING, AGENT_STATE_UNAVAILABLE } from '../agent-state'
 import { DEVICE_STATUS_ONLINE, DEVICE_STATUS_OFFLINE, type DeviceView } from '../device-status'
 import type { AgentView } from '../api'
 import { agentFixture as agent } from '../fixtures.test-helper'
+import { THEMES } from '../theme'
 
 const devices: DeviceView[] = [
   {
@@ -33,6 +34,26 @@ describe('DeviceOverview', () => {
     const wrapper = mount(DeviceOverview, { props: baseProps })
     expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
     expect(wrapper.find('[data-page="device-overview"]').exists()).toBe(true)
+  })
+
+  it.each(THEMES)('forwards version and phase to the expanded row under %s', (theme) => {
+    document.documentElement.dataset.theme = theme
+    const wrapper = mount(DeviceOverview, {
+      props: {
+        devices: [{ ...devices[0]!, node_version: '0.9.0', update_phase: 'downloading' }],
+        loading: false,
+        expandedNodeId: 'node-a',
+      },
+      attachTo: document.body,
+    })
+
+    expect(document.documentElement.dataset.theme).toBe(theme)
+    expect(wrapper.get('[data-device-version]').text()).toBe('0.9.0')
+    expect(wrapper.get('[data-update-phase]').text()).toBe('下载中')
+    expect(wrapper.get('[data-expanded-version]').text()).toBe('0.9.0')
+    expect(wrapper.get('[data-expanded-phase]').text()).toBe('下载中')
+    wrapper.unmount()
+    document.documentElement.removeAttribute('data-theme')
   })
 
   it('hides the agent strip until a device is expanded', () => {

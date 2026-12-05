@@ -61,6 +61,9 @@ function expandedAgents(): AgentView[] {
     data-page="device-overview"
   >
     <!-- The table stays the single implementation of the device rows. -->
+    <!-- Version and update phase are part of each device row (and its expanded
+         strip); forwarding $props keeps this shell free of a hand-maintained
+         duplicate field list. -->
     <DeviceTable
       v-bind="$props"
       @retry="emit('retry')"
