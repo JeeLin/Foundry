@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::ws::{
-    rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
+    Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
 };
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{self, StatusCode};
@@ -21,10 +21,12 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use storage::{AgentScan, Device, Session, Storage, StorageError};
+use storage::{
+    AgentScan, Binding, Device, Execution, Project, Session, Storage, StorageError, Task,
+};
 use tokio::sync::mpsc;
-use tower_cookies::cookie::time::Duration;
 use tower_cookies::cookie::SameSite;
+use tower_cookies::cookie::time::Duration;
 use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
 
 use crate::auth::{AuthError, AuthState};
@@ -100,6 +102,31 @@ const NODE_BINARY_OSES: [&str; 3] = ["linux", "windows", "darwin"];
 const NODE_BINARY_ARCHES: [&str; 3] = ["amd64", "arm64", "armv7"];
 const NODE_BINARY_FILENAME: &str = "fdnode";
 const NODE_BINARY_FILENAME_WINDOWS: &str = "fdnode.exe";
+/// Deterministic prefix for Hub-generated stage-1 resource ids. The nanosecond
+/// component keeps ids unique within one millisecond without a UUID dependency.
+const STAGE1_ID_PREFIX: &str = "fd-stage1";
+/// Directory inside a project's fixed root that holds per-task worktrees until
+/// subtask 4 defines the final binding layout.
+const WORKTREE_DIR: &str = ".worktrees";
+const PROJECT_NOT_FOUND: &str = "项目不存在";
+const PROJECT_ARCHIVED: &str = "项目已归档，不能继续写入";
+const TASK_NOT_FOUND: &str = "任务不存在";
+const TASK_NAME_REQUIRED: &str = "项目名称不能为空";
+const TASK_TITLE_REQUIRED: &str = "任务标题不能为空";
+const TASK_PROMPT_REQUIRED: &str = "任务提示词不能为空";
+const TASK_DONE_WHEN_REQUIRED: &str = "完成描述不能为空";
+const TASK_STATE_INVALID: &str = "非法任务状态迁移";
+const TASK_RETRY_CHANGED_REQUIRED: &str =
+    "retry requires a changed device, agent or worktree start";
+const TASK_RETRY_REQUIRES_FAILED: &str = "只有失败任务可以重试";
+const TASK_CANDIDATE_NODE_REQUIRED: &str = "任务没有可执行的设备候选";
+const TASK_CANDIDATE_AGENT_REQUIRED: &str = "任务没有可执行的 agent 候选";
+const TASK_CANDIDATE_INVALID: &str = "任务执行候选格式错误";
+const TASK_BINDING_REQUIRED: &str = "该设备尚未绑定到项目";
+const NODE_OFFLINE: &str = "目标设备不在线，任务未下发";
+const SHAPE_INVALID: &str = "项目形态无效";
+const ARCHIVE_CONFLICT: &str = "项目已归档，不能重复归档";
+const STAGE1_STATUS_INVALID: &str = "项目状态无效";
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
 
@@ -266,6 +293,85 @@ struct DevicePayload {
 #[derive(Deserialize)]
 struct RenameDeviceRequest {
     display_name: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectRequest {
+    name: String,
+    shape: String,
+}
+
+#[derive(Serialize)]
+struct ProjectPayload {
+    project_id: String,
+    name: String,
+    shape: String,
+    status: String,
+    created_at: i64,
+    archived_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct TaskRequest {
+    title: String,
+    prompt: String,
+    /// Structured completion rule; absent or blank means human acceptance.
+    done_when_criteria: Option<String>,
+    done_when_description: String,
+    allowed_node_ids: Vec<String>,
+    allowed_agent_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct TaskPayload {
+    task_id: String,
+    project_id: String,
+    title: String,
+    prompt: String,
+    done_when_criteria: Option<String>,
+    done_when_description: String,
+    allowed_node_ids_json: String,
+    allowed_agent_ids_json: String,
+    needs_human_acceptance: bool,
+    state: String,
+    failure_reason: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Serialize)]
+struct ExecutionPayload {
+    execution_id: String,
+    task_id: String,
+    project_id: String,
+    node_id: String,
+    agent_id: String,
+    state: String,
+    reason: Option<String>,
+    output_json: Option<String>,
+    created_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct AssignmentPayload {
+    execution_id: String,
+}
+
+#[derive(Serialize)]
+struct ProjectListPayload {
+    projects: Vec<ProjectPayload>,
+}
+
+#[derive(Serialize)]
+struct TaskListPayload {
+    tasks: Vec<TaskPayload>,
+}
+
+#[derive(Serialize)]
+struct ExecutionListPayload {
+    executions: Vec<ExecutionPayload>,
 }
 
 #[derive(Serialize)]
@@ -469,6 +575,15 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         .route("/api/me", get(me))
         .route("/api/devices", get(devices))
         .route("/api/devices/{node_id}/name", post(rename_device))
+        .route("/api/projects", get(projects).post(create_project))
+        .route(
+            "/api/projects/{project_id}/tasks",
+            get(project_tasks).post(create_task),
+        )
+        .route("/api/projects/{project_id}/archive", post(archive_project))
+        .route("/api/tasks/{task_id}/assign", post(assign_task))
+        .route("/api/tasks/{task_id}/retry", post(retry_task))
+        .route("/api/tasks/{task_id}/executions", get(task_executions))
         .route("/api/tokens", get(tokens).post(create_token))
         .route("/api/tokens/{token_id}", delete(delete_token))
         .route("/api/agents", get(agents))
@@ -625,7 +740,7 @@ async fn node_binary(Query(query): Query<NodeBinaryQuery>) -> Response {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "node_binaries_dir_unset",
                 format!("{NODE_BINARIES_DIR_ENV} is not set: {error}"),
-            )
+            );
         }
     };
     let path = PathBuf::from(dir).join(node_binary_relative_path(&query));
@@ -818,6 +933,496 @@ async fn devices(
         .into_response(),
         Err(response) => *response,
     }
+}
+
+/// List every project. Archiving is non-destructive, so historical rows stay
+/// visible here and the UI can render them without a second endpoint.
+async fn projects(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    match with_storage(
+        state.storage.lock(),
+        |storage| storage.list_projects(),
+        storage_error,
+    ) {
+        Ok(rows) => Json(ProjectListPayload {
+            projects: rows.into_iter().map(project_payload).collect(),
+        })
+        .into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// Create one project. Only the two fields exposed by the setup form are
+/// accepted; status and timestamps are owned by the Hub.
+async fn create_project(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+    Json(request): Json<ProjectRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    if request.name.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, TASK_NAME_REQUIRED);
+    }
+    if protocol::stage1::ProjectShape::from_wire(&request.shape).is_none() {
+        return json_error(StatusCode::BAD_REQUEST, SHAPE_INVALID);
+    }
+    let project = Project {
+        project_id: stage1_id("project", now),
+        name: request.name.trim().to_owned(),
+        shape: request.shape,
+        status: protocol::stage1::PROJECT_STATUS_ACTIVE.to_owned(),
+        created_at: now,
+        archived_at: None,
+    };
+    let payload = project_payload(project.clone());
+    match with_storage(
+        state.storage.lock(),
+        |storage| storage.insert_project(&project),
+        storage_error,
+    ) {
+        Ok(()) => (StatusCode::CREATED, Json(payload)).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// List tasks belonging to one project, including completed tasks. A missing
+/// project is a 404 rather than an empty list so a wrong id is never mistaken
+/// for "no work yet".
+async fn project_tasks(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(project_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| {
+            if storage.get_project(&project_id)?.is_none() {
+                return Ok(None);
+            }
+            storage.list_tasks(&project_id).map(Some)
+        },
+        storage_error,
+    );
+    match result {
+        Ok(Some(tasks)) => Json(TaskListPayload {
+            tasks: tasks.into_iter().map(task_payload).collect(),
+        })
+        .into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, PROJECT_NOT_FOUND),
+        Err(response) => *response,
+    }
+}
+
+/// Create a task inside an active project. `done_when_criteria` is the
+/// machine-checkable track; when it is absent or blank the human-acceptance
+/// track is enabled automatically while `done_when_description` stays
+/// mandatory for both tracks.
+async fn create_task(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(project_id): Path<String>,
+    cookies: Cookies,
+    Json(request): Json<TaskRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    if request.title.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, TASK_TITLE_REQUIRED);
+    }
+    if request.prompt.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, TASK_PROMPT_REQUIRED);
+    }
+    if request.done_when_description.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, TASK_DONE_WHEN_REQUIRED);
+    }
+    let needs_human_acceptance = request
+        .done_when_criteria
+        .as_deref()
+        .is_none_or(|criteria| criteria.trim().is_empty());
+    let task = Task {
+        task_id: stage1_id("task", now),
+        project_id: project_id.clone(),
+        title: request.title.trim().to_owned(),
+        prompt: request.prompt,
+        done_when_criteria: request.done_when_criteria,
+        done_when_description: request.done_when_description,
+        allowed_node_ids_json: string_list_json(request.allowed_node_ids),
+        allowed_agent_ids_json: string_list_json(request.allowed_agent_ids),
+        needs_human_acceptance,
+        state: protocol::stage1::TASK_STATE_PENDING.to_owned(),
+        failure_reason: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let payload = task_payload(task.clone());
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| match storage.get_project(&project_id)? {
+            None => Ok(Err(())),
+            Some(project) if project.status == protocol::stage1::PROJECT_STATUS_ARCHIVED => {
+                Ok(Err(()))
+            }
+            Some(project)
+                if protocol::stage1::ProjectStatus::from_wire(&project.status).is_none() =>
+            {
+                Ok(Err(()))
+            }
+            Some(_) => storage.insert_task(&task).map(Ok),
+        },
+        storage_error,
+    );
+    match result {
+        Ok(Ok(())) => (StatusCode::CREATED, Json(payload)).into_response(),
+        Ok(Err(())) => {
+            let project = http_try!(with_storage(
+                state.storage.lock(),
+                |storage| storage.get_project(&project_id),
+                storage_error,
+            ));
+            match project {
+                None => json_error(StatusCode::NOT_FOUND, PROJECT_NOT_FOUND),
+                Some(project)
+                    if protocol::stage1::ProjectStatus::from_wire(&project.status).is_none() =>
+                {
+                    json_error(StatusCode::CONFLICT, STAGE1_STATUS_INVALID)
+                }
+                Some(_) => json_error(StatusCode::CONFLICT, PROJECT_ARCHIVED),
+            }
+        }
+        Err(response) => *response,
+    }
+}
+
+/// Archive a project without deleting any row. The transition is terminal:
+/// an archived project cannot be re-installed into the active state here.
+async fn archive_project(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(project_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| match storage.get_project(&project_id)? {
+            None => Ok(None),
+            Some(project) if project.status == protocol::stage1::PROJECT_STATUS_ARCHIVED => {
+                Ok(Some(None))
+            }
+            Some(project)
+                if protocol::stage1::ProjectStatus::from_wire(&project.status).is_none() =>
+            {
+                Ok(Some(Some(None)))
+            }
+            Some(_) => {
+                storage.archive_project(&project_id, now)?;
+                Ok(Some(Some(Some(()))))
+            }
+        },
+        storage_error,
+    );
+    match result {
+        Ok(Some(Some(Some(())))) => Json(ProjectPayload {
+            project_id,
+            name: String::new(),
+            shape: String::new(),
+            status: protocol::stage1::PROJECT_STATUS_ARCHIVED.to_owned(),
+            created_at: now,
+            archived_at: Some(now),
+        })
+        .into_response(),
+        Ok(Some(Some(None))) => json_error(StatusCode::CONFLICT, ARCHIVE_CONFLICT),
+        Ok(Some(None)) => json_error(StatusCode::CONFLICT, STAGE1_STATUS_INVALID),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, PROJECT_NOT_FOUND),
+        Err(response) => *response,
+    }
+}
+
+/// Find a task without trusting a client-supplied project id. Storage exposes
+/// ownership-scoped reads but no bare `get_task`, so the project list is the
+/// authoritative index; a task can only be found through its real owner.
+fn load_task_anywhere(storage: &Storage, task_id: &str) -> Result<Option<Task>, StorageError> {
+    for project in storage.list_projects()? {
+        for task in storage.list_tasks(&project.project_id)? {
+            if task.task_id == task_id {
+                return Ok(Some(task));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Queue one pending task on the first whitelist candidate and notify that
+/// node over its live socket. The execution is written before the frame is
+/// sent; if the send fails the row is removed so no phantom work remains.
+async fn assign_task(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(task_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let task = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| load_task_anywhere(storage, &task_id),
+        storage_error,
+    )) {
+        Some(task) => task,
+        None => return json_error(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
+    };
+    if task.state != protocol::stage1::TASK_STATE_PENDING {
+        return json_error(StatusCode::CONFLICT, TASK_STATE_INVALID);
+    }
+    let (node_id, agent_id) = http_try!(select_initial_candidate(&task));
+    let binding = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.get_binding(&task.project_id, &node_id),
+        storage_error,
+    )) {
+        Some(binding) => binding,
+        None => return json_error(StatusCode::CONFLICT, TASK_BINDING_REQUIRED),
+    };
+    let sender = match state.live_txs.lock().map_err(lock_error) {
+        Ok(guard) => match guard.get(&node_id).cloned() {
+            Some(sender) => sender,
+            None => return json_error(StatusCode::CONFLICT, NODE_OFFLINE),
+        },
+        Err(response) => return *response,
+    };
+    let execution = Execution {
+        execution_id: stage1_id("execution", now),
+        task_id: task.task_id.clone(),
+        project_id: task.project_id.clone(),
+        node_id: node_id.clone(),
+        agent_id,
+        state: protocol::stage1::EXECUTION_STATE_QUEUED.to_owned(),
+        reason: None,
+        output_json: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+    };
+    http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.insert_execution(&execution),
+        storage_error,
+    ));
+    let frame = http_try!(encode_task_assign(&task, &binding, &execution));
+    if sender.send(frame).is_err() {
+        http_try!(with_storage(
+            state.storage.lock(),
+            |storage| storage.delete_execution(&execution.execution_id),
+            storage_error,
+        ));
+        return json_error(StatusCode::CONFLICT, NODE_OFFLINE);
+    }
+    http_try!(with_storage(
+        state.storage.lock(),
+        |storage| {
+            storage.update_task_state(
+                &task.task_id,
+                protocol::stage1::TASK_STATE_QUEUED,
+                None,
+                now,
+            )
+        },
+        storage_error,
+    ));
+    Json(AssignmentPayload {
+        execution_id: execution.execution_id,
+    })
+    .into_response()
+}
+
+/// Reject a retry with an explicit readiness error. Subtask 5 owns the real
+/// retry algorithm (changed device/agent/worktree start); this version only
+/// verifies that the target is a failed task and never mutates state.
+async fn retry_task(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(task_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let task = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| load_task_anywhere(storage, &task_id),
+        storage_error,
+    )) {
+        Some(task) => task,
+        None => return json_error(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
+    };
+    if task.state != protocol::stage1::TASK_STATE_FAILED {
+        return json_error(StatusCode::CONFLICT, TASK_RETRY_REQUIRES_FAILED);
+    }
+    json_error(StatusCode::CONFLICT, TASK_RETRY_CHANGED_REQUIRED)
+}
+
+/// Read a task's execution history. The task lookup is ownership-safe: a
+/// client cannot reach another project's tasks by guessing an id.
+async fn task_executions(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(task_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let task = match http_try!(with_storage(
+        state.storage.lock(),
+        |storage| load_task_anywhere(storage, &task_id),
+        storage_error,
+    )) {
+        Some(task) => task,
+        None => return json_error(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
+    };
+    match with_storage(
+        state.storage.lock(),
+        |storage| storage.list_executions(&task.task_id),
+        storage_error,
+    ) {
+        Ok(rows) => Json(ExecutionListPayload {
+            executions: rows.into_iter().map(execution_payload).collect(),
+        })
+        .into_response(),
+        Err(response) => *response,
+    }
+}
+
+fn stage1_id(kind: &str, now: i64) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{STAGE1_ID_PREFIX}-{kind}-{now}-{nanos}")
+}
+
+fn project_payload(project: Project) -> ProjectPayload {
+    ProjectPayload {
+        project_id: project.project_id,
+        name: project.name,
+        shape: project.shape,
+        status: project.status,
+        created_at: project.created_at,
+        archived_at: project.archived_at,
+    }
+}
+
+fn task_payload(task: Task) -> TaskPayload {
+    TaskPayload {
+        task_id: task.task_id,
+        project_id: task.project_id,
+        title: task.title,
+        prompt: task.prompt,
+        done_when_criteria: task.done_when_criteria,
+        done_when_description: task.done_when_description,
+        allowed_node_ids_json: task.allowed_node_ids_json,
+        allowed_agent_ids_json: task.allowed_agent_ids_json,
+        needs_human_acceptance: task.needs_human_acceptance,
+        state: task.state,
+        failure_reason: task.failure_reason,
+        created_at: task.created_at,
+        updated_at: task.updated_at,
+    }
+}
+
+fn execution_payload(execution: Execution) -> ExecutionPayload {
+    ExecutionPayload {
+        execution_id: execution.execution_id,
+        task_id: execution.task_id,
+        project_id: execution.project_id,
+        node_id: execution.node_id,
+        agent_id: execution.agent_id,
+        state: execution.state,
+        reason: execution.reason,
+        output_json: execution.output_json,
+        created_at: execution.created_at,
+        started_at: execution.started_at,
+        finished_at: execution.finished_at,
+    }
+}
+
+/// Serialize an allow-list without a fallible conversion: every request value
+/// is already a `String`, so `Value::to_string` cannot fail.
+fn string_list_json(values: Vec<String>) -> String {
+    serde_json::Value::Array(values.into_iter().map(serde_json::Value::String).collect())
+        .to_string()
+}
+
+fn parse_string_list(raw: &str) -> Result<Vec<String>, HttpError> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .map_err(|_| Box::new(json_error(StatusCode::CONFLICT, TASK_CANDIDATE_INVALID)))
+}
+
+/// Pick the first node/agent pair from the task's own allow-lists. Real load
+/// and capability ranking is subtask 5; keeping this pure makes the temporary
+/// routing decision explicit and directly testable.
+fn select_initial_candidate(task: &Task) -> Result<(String, String), HttpError> {
+    let nodes = parse_string_list(&task.allowed_node_ids_json)?;
+    let agents = parse_string_list(&task.allowed_agent_ids_json)?;
+    let node_id = nodes.into_iter().next().ok_or_else(|| {
+        Box::new(json_error(
+            StatusCode::CONFLICT,
+            TASK_CANDIDATE_NODE_REQUIRED,
+        ))
+    })?;
+    let agent_id = agents.into_iter().next().ok_or_else(|| {
+        Box::new(json_error(
+            StatusCode::CONFLICT,
+            TASK_CANDIDATE_AGENT_REQUIRED,
+        ))
+    })?;
+    Ok((node_id, agent_id))
+}
+
+fn encode_task_assign(
+    task: &Task,
+    binding: &Binding,
+    execution: &Execution,
+) -> Result<String, HttpError> {
+    let worktree_path = std::path::PathBuf::from(&binding.cwd)
+        .join(WORKTREE_DIR)
+        .join(&task.task_id)
+        .to_string_lossy()
+        .into_owned();
+    encode_hub_frame(&protocol::Command::TaskAssign(
+        protocol::TaskAssignRequest {
+            execution_id: execution.execution_id.clone(),
+            task_id: task.task_id.clone(),
+            project_id: task.project_id.clone(),
+            node_id: execution.node_id.clone(),
+            agent_id: execution.agent_id.clone(),
+            cwd: binding.cwd.clone(),
+            worktree_path,
+            prompt: task.prompt.clone(),
+            done_when_criteria: task.done_when_criteria.clone(),
+            done_when_description: task.done_when_description.clone(),
+            needs_human_acceptance: task.needs_human_acceptance,
+        },
+    ))
 }
 
 /// List token handles for the access panel. The raw token and its hash are
@@ -1522,6 +2127,29 @@ fn device_update_meta(meta_json: &str) -> (Option<String>, Option<String>) {
     (read("node_version"), read("update_phase"))
 }
 
+/// Read the three heartbeat load signals from `meta_json`. The heartbeat codec
+/// already defines what a valid ratio is; reusing it here keeps the Hub's
+/// read path and the node's write path from drifting. A missing, malformed or
+/// out-of-range field becomes `None`, never a fabricated number.
+fn device_load_meta(meta_json: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let meta = ingress::parse_meta_object(meta_json);
+    let load = meta.get("load").cloned().unwrap_or(serde_json::Value::Null);
+    let heartbeat = protocol::Heartbeat {
+        node_id: String::new(),
+        timestamp: 0,
+        node_version: String::new(),
+        capabilities: Vec::new(),
+        load,
+        sessions: Vec::new(),
+    };
+    let metrics = heartbeat.load_metrics();
+    (
+        metrics.load_avg,
+        metrics.memory_free_ratio,
+        metrics.cpu_usage,
+    )
+}
+
 /// Prefix that marks a request as API traffic (used to keep unknown API
 /// paths from being answered with the SPA's HTML).
 const API_PREFIX: &str = "/api/";
@@ -2059,11 +2687,11 @@ fn server_error(prefix: &str, detail: impl std::fmt::Display) -> HttpError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{to_bytes, Body};
-    use axum::http::{header, Method, Request};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, header};
     use futures_util::{SinkExt, StreamExt};
     use identity::{
-        canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes, KeyPair,
+        KeyPair, canonical_hello, fingerprint, node_id, public_key_bytes, sign, signature_bytes,
     };
     use protocol::{AgentState, ClockError, Command, Hello, HelloPacket};
     use std::io::Error as IoError;
@@ -2116,9 +2744,11 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["error"], code, "uri={uri}");
         assert_eq!(body["err"]["code"], code, "uri={uri}");
-        assert!(body["err"]["detail"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()));
+        assert!(
+            body["err"]["detail"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
     }
 
     /// Restore the previous environment value even when an assertion fails.
@@ -2445,6 +3075,581 @@ mod tests {
             )
             .await
             .expect("call app")
+    }
+
+    fn insert_project_row(fixture: &Fixture, project: &Project) {
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .insert_project(project)
+            .expect("insert project");
+    }
+
+    fn insert_task_row(fixture: &Fixture, task: &Task) {
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .insert_task(task)
+            .expect("insert task");
+    }
+
+    fn insert_binding_row(fixture: &Fixture, binding: &Binding) {
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .insert_binding(binding)
+            .expect("insert binding");
+    }
+
+    fn sample_project(project_id: &str) -> Project {
+        Project {
+            project_id: project_id.to_owned(),
+            name: "Atlas".to_owned(),
+            shape: protocol::stage1::PROJECT_SHAPE_CENTER.to_owned(),
+            status: protocol::stage1::PROJECT_STATUS_ACTIVE.to_owned(),
+            created_at: 1_700_000_000_000,
+            archived_at: None,
+        }
+    }
+
+    fn sample_task(project_id: &str, task_id: &str) -> Task {
+        Task {
+            task_id: task_id.to_owned(),
+            project_id: project_id.to_owned(),
+            title: "Ship task API".to_owned(),
+            prompt: "Implement the endpoints".to_owned(),
+            done_when_criteria: Some("tests pass".to_owned()),
+            done_when_description: "All targeted checks pass".to_owned(),
+            allowed_node_ids_json: "[\"node-a\"]".to_owned(),
+            allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
+            needs_human_acceptance: false,
+            state: protocol::stage1::TASK_STATE_PENDING.to_owned(),
+            failure_reason: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        }
+    }
+
+    fn stage1_task_payload(_project_id: &str, title: &str) -> String {
+        serde_json::json!({
+            "title": title,
+            "prompt": "do work",
+            "done_when_criteria": "cargo test passes",
+            "done_when_description": "reviewed output",
+            "allowed_node_ids": ["node-a"],
+            "allowed_agent_ids": ["dsh"],
+        })
+        .to_string()
+    }
+
+    async fn assert_stage1_unauthorized(method: Method, uri: &str, body: &str) {
+        assert_unauthorized_endpoint(method, uri, body).await;
+    }
+
+    #[tokio::test]
+    async fn project_and_task_endpoints_cover_crud_and_auth() {
+        let (fixture, session) = signed_in_fixture().await;
+
+        let list = fixture
+            .request(Method::GET, "/api/projects", "", Some(&session))
+            .await;
+        assert_eq!(list.status(), StatusCode::OK);
+        assert!(body_json(list).await["projects"].as_array().is_some());
+
+        let created = fixture
+            .request(
+                Method::POST,
+                "/api/projects",
+                r#"{"name":"Atlas","shape":"center"}"#,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let project = body_json(created).await;
+        let project_id = project["project_id"]
+            .as_str()
+            .expect("project id")
+            .to_owned();
+        assert_eq!(project["status"], protocol::stage1::PROJECT_STATUS_ACTIVE);
+
+        let tasks = fixture
+            .request(
+                Method::GET,
+                &format!("/api/projects/{project_id}/tasks"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(tasks.status(), StatusCode::OK);
+        assert!(body_json(tasks).await["tasks"].as_array().is_some());
+
+        let create_task_body = stage1_task_payload(&project_id, "Write docs");
+        let created_task = fixture
+            .request(
+                Method::POST,
+                &format!("/api/projects/{project_id}/tasks"),
+                &create_task_body,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(created_task.status(), StatusCode::CREATED);
+        let task = body_json(created_task).await;
+        let task_id = task["task_id"].as_str().expect("task id").to_owned();
+        assert_eq!(task["state"], protocol::stage1::TASK_STATE_PENDING);
+        assert_eq!(task["done_when_criteria"], "cargo test passes");
+        assert_eq!(task["done_when_description"], "reviewed output");
+        assert_eq!(task["needs_human_acceptance"], false);
+        assert!(task["failure_reason"].is_null());
+
+        let human_task = fixture
+            .request(
+                Method::POST,
+                &format!("/api/projects/{project_id}/tasks"),
+                r#"{"title":"Review","prompt":"review it","done_when_description":"human accepts"}"#,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(human_task.status(), StatusCode::CREATED);
+        let human = body_json(human_task).await;
+        assert_eq!(human["done_when_criteria"], serde_json::Value::Null);
+        assert_eq!(human["done_when_description"], "human accepts");
+        assert_eq!(human["needs_human_acceptance"], true);
+
+        let executions = fixture
+            .request(
+                Method::GET,
+                &format!("/api/tasks/{task_id}/executions"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(executions.status(), StatusCode::OK);
+        assert!(
+            body_json(executions).await["executions"]
+                .as_array()
+                .is_some()
+        );
+
+        let archive = fixture
+            .request(
+                Method::POST,
+                &format!("/api/projects/{project_id}/archive"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(archive.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(archive).await["status"],
+            protocol::stage1::PROJECT_STATUS_ARCHIVED
+        );
+
+        assert_stage1_unauthorized(Method::GET, "/api/projects", "").await;
+        assert_stage1_unauthorized(
+            Method::POST,
+            "/api/projects",
+            r#"{"name":"x","shape":"center"}"#,
+        )
+        .await;
+        assert_stage1_unauthorized(
+            Method::GET,
+            &format!("/api/projects/{project_id}/tasks"),
+            "",
+        )
+        .await;
+        let unauthorized_task_body = stage1_task_payload(&project_id, "x");
+        assert_stage1_unauthorized(
+            Method::POST,
+            &format!("/api/projects/{project_id}/tasks"),
+            &unauthorized_task_body,
+        )
+        .await;
+        assert_stage1_unauthorized(
+            Method::POST,
+            &format!("/api/projects/{project_id}/archive"),
+            "",
+        )
+        .await;
+        assert_stage1_unauthorized(Method::GET, &format!("/api/tasks/{task_id}/executions"), "")
+            .await;
+        assert_stage1_unauthorized(Method::POST, &format!("/api/tasks/{task_id}/assign"), "").await;
+        assert_stage1_unauthorized(Method::POST, &format!("/api/tasks/{task_id}/retry"), "").await;
+    }
+
+    #[tokio::test]
+    async fn stage1_routes_reject_wrong_ownership_and_illegal_transitions() {
+        let (fixture, session) = signed_in_fixture().await;
+        let owned_project = sample_project("project-owned");
+        let other_project = sample_project("project-other");
+        insert_project_row(&fixture, &owned_project);
+        insert_project_row(&fixture, &other_project);
+
+        let response = fixture
+            .request(
+                Method::GET,
+                "/api/projects/project-missing/tasks",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let archived = Project {
+            status: protocol::stage1::PROJECT_STATUS_ARCHIVED.to_owned(),
+            archived_at: Some(1_700_000_001_000),
+            ..sample_project("project-archived")
+        };
+        insert_project_row(&fixture, &archived);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-archived/tasks",
+                &stage1_task_payload("project-archived", "blocked"),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], PROJECT_ARCHIVED);
+
+        insert_task_row(&fixture, &sample_task("project-owned", "task-owned"));
+        insert_task_row(&fixture, &sample_task("project-other", "task-other"));
+
+        let response = fixture
+            .request(
+                Method::GET,
+                "/api/tasks/task-missing/executions",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let running = Task {
+            state: protocol::stage1::TASK_STATE_RUNNING.to_owned(),
+            ..sample_task("project-owned", "task-running")
+        };
+        insert_task_row(&fixture, &running);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-running/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], TASK_STATE_INVALID);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-owned/retry",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(response).await["error"],
+            TASK_RETRY_REQUIRES_FAILED
+        );
+
+        let failed = Task {
+            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            failure_reason: Some("node lost".to_owned()),
+            ..sample_task("project-owned", "task-failed")
+        };
+        insert_task_row(&fixture, &failed);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-failed/retry",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(response).await["error"],
+            TASK_RETRY_CHANGED_REQUIRED
+        );
+        let stored = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .get_task_for_project("project-owned", "task-failed")
+            .expect("get task");
+        assert_eq!(stored.state, protocol::stage1::TASK_STATE_FAILED);
+        assert_eq!(stored.failure_reason.as_deref(), Some("node lost"));
+    }
+
+    #[tokio::test]
+    async fn assignment_sends_task_assign_and_reports_failure_reason() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_project_row(&fixture, &sample_project("project-owned"));
+        insert_task_row(&fixture, &sample_task("project-owned", "task-assign"));
+        insert_binding_row(
+            &fixture,
+            &Binding {
+                binding_id: "binding-1".to_owned(),
+                project_id: "project-owned".to_owned(),
+                node_id: "node-a".to_owned(),
+                cwd: "/workspace".to_owned(),
+                created_at: 1_700_000_000_000,
+            },
+        );
+        let mut receiver = register_live_sender(&fixture, "node-a");
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-assign/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let execution_id = body["execution_id"]
+            .as_str()
+            .expect("execution id")
+            .to_owned();
+        assert!(execution_id.starts_with(STAGE1_ID_PREFIX));
+
+        let frame = receiver.recv().await.expect("task assign frame");
+        let command: Command = protocol::decode(&frame).expect("decode command");
+        match command {
+            Command::TaskAssign(request) => {
+                assert_eq!(request.execution_id, execution_id);
+                assert_eq!(request.task_id, "task-assign");
+                assert_eq!(request.project_id, "project-owned");
+                assert_eq!(request.node_id, "node-a");
+                assert_eq!(request.agent_id, "dsh");
+                assert_eq!(request.cwd, "/workspace");
+                assert_eq!(request.worktree_path, "/workspace/.worktrees/task-assign");
+                assert_eq!(request.prompt, "Implement the endpoints");
+                assert_eq!(request.done_when_criteria.as_deref(), Some("tests pass"));
+                assert_eq!(request.done_when_description, "All targeted checks pass");
+                assert_eq!(request.needs_human_acceptance, false);
+            }
+            other => panic!("expected TaskAssign, got {other:?}"),
+        }
+
+        let stored = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .get_task_for_project("project-owned", "task-assign")
+            .expect("get task");
+        assert_eq!(stored.state, protocol::stage1::TASK_STATE_QUEUED);
+        let executions = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .list_executions("task-assign")
+            .expect("list executions");
+        assert_eq!(executions.len(), 1);
+        assert_eq!(
+            executions[0].state,
+            protocol::stage1::EXECUTION_STATE_QUEUED
+        );
+        assert!(executions[0].reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn assignment_preserves_failure_reason_and_rejects_missing_targets() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_project_row(&fixture, &sample_project("project-owned"));
+        let failed = Task {
+            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            failure_reason: Some("agent crashed".to_owned()),
+            ..sample_task("project-owned", "task-failed")
+        };
+        insert_task_row(&fixture, &failed);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-failed/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], TASK_STATE_INVALID);
+        assert_ne!(body["error"], "agent crashed");
+
+        let stored = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .get_task_for_project("project-owned", "task-failed")
+            .expect("get task");
+        assert_eq!(stored.state, protocol::stage1::TASK_STATE_FAILED);
+        assert_eq!(stored.failure_reason.as_deref(), Some("agent crashed"));
+
+        insert_task_row(&fixture, &sample_task("project-owned", "task-pending"));
+        insert_binding_row(
+            &fixture,
+            &Binding {
+                binding_id: "binding-empty".to_owned(),
+                project_id: "project-owned".to_owned(),
+                node_id: "node-a".to_owned(),
+                cwd: "/workspace".to_owned(),
+                created_at: 1_700_000_000_000,
+            },
+        );
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-pending/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], NODE_OFFLINE);
+
+        let bad = Task {
+            allowed_node_ids_json: "[\"node-a\"".to_owned(),
+            ..sample_task("project-owned", "task-bad-candidates")
+        };
+        insert_task_row(&fixture, &bad);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-bad-candidates/assign",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], TASK_CANDIDATE_INVALID);
+    }
+
+    #[test]
+    fn select_initial_candidate_uses_first_allow_list_entries() {
+        let task = sample_task("project-owned", "task-candidate");
+        let (node_id, agent_id) = select_initial_candidate(&task).expect("candidate");
+        assert_eq!(node_id, "node-a");
+        assert_eq!(agent_id, "dsh");
+
+        let no_agents = Task {
+            allowed_agent_ids_json: "[]".to_owned(),
+            ..sample_task("project-owned", "task-candidate")
+        };
+        let error = select_initial_candidate(&no_agents).expect_err("missing agent");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let consumed = response.into_body();
+        let bytes = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(to_bytes(consumed, usize::MAX))
+            .expect("collect body");
+        let body = String::from_utf8(bytes.to_vec()).expect("utf8");
+        assert!(body.contains(TASK_CANDIDATE_AGENT_REQUIRED));
+    }
+
+    #[test]
+    fn device_load_meta_reads_valid_ratios_and_tolerates_bad_metadata() {
+        let payload = serde_json::json!({
+            "load": {
+                protocol::HEARTBEAT_LOAD_AVG: 0.25,
+                protocol::HEARTBEAT_MEMORY_FREE_RATIO: 0.75,
+                protocol::HEARTBEAT_CPU_USAGE: 0.5
+            }
+        })
+        .to_string();
+        assert_eq!(
+            device_load_meta(&payload),
+            (Some(0.25), Some(0.75), Some(0.5))
+        );
+        assert_eq!(device_load_meta("{not json"), (None, None, None));
+        assert_eq!(
+            device_load_meta(
+                r#"{"load":{"load_avg":-0.1,"memory_free_ratio":1.5,"cpu_usage":"hot"}}"#
+            ),
+            (None, None, None)
+        );
+        assert_eq!(device_load_meta("{}"), (None, None, None));
+    }
+
+    #[tokio::test]
+    async fn stage1_endpoints_return_clock_and_storage_errors() {
+        let fixture = fixture_with_clock(clock_failure());
+        let body =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &body, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        for (method, uri) in [
+            (Method::GET, "/api/projects"),
+            (Method::POST, "/api/projects"),
+            (Method::GET, "/api/projects/p/tasks"),
+            (Method::POST, "/api/projects/p/tasks"),
+            (Method::POST, "/api/projects/p/archive"),
+            (Method::GET, "/api/tasks/t/executions"),
+            (Method::POST, "/api/tasks/t/assign"),
+            (Method::POST, "/api/tasks/t/retry"),
+        ] {
+            let response = with_cookie_body(&fixture.app, method, uri, "{}", &session).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{uri}"
+            );
+            assert_eq!(body_json(response).await["error"], "clock unavailable");
+        }
+
+        let (fixture, session) = signed_in_fixture().await;
+        insert_project_row(&fixture, &sample_project("project-owned"));
+        insert_task_row(&fixture, &sample_task("project-owned", "task-owned"));
+        {
+            let _guard = fixture.state.storage.lock().expect("storage lock");
+            let storage = Arc::clone(&fixture.state.storage);
+            std::thread::spawn(move || {
+                let poisoned = match storage.lock() {
+                    Ok(_) => panic!("expected poisoned lock"),
+                    Err(error) => error,
+                };
+                let _guard = poisoned.into_inner();
+            })
+            .join()
+            .expect("poison thread");
+        }
+        for (method, uri) in [
+            (Method::GET, "/api/projects"),
+            (Method::POST, "/api/projects"),
+            (Method::GET, "/api/projects/project-owned/tasks"),
+            (Method::POST, "/api/projects/project-owned/tasks"),
+            (Method::POST, "/api/projects/project-owned/archive"),
+            (Method::GET, "/api/tasks/task-owned/executions"),
+            (Method::POST, "/api/tasks/task-owned/assign"),
+            (Method::POST, "/api/tasks/task-owned/retry"),
+        ] {
+            let response = with_cookie_body(&fixture.app, method, uri, "{}", &session).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{uri}"
+            );
+            assert_eq!(body_json(response).await["error"], "storage error");
+        }
     }
 
     #[tokio::test]
@@ -5407,12 +6612,14 @@ mod tests {
         assert_eq!(command, expected);
         stream.close(None).await.expect("close socket");
         tokio::time::sleep(StdDuration::from_millis(100)).await;
-        assert!(fixture
-            .state
-            .live_txs
-            .lock()
-            .expect("lock live sockets")
-            .is_empty());
+        assert!(
+            fixture
+                .state
+                .live_txs
+                .lock()
+                .expect("lock live sockets")
+                .is_empty()
+        );
         task.abort();
     }
 
@@ -5572,12 +6779,14 @@ mod tests {
         let fixture = fixture();
         let (rescan_tx, _rescan_rx) = mpsc::unbounded_channel::<String>();
         register_live_socket(&fixture.state, &None, &rescan_tx);
-        assert!(fixture
-            .state
-            .live_txs
-            .lock()
-            .expect("lock live sockets")
-            .is_empty());
+        assert!(
+            fixture
+                .state
+                .live_txs
+                .lock()
+                .expect("lock live sockets")
+                .is_empty()
+        );
         poison_lock(&fixture.state.live_txs, "live sockets");
         register_live_socket(&fixture.state, &Some("node-1".to_owned()), &rescan_tx);
         fixture.state.live_txs.clear_poison();
@@ -6076,12 +7285,14 @@ mod tests {
         assert_eq!(devices[0].node_id, device.node_id);
         assert_eq!(devices[0].status, storage::DEVICE_STATUS_OFFLINE);
         assert_eq!(devices[0].last_heartbeat, None);
-        assert!(fixture
-            .state
-            .live_txs
-            .lock()
-            .expect("lock live sockets")
-            .is_empty());
+        assert!(
+            fixture
+                .state
+                .live_txs
+                .lock()
+                .expect("lock live sockets")
+                .is_empty()
+        );
     }
 
     #[test]
