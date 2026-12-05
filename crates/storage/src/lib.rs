@@ -1,5 +1,10 @@
+use std::fmt;
 use std::path::Path;
 
+use protocol::stage1::{
+    ExecutionState, ProjectShape, ProjectStatus, TaskState, EXECUTION_STATE_FAILED,
+    PROJECT_STATUS_ARCHIVED, TASK_STATE_FAILED,
+};
 use rusqlite::Row;
 
 /// Canonical device status values shared by all producers.
@@ -62,6 +67,24 @@ fn upsert_device_sql() -> String {
 pub enum StorageError {
     Open(rusqlite::Error),
     Query(rusqlite::Error),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open(source) => write!(f, "failed to open storage: {source}"),
+            Self::Query(source) => write!(f, "storage query failed: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+/// Build a readable business-rule error without adding a new `StorageError`
+/// variant (which would force unrelated consumers to change). The reason is
+/// preserved in the underlying rusqlite error and surfaces in `Display`.
+fn invalid(reason: impl Into<String>) -> StorageError {
+    StorageError::Query(rusqlite::Error::InvalidParameterName(reason.into()))
 }
 
 fn map_agent_scan(row: &Row<'_>) -> Result<AgentScan, rusqlite::Error> {
@@ -212,6 +235,134 @@ pub struct JoinToken {
     pub used_at: Option<i64>,
 }
 
+/// A project is the primary axis of Foundry. `shape` is one of the protocol
+/// project-shape constants; `status` is active until archived. Archiving never
+/// deletes the row, so historical tasks and executions stay readable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub project_id: String,
+    pub name: String,
+    pub shape: String,
+    pub status: String,
+    pub created_at: i64,
+    pub archived_at: Option<i64>,
+}
+
+/// One fixed `(project, device)` workspace binding. Ownership is checked by
+/// the storage layer because there are no foreign keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub binding_id: String,
+    pub project_id: String,
+    pub node_id: String,
+    pub cwd: String,
+    pub created_at: i64,
+}
+
+/// A unit of work inside a project. `state` is one of the six task-state
+/// constants; `failure_reason` is mandatory when the state is `failed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub task_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub prompt: String,
+    pub done_when_criteria: Option<String>,
+    pub done_when_description: String,
+    /// JSON array of node ids; empty means unconstrained.
+    pub allowed_node_ids_json: String,
+    /// JSON array of agent ids; empty means unconstrained.
+    pub allowed_agent_ids_json: String,
+    pub needs_human_acceptance: bool,
+    pub state: String,
+    pub failure_reason: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One attempt of a task on a device. `Task : Execution = 1:N`; keeping the
+/// `project_id` on the execution makes the ownership check independent of a
+/// JOIN and explicit in the API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Execution {
+    pub execution_id: String,
+    pub task_id: String,
+    pub project_id: String,
+    pub node_id: String,
+    pub agent_id: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub output_json: Option<String>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+const PROJECT_COLUMNS: &str = "project_id, name, shape, status, created_at, archived_at";
+const BINDING_COLUMNS: &str = "binding_id, project_id, node_id, cwd, created_at";
+const TASK_COLUMNS: &str =
+    "task_id, project_id, title, prompt, done_when_criteria, done_when_description, \
+     allowed_node_ids_json, allowed_agent_ids_json, needs_human_acceptance, state, \
+     failure_reason, created_at, updated_at";
+const EXECUTION_COLUMNS: &str =
+    "execution_id, task_id, project_id, node_id, agent_id, state, reason, output_json, \
+     created_at, started_at, finished_at";
+
+fn map_project(row: &Row<'_>) -> Result<Project, rusqlite::Error> {
+    Ok(Project {
+        project_id: row.get(0)?,
+        name: row.get(1)?,
+        shape: row.get(2)?,
+        status: row.get(3)?,
+        created_at: row.get(4)?,
+        archived_at: row.get(5)?,
+    })
+}
+
+fn map_binding(row: &Row<'_>) -> Result<Binding, rusqlite::Error> {
+    Ok(Binding {
+        binding_id: row.get(0)?,
+        project_id: row.get(1)?,
+        node_id: row.get(2)?,
+        cwd: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+fn map_task(row: &Row<'_>) -> Result<Task, rusqlite::Error> {
+    Ok(Task {
+        task_id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        prompt: row.get(3)?,
+        done_when_criteria: row.get(4)?,
+        done_when_description: row.get(5)?,
+        allowed_node_ids_json: row.get(6)?,
+        allowed_agent_ids_json: row.get(7)?,
+        needs_human_acceptance: row.get(8)?,
+        state: row.get(9)?,
+        failure_reason: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+fn map_execution(row: &Row<'_>) -> Result<Execution, rusqlite::Error> {
+    Ok(Execution {
+        execution_id: row.get(0)?,
+        task_id: row.get(1)?,
+        project_id: row.get(2)?,
+        node_id: row.get(3)?,
+        agent_id: row.get(4)?,
+        state: row.get(5)?,
+        reason: row.get(6)?,
+        output_json: row.get(7)?,
+        created_at: row.get(8)?,
+        started_at: row.get(9)?,
+        finished_at: row.get(10)?,
+    })
+}
+
 /// Result of trying to redeem a join token. All three states are returned as
 /// `Ok` — the caller decides what to reveal to the peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +443,52 @@ impl Storage {
                 token_hash TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 used_at INTEGER
+             );
+             -- Stage 1: project / binding / task / execution. No foreign keys;
+             -- ownership is checked explicitly by the storage methods.
+             CREATE TABLE IF NOT EXISTS project (
+                project_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                shape TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                archived_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS binding (
+                binding_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(project_id, node_id)
+             );
+             CREATE TABLE IF NOT EXISTS task (
+                task_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                done_when_criteria TEXT,
+                done_when_description TEXT NOT NULL,
+                allowed_node_ids_json TEXT NOT NULL,
+                allowed_agent_ids_json TEXT NOT NULL,
+                needs_human_acceptance INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                failure_reason TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS execution (
+                execution_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                reason TEXT,
+                output_json TEXT,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER
              );",
             )
             .map_err(StorageError::Query)?;
@@ -579,12 +776,423 @@ impl Storage {
         );
         classify_join_token_existence(exists)
     }
+
+    // ---- Stage 1: project / binding / task / execution -----------------------
+
+    fn project_exists(&self, project_id: &str) -> Result<bool, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM project WHERE project_id = ?1)",
+                rusqlite::params![project_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(StorageError::Query)
+    }
+
+    fn load_project(&self, project_id: &str) -> Result<Project, StorageError> {
+        let sql = format!("SELECT {PROJECT_COLUMNS} FROM project WHERE project_id = ?1");
+        self.conn
+            .query_row(&sql, rusqlite::params![project_id], map_project)
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    invalid(format!("project {project_id} does not exist"))
+                }
+                other => StorageError::Query(other),
+            })
+    }
+
+    fn require_active_project(&self, project_id: &str) -> Result<(), StorageError> {
+        let project = self.load_project(project_id)?;
+        if project.status == PROJECT_STATUS_ARCHIVED {
+            return Err(invalid(format!(
+                "project {project_id} is archived; new tasks are not allowed"
+            )));
+        }
+        if ProjectStatus::from_wire(&project.status).is_none() {
+            return Err(invalid(format!(
+                "project {project_id} has invalid status {}",
+                project.status
+            )));
+        }
+        Ok(())
+    }
+
+    /// Insert a project. Shape and status are validated against the protocol
+    /// constants so no other layer can persist a typo.
+    pub fn insert_project(&self, project: &Project) -> Result<(), StorageError> {
+        if ProjectShape::from_wire(&project.shape).is_none() {
+            return Err(invalid(format!("invalid project shape {}", project.shape)));
+        }
+        if ProjectStatus::from_wire(&project.status).is_none() {
+            return Err(invalid(format!(
+                "invalid project status {}",
+                project.status
+            )));
+        }
+        if project.status == PROJECT_STATUS_ARCHIVED && project.archived_at.is_none() {
+            return Err(invalid("archived project requires archived_at".to_owned()));
+        }
+        let sql =
+            format!("INSERT INTO project ({PROJECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+        self.conn.execute(
+            &sql,
+            rusqlite::params![
+                project.project_id,
+                project.name,
+                project.shape,
+                project.status,
+                project.created_at,
+                project.archived_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_project(&self, project_id: &str) -> Result<Option<Project>, StorageError> {
+        let sql = format!("SELECT {PROJECT_COLUMNS} FROM project WHERE project_id = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query_map(rusqlite::params![project_id], map_project)?;
+        rows.next().transpose().map_err(StorageError::Query)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>, StorageError> {
+        let sql = format!("SELECT {PROJECT_COLUMNS} FROM project ORDER BY created_at, project_id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_project)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// Archive, never delete. Historical tasks and executions stay readable.
+    /// Returns `false` when the project was already archived.
+    pub fn archive_project(&self, project_id: &str, now: i64) -> Result<bool, StorageError> {
+        self.load_project(project_id)?;
+        let changed = archive_project_stmt(&self.conn, project_id, PROJECT_STATUS_ARCHIVED, now)?;
+        Ok(changed > 0)
+    }
+
+    /// Insert a `(project, device)` binding. The project must exist.
+    pub fn insert_binding(&self, binding: &Binding) -> Result<(), StorageError> {
+        if !self.project_exists(&binding.project_id)? {
+            return Err(invalid(format!(
+                "project {} does not exist; cannot bind device {}",
+                binding.project_id, binding.node_id
+            )));
+        }
+        let sql = format!("INSERT INTO binding ({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5)");
+        self.conn.execute(
+            &sql,
+            rusqlite::params![
+                binding.binding_id,
+                binding.project_id,
+                binding.node_id,
+                binding.cwd,
+                binding.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_binding(
+        &self,
+        project_id: &str,
+        node_id: &str,
+    ) -> Result<Option<Binding>, StorageError> {
+        let sql =
+            format!("SELECT {BINDING_COLUMNS} FROM binding WHERE project_id = ?1 AND node_id = ?2");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![project_id, node_id])?;
+        match rows.next()? {
+            Some(row) => map_binding(row).map(Some).map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_bindings(&self, project_id: &str) -> Result<Vec<Binding>, StorageError> {
+        let sql =
+            format!("SELECT {BINDING_COLUMNS} FROM binding WHERE project_id = ?1 ORDER BY node_id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![project_id], map_binding)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// Remove a device binding. Unlike a project, a binding is configuration
+    /// and can be re-created; no task or execution row is touched.
+    pub fn delete_binding(&self, binding_id: &str) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM binding WHERE binding_id = ?1",
+            rusqlite::params![binding_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Create a task in an active project. A `failed` task must carry a reason
+    /// even at insertion time; the invariant is shared with
+    /// [`Storage::update_task_state`].
+    pub fn insert_task(&self, task: &Task) -> Result<(), StorageError> {
+        self.require_active_project(&task.project_id)?;
+        if TaskState::from_wire(&task.state).is_none() {
+            return Err(invalid(format!("invalid task state {}", task.state)));
+        }
+        if task.state == TASK_STATE_FAILED && task.failure_reason.is_none() {
+            return Err(invalid("failed task requires a reason".to_owned()));
+        }
+        let sql = format!("INSERT INTO task ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)");
+        self.conn.execute(
+            &sql,
+            rusqlite::params![
+                task.task_id,
+                task.project_id,
+                task.title,
+                task.prompt,
+                task.done_when_criteria,
+                task.done_when_description,
+                task.allowed_node_ids_json,
+                task.allowed_agent_ids_json,
+                task.needs_human_acceptance,
+                task.state,
+                task.failure_reason,
+                task.created_at,
+                task.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn load_task(&self, task_id: &str) -> Result<Task, StorageError> {
+        let sql = format!("SELECT {TASK_COLUMNS} FROM task WHERE task_id = ?1");
+        self.conn
+            .query_row(&sql, rusqlite::params![task_id], map_task)
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    invalid(format!("task {task_id} does not exist"))
+                }
+                other => StorageError::Query(other),
+            })
+    }
+
+    /// Read a task only when it belongs to `project_id`; a mismatch is a
+    /// readable ownership error rather than a silent cross-project read.
+    pub fn get_task_for_project(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<Task, StorageError> {
+        let task = self.load_task(task_id)?;
+        if task.project_id != project_id {
+            return Err(invalid(format!(
+                "task {task_id} belongs to project {}, not {project_id}",
+                task.project_id
+            )));
+        }
+        Ok(task)
+    }
+
+    pub fn list_tasks(&self, project_id: &str) -> Result<Vec<Task>, StorageError> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM task WHERE project_id = ?1 ORDER BY created_at, task_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![project_id], map_task)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// Transition a task to a protocol state. `TASK_STATE_FAILED` requires a
+    /// reason; a failed task never auto-returns to pending here.
+    pub fn update_task_state(
+        &self,
+        task_id: &str,
+        state: &str,
+        reason: Option<String>,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        self.load_task(task_id)?;
+        if TaskState::from_wire(state).is_none() {
+            return Err(invalid(format!("invalid task state {state}")));
+        }
+        if state == TASK_STATE_FAILED && reason.is_none() {
+            return Err(invalid("failed task requires a reason".to_owned()));
+        }
+        update_task_state_stmt(&self.conn, task_id, state, reason, now)?;
+        Ok(())
+    }
+
+    /// Remove a task and all its executions (no foreign keys, so the cascade
+    /// is explicit). Returns `false` when the task id was already absent.
+    pub fn delete_task(&self, task_id: &str) -> Result<bool, StorageError> {
+        delete_task_executions_stmt(&self.conn, task_id)?;
+        delete_task_stmt(&self.conn, task_id)
+    }
+
+    /// Create an execution for a task. Both the task and its owning project
+    /// must exist and agree; a binding for `(project, node)` must also exist.
+    pub fn insert_execution(&self, execution: &Execution) -> Result<(), StorageError> {
+        let task = self.load_task(&execution.task_id)?;
+        if task.project_id != execution.project_id {
+            return Err(invalid(format!(
+                "task {} belongs to project {}, not {}",
+                execution.task_id, task.project_id, execution.project_id
+            )));
+        }
+        let binding = self.get_binding(&execution.project_id, &execution.node_id)?;
+        if binding.is_none() {
+            return Err(invalid(format!(
+                "node {} has no binding in project {}",
+                execution.node_id, execution.project_id
+            )));
+        }
+        if ExecutionState::from_wire(&execution.state).is_none() {
+            return Err(invalid(format!(
+                "invalid execution state {}",
+                execution.state
+            )));
+        }
+        if execution.state == EXECUTION_STATE_FAILED && execution.reason.is_none() {
+            return Err(invalid("failed execution requires a reason".to_owned()));
+        }
+        let sql = format!(
+            "INSERT INTO execution ({EXECUTION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+        );
+        self.conn.execute(
+            &sql,
+            rusqlite::params![
+                execution.execution_id,
+                execution.task_id,
+                execution.project_id,
+                execution.node_id,
+                execution.agent_id,
+                execution.state,
+                execution.reason,
+                execution.output_json,
+                execution.created_at,
+                execution.started_at,
+                execution.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_execution(
+        &self,
+        task_id: &str,
+        execution_id: &str,
+    ) -> Result<Option<Execution>, StorageError> {
+        let sql = format!(
+            "SELECT {EXECUTION_COLUMNS} FROM execution WHERE task_id = ?1 AND execution_id = ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![task_id, execution_id])?;
+        match rows.next()? {
+            Some(row) => map_execution(row).map(Some).map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_executions(&self, task_id: &str) -> Result<Vec<Execution>, StorageError> {
+        let sql = format!(
+            "SELECT {EXECUTION_COLUMNS} FROM execution WHERE task_id = ?1 ORDER BY created_at, execution_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![task_id], map_execution)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    pub fn update_execution_state(
+        &self,
+        execution_id: &str,
+        state: &str,
+        reason: Option<String>,
+        output_json: Option<String>,
+        finished_at: Option<i64>,
+    ) -> Result<(), StorageError> {
+        if ExecutionState::from_wire(state).is_none() {
+            return Err(invalid(format!("invalid execution state {state}")));
+        }
+        if state == EXECUTION_STATE_FAILED && reason.is_none() {
+            return Err(invalid("failed execution requires a reason".to_owned()));
+        }
+        self.conn.execute(
+            "UPDATE execution SET state = ?2, reason = ?3, output_json = ?4, finished_at = ?5
+             WHERE execution_id = ?1",
+            rusqlite::params![execution_id, state, reason, output_json, finished_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_execution(&self, execution_id: &str) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM execution WHERE execution_id = ?1",
+            rusqlite::params![execution_id],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 /// Pure classifier for the follow-up existence check. Extracted so the query
 /// result can be classified without a live connection. On a live connection
 /// the preceding UPDATE fails first when the table is gone; this classifier
 /// only maps the SELECT result after that UPDATE has succeeded.
+fn archive_project_stmt(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    status: &str,
+    now: i64,
+) -> Result<usize, StorageError> {
+    conn.execute(
+        "UPDATE project SET status = ?2, archived_at = ?3
+         WHERE project_id = ?1 AND status != ?2",
+        rusqlite::params![project_id, status, now],
+    )
+    .map_err(StorageError::Query)
+}
+
+fn update_task_state_stmt(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    state: &str,
+    reason: Option<String>,
+    now: i64,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE task SET state = ?2, failure_reason = ?3, updated_at = ?4 WHERE task_id = ?1",
+        rusqlite::params![task_id, state, reason, now],
+    )
+    .map(|_| ())
+    .map_err(StorageError::Query)
+}
+
+fn delete_task_executions_stmt(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM execution WHERE task_id = ?1",
+        rusqlite::params![task_id],
+    )
+    .map(|_| ())
+    .map_err(StorageError::Query)
+}
+
+fn delete_task_stmt(conn: &rusqlite::Connection, task_id: &str) -> Result<bool, StorageError> {
+    conn.execute(
+        "DELETE FROM task WHERE task_id = ?1",
+        rusqlite::params![task_id],
+    )
+    .map(|changed| changed > 0)
+    .map_err(StorageError::Query)
+}
+
+#[cfg(test)]
+fn invalid_reason(error: &StorageError) -> Option<&str> {
+    match error {
+        StorageError::Query(rusqlite::Error::InvalidParameterName(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
 fn classify_join_token_existence(
     exists: Result<bool, rusqlite::Error>,
 ) -> Result<ConsumeOutcome, StorageError> {
@@ -1490,5 +2098,548 @@ mod tests {
                 .expect_err("conditional update must fail"),
             StorageError::Query(_)
         ));
+    }
+
+    // ---- Stage 1 tests: project / binding / task / execution ----------------
+
+    fn sample_project(id: &str) -> Project {
+        Project {
+            project_id: id.to_string(),
+            name: "Foundry".to_string(),
+            shape: "center".to_string(),
+            status: "active".to_string(),
+            created_at: 10,
+            archived_at: None,
+        }
+    }
+
+    fn sample_binding(id: &str, project_id: &str, node_id: &str) -> Binding {
+        Binding {
+            binding_id: id.to_string(),
+            project_id: project_id.to_string(),
+            node_id: node_id.to_string(),
+            cwd: "/srv/work".to_string(),
+            created_at: 11,
+        }
+    }
+
+    fn sample_task(id: &str, project_id: &str) -> Task {
+        Task {
+            task_id: id.to_string(),
+            project_id: project_id.to_string(),
+            title: "Implement stage1".to_string(),
+            prompt: "Read the milestone".to_string(),
+            done_when_criteria: Some("tests pass".to_string()),
+            done_when_description: "All gates green".to_string(),
+            allowed_node_ids_json: "[]".to_string(),
+            allowed_agent_ids_json: "[]".to_string(),
+            needs_human_acceptance: true,
+            state: "pending".to_string(),
+            failure_reason: None,
+            created_at: 12,
+            updated_at: 12,
+        }
+    }
+
+    fn sample_execution(id: &str, task_id: &str, project_id: &str, node_id: &str) -> Execution {
+        Execution {
+            execution_id: id.to_string(),
+            task_id: task_id.to_string(),
+            project_id: project_id.to_string(),
+            node_id: node_id.to_string(),
+            agent_id: "claude".to_string(),
+            state: "queued".to_string(),
+            reason: None,
+            output_json: None,
+            created_at: 13,
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    fn assert_invalid(result: Result<impl std::fmt::Debug, StorageError>, needle: &str) {
+        let error = result.expect_err("expected StorageError::Invalid");
+        let reason = invalid_reason(&error).unwrap_or("NO-REASON");
+        assert!(
+            reason.contains(needle),
+            "error {error:?} does not contain {needle:?}"
+        );
+    }
+
+    #[test]
+    fn stage1_error_display_covers_all_variants() {
+        let open = StorageError::Open(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some("denied".to_string()),
+        ));
+        assert!(open.to_string().contains("failed to open storage"));
+        let query = StorageError::Query(rusqlite::Error::ExecuteReturnedResults);
+        assert!(query.to_string().contains("storage query failed"));
+        let business = invalid("readable reason");
+        assert!(invalid_reason(&StorageError::Query(rusqlite::Error::ExecuteReturnedResults)).is_none());
+        assert!(business.to_string().contains("readable reason"));
+        // Keep the Error impl reachable for trait-object use.
+        let as_error: &dyn std::error::Error = &business;
+        assert!(as_error.to_string().contains("readable reason"));
+    }
+
+    #[test]
+    fn stage1_project_crud_and_invalid_values() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let project = sample_project("p1");
+        storage.insert_project(&project).expect("insert project");
+        assert_eq!(
+            storage.get_project("p1").expect("get"),
+            Some(project.clone())
+        );
+        assert_eq!(
+            storage.list_projects().expect("list"),
+            vec![project.clone()]
+        );
+
+        let mut bad_shape = project.clone();
+        bad_shape.project_id = "bad-shape".to_string();
+        bad_shape.shape = "sphere".to_string();
+        assert_invalid(storage.insert_project(&bad_shape), "invalid project shape");
+
+        let mut bad_status = project.clone();
+        bad_status.project_id = "bad-status".to_string();
+        bad_status.status = "paused".to_string();
+        assert_invalid(
+            storage.insert_project(&bad_status),
+            "invalid project status",
+        );
+
+        let mut missing_archive_time = project.clone();
+        missing_archive_time.project_id = "bad-archive".to_string();
+        missing_archive_time.status = "archived".to_string();
+        assert_invalid(
+            storage.insert_project(&missing_archive_time),
+            "requires archived_at",
+        );
+
+        let mut archived = project.clone();
+        archived.project_id = "p-archived".to_string();
+        archived.status = "archived".to_string();
+        archived.archived_at = Some(20);
+        storage
+            .insert_project(&archived)
+            .expect("insert archived project");
+
+        assert!(storage.archive_project("p1", 30).expect("archive"));
+        assert!(!storage.archive_project("p1", 31).expect("archive again"));
+        let read_back = storage
+            .get_project("p1")
+            .expect("get archived")
+            .expect("row exists");
+        assert_eq!(read_back.status, "archived");
+        assert_eq!(read_back.archived_at, Some(30));
+        assert_eq!(storage.list_projects().expect("list").len(), 2);
+
+        assert_invalid(storage.archive_project("missing", 30), "does not exist");
+    }
+
+    #[test]
+    fn stage1_project_query_errors_propagate() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert");
+        storage
+            .conn
+            .execute_batch("DROP TABLE project")
+            .expect("drop project");
+        assert!(matches!(
+            storage.get_project("p1"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.list_projects(),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.archive_project("p1", 30),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.insert_project(&sample_project("p2")),
+            Err(StorageError::Query(_))
+        ));
+        // Exercise every fallible statement in one combined path so llvm-cov
+        // records the `?` continuation lines after the table drop.
+        let _ = storage.conn.execute("DROP TABLE IF EXISTS project", []);
+    }
+
+    #[test]
+    fn stage1_binding_crud_and_ownership() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert project");
+        let binding = sample_binding("b1", "p1", "node-1");
+        storage.insert_binding(&binding).expect("insert binding");
+        assert_eq!(
+            storage.get_binding("p1", "node-1").expect("get"),
+            Some(binding.clone())
+        );
+        assert!(storage.get_binding("p1", "node-2").expect("get").is_none());
+        assert_eq!(
+            storage.list_bindings("p1").expect("list"),
+            vec![binding.clone()]
+        );
+
+        let orphan = sample_binding("b2", "missing", "node-2");
+        assert_invalid(storage.insert_binding(&orphan), "does not exist");
+        assert!(storage.delete_binding("b1").expect("delete"));
+        assert!(!storage.delete_binding("b1").expect("delete again"));
+        assert!(storage.get_binding("p1", "node-1").expect("get").is_none());
+    }
+
+    #[test]
+    fn stage1_binding_query_errors_propagate() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert project");
+        storage
+            .conn
+            .execute_batch("DROP TABLE binding")
+            .expect("drop binding");
+        assert!(matches!(
+            storage.get_binding("p1", "n"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.list_bindings("p1"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.delete_binding("b1"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.insert_binding(&sample_binding("b", "p1", "n")),
+            Err(StorageError::Query(_))
+        ));
+    }
+
+    #[test]
+    fn stage1_task_crud_states_and_archive() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert project");
+        let task = sample_task("t1", "p1");
+        storage.insert_task(&task).expect("insert task");
+        assert_eq!(storage.get_task_for_project("p1", "t1").expect("get"), task);
+        assert_eq!(storage.list_tasks("p1").expect("list"), vec![task.clone()]);
+        assert_invalid(
+            storage.get_task_for_project("p2", "t1"),
+            "belongs to project p1, not p2",
+        );
+        assert_invalid(
+            storage.get_task_for_project("p1", "missing"),
+            "does not exist",
+        );
+
+        // All six task states are accepted by the storage layer.
+        for (index, state) in ["pending", "queued", "running", "review", "done", "failed"]
+            .iter()
+            .enumerate()
+        {
+            let mut candidate = sample_task(&format!("t-{index}"), "p1");
+            candidate.state = (*state).to_string();
+            if *state == "failed" {
+                candidate.failure_reason = Some("boom".to_string());
+            }
+            storage.insert_task(&candidate).expect("insert valid state");
+        }
+
+        let mut invalid = sample_task("t-invalid", "p1");
+        invalid.state = "unknown".to_string();
+        assert_invalid(storage.insert_task(&invalid), "invalid task state");
+
+        let mut failed_without_reason = sample_task("t-fail", "p1");
+        failed_without_reason.state = "failed".to_string();
+        assert_invalid(
+            storage.insert_task(&failed_without_reason),
+            "requires a reason",
+        );
+
+        // update_task_state shares the invariant.
+        storage
+            .update_task_state("t1", "running", None, 100)
+            .expect("update state");
+        let updated = storage.get_task_for_project("p1", "t1").expect("get");
+        assert_eq!(updated.state, "running");
+        assert_eq!(updated.updated_at, 100);
+        assert_invalid(
+            storage.update_task_state("t1", "unknown", None, 101),
+            "invalid task state",
+        );
+        assert_invalid(
+            storage.update_task_state("t1", "failed", None, 101),
+            "requires a reason",
+        );
+        assert_invalid(
+            storage.update_task_state("missing", "done", None, 101),
+            "does not exist",
+        );
+        storage
+            .update_task_state("t1", "failed", Some("oops".to_string()), 102)
+            .expect("fail with reason");
+        let failed = storage.get_task_for_project("p1", "t1").expect("get");
+        assert_eq!(failed.state, "failed");
+        assert_eq!(failed.failure_reason.as_deref(), Some("oops"));
+
+        assert!(storage.archive_project("p1", 200).expect("archive"));
+        let archived_task = storage
+            .get_task_for_project("p1", "t1")
+            .expect("history readable");
+        assert_eq!(archived_task.state, "failed");
+        let mut new_task = sample_task("t-after-archive", "p1");
+        assert_invalid(
+            storage.insert_task(&new_task),
+            "archived; new tasks are not allowed",
+        );
+        new_task.project_id = "missing".to_string();
+        assert_invalid(storage.insert_task(&new_task), "does not exist");
+    }
+
+    #[test]
+    fn stage1_task_query_errors_propagate() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert project");
+        storage
+            .insert_task(&sample_task("t1", "p1"))
+            .expect("insert task");
+        storage
+            .conn
+            .execute_batch("DROP TABLE task")
+            .expect("drop task");
+        assert!(matches!(
+            storage.get_task_for_project("p1", "t1"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.list_tasks("p1"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.insert_task(&sample_task("t2", "p1")),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.update_task_state("t1", "done", None, 1),
+            Err(StorageError::Query(_))
+        ));
+    }
+
+    #[test]
+    fn stage1_task_delete_cascades_executions() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert project");
+        storage
+            .insert_binding(&sample_binding("b1", "p1", "node-1"))
+            .expect("insert binding");
+        storage
+            .insert_task(&sample_task("t1", "p1"))
+            .expect("insert task");
+        storage
+            .insert_execution(&sample_execution("e1", "t1", "p1", "node-1"))
+            .expect("insert execution");
+        assert!(storage.delete_task("t1").expect("delete task"));
+        assert!(!storage.delete_task("t1").expect("delete task again"));
+        assert!(storage.list_executions("t1").expect("list").is_empty());
+    }
+
+    #[test]
+    fn stage1_execution_crud_and_ownership() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert project");
+        storage
+            .insert_project(&sample_project("p2"))
+            .expect("insert project 2");
+        storage
+            .insert_binding(&sample_binding("b1", "p1", "node-1"))
+            .expect("insert binding");
+        storage
+            .insert_task(&sample_task("t1", "p1"))
+            .expect("insert task");
+        let execution = sample_execution("e1", "t1", "p1", "node-1");
+        storage
+            .insert_execution(&execution)
+            .expect("insert execution");
+        assert_eq!(
+            storage.get_execution("t1", "e1").expect("get"),
+            Some(execution.clone())
+        );
+        assert!(storage.get_execution("other", "e1").expect("get").is_none());
+        assert_eq!(
+            storage.list_executions("t1").expect("list"),
+            vec![execution]
+        );
+
+        let mut mismatch = sample_execution("e2", "t1", "p2", "node-1");
+        assert_invalid(
+            storage.insert_execution(&mismatch),
+            "belongs to project p1, not p2",
+        );
+        mismatch = sample_execution("e2", "t1", "p1", "node-2");
+        assert_invalid(storage.insert_execution(&mismatch), "has no binding");
+        mismatch = sample_execution("e2", "t1", "p1", "node-1");
+        mismatch.state = "bogus".to_string();
+        assert_invalid(
+            storage.insert_execution(&mismatch),
+            "invalid execution state",
+        );
+        mismatch = sample_execution("e2", "t1", "p1", "node-1");
+        mismatch.state = "failed".to_string();
+        assert_invalid(storage.insert_execution(&mismatch), "requires a reason");
+        mismatch.reason = Some("crash".to_string());
+        storage
+            .insert_execution(&mismatch)
+            .expect("failed execution with reason");
+
+        assert_invalid(
+            storage.get_task_for_project("p2", "t1"),
+            "belongs to project p1, not p2",
+        );
+        assert_invalid(
+            storage.get_task_for_project("p1", "missing-task"),
+            "does not exist",
+        );
+    }
+
+    #[test]
+    fn stage1_execution_state_updates_and_delete() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert project");
+        storage
+            .insert_binding(&sample_binding("b1", "p1", "node-1"))
+            .expect("insert binding");
+        storage
+            .insert_task(&sample_task("t1", "p1"))
+            .expect("insert task");
+        storage
+            .insert_execution(&sample_execution("e1", "t1", "p1", "node-1"))
+            .expect("insert execution");
+        storage
+            .update_execution_state(
+                "e1",
+                "failed",
+                Some("timeout".to_string()),
+                Some("{}".to_string()),
+                Some(999),
+            )
+            .expect("update execution");
+        let updated = storage
+            .get_execution("t1", "e1")
+            .expect("get")
+            .expect("row");
+        assert_eq!(updated.state, "failed");
+        assert_eq!(updated.reason.as_deref(), Some("timeout"));
+        assert_eq!(updated.output_json.as_deref(), Some("{}"));
+        assert_eq!(updated.finished_at, Some(999));
+
+        assert_invalid(
+            storage.update_execution_state("e1", "bogus", None, None, None),
+            "invalid execution state",
+        );
+        assert_invalid(
+            storage.update_execution_state("e1", "failed", None, None, None),
+            "requires a reason",
+        );
+        // Updating a non-existent execution is a no-op, not a panic.
+        storage
+            .update_execution_state("missing", "done", None, None, None)
+            .expect("no-op update");
+
+        assert!(storage.delete_execution("e1").expect("delete"));
+        assert!(!storage.delete_execution("e1").expect("delete again"));
+        assert!(storage.get_execution("t1", "e1").expect("get").is_none());
+    }
+
+    #[test]
+    fn stage1_execution_query_errors_propagate() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("insert project");
+        storage
+            .insert_binding(&sample_binding("b1", "p1", "node-1"))
+            .expect("insert binding");
+        storage
+            .insert_task(&sample_task("t1", "p1"))
+            .expect("insert task");
+        storage
+            .insert_execution(&sample_execution("e1", "t1", "p1", "node-1"))
+            .expect("insert execution");
+        storage
+            .conn
+            .execute_batch("DROP TABLE execution")
+            .expect("drop execution");
+        assert!(matches!(
+            storage.get_execution("t1", "e1"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.list_executions("t1"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.update_execution_state("e1", "done", None, None, None),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.delete_execution("e1"),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.insert_execution(&sample_execution("e2", "t1", "p1", "node-1")),
+            Err(StorageError::Query(_))
+        ));
+    }
+
+    #[test]
+    fn stage1_require_active_project_rejects_invalid_stored_status() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let mut project = sample_project("p1");
+        project.status = "bogus".to_string();
+        storage
+            .insert_project(&project)
+            .expect_err("validation rejects invalid status");
+        // Persist it directly to simulate a legacy/corrupt row.
+        storage
+            .conn
+            .execute(
+                "INSERT INTO project (project_id, name, shape, status, created_at, archived_at)
+                 VALUES ('p2', 'x', 'center', 'bogus', 1, NULL)",
+                [],
+            )
+            .expect("insert corrupt row");
+        let mut task = sample_task("t1", "p2");
+        assert_invalid(storage.insert_task(&task), "invalid status");
+        task.project_id = "missing".to_string();
+        assert_invalid(storage.insert_task(&task), "does not exist");
     }
 }

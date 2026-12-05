@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+protocol.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]

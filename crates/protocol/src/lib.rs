@@ -4,6 +4,8 @@
 //! renamed. `payload` carries an ACP projection as `serde_json::Value` without
 //! wrapping it in a second layer of custom semantics.
 
+pub mod stage1;
+
 use std::error::Error;
 use std::fmt;
 
