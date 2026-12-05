@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foundry fsnode 一键安装（Linux / macOS）。
+# Foundry fdnode 一键安装（Linux / macOS）。
 #
 # 从当前 Hub 下载 node 二进制，校验 X-SHA256，join 后注册 user 级服务。
 # Hub 是唯一的二进制来源；脚本不含任何 GitHub / 外部 releases fallback。
@@ -20,7 +20,7 @@ DETECTED_OS=''
 DETECTED_ARCH=''
 
 die() {
-  printf 'fsnode-install: %s\n' "$*" >&2
+  printf 'fdnode-install: %s\n' "$*" >&2
   exit 1
 }
 
@@ -83,7 +83,7 @@ http_base() {
   esac
 }
 
-# fsnode 的 join 把 --hub 原样交给 websocket 客户端（无内部协议转换），
+# fdnode 的 join 把 --hub 原样交给 websocket 客户端（无内部协议转换），
 # 所以这里显式还原成 ws(s)://；join 会把该地址写入 hub.json 供后续 run 使用。
 ws_url() {
   case "$1" in
@@ -141,11 +141,11 @@ download_and_verify() {
   local base="$1"
   local url="${base}/api/node-binary?os=${TARGET_OS}&arch=${TARGET_ARCH}"
   local tmp header expected actual
-  tmp="$(mktemp "${TMPDIR:-/tmp}/fsnode.XXXXXX")" || die '无法创建临时文件，请检查 TMPDIR'
+  tmp="$(mktemp "${TMPDIR:-/tmp}/fdnode.XXXXXX")" || die '无法创建临时文件，请检查 TMPDIR'
   header="${tmp}.headers"
   if ! curl -fsS -D "$header" -o "$tmp" "$url"; then
     rm -f -- "$tmp" "$header"
-    die "下载 fsnode 失败：$url；请检查 Hub 地址与 /api/node-binary 是否可用"
+    die "下载 fdnode 失败：$url；请检查 Hub 地址与 /api/node-binary 是否可用"
   fi
   if ! expected="$(grep -i '^x-sha256:' "$header" | tail -n 1 | cut -d: -f2 | tr -d '\r[:space:]')"; then
     rm -f -- "$tmp" "$header"
@@ -167,9 +167,9 @@ download_and_verify() {
 
 install_binary() {
   local downloaded="$1"
-  local bin_dir="${FSNODE_HOME:-$HOME/.fsnode/bin}"
+  local bin_dir="${FDNODE_HOME:-$HOME/.fdnode/bin}"
   mkdir -p "$bin_dir" || die "无法创建安装目录：$bin_dir"
-  local bin="${bin_dir}/fsnode"
+  local bin="${bin_dir}/fdnode"
   mv -f -- "$downloaded" "$bin" || die "无法把二进制写入：$bin"
   chmod +x "$bin" || die "无法给 $bin 加执行权限"
   printf '%s' "$bin"
@@ -177,18 +177,18 @@ install_binary() {
 
 join_device() {
   local bin="$1" hub_ws="$2"
-  "$bin" join --hub "$hub_ws" --token "$TOKEN" || die 'fsnode join 失败；请确认 Hub 可达且 token 未被使用'
+  "$bin" join --hub "$hub_ws" --token "$TOKEN" || die 'fdnode join 失败；请确认 Hub 可达且 token 未被使用'
 }
 
 register_service() {
   local bin="$1"
   case "$TARGET_OS" in
     linux)
-      local unit="${HOME}/.config/systemd/user/fsnode.service"
+      local unit="${HOME}/.config/systemd/user/fdnode.service"
       mkdir -p "$(dirname "$unit")" || die "无法创建 systemd 用户目录：$(dirname "$unit")"
       cat > "$unit" <<EOF
 [Unit]
-Description=Foundry fsnode node
+Description=Foundry fdnode node
 After=network-online.target
 
 [Service]
@@ -199,10 +199,10 @@ Restart=on-failure
 WantedBy=default.target
 EOF
       systemctl --user daemon-reload || die 'systemctl --user daemon-reload 失败'
-      systemctl --user enable --now fsnode || die 'systemctl --user enable --now fsnode 失败'
+      systemctl --user enable --now fdnode || die 'systemctl --user enable --now fdnode 失败'
       ;;
     darwin)
-      local plist="${HOME}/Library/LaunchAgents/com.foundry.fsnode.plist"
+      local plist="${HOME}/Library/LaunchAgents/com.foundry.fdnode.plist"
       mkdir -p "$(dirname "$plist")" || die "无法创建 LaunchAgents 目录：$(dirname "$plist")"
       cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -210,7 +210,7 @@ EOF
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.foundry.fsnode</string>
+  <string>com.foundry.fdnode</string>
   <key>ProgramArguments</key>
   <array>
     <string>${bin}</string>
@@ -240,7 +240,7 @@ main() {
   bin="$(install_binary "$tmp")"
   join_device "$bin" "$hub_ws"
   register_service "$bin"
-  printf 'fsnode 已安装：%s（已接入并注册 user 级服务）\n' "$bin"
+  printf 'fdnode 已安装：%s（已接入并注册 user 级服务）\n' "$bin"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

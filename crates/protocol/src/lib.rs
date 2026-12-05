@@ -10,7 +10,7 @@ use std::fmt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Default Hub bind address, shared by the Hub listener and the fsnode client.
+/// Default Hub bind address, shared by the Hub listener and the fdnode client.
 /// One source of truth so the bind side and the connect side cannot drift.
 pub const DEFAULT_HUB_BIND: &str = "0.0.0.0:8080";
 
@@ -46,7 +46,7 @@ pub fn millis_since_epoch(time: std::time::SystemTime) -> Result<i64, ClockError
 }
 
 /// Current Unix time in milliseconds, with a typed error on clock failure.
-/// Shared by the Hub (hello timestamps) and fsnode (heartbeat timestamps) so the
+/// Shared by the Hub (hello timestamps) and fdnode (heartbeat timestamps) so the
 /// conversion has one implementation.
 pub fn now_millis() -> Result<i64, ClockError> {
     millis_since_epoch(std::time::SystemTime::now())
@@ -116,7 +116,7 @@ pub enum Command {
         session_id: String,
         state: String,
     },
-    /// Hub → node: ask a node to download and apply a new fsnode version.
+    /// Hub → node: ask a node to download and apply a new fdnode version.
     /// `download_url` is deliberately opaque here — the protocol layer never
     /// validates it; the worker rejects unsafe schemes before fetching (see
     /// the node update task).
@@ -586,7 +586,7 @@ mod tests {
             Command::AgentScanReport(sample_scan_report()),
             Command::UpdateRequest {
                 version: "0.9.0".to_owned(),
-                download_url: "https://example.test/fsnode-0.9.0".to_owned(),
+                download_url: "https://example.test/fdnode-0.9.0".to_owned(),
                 sha256: "deadbeef".to_owned(),
             },
             Command::UpdateStatus {
@@ -767,11 +767,11 @@ mod tests {
             (
                 Command::UpdateRequest {
                     version: "0.9.0".to_owned(),
-                    download_url: "https://example.test/fsnode-0.9.0".to_owned(),
+                    download_url: "https://example.test/fdnode-0.9.0".to_owned(),
                     sha256: "deadbeef".to_owned(),
                 },
                 "update_request",
-                r#"{"command":"update_request","version":"0.9.0","download_url":"https://example.test/fsnode-0.9.0","sha256":"deadbeef"}"#,
+                r#"{"command":"update_request","version":"0.9.0","download_url":"https://example.test/fdnode-0.9.0","sha256":"deadbeef"}"#,
             ),
             (
                 Command::UpdateRequest {
@@ -984,13 +984,13 @@ mod tests {
         assert_eq!(parsed.sha256, "");
         assert_eq!(parsed.attempt, 0);
 
-        let full = r#"{"phase":"requested","target_version":"0.9.0","old_version":"0.8.0","staged_path":"/tmp/fsnode.next.tmp","rollback_path":"/tmp/fsnode.bak","sha256":"deadbeef","attempt":2}"#;
+        let full = r#"{"phase":"requested","target_version":"0.9.0","old_version":"0.8.0","staged_path":"/tmp/fdnode.next.tmp","rollback_path":"/tmp/fdnode.bak","sha256":"deadbeef","attempt":2}"#;
         let parsed: UpdateStateFile = serde_json::from_str(full).expect("full state file");
         assert_eq!(parsed.phase, super::UpdatePhase::Requested);
         assert_eq!(parsed.target_version, "0.9.0");
         assert_eq!(parsed.old_version, "0.8.0");
-        assert_eq!(parsed.staged_path, "/tmp/fsnode.next.tmp");
-        assert_eq!(parsed.rollback_path, "/tmp/fsnode.bak");
+        assert_eq!(parsed.staged_path, "/tmp/fdnode.next.tmp");
+        assert_eq!(parsed.rollback_path, "/tmp/fdnode.bak");
         assert_eq!(parsed.sha256, "deadbeef");
         assert_eq!(parsed.attempt, 2);
 

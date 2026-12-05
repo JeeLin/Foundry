@@ -36,7 +36,7 @@ const SESSION_REJECTED: &str = "session report rejected";
 /// update protocol is never sent a frame it cannot decode safely.
 const UPDATE_CAPABILITY: &str = "update";
 
-/// Version the Hub will update nodes to. The Hub and fsnode ship from the same
+/// Version the Hub will update nodes to. The Hub and fdnode ship from the same
 /// workspace, so its own crate version is the target version.
 const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1617,7 +1617,7 @@ mod tests {
         let (reply, stop) = handle_command(
             Ok(Command::UpdateRequest {
                 version: "0.9.0".to_owned(),
-                download_url: "https://example.test/fsnode".to_owned(),
+                download_url: "https://example.test/fdnode".to_owned(),
                 sha256: "deadbeef".to_owned(),
             }),
             &storage,

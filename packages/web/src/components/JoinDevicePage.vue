@@ -35,7 +35,7 @@ const copiedTarget = ref<string | undefined>(undefined)
 /** The row awaiting a second click; revocation is destructive, so it asks. */
 const pendingRevoke = ref<string | undefined>(undefined)
 
-const CLI_BINARY = 'fsnode'
+const CLI_BINARY = 'fdnode'
 const cliCommand = CLI_BINARY
 const joinCommand = computed(
   () => `${CLI_BINARY} join --hub ${props.hubUrl} --token ${props.feedback ?? '<token>'}`,
@@ -52,7 +52,7 @@ const hubHttpUrl = computed(() =>
 const installCommand = computed(() => {
   const token = props.feedback ?? '<token>'
   if (installPlatform.value === 'windows') {
-    return `irm "${hubHttpUrl.value}/install.ps1" | iex; Install-Fsnode -Hub "${hubHttpUrl.value}" -Token "${token}"`
+    return `irm "${hubHttpUrl.value}/install.ps1" | iex; Install-Fdnode -Hub "${hubHttpUrl.value}" -Token "${token}"`
   }
   return `curl -fsSL "${hubHttpUrl.value}/install.sh" | bash -s -- --hub "${hubHttpUrl.value}" --token "${token}"`
 })

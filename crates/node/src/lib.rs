@@ -1,4 +1,4 @@
-//! `fsnode` node process: device identity, hub connection and heartbeat loop.
+//! `fdnode` node process: device identity, hub connection and heartbeat loop.
 
 pub mod session;
 
@@ -211,7 +211,7 @@ fn parse_hub_config_value(value: &serde_json::Value) -> Result<HubConfig, NodeEr
     })
 }
 
-/// Load the Hub URL saved by `fsnode join`; a missing file means first use.
+/// Load the Hub URL saved by `fdnode join`; a missing file means first use.
 pub fn load_hub_config(key_path: &Path) -> Result<Option<HubConfig>, NodeError> {
     let path = hub_config_path(key_path);
     let text = match fs::read_to_string(&path) {
@@ -1893,7 +1893,7 @@ mod tests {
     impl ScanTmp {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
-                "fsnode-scan-{}-{}",
+                "fdnode-scan-{}-{}",
                 std::process::id(),
                 NEXT_TMP.fetch_add(1, Ordering::Relaxed)
             ));

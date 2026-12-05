@@ -44,17 +44,17 @@ description = "Frontend production build via bun"
 run = "cd packages/web && bun run build"
 
 [tasks.cli]
-description = "Run the fsnode node process with all arguments passed through"
+description = "Run the fdnode node process with all arguments passed through"
 raw_args = true
-run = "cargo run -p node --bin fsnode --"
+run = "cargo run -p node --bin fdnode --"
 
 [tasks.cli-watch]
-description = "Run the fsnode node process under cargo watch with hot reload (no argument passthrough)"
-run = "cargo watch -w crates/node -w crates/identity -w crates/protocol -x 'run -p node --bin fsnode'"
+description = "Run the fdnode node process under cargo watch with hot reload (no argument passthrough)"
+run = "cargo watch -w crates/node -w crates/identity -w crates/protocol -x 'run -p node --bin fdnode'"
 
 [tasks.cli-scan]
 description = "Run one ACP agent scan on this machine"
-run = "cargo run -p node --bin fsnode -- scan"
+run = "cargo run -p node --bin fdnode -- scan"
 
 [tasks.ci]
 description = "Full gate suite; every gate is a dependency, recorded individually"

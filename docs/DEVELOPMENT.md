@@ -77,7 +77,7 @@
 - **依赖**：v0.6.0 前端设计（对话工作区 / 三主题页面已就位）
 - **版本类型**：minor
 - **版本号**：v0.7.0
-- **缺陷池 bug**：1 个（`mise run cli` 不支持透传 fsnode 参数，无法用它执行 join 接入（🟡）——已由本步骤逐条写入新里程碑文档的 `## Bugs` 表）
+- **缺陷池 bug**：1 个（`mise run cli` 不支持透传 fdnode 参数，无法用它执行 join 接入（🟡）——已由本步骤逐条写入新里程碑文档的 `## Bugs` 表）
 - **范围外**：会话导入（`session/list` + `session/resume`）、轨迹查看、插件扩展点——留后续里程碑
 - **前置风险**：ACP 真实会话需在配 `DEEPSEEK_API_KEY` 的环境实机补验；无 key 时只能到协议/落库层闭环，实机对话列为验收条件待补
 
@@ -94,11 +94,11 @@
 ### v0.9.0 node 自动更新 🔄 当前
 - **核心功能**：node 自动从 Hub 获取更新——心跳上报 `node_version`（`protocol::Heartbeat.node_version` 已存在，`crates/protocol/src/lib.rs:215`）→ Hub 比对 → 经 WS 推送更新指令（version / download_url / sha256）→ worker 从 Hub `/api/node-binary`（`crates/hub/src/http.rs:615`）下载到 `.tmp` + SHA256 校验 → 写 `update-state.json` → 以 `protocol::NODE_UPDATE_EXIT_CODE`（v0.9.0 钉死的唯一值，worker/supervisor 共享同一常量）退出 → supervisor 原子替换（Windows 处理文件锁）+ 健康检查 + 失败回滚。参考 REX 真实代码（`UpdatePhase` 枚举 `/root/workspace/REX/crates/rex-common/src/update.rs:56`、worker `crates/rex-agent/src/updater.rs`）：实测 **12 个变体**——`Idle / Downloading / Verifying / Replacing / Restarting / Error / Requested / StartingNew / Committed / RollingBack / RolledBack / Failed`；REX 自身文档矛盾：`update.rs:88` 注释写 exit(10)、`updater.rs:3,21` 写 exit(42)，main 分支文档又误述 13 阶段——**三处均不照抄**，v0.9.0 落地时逐个实测确定。
 - **子任务预估**：7 个（protocol 更新命令帧、更新状态类型投影、Hub 版本比对与 WS 下发、node worker 下载/校验/状态落盘、supervisor/worker 进程模型重构与原子替换回滚、Web 设备页更新状态展示、端到端联调与 Rust/前端 100% 覆盖）
-- **依赖**：v0.8.0 Hub 托管 node 二进制（`/api/node-binary` 下载源）；当前 fsnode 单进程（`crates/node/src/main.rs:107 run_default_session_with`）需重构为 supervisor/worker 双层，服务定义（systemd/launchd/schtasks）由拉 worker 改为拉 supervisor。
+- **依赖**：v0.8.0 Hub 托管 node 二进制（`/api/node-binary` 下载源）；当前 fdnode 单进程（`crates/node/src/main.rs:107 run_default_session_with`）需重构为 supervisor/worker 双层，服务定义（systemd/launchd/schtasks）由拉 worker 改为拉 supervisor。
 - **版本类型**：minor
 - **版本号**：v0.9.0
 - **缺陷池 bug**：0 个（缺陷池为空）
-- **范围外**：**agent 自动升级 / 代装 agent / 安装环境检查**——阶段 0 硬约束，agent ≠ node；本里程碑只做 node（fsnode 设备进程）更新，不碰 agent；不照抄 REX 的 exit code（10 vs 42 矛盾，实测确定）；不做设备级多资源管理台、不做进度百分比；阶段 1 项目与任务（本里程碑完成后再做）；插件扩展点（用户 m11494 裁定保留不做）。
+- **范围外**：**agent 自动升级 / 代装 agent / 安装环境检查**——阶段 0 硬约束，agent ≠ node；本里程碑只做 node（fdnode 设备进程）更新，不碰 agent；不照抄 REX 的 exit code（10 vs 42 矛盾，实测确定）；不做设备级多资源管理台、不做进度百分比；阶段 1 项目与任务（本里程碑完成后再做）；插件扩展点（用户 m11494 裁定保留不做）。
 - **前置风险**：① supervisor/worker 是重大进程模型变更，Windows 自替换受文件锁限制，需实机验证（Windows CI 已有，但跨版本自替换需额外 e2e）；② exit code 语义 REX 自身矛盾，须在 worker/supervisor 两端实测钉死；③ 跨版本升级需构造两个版本二进制，覆盖率 100% 门禁下每个新分支必须有可证伪用例，不可达分支不得用 fallback 硬凑。
 
 ## 发布流程
@@ -115,13 +115,13 @@
 - **覆盖率与前端门禁**：`gate-coverage` 运行 `bash scripts/cov-gate.sh`，行覆盖率
   硬门槛为 **100%**（Rust 与前端一致）；`gate-web` 依次运行 `web-check`、
   `web-test`、`web-cov`、`web-build`。
-- **构建产物**：Linux 二进制为 musl 静态链接的 `fdhub` / `fsnode`（amd64 与 arm64）；
-  桌面二进制为 `fsnode`（Windows amd64、macOS arm64）。前端 dist 只在编译期嵌入，
+- **构建产物**：Linux 二进制为 musl 静态链接的 `fdhub` / `fdnode`（amd64 与 arm64）；
+  桌面二进制为 `fdnode`（Windows amd64、macOS arm64）。前端 dist 只在编译期嵌入，
   不单独作为附件上传。
 - **Release 附件**：上述 6 个二进制加 `SHA256SUMS`，共 7 个文件；发布说明从
   `CHANGELOG.md` 的当前版本段生成。
 - **Hub 托管 node 二进制**：发布 workflow 把 6 个构建产物归拢到
-  `dist/node-binaries/{os}/{arch}/fsnode[.exe]`，根 `Dockerfile` 将该目录内置到
+  `dist/node-binaries/{os}/{arch}/fdnode[.exe]`，根 `Dockerfile` 将该目录内置到
   `/app/node-binaries` 并设置 `FD_NODE_BINARIES_DIR=/app/node-binaries`。
   二进制部署时，把同一目录放在本地并由环境变量指向即可；Hub 对设备提供
   `GET /api/node-binary?os=&arch=`，os 仅接受 `linux|windows|darwin`、arch 仅
@@ -130,10 +130,10 @@
 - **一键安装脚本**：接入页按平台显示可复制的一键命令；脚本由 Hub 自身以
    `GET /install.sh` / `GET /install.ps1` 提供（编译期嵌入 `scripts/install.*`）。
    Unix 用 `bash -s -- --hub "$HUB" --token "$T"`，Windows PowerShell 用
-   `irm "$HUB/install.ps1" | iex; Install-Fsnode -Hub "$HUB" -Token "$T"`；
-   脚本探测平台、从 Hub 下载二进制并校验 `X-SHA256`，再执行 `fsnode join`
+   `irm "$HUB/install.ps1" | iex; Install-Fdnode -Hub "$HUB" -Token "$T"`；
+   脚本探测平台、从 Hub 下载二进制并校验 `X-SHA256`，再执行 `fdnode join`
    与 user 级服务注册（Linux systemd user / macOS LaunchAgent / Windows
-   `schtasks /sc onlogon`）。`FSNODE_HOME` 可覆盖安装目录。Hub 不提供任何
+   `schtasks /sc onlogon`）。`FDNODE_HOME` 可覆盖安装目录。Hub 不提供任何
    入站端口，设备全程主动外联；脚本不直连 GitHub。
 - **范围裁剪**：安装脚本是 Hub 提供的小段文本，不作为 Release 附件单独上传，
    不从 `origin/main` 继承对应附件。容器镜像由唯一 workflow 构建并推送到 GHCR，

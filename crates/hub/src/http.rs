@@ -97,8 +97,8 @@ const NODE_BINARIES_DIR_ENV: &str = "FD_NODE_BINARIES_DIR";
 /// case variants fail here before any filesystem path is assembled.
 const NODE_BINARY_OSES: [&str; 3] = ["linux", "windows", "darwin"];
 const NODE_BINARY_ARCHES: [&str; 3] = ["amd64", "arm64", "armv7"];
-const NODE_BINARY_FILENAME: &str = "fsnode";
-const NODE_BINARY_FILENAME_WINDOWS: &str = "fsnode.exe";
+const NODE_BINARY_FILENAME: &str = "fdnode";
+const NODE_BINARY_FILENAME_WINDOWS: &str = "fdnode.exe";
 /// Response header carrying the lowercase hex SHA-256 of the served bytes.
 /// Clients must verify it before executing the binary.
 const NODE_BINARY_SHA256_HEADER: &str = "x-sha256";
@@ -2069,7 +2069,7 @@ mod tests {
         TempDb::new("fd-hub-node-bin", report_cleanup_error).expect("node binary dir")
     }
 
-    /// Place a binary at `dir/os/arch/fsnode[.exe]` and return its bytes.
+    /// Place a binary at `dir/os/arch/fdnode[.exe]` and return its bytes.
     fn write_node_binary(dir: &TempDb, os: &str, arch: &str, bytes: &[u8]) -> PathBuf {
         let folder = dir
             .path()
@@ -6224,7 +6224,7 @@ mod tests {
     #[tokio::test]
     async fn node_binary_serves_local_file_with_sha256_header() {
         let dir = node_bin_dir();
-        let bytes = b"fsnode-linux-amd64-test";
+        let bytes = b"fdnode-linux-amd64-test";
         write_node_binary(&dir, "linux", "amd64", bytes);
         let _guard = EnvGuard::set(
             dir.path()
@@ -6253,7 +6253,7 @@ mod tests {
     #[tokio::test]
     async fn node_binary_serves_windows_suffix() {
         let dir = node_bin_dir();
-        write_node_binary(&dir, "windows", "amd64", b"fsnode.exe");
+        write_node_binary(&dir, "windows", "amd64", b"fdnode.exe");
         let _guard = EnvGuard::set(
             dir.path()
                 .parent()
@@ -6267,13 +6267,13 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("binary body");
-        assert_eq!(body.as_ref(), b"fsnode.exe");
+        assert_eq!(body.as_ref(), b"fdnode.exe");
     }
 
     #[tokio::test]
     async fn node_binary_serves_darwin_arm64() {
         let dir = node_bin_dir();
-        write_node_binary(&dir, "darwin", "arm64", b"fsnode-darwin");
+        write_node_binary(&dir, "darwin", "arm64", b"fdnode-darwin");
         let _guard = EnvGuard::set(
             dir.path()
                 .parent()
@@ -6459,7 +6459,7 @@ mod tests {
         );
         let body = body_text(response).await;
         assert_eq!(body, INSTALL_PS1_SCRIPT);
-        assert!(body.contains("function Install-Fsnode"));
+        assert!(body.contains("function Install-Fdnode"));
         assert!(body.contains("$Token"));
         assert!(!body.contains("github.com/"));
     }

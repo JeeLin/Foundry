@@ -323,7 +323,7 @@ jobs:
       - name: 断言二进制自包含 / 不依赖 OpenSSL
         run: |
           set -euo pipefail
-          for bin in fdhub fsnode; do
+          for bin in fdhub fdnode; do
             f="target/${{ matrix.target }}/release/${bin}"
             test -f "$f" || { echo "缺少产物 $f" >&2; exit 1; }
             case "${{ matrix.target }}" in
@@ -367,7 +367,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          for bin in fdhub fsnode; do
+          for bin in fdhub fdnode; do
             cp "target/${{ matrix.target }}/release/${bin}" \
                "out/${bin}-${{ matrix.suffix }}"
           done
@@ -381,13 +381,13 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 3. 桌面平台：只编 fsnode（Windows amd64 / macOS arm64 原生 runner）
+  # 3. 桌面平台：只编 fdnode（Windows amd64 / macOS arm64 原生 runner）
   # ---------------------------------------------------------------------------
   # 不与 build-binaries 合并：那里编整个 workspace（`fdhub` 非 Linux 不编），
   # 且 musl 的 readelf/ldd 断言在 Windows/macOS 上没有对应工具。
   build-desktop:
     # 不等 build-frontend：前端 dist 是 `crates/hub/build.rs` 的编译期输入，
-    # 这里只编 `node` 的 fsnode，多等一个 job 只会拖慢并混淆排错方向。
+    # 这里只编 `node` 的 fdnode，多等一个 job 只会拖慢并混淆排错方向。
     needs: [gate-static, gate-coverage, gate-web]
     strategy:
       fail-fast: false
@@ -429,16 +429,16 @@ jobs:
           shared-key: desktop-${{ matrix.target }}
           save-if: true
 
-      - name: 编译 fsnode（release）
-        run: cargo build --release -p node --bin fsnode --target ${{ matrix.target }}
+      - name: 编译 fdnode（release）
+        run: cargo build --release -p node --bin fdnode --target ${{ matrix.target }}
 
       # 产物存在性单独断言：cargo build 因 cfg 没产出 bin 时，报错应指向
       # 「目标没产出」而不是后面的 copy 步骤。
-      - name: 断言 fsnode 产物在位
+      - name: 断言 fdnode 产物在位
         shell: bash
         run: |
           set -euo pipefail
-          f="target/${{ matrix.target }}/release/fsnode${{ matrix.ext }}"
+          f="target/${{ matrix.target }}/release/fdnode${{ matrix.ext }}"
           test -f "$f" || { echo "缺少产物 $f" >&2; ls -la "target/${{ matrix.target }}/release" >&2; exit 1; }
           echo "OK $f"
 
@@ -447,8 +447,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          cp "target/${{ matrix.target }}/release/fsnode${{ matrix.ext }}" \
-             "out/fsnode-${{ matrix.suffix }}${{ matrix.ext }}"
+          cp "target/${{ matrix.target }}/release/fdnode${{ matrix.ext }}" \
+             "out/fdnode-${{ matrix.suffix }}${{ matrix.ext }}"
           ls -la out
 
       - uses: actions/upload-artifact@v6
@@ -487,22 +487,22 @@ jobs:
             dist/node-binaries/windows/amd64 \
             dist/node-binaries/darwin/arm64
 
-          # Linux 两个目标同时带 fdhub 与 fsnode；桌面只带 fsnode。
+          # Linux 两个目标同时带 fdhub 与 fdnode；桌面只带 fdnode。
           cp staging/fdhub-linux-amd64-musl dist/fdhub
           cp staging/fdhub-linux-amd64-musl dist/node-binaries/linux/amd64/fdhub
           cp staging/fdhub-linux-arm64-musl dist/node-binaries/linux/arm64/fdhub
-          cp staging/fsnode-linux-amd64-musl dist/node-binaries/linux/amd64/fsnode
-          cp staging/fsnode-linux-arm64-musl dist/node-binaries/linux/arm64/fsnode
-          cp staging/fsnode-windows-amd64.exe dist/node-binaries/windows/amd64/fsnode.exe
-          cp staging/fsnode-macos-arm64 dist/node-binaries/darwin/arm64/fsnode
+          cp staging/fdnode-linux-amd64-musl dist/node-binaries/linux/amd64/fdnode
+          cp staging/fdnode-linux-arm64-musl dist/node-binaries/linux/arm64/fdnode
+          cp staging/fdnode-windows-amd64.exe dist/node-binaries/windows/amd64/fdnode.exe
+          cp staging/fdnode-macos-arm64 dist/node-binaries/darwin/arm64/fdnode
 
           chmod +x \
             dist/fdhub \
             dist/node-binaries/linux/amd64/fdhub \
             dist/node-binaries/linux/arm64/fdhub \
-            dist/node-binaries/linux/amd64/fsnode \
-            dist/node-binaries/linux/arm64/fsnode \
-            dist/node-binaries/darwin/arm64/fsnode
+            dist/node-binaries/linux/amd64/fdnode \
+            dist/node-binaries/linux/arm64/fdnode \
+            dist/node-binaries/darwin/arm64/fdnode
 
           find dist/node-binaries -type f | sort
           count=$(find dist/node-binaries -type f | wc -l)
@@ -560,14 +560,14 @@ jobs:
         run: |
           set -euo pipefail
           test -f dist/fdhub || { echo "缺少 dist/fdhub" >&2; exit 1; }
-          test -f dist/node-binaries/linux/amd64/fsnode \
-            || { echo "缺少 dist/node-binaries/linux/amd64/fsnode" >&2; exit 1; }
-          test -f dist/node-binaries/linux/arm64/fsnode \
-            || { echo "缺少 dist/node-binaries/linux/arm64/fsnode" >&2; exit 1; }
-          test -f dist/node-binaries/windows/amd64/fsnode.exe \
-            || { echo "缺少 dist/node-binaries/windows/amd64/fsnode.exe" >&2; exit 1; }
-          test -f dist/node-binaries/darwin/arm64/fsnode \
-            || { echo "缺少 dist/node-binaries/darwin/arm64/fsnode" >&2; exit 1; }
+          test -f dist/node-binaries/linux/amd64/fdnode \
+            || { echo "缺少 dist/node-binaries/linux/amd64/fdnode" >&2; exit 1; }
+          test -f dist/node-binaries/linux/arm64/fdnode \
+            || { echo "缺少 dist/node-binaries/linux/arm64/fdnode" >&2; exit 1; }
+          test -f dist/node-binaries/windows/amd64/fdnode.exe \
+            || { echo "缺少 dist/node-binaries/windows/amd64/fdnode.exe" >&2; exit 1; }
+          test -f dist/node-binaries/darwin/arm64/fdnode \
+            || { echo "缺少 dist/node-binaries/darwin/arm64/fdnode" >&2; exit 1; }
           echo "OK Dockerfile 输入在位"
 
       - name: 设置 Docker Buildx
@@ -673,8 +673,8 @@ jobs:
           # 显式列出而不是通配，避免将来多出来的文件被误带进 Release。
           for f in \
             fdhub-linux-amd64-musl fdhub-linux-arm64-musl \
-            fsnode-linux-amd64-musl fsnode-linux-arm64-musl \
-            fsnode-windows-amd64.exe fsnode-macos-arm64; do
+            fdnode-linux-amd64-musl fdnode-linux-arm64-musl \
+            fdnode-windows-amd64.exe fdnode-macos-arm64; do
             test -f "$f" || { echo "缺少产物 $f" >&2; ls -la >&2; exit 1; }
             cp "$f" "../out/$f"
           done
@@ -689,7 +689,7 @@ jobs:
           cd out
           # 白名单写死：多一个或少一个都要红。前端 dist 刻意不进 Release
           # （它已由 crates/hub/build.rs 编进 fdhub，单独发会出现两份真相源）。
-          extra=$(ls | grep -vE '^(fdhub-linux-(amd64|arm64)-musl|fsnode-linux-(amd64|arm64)-musl|fsnode-windows-amd64\.exe|fsnode-macos-arm64|SHA256SUMS)$' || true)
+          extra=$(ls | grep -vE '^(fdhub-linux-(amd64|arm64)-musl|fdnode-linux-(amd64|arm64)-musl|fdnode-windows-amd64\.exe|fdnode-macos-arm64|SHA256SUMS)$' || true)
           if [ -n "$extra" ]; then
             echo "FAIL 附件里有预期之外的文件：$extra" >&2
             exit 1

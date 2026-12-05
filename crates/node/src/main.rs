@@ -1,4 +1,4 @@
-//! `fsnode` node process entry point.
+//! `fdnode` node process entry point.
 
 use futures_util::SinkExt;
 use identity::KeyPair;
@@ -26,12 +26,12 @@ use futures_util::StreamExt;
 
 #[cfg(not(test))]
 fn key_path() -> PathBuf {
-    std::env::var_os("FSNODE_KEY")
+    std::env::var_os("FDNODE_KEY")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var_os("HOME").map(PathBuf::from);
             home.unwrap_or_else(std::env::temp_dir)
-                .join(".fsnode")
+                .join(".fdnode")
                 .join("device.key")
         })
 }
@@ -141,7 +141,7 @@ fn main() -> std::process::ExitCode {
         Ok(key_pair) => key_pair,
         Err(error) => {
             eprintln!(
-                "fsnode: 设备密钥加载失败：{error}。下一步：检查 {} 的读写权限",
+                "fdnode: 设备密钥加载失败：{error}。下一步：检查 {} 的读写权限",
                 hub_config_path(&path).display()
             );
             return std::process::ExitCode::FAILURE;
@@ -151,7 +151,7 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
     let first = args.next();
     if matches!(first.as_deref(), Some("scan")) {
-        // CLI: `fsnode scan [agent_id] [bin]`. With no bin, `scan_agents` reports
+        // CLI: `fdnode scan [agent_id] [bin]`. With no bin, `scan_agents` reports
         // one agent per compiled-in bin and derives each `agent_id` from the
         // bin name, so the default `cli` placeholder is never surfaced.
         let agent_id = args.next().unwrap_or_else(|| "cli".to_owned());
@@ -163,12 +163,12 @@ fn main() -> std::process::ExitCode {
                     std::process::ExitCode::SUCCESS
                 }
                 Err(error) => {
-                    eprintln!("fsnode: scan 报告编码失败：{error}。下一步：重试 scan 命令");
+                    eprintln!("fdnode: scan 报告编码失败：{error}。下一步：重试 scan 命令");
                     std::process::ExitCode::FAILURE
                 }
             },
             Err(error) => {
-                eprintln!("fsnode: scan 失败：{error}。下一步：检查 agent 可执行文件路径");
+                eprintln!("fdnode: scan 失败：{error}。下一步：检查 agent 可执行文件路径");
                 std::process::ExitCode::FAILURE
             }
         };
@@ -178,7 +178,7 @@ fn main() -> std::process::ExitCode {
         let (hub, token) = match parse_join_args(&mut args) {
             Ok(args) => args,
             Err(error) => {
-                eprintln!("fsnode: {error}。用法：fsnode join --hub <ws-url> --token <t>");
+                eprintln!("fdnode: {error}。用法：fdnode join --hub <ws-url> --token <t>");
                 return std::process::ExitCode::FAILURE;
             }
         };
@@ -186,12 +186,12 @@ fn main() -> std::process::ExitCode {
             Ok(runtime) => match runtime.block_on(run_key_join(&key_pair, &path, &hub, &token)) {
                 Ok(()) => return std::process::ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("fsnode: {}", join_failure_hint(&error));
+                    eprintln!("fdnode: {}", join_failure_hint(&error));
                     return std::process::ExitCode::FAILURE;
                 }
             },
             Err(error) => {
-                eprintln!("fsnode: 无法启动运行时：{error}。下一步：重试 join 命令");
+                eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试 join 命令");
                 return std::process::ExitCode::FAILURE;
             }
         }
@@ -199,7 +199,7 @@ fn main() -> std::process::ExitCode {
         match tokio::runtime::Runtime::new() {
             Ok(runtime) => runtime.block_on(run_default_session(&key_pair, &path)),
             Err(error) => {
-                eprintln!("fsnode: 无法启动运行时：{error}。下一步：重试启动");
+                eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试启动");
                 return std::process::ExitCode::FAILURE;
             }
         }
@@ -208,7 +208,7 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fsnode: 连接 Hub 失败：{error}。下一步：运行 fsnode join 重新接入");
+            eprintln!("fdnode: 连接 Hub 失败：{error}。下一步：运行 fdnode join 重新接入");
             std::process::ExitCode::FAILURE
         }
     }
@@ -232,7 +232,7 @@ mod tests {
     impl TestDir {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "fsnode-handshake-{}-{}",
+                "fdnode-handshake-{}-{}",
                 std::process::id(),
                 NEXT_TMP.fetch_add(1, Ordering::Relaxed)
             ));

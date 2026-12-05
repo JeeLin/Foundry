@@ -162,11 +162,11 @@ function agentSummary(nodeId: string): string {
         还没有设备接入
       </h3>
       <p class="fd-blank__body">
-        设备端装好 fsnode，用它换一枚一次性令牌连上来。连上之后这里会显示在线状态、agent 列表和最近心跳。
+        设备端装好 fdnode，用它换一枚一次性令牌连上来。连上之后这里会显示在线状态、agent 列表和最近心跳。
       </p>
       <ol class="fd-blank__steps">
         <li>在「接入设备」生成一枚令牌</li>
-        <li>在设备上执行 <code>fsnode join --hub … --token …</code></li>
+        <li>在设备上执行 <code>fdnode join --hub … --token …</code></li>
         <li>回到这里确认设备已在线</li>
       </ol>
       <button

@@ -24,9 +24,9 @@ describe('JoinDevicePage', () => {
       props: { ...baseProps, hubUrl: 'wss://hub.example:8443' },
     })
     expect(wrapper.get('[data-join-command]').text()).toBe(
-      'fsnode join --hub wss://hub.example:8443 --token <token>',
+      'fdnode join --hub wss://hub.example:8443 --token <token>',
     )
-    expect(wrapper.get('[data-join-cli]').text()).toBe('fsnode')
+    expect(wrapper.get('[data-join-cli]').text()).toBe('fdnode')
   })
 
   it('puts the one-time plaintext into the command and drops it afterwards', async () => {
@@ -77,7 +77,7 @@ describe('JoinDevicePage', () => {
     expect(wrapper.get('[data-install-platform-unix]').attributes('aria-pressed')).toBe('false')
     const command = wrapper.get('[data-join-install-command]').text()
     expect(command).toBe(
-      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fsnode -Hub "https://hub.example:8443" -Token "plain-token"',
+      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443" -Token "plain-token"',
     )
     expect(command.match(/plain-token/g)).toHaveLength(1)
 
@@ -111,14 +111,14 @@ describe('JoinDevicePage', () => {
 
     await wrapper.get('[data-join-copy-cli]').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenCalledWith('fsnode')
+    expect(writeText).toHaveBeenCalledWith('fdnode')
     expect(wrapper.find('[data-join-copied="cli"]').exists()).toBe(true)
     expect(wrapper.get('[data-join-copied="cli"]').text()).toBe('已复制')
     expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
 
     await wrapper.get('[data-join-copy-join]').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenCalledWith('fsnode join --hub ws://127.0.0.1:8080 --token <token>')
+    expect(writeText).toHaveBeenCalledWith('fdnode join --hub ws://127.0.0.1:8080 --token <token>')
     expect(wrapper.get('[data-join-copied="join"]').text()).toBe('已复制')
     expect(wrapper.find('[data-join-copied="cli"]').exists()).toBe(false)
   })

@@ -28,7 +28,7 @@ crates/
   protocol/   Hub ↔ node 线上协议（与 ACP 无关，只传事件与命令）
   node/       设备侧：agent 清单 / 扫描 / 探测 / 会话管理
   hub/        Hub 侧：SQLite / 设备管理 / 会话索引 / HTTP + 长连接
-  cli/        fsnode 二进制
+  cli/        fdnode 二进制
 ```
 
 五个 crate。`acp` 单独成 crate 是因为它是**唯一会随协议升级而改的地方**，
