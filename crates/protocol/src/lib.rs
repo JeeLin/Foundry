@@ -18,6 +18,14 @@ pub const DEFAULT_HUB_BIND: &str = "0.0.0.0:8080";
 /// online-offline detector so the two cannot drift apart.
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 15;
 
+/// Baseline capability advertised by every fdnode (ACP session support).
+pub const CAPABILITY_ACP: &str = "acp";
+
+/// Capability advertised once a node supports the self-update protocol. Shared
+/// by the node's capability list and the Hub's update gate so the wire token
+/// cannot drift between the two sides.
+pub const CAPABILITY_UPDATE: &str = "update";
+
 /// Errors from converting the system clock to a Unix-millisecond timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClockError {
@@ -201,6 +209,38 @@ impl UpdatePhase {
             Self::RolledBack => "rolled_back",
             Self::Failed => "failed",
         }
+    }
+
+    /// Parse the stable snake_case wire form back into a phase. Unknown strings
+    /// yield `None` so callers never have to maintain a second copy of the
+    /// spelling table. Inverse of `as_str`.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "idle" => Some(Self::Idle),
+            "downloading" => Some(Self::Downloading),
+            "verifying" => Some(Self::Verifying),
+            "replacing" => Some(Self::Replacing),
+            "restarting" => Some(Self::Restarting),
+            "error" => Some(Self::Error),
+            "requested" => Some(Self::Requested),
+            "starting_new" => Some(Self::StartingNew),
+            "committed" => Some(Self::Committed),
+            "rolling_back" => Some(Self::RollingBack),
+            "rolled_back" => Some(Self::RolledBack),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// Whether a worker booted with this phase in its local state file should
+    /// write `Committed` (the supervisor's health signal). Exactly the
+    /// post-replacement, pre-commit phases qualify; a fresh node (`Idle`) and
+    /// terminal phases must not emit a false health signal.
+    pub fn is_local_commit_phase(self) -> bool {
+        matches!(
+            self,
+            Self::Requested | Self::StartingNew | Self::Replacing | Self::Restarting
+        )
     }
 }
 
@@ -958,6 +998,11 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for (phase, expected_str, expected_json) in cases {
             assert_eq!(phase.as_str(), expected_str);
+            assert_eq!(
+                UpdatePhase::from_wire(expected_str),
+                Some(phase),
+                "from_wire must invert as_str"
+            );
             let frame = serde_json::to_string(&phase).expect("encode phase");
             assert_eq!(frame, expected_json, "wire form must stay snake_case");
             let decoded: UpdatePhase = serde_json::from_str(&frame).expect("decode phase");
@@ -968,6 +1013,48 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), 12, "all twelve distinct phases must round-trip");
+        assert_eq!(
+            UpdatePhase::from_wire("unknown_phase"),
+            None,
+            "unknown wire form must be rejected"
+        );
+    }
+
+    #[test]
+    fn update_phase_local_commit_signal_covers_exact_phases() {
+        use super::UpdatePhase;
+        for phase in [
+            UpdatePhase::Requested,
+            UpdatePhase::StartingNew,
+            UpdatePhase::Replacing,
+            UpdatePhase::Restarting,
+        ] {
+            assert!(
+                phase.is_local_commit_phase(),
+                "{phase:?} must write the local commit signal"
+            );
+        }
+        for phase in [
+            UpdatePhase::Idle,
+            UpdatePhase::Downloading,
+            UpdatePhase::Verifying,
+            UpdatePhase::Error,
+            UpdatePhase::Committed,
+            UpdatePhase::RollingBack,
+            UpdatePhase::RolledBack,
+            UpdatePhase::Failed,
+        ] {
+            assert!(
+                !phase.is_local_commit_phase(),
+                "{phase:?} must not write the local commit signal"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_constants_are_stable_wire_tokens() {
+        assert_eq!(super::CAPABILITY_ACP, "acp");
+        assert_eq!(super::CAPABILITY_UPDATE, "update");
     }
 
     #[test]
