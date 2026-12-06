@@ -26,6 +26,26 @@ const UPDATE_PHASE_PRESENTATION: Readonly<Record<string, { label: string, classN
   error: { label: '错误', className: 'fd-update-phase--error' },
 }
 
+function compareVersion(left: string, right: string): number {
+  const parse = (value: string) => {
+    const [major = 0, minor = 0] = value.split('.').map((part) => Number.parseInt(part, 10))
+    return { major, minor }
+  }
+  const a = parse(left)
+  const b = parse(right)
+  return a.major === b.major ? a.minor - b.minor : a.major - b.major
+}
+
+function versionPresentation(version?: string): { label: string, className: string, hint: string } {
+  if (version === undefined || version === '') {
+    return { label: '—', className: '', hint: '' }
+  }
+  if (compareVersion(version, '0.10.0') < 0) {
+    return { label: `${version} · 建议升级`, className: 'fd-version-tag--outdated', hint: '旧版 fdnode：建议升级到当前 Hub 配套版本' }
+  }
+  return { label: version, className: 'fd-version-tag--current', hint: '' }
+}
+
 function updatePhasePresentation(phase?: string): { label: string, className: string } {
   if (phase === undefined || phase === 'idle') {
     return IDLE_UPDATE_PHASE
@@ -296,7 +316,11 @@ function agentSummary(nodeId: string): string {
                 </span>
               </td>
               <td class="fd-table__version">
-                <code data-device-version>{{ device.node_version ?? '—' }}</code>
+                <code
+                  data-device-version
+                  :class="versionPresentation(device.node_version).className"
+                  :title="versionPresentation(device.node_version).hint"
+                >{{ versionPresentation(device.node_version).label }}</code>
               </td>
               <td class="fd-table__phase">
                 <span
@@ -346,7 +370,11 @@ function agentSummary(nodeId: string): string {
               <td colspan="8">
                 <div class="fd-device-update-strip">
                   <span class="fd-device-update-strip__label">node 版本 / 更新阶段</span>
-                  <code data-expanded-version>{{ device.node_version ?? '—' }}</code>
+                  <code
+                    data-expanded-version
+                    :class="versionPresentation(device.node_version).className"
+                    :title="versionPresentation(device.node_version).hint"
+                  >{{ versionPresentation(device.node_version).label }}</code>
                   <span
                     v-if="updatePhasePresentation(device.update_phase).label"
                     class="fd-update-phase"

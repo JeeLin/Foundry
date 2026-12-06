@@ -49,7 +49,7 @@ describe('DeviceTable node metadata', () => {
     ])
 
     expect(wrapper.findAll('[data-device-version]').map((node) => node.text())).toEqual([
-      '0.9.0',
+      '0.9.0 · 建议升级',
       '—',
     ])
     expect(wrapper.findAll('[data-device-version]').every((node) => node.element.tagName === 'CODE'))
@@ -114,7 +114,7 @@ describe('DeviceTable node metadata', () => {
     )
 
     expect(document.documentElement.dataset.theme).toBe(theme)
-    expect(wrapper.get('[data-device-version]').text()).toBe('0.9.0')
+    expect(wrapper.get('[data-device-version]').text()).toBe('0.9.0 · 建议升级')
     expect(wrapper.get('[data-update-phase]').text()).toBe('校验中')
     expect(wrapper.get('[data-update-phase]').classes()).toContain('fd-update-phase--active')
   })
@@ -130,7 +130,7 @@ describe('DeviceTable node metadata', () => {
 
     const expanded = wrapper.get('[data-expanded-version]').element.closest('td')
     expect(expanded?.getAttribute('colspan')).toBe('8')
-    expect(wrapper.findAll('[data-expanded-version]').map((node) => node.text())).toEqual(['0.8.0'])
+    expect(wrapper.findAll('[data-expanded-version]').map((node) => node.text())).toEqual(['0.8.0 · 建议升级'])
     expect(wrapper.findAll('[data-expanded-phase]').map((node) => node.text())).toEqual(['—'])
 
     wrapper.unmount()
@@ -139,8 +139,46 @@ describe('DeviceTable node metadata', () => {
       [{ ...baseDevice, node_id: 'node-a', node_version: '0.9.0', update_phase: 'committed' }],
       { expandedNodeId: 'node-a' },
     )
-    expect(withPhase.get('[data-expanded-version]').text()).toBe('0.9.0')
+    expect(withPhase.get('[data-expanded-version]').text()).toBe('0.9.0 · 建议升级')
     expect(withPhase.get('[data-expanded-phase]').text()).toBe('已是最新')
     expect(withPhase.get('[data-expanded-phase]').classes()).toContain('fd-update-phase--committed')
+  })
+})
+
+describe('DeviceTable outdated node version', () => {
+  it('marks a node older than the Hub as outdated without inventing progress', () => {
+    const wrapper = mountTable([
+      { ...baseDevice, node_id: 'node-old', node_version: '0.9.2' },
+      { ...baseDevice, node_id: 'node-current', node_version: '0.10.0' },
+      { ...baseDevice, node_id: 'node-unknown' },
+    ], { expandedNodeId: 'node-old' })
+
+    expect(wrapper.findAll('[data-device-version]').map((node) => node.text())).toEqual([
+      '0.9.2 · 建议升级',
+      '0.10.0',
+      '—',
+    ])
+    const old = wrapper.get('[data-device-version]')
+    expect(old.classes()).toContain('fd-version-tag--outdated')
+    expect(old.attributes('title')).toContain('旧版 fdnode')
+    expect(wrapper.get('[data-expanded-version]').text()).toBe('0.9.2 · 建议升级')
+    expect(wrapper.text()).not.toContain('%')
+  })
+
+  it('compares different major versions and treats a missing minor component as zero', () => {
+    const wrapper = mountTable(
+      [
+        { ...baseDevice, node_id: 'node-major', node_version: '1' },
+        { ...baseDevice, node_id: 'node-short', node_version: '0.10' },
+        { ...baseDevice, node_id: 'node-weird', node_version: '0.9' },
+      ],
+      { expandedNodeId: 'node-major' },
+    )
+    expect(wrapper.findAll('[data-device-version]').map((node) => node.text())).toEqual([
+      '1',
+      '0.10',
+      '0.9 · 建议升级',
+    ])
+    expect(wrapper.get('[data-device-version]').classes()).toContain('fd-version-tag--current')
   })
 })

@@ -59,12 +59,13 @@
    **页面上的每个按钮都要有一条 agent 上报的 capability 作依据。**
 6. **权限确认只在本机应答，绝不经 Hub 中转。** 经 Hub 转发等于把 Hub 变成设备的远程控制面。
 
-**第一批 agent**：`dsh`（`dsh --profile acp`）→ `opencode`（`opencode acp`）→ `gemini`（`--acp`）。
+**当前已验证清单**：`dsh`（`dsh --profile acp`）→ `opencode`（`opencode acp`）→ `claude-agent-acp`（空参数）。
+清单与 `crates/node/src/lib.rs` 的 `ACP_SUPPORT_LIST` 同源，随版本发布，不联网更新。
 第一个选 DSH 的理由：零安装、已在本机、`session/list|resume|close` 三项能力齐备，
 能把「扫描 → 握手 → 对话 → 导入会话」整条链路一次验证完。
-**`claude-acp` 排在最后，作为抽象的压力测试**：它的适配器自带完整 Claude Agent SDK（458 MB），
-不是你系统里的 `claude`（系统 `claude` 无 `acp` 子命令，已实测）。若接入它需要改代码而非改表，
-说明抽象错了。
+`claude-agent-acp` 是用户自行安装的 Claude Code ACP 适配器；原生 `claude` CLI **不是** ACP server，
+扫描遇到它时给出适配器安装提示，不把启动失败伪装成清单错误。
+`gemini --acp` 尚未验证启动配方，**不在第一批**；验证前不把它写成可用清单。
 
 **已知限制**
 

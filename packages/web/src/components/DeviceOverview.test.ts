@@ -48,9 +48,9 @@ describe('DeviceOverview', () => {
     })
 
     expect(document.documentElement.dataset.theme).toBe(theme)
-    expect(wrapper.get('[data-device-version]').text()).toBe('0.9.0')
+    expect(wrapper.get('[data-device-version]').text()).toBe('0.9.0 · 建议升级')
     expect(wrapper.get('[data-update-phase]').text()).toBe('下载中')
-    expect(wrapper.get('[data-expanded-version]').text()).toBe('0.9.0')
+    expect(wrapper.get('[data-expanded-version]').text()).toBe('0.9.0 · 建议升级')
     expect(wrapper.get('[data-expanded-phase]').text()).toBe('下载中')
     wrapper.unmount()
     document.documentElement.removeAttribute('data-theme')

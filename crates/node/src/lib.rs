@@ -737,6 +737,16 @@ fn is_executable(path: &std::path::Path) -> bool {
 
 /// Resolve then probe a binary; kept separate so tests can inject a PATH.
 fn probe_by_path(bin: &str, path: &str, timeout: Duration) -> ProbeResult {
+    if bin == "claude" {
+        return ProbeResult {
+            state: AgentState::Missing,
+            capabilities: Vec::new(),
+            note: Some(
+                "native claude CLI is not an ACP server; install claude-agent-acp instead. See https://github.com/agentclientprotocol/claude-agent-acp"
+                    .to_owned(),
+            ),
+        };
+    }
     match find_bin(bin, path) {
         Some(candidate) => probe_path_initialize(&candidate, timeout),
         None => ProbeResult {
@@ -2222,6 +2232,19 @@ mod tests {
         let written = fs::read_to_string(&args_file).expect("args file");
         assert!(written.contains("--profile"), "actual args: {written}");
         assert!(written.contains("acp"), "actual args: {written}");
+    }
+
+    #[test]
+    fn native_claude_cli_is_not_mistaken_for_an_acp_server() {
+        let tmp = ScanTmp::new();
+        let bin = tmp.write_script("claude", "cat >/dev/null; echo 'not json'");
+        assert!(std::path::Path::new(&bin).exists());
+        let result = probe_by_path("claude", &tmp.path(), Duration::from_millis(10));
+        assert_eq!(result.state, AgentState::Missing);
+        assert_eq!(
+            result.note.as_deref(),
+            Some("native claude CLI is not an ACP server; install claude-agent-acp instead. See https://github.com/agentclientprotocol/claude-agent-acp")
+        );
     }
 
     #[test]
