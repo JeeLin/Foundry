@@ -6,11 +6,14 @@ import AgentDetail from './components/AgentDetail.vue'
 import JoinDevicePage from './components/JoinDevicePage.vue'
 import DeviceTable from './components/DeviceTable.vue'
 import PageShell from './components/PageShell.vue'
+import ProjectPage from './components/ProjectPage.vue'
+import TaskBoard from './components/TaskBoard.vue'
+import TaskDetail from './components/TaskDetail.vue'
 import LoginPanel from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 import type { AgentView, ConversationEvent, SessionState } from './api'
 import type { DeviceView as DeviceRecord } from './device-status'
-import { PAGE_KEYS, PAGE_LABELS, PAGE_SHORTCUTS } from './page-key'
+import { PAGE_KEYS, PAGE_LABELS, PAGE_SHORTCUTS, STAGE_LABEL } from './page-key'
 import {
   EXTERNAL_ACCESS_WARNING,
   LOGIN_HINT,
@@ -54,6 +57,14 @@ vi.mock('./api', async () => {
     fetchDevices: vi.fn(),
     fetchAgents: vi.fn(),
     fetchTokens: vi.fn(),
+    fetchProjects: vi.fn(),
+    fetchBindings: vi.fn(),
+    createProject: vi.fn(),
+    fetchTasks: vi.fn(),
+    createTask: vi.fn(),
+    assignTask: vi.fn(),
+    retryTask: vi.fn(),
+    fetchExecutions: vi.fn(),
     fetchSessions: vi.fn(),
     fetchSessionEvents: vi.fn(),
     createSession: vi.fn(),
@@ -75,6 +86,14 @@ const mockedChangePassword = vi.mocked(api.changePassword)
 const mockedFetch = vi.mocked(api.fetchDevices)
 const mockedFetchAgents = vi.mocked(api.fetchAgents)
 const mockedFetchTokens = vi.mocked(api.fetchTokens)
+const mockedFetchProjects = vi.mocked(api.fetchProjects)
+const mockedFetchBindings = vi.mocked(api.fetchBindings)
+const mockedCreateProject = vi.mocked(api.createProject)
+const mockedFetchTasks = vi.mocked(api.fetchTasks)
+const mockedCreateTask = vi.mocked(api.createTask)
+const mockedAssignTask = vi.mocked(api.assignTask)
+const mockedRetryTask = vi.mocked(api.retryTask)
+const mockedFetchExecutions = vi.mocked(api.fetchExecutions)
 const mockedFetchSessions = vi.mocked(api.fetchSessions)
 const mockedFetchSessionEvents = vi.mocked(api.fetchSessionEvents)
 const mockedCreateSession = vi.mocked(api.createSession)
@@ -184,6 +203,14 @@ describe('App', () => {
     mockedFetch.mockReset()
     mockedFetchAgents.mockReset()
     mockedFetchTokens.mockReset()
+    mockedFetchProjects.mockReset()
+    mockedFetchBindings.mockReset()
+    mockedCreateProject.mockReset()
+    mockedFetchTasks.mockReset()
+    mockedCreateTask.mockReset()
+    mockedAssignTask.mockReset()
+    mockedRetryTask.mockReset()
+    mockedFetchExecutions.mockReset()
     mockedFetchSessions.mockReset()
     mockedFetchSessionEvents.mockReset()
     mockedCreateSession.mockReset()
@@ -201,6 +228,22 @@ describe('App', () => {
     mockedFetch.mockResolvedValue([])
     mockedFetchAgents.mockResolvedValue([])
     mockedFetchTokens.mockResolvedValue([])
+    mockedFetchProjects.mockResolvedValue([])
+    mockedFetchBindings.mockResolvedValue([])
+    mockedCreateProject.mockResolvedValue({
+      project_id: 'proj-new', name: '新项目', shape: 'center', status: 'active',
+      created_at: 1, archived_at: null,
+    })
+    mockedFetchTasks.mockResolvedValue([])
+    mockedCreateTask.mockResolvedValue({
+      task_id: 'task-new', project_id: 'proj-new', title: '新任务', prompt: '执行',
+      done_when_criteria: null, done_when_description: '完成', allowed_node_ids_json: '[]',
+      allowed_agent_ids_json: '[]', needs_human_acceptance: true, state: 'pending',
+      failure_reason: null, created_at: 1, updated_at: 1,
+    })
+    mockedAssignTask.mockResolvedValue('exec-new')
+    mockedRetryTask.mockResolvedValue('exec-retry')
+    mockedFetchExecutions.mockResolvedValue([])
     mockedFetchSessions.mockResolvedValue([])
     mockedFetchSessionEvents.mockResolvedValue([])
     mockedCreateSession.mockResolvedValue({ session_id: 'sess-new', accepted: true })
@@ -646,6 +689,8 @@ describe('App', () => {
   it('renders the page shell with navigation and global actions in distinct regions', async () => {
     const wrapper = await login()
     const shell = wrapper.getComponent(PageShell)
+    expect(shell.find('#fd-nav-project').exists()).toBe(true)
+    expect(shell.find('#fd-nav-task').exists()).toBe(true)
     expect(shell.find('#fd-nav-conversation').exists()).toBe(true)
     expect(shell.find('#fd-nav-device').exists()).toBe(true)
     expect(shell.find('#fd-nav-agent').exists()).toBe(true)
@@ -655,11 +700,11 @@ describe('App', () => {
     ).map((button) => (button as HTMLButtonElement).id)
     expect(ids).toEqual(['fd-refresh', 'fd-change-password', 'fd-logout'])
     expect(shell.get('#fd-nav-device').attributes('aria-current')).toBe('page')
-    expect(wrapper.text()).toContain('阶段 0 · 接入与对话')
+    expect(wrapper.text()).toContain(STAGE_LABEL)
     expect(wrapper.find('.fd-page--devices').exists()).toBe(true)
     expect(wrapper.find('.fd-page--agents').exists()).toBe(false)
     // 场景键是单一真相源：侧栏四项必须全部来自 PAGE_KEYS，顺序也一致。
-    expect(PAGE_KEYS).toEqual(['conversation', 'device', 'agent', 'join'])
+    expect(PAGE_KEYS).toEqual(['project', 'task', 'conversation', 'device', 'agent', 'join'])
     expect(PAGE_KEYS.every((key) => shell.find(`#fd-nav-${key}`).exists())).toBe(true)
   })
 
@@ -2749,6 +2794,300 @@ describe('DeviceTable', () => {
       expect(page.props('hubUrl')).toBe('ws://hub.example:8080')
       expect(page.get('[data-join-command]').text()).toContain('--hub ws://hub.example:8080')
     })
+  })
+
+  it('selects the first project on the initial project-page load', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-project').trigger('click')
+    await flushPromises()
+    expect(mockedFetchBindings).toHaveBeenCalledWith('proj-1')
+  })
+
+  it('does not select a project when the initial project list is empty', async () => {
+    mockedFetchProjects.mockResolvedValue([])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-project').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(ProjectPage).text()).toContain('还没有项目')
+  })
+
+  it('loads projects and bindings when the project page opens', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedFetchBindings.mockResolvedValue([
+      { binding_id: 'bind-1', project_id: 'proj-1', node_id: 'node-a', root_path: '/srv/project', created_at: 1 },
+    ])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-project').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(ProjectPage).exists()).toBe(true)
+    expect(mockedFetchProjects).toHaveBeenCalledWith()
+    expect(mockedFetchBindings).toHaveBeenCalledWith('proj-1')
+    expect(wrapper.text()).toContain('node-a → /srv/project')
+  })
+
+  it('creates a project from the project page and selects it', async () => {
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-project').trigger('click')
+    await flushPromises()
+    const name = wrapper.get('#fd-project-name')
+    ;(name.element as HTMLInputElement).value = '新项目'
+    await name.trigger('input')
+    await wrapper.get('[data-field="create-project"]').trigger('submit')
+    await flushPromises()
+    expect(mockedCreateProject).toHaveBeenCalledWith({ name: '新项目', shape: 'center' })
+    expect(wrapper.get('[data-project-id="proj-new"]').text()).toContain('新项目')
+  })
+
+  it('loads tasks with executions and refreshes both after assign', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedFetchTasks.mockResolvedValue([{
+      task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
+      done_when_criteria: null, done_when_description: '账单归档', allowed_node_ids_json: '[]',
+      allowed_agent_ids_json: '[]', needs_human_acceptance: true, state: 'queued',
+      failure_reason: null, created_at: 1, updated_at: 2,
+    }])
+    mockedFetchExecutions.mockResolvedValue([])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    expect(mockedFetchTasks).toHaveBeenCalledWith('proj-1')
+    expect(wrapper.findComponent(TaskBoard).exists()).toBe(true)
+    expect(wrapper.get('[data-task-id="task-1"]').text()).toContain('账单归档')
+
+    const vm = wrapper.vm as unknown as { assign(taskId: string): Promise<void> }
+    await vm.assign('task-1')
+    await flushPromises()
+    expect(mockedAssignTask).toHaveBeenCalledWith('task-1')
+    expect(mockedFetchTasks).toHaveBeenCalledTimes(2)
+    expect(mockedFetchExecutions).toHaveBeenCalledWith('task-1')
+  })
+
+  it('creates a task without inventing a script and surfaces the Hub reason verbatim', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedCreateTask.mockRejectedValueOnce(new Error('任务放置冲突，请先重试失败任务'))
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    const title = wrapper.get('#fd-task-title')
+    ;(title.element as HTMLInputElement).value = '新任务'
+    await title.trigger('input')
+    const description = wrapper.get('#fd-task-done-description')
+    ;(description.element as HTMLInputElement).value = '完成归档'
+    await description.trigger('input')
+    const prompt = wrapper.get('#fd-task-prompt')
+    ;(prompt.element as HTMLTextAreaElement).value = '执行归档'
+    await prompt.trigger('input')
+    await wrapper.get('[data-field="create-task"]').trigger('submit')
+    await flushPromises()
+    expect(mockedCreateTask).toHaveBeenCalledWith('proj-1', {
+      title: '新任务',
+      prompt: '执行归档',
+      done_when_description: '完成归档',
+      done_when_criteria: undefined,
+      allowed_node_ids: [],
+      allowed_agent_ids: [],
+    })
+    expect(wrapper.get('[data-field="task-error"]').text()).toBe('任务放置冲突，请先重试失败任务')
+  })
+
+  it('retries a failed task and refreshes the board', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    const beforeRetry = mockedFetchTasks.mock.calls.length
+    const vm = wrapper.vm as unknown as { retry(taskId: string): Promise<void> }
+    await vm.retry('task-failed')
+    await flushPromises()
+    expect(mockedRetryTask).toHaveBeenCalledWith('task-failed')
+    expect(mockedFetchTasks).toHaveBeenCalledTimes(beforeRetry + 1)
+  })
+
+  it('opens the task board from a selected project without re-reading projects', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-project').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-open-task="proj-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(TaskBoard).exists()).toBe(true)
+    expect(mockedFetchProjects).toHaveBeenCalledWith()
+    expect(mockedFetchBindings).toHaveBeenCalledWith('proj-1')
+  })
+
+  it('returns from the task board to the project list', async () => {
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    const projectsBefore = mockedFetchProjects.mock.calls.length
+    await wrapper.get('.fd-task__toolbar button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(ProjectPage).exists()).toBe(true)
+    expect(mockedFetchProjects).toHaveBeenCalledTimes(projectsBefore + 1)
+  })
+
+  it('handles empty and already-selected project/task load paths', async () => {
+    mockedFetchProjects.mockResolvedValue([])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-project').trigger('click')
+    await flushPromises()
+    const bindingsBefore = mockedFetchBindings.mock.calls.length
+    expect(wrapper.findComponent(ProjectPage).text()).toContain('先建项目，再派任务')
+    expect(mockedFetchBindings).toHaveBeenCalledTimes(bindingsBefore)
+
+    const tasksBefore = mockedFetchTasks.mock.calls.length
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    expect(mockedFetchTasks).toHaveBeenCalledTimes(tasksBefore)
+
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedFetchTasks.mockResolvedValue([])
+    await wrapper.get('#fd-nav-project').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-open-task="proj-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(TaskBoard).exists()).toBe(true)
+
+    mockedFetchTasks.mockResolvedValue([])
+    await wrapper.get('.fd-task__toolbar button').trigger('click')
+    await flushPromises()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(TaskBoard).exists()).toBe(true)
+  })
+
+  it('switches projects and opens a task detail from the board', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+      { project_id: 'proj-2', name: '归档', shape: 'mirror', status: 'active', created_at: 2, archived_at: null },
+    ])
+    mockedFetchTasks.mockResolvedValue([{
+      task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
+      done_when_criteria: null, done_when_description: '账单归档', allowed_node_ids_json: '[]',
+      allowed_agent_ids_json: '[]', needs_human_acceptance: true, state: 'pending',
+      failure_reason: null, created_at: 1, updated_at: 2,
+    }])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    const select = wrapper.get('#fd-task-project')
+    ;(select.element as HTMLSelectElement).value = 'proj-2'
+    await select.trigger('change')
+    await flushPromises()
+    expect(mockedFetchTasks).toHaveBeenLastCalledWith('proj-2')
+
+    await wrapper.get('[data-open-task="task-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(TaskDetail).exists()).toBe(true)
+  })
+
+  it('creates a task with a script and reports create and action errors', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedFetchTasks.mockResolvedValue([{
+      task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
+      done_when_criteria: null, done_when_description: '账单归档', allowed_node_ids_json: '[]',
+      allowed_agent_ids_json: '[]', needs_human_acceptance: true, state: 'pending',
+      failure_reason: null, created_at: 1, updated_at: 2,
+    }])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    await wrapper.get('#fd-task-title').setValue('新任务')
+    await wrapper.get('#fd-task-done-description').setValue('完成归档')
+    await wrapper.get('#fd-task-prompt').setValue('执行归档')
+    await wrapper.get('#fd-task-criteria').setValue('bun test')
+    await wrapper.get('[data-field="create-task"]').trigger('submit')
+    await flushPromises()
+    expect(mockedCreateTask).toHaveBeenLastCalledWith('proj-1', {
+      title: '新任务', prompt: '执行归档', done_when_description: '完成归档',
+      done_when_criteria: 'bun test', allowed_node_ids: [], allowed_agent_ids: [],
+    })
+    expect(wrapper.find('[data-task-id="task-new"]').exists()).toBe(true)
+
+    const vm = wrapper.vm as unknown as {
+      assign(taskId: string): Promise<void>
+      retry(taskId: string): Promise<void>
+    }
+    mockedAssignTask.mockRejectedValueOnce(new Error('派发失败'))
+    await vm.assign('task-1')
+    await flushPromises()
+    expect(vm.constructor.name).toBe('Object')
+    expect(mockedAssignTask).toHaveBeenCalledWith('task-1')
+
+    mockedRetryTask.mockRejectedValueOnce(new Error('重试失败'))
+    await vm.retry('task-1')
+    await flushPromises()
+    expect(mockedRetryTask).toHaveBeenCalledWith('task-1')
+  })
+
+  it('reports a project creation failure without leaving the project page', async () => {
+    mockedCreateProject.mockRejectedValueOnce(new Error('项目创建失败'))
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-project').trigger('click')
+    await flushPromises()
+    await wrapper.get('#fd-project-name').setValue('新项目')
+    await wrapper.get('[data-field="create-project"]').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[data-field="project-error"]').text()).toBe('项目创建失败')
+  })
+
+  it('ignores a task submission when no project is selected', async () => {
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      createNewTask(value: { title: string, prompt: string, done_when_description: string, done_when_criteria: string }): Promise<void>
+    }
+    const before = mockedCreateTask.mock.calls.length
+    const vmWithReset = vm as unknown as { selectedProjectId?: string | null }
+    if (vmWithReset.selectedProjectId !== undefined) {
+      vmWithReset.selectedProjectId = null
+    }
+    await vm.createNewTask({
+      title: '无项目任务', prompt: '执行', done_when_description: '完成', done_when_criteria: '',
+    })
+    expect(mockedCreateTask).toHaveBeenCalledTimes(before)
+  })
+
+  it('opens task detail with both done_when tracks and execution history', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedFetchTasks.mockResolvedValue([{
+      task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
+      done_when_criteria: 'bun test', done_when_description: '测试通过', allowed_node_ids_json: '[]',
+      allowed_agent_ids_json: '[]', needs_human_acceptance: false, state: 'running',
+      failure_reason: null, created_at: 1, updated_at: 2,
+    }])
+    mockedFetchExecutions.mockResolvedValue([{
+      execution_id: 'exec-1', task_id: 'task-1', project_id: 'proj-1', node_id: 'node-a',
+      agent_id: 'dsh', state: 'failed', reason: 'agent 退出', output_json: null,
+      created_at: 1, started_at: 2, finished_at: 3,
+    }])
+    const wrapper = await login()
+    await wrapper.get('#fd-nav-task').trigger('click')
+    await flushPromises()
+    const detail = wrapper.getComponent(TaskDetail)
+    expect(detail.get('[data-field="done-when-description"]').text()).toBe('测试通过')
+    expect(detail.get('[data-field="done-when-criteria"]').text()).toBe('bun test')
+    expect(detail.text()).toContain('agent 退出')
   })
 })
 

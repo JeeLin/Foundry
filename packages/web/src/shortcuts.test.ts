@@ -42,18 +42,26 @@ describe('isTypingTarget', () => {
 })
 
 describe('nextShortcut', () => {
-  it('navigates for each g-prefixed scene key', () => {
+  it('navigates for each g-prefixed page key', () => {
     const { actions, state } = feed([
       ['g', 0],
-      ['c', 100],
+      ['p', 50],
+      ['g', 100],
+      ['t', 150],
       ['g', 200],
-      ['d', 250],
+      ['c', 250],
       ['g', 300],
-      ['a', 320],
+      ['d', 350],
       ['g', 400],
-      ['j', 420],
+      ['a', 450],
+      ['g', 500],
+      ['j', 550],
     ])
     expect(actions).toEqual([
+      'none',
+      'navigate:project',
+      'none',
+      'navigate:task',
       'none',
       'navigate:conversation',
       'none',

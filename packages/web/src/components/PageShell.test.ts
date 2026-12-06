@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import PageShell from './PageShell.vue'
-import { PAGE_KEYS } from '../page-key'
+import { PAGE_KEYS, STAGE_LABEL } from '../page-key'
 import type { Theme } from '../theme'
 
 function mountShell(
@@ -25,10 +25,14 @@ function mountShell(
 }
 
 describe('PageShell', () => {
-  it('renders the four scenes in a scenes group above a device group', () => {
+  it('renders the stage-1 destinations, scenes and management in three groups', () => {
     const shell = mountShell()
+    const projectGroup = shell.get('[data-group="projects"]')
     const sceneGroup = shell.get('[data-group="scenes"]')
     const deviceGroup = shell.get('[data-group="devices"]')
+    expect(
+      projectGroup.findAll('.fd-navitem').map((item) => item.attributes('id')),
+    ).toEqual(['fd-nav-project', 'fd-nav-task'])
     expect(
       sceneGroup.findAll('.fd-navitem').map((item) => item.attributes('id')),
     ).toEqual(['fd-nav-conversation', 'fd-nav-agent'])
@@ -114,8 +118,8 @@ describe('PageShell', () => {
     const shell = mountShell()
     const groups = shell.findAll('.fd-sidenav__group').map((group) => group.attributes('data-group'))
     expect(groups).toEqual(['projects', 'scenes', 'devices'])
-    // 项目段只是占位：阶段 1 才有项目，现在必须说明而不是留一个空壳。
-    expect(shell.get('[data-state="projects-unavailable"]').text()).toBe('阶段 1 接入')
+    expect(shell.get('.fd-stage').text()).toBe(STAGE_LABEL)
+    expect(shell.find('[data-state="projects-unavailable"]').exists()).toBe(false)
 
     await shell.get('#fd-sidebar-toggle').trigger('click')
     expect(shell.emitted('toggle-sidebar')).toHaveLength(1)

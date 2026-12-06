@@ -1,5 +1,12 @@
 import { readFileSync } from 'node:fs'
+import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
+import ConversationWorkspace from './components/ConversationWorkspace.vue'
+import DeviceOverview from './components/DeviceOverview.vue'
+import AgentTable from './components/AgentTable.vue'
+import JoinDevicePage from './components/JoinDevicePage.vue'
+import ProjectPage from './components/ProjectPage.vue'
+import TaskBoard from './components/TaskBoard.vue'
 import {
   THEMES,
   THEME_STORAGE_KEY,
@@ -152,5 +159,37 @@ describe('index.html boot theme', () => {
     }
     expect(() => runBoot(unreadable)).not.toThrow()
     expect(runBoot(unreadable)).toBeUndefined()
+  })
+})
+
+describe('page theme coverage', () => {
+  it.each(THEMES)('renders conversation, device, agent, join, project and task pages under %s', (theme) => {
+    document.documentElement.dataset.theme = theme
+    const deviceView = {
+      node_id: 'node-a',
+      fingerprint: 'aa:bb',
+      display_name: '工作台',
+      status: 'online' as const,
+      last_heartbeat: '刚刚',
+      created_at: '2026-12-01',
+    }
+    const pages = [
+      mount(ConversationWorkspace, { props: { events: [], loading: false } }),
+      mount(DeviceOverview, { props: { devices: [deviceView], loading: false } }),
+      mount(AgentTable, { props: { agents: [], loading: false, nodeId: 'node-a' } }),
+      mount(JoinDevicePage, { props: { tokens: [], loading: false, hubUrl: 'ws://127.0.0.1:8080' } }),
+      mount(ProjectPage),
+      mount(TaskBoard),
+    ]
+    try {
+      expect(document.documentElement.dataset.theme).toBe(theme)
+      for (const page of pages) {
+        expect(page.element.textContent?.length ?? 0).toBeGreaterThan(0)
+      }
+    } finally {
+      for (const page of pages) {
+        page.unmount()
+      }
+    }
   })
 })

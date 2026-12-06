@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { PageKey } from '../page-key'
-import { PAGE_KEYS, PAGE_LABELS } from '../page-key'
+import { PAGE_KEYS, PAGE_LABELS, STAGE_LABEL } from '../page-key'
 import type { NavIconName } from './NavIcon.vue'
 import NavIcon from './NavIcon.vue'
 import BrandMark from './BrandMark.vue'
@@ -47,7 +47,7 @@ const emit = defineEmits<{
   (event: 'open-session', sessionId: string): void
 }>()
 
-type NavGroup = 'scenes' | 'devices'
+type NavGroup = 'projects' | 'scenes' | 'devices'
 
 interface NavConfig {
   id: string
@@ -56,10 +56,11 @@ interface NavConfig {
 }
 
 /**
- * Sidebar groups, top to bottom: projects (stage 1) are placeholders, the scene
- * list and conversation rows sit in the middle, device management and the theme
- * switch are pinned to the bottom. Work enters through scenes, management enters
- * through devices - the order of these groups is that rule, not styling.
+ * Sidebar groups, top to bottom: projects and tasks are implemented stage-1
+ * destinations, the scene list and conversation rows sit in the middle, device
+ * management and the theme switch are pinned to the bottom. Work enters through
+ * projects/scenes, management enters through devices - the group order is that
+ * rule, not styling.
  *
  * `Record<PageKey, NavConfig>` is the compile-time exhaustiveness gate: adding a
  * key to `page-key.ts` without configuring its nav entry here fails type-check
@@ -67,6 +68,8 @@ interface NavConfig {
  * the single source of truth for ordering as well.
  */
 const NAV_CONFIG: Record<PageKey, NavConfig> = {
+  project: { id: 'fd-nav-project', icon: 'device', group: 'projects' },
+  task: { id: 'fd-nav-task', icon: 'agent', group: 'projects' },
   conversation: { id: 'fd-nav-conversation', icon: 'conversation', group: 'scenes' },
   device: { id: 'fd-nav-device', icon: 'device', group: 'devices' },
   agent: { id: 'fd-nav-agent', icon: 'agent', group: 'scenes' },
@@ -89,7 +92,7 @@ function navigate(page: PageKey): void {
       <div class="fd-brand">
         <BrandMark :size="20" />
         <strong class="fd-brand__name">Foundry</strong>
-        <span class="fd-stage">阶段 0 · 接入与对话</span>
+        <span class="fd-stage">{{ STAGE_LABEL }}</span>
       </div>
       <div class="fd-actions">
         <button
@@ -148,12 +151,27 @@ function navigate(page: PageKey): void {
           <p class="fd-sidenav__title">
             项目
           </p>
-          <p
-            class="fd-sidenav__empty"
-            data-state="projects-unavailable"
+          <template
+            v-for="item in navItems"
+            :key="item.key"
           >
-            阶段 1 接入
-          </p>
+            <button
+              v-if="item.group === 'projects'"
+              :id="item.id"
+              class="fd-navitem"
+              type="button"
+              :class="{ 'fd-navitem--active': props.active === item.key }"
+              :aria-current="props.active === item.key ? 'page' : undefined"
+              :title="PAGE_LABELS[item.key]"
+              @click="navigate(item.key)"
+            >
+              <NavIcon
+                class="fd-navitem__icon"
+                :name="item.icon"
+              />
+              <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
+            </button>
+          </template>
         </div>
         <div
           class="fd-sidenav__group"

@@ -2,16 +2,24 @@ import { mount } from '@vue/test-utils'
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  assignTask,
   cancelSession,
   changePassword,
+  createProject,
   createSession,
+  createTask,
   createToken,
   EXTERNAL_ACCESS_WARNING,
   fetchAgents,
+  fetchBindings,
   fetchDevices,
+  fetchExecutions,
+  fetchProjects,
   fetchSessionEvents,
   fetchSessions,
+  fetchTasks,
   fetchTokens,
+  retryTask,
   formatDeviceTime,
   HTTP_CONFLICT,
   INITIALIZATION_MESSAGE,
@@ -57,6 +65,14 @@ function expectPostRequest(
   } else {
     expect(request.body).toBe(body)
   }
+}
+
+function expectNoBodyPostRequest(fetchMock: ReturnType<typeof vi.fn>, path: string): void {
+  expect(fetchMock.mock.calls.at(0)?.at(0)).toBe(path)
+  expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
+    method: 'POST',
+    credentials: 'same-origin',
+  })
 }
 
 describe('formatDeviceTime', () => {
@@ -976,5 +992,111 @@ describe('session transport', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(call()).rejects.toThrow(message)
+  })
+})
+
+const stage1Project = {
+  project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active',
+  created_at: 1, archived_at: null,
+}
+const stage1Task = {
+  task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
+  done_when_criteria: null, done_when_description: '账单归档', allowed_node_ids_json: '[]',
+  allowed_agent_ids_json: '[]', needs_human_acceptance: true, state: 'pending',
+  failure_reason: null, created_at: 1, updated_at: 1,
+}
+const stage1Execution = {
+  execution_id: 'exec-1', task_id: 'task-1', project_id: 'proj-1', node_id: 'node-a',
+  agent_id: 'dsh', state: 'queued', reason: null, output_json: null,
+  created_at: 1, started_at: null, finished_at: null,
+}
+const stage1Binding = {
+  binding_id: 'bind-1', project_id: 'proj-1', node_id: 'node-a', root_path: '/srv/project', created_at: 1,
+}
+
+describe('stage 1 transport', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('reads projects, bindings, tasks and executions with same-origin requests', async () => {
+    const responses = [
+      { projects: [stage1Project] },
+      { bindings: [stage1Binding] },
+      { tasks: [stage1Task] },
+      { executions: [stage1Execution] },
+    ]
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => responses.shift() }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchProjects()).resolves.toEqual([stage1Project])
+    await expect(fetchBindings('proj-1')).resolves.toEqual([stage1Binding])
+    await expect(fetchTasks('proj-1')).resolves.toEqual([stage1Task])
+    await expect(fetchExecutions('task-1')).resolves.toEqual([stage1Execution])
+
+    expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
+      '/api/projects',
+      '/api/projects/proj-1/bindings',
+      '/api/projects/proj-1/tasks',
+      '/api/tasks/task-1/executions',
+    ])
+    for (const call of fetchMock.mock.calls) {
+      expect((call.at(1) ?? {}) as RequestInit).toEqual({ credentials: 'same-origin' })
+    }
+  })
+
+  it('posts project/task creation and action bodies with the Hub shape', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true, status: 200, json: async () => ({ execution_id: 'exec-new' }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(createProject({ name: '新项目', shape: 'mirror' })).resolves.toEqual({ execution_id: 'exec-new' })
+    expectPostRequest(fetchMock, '/api/projects', JSON.stringify({ name: '新项目', shape: 'mirror' }))
+
+    fetchMock.mockClear()
+    await expect(assignTask('task-1')).resolves.toBe('exec-new')
+    expectNoBodyPostRequest(fetchMock, '/api/tasks/task-1/assign')
+
+    fetchMock.mockClear()
+    await expect(retryTask('task-1')).resolves.toBe('exec-new')
+    expectNoBodyPostRequest(fetchMock, '/api/tasks/task-1/retry')
+
+    fetchMock.mockClear()
+    await expect(createTask('proj-1', {
+      title: '整理账单', prompt: '整理', done_when_description: '归档',
+      allowed_node_ids: [], allowed_agent_ids: [],
+    })).resolves.toEqual({ execution_id: 'exec-new' })
+    expectPostRequest(fetchMock, '/api/projects/proj-1/tasks', JSON.stringify({
+      title: '整理账单', prompt: '整理', done_when_description: '归档',
+      allowed_node_ids: [], allowed_agent_ids: [],
+    }))
+  })
+
+  it('surfaces a 409 Hub reason verbatim instead of hiding it behind the status', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: false, status: HTTP_CONFLICT, json: async () => ({ error: '任务放置冲突，请先重试失败任务' }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(assignTask('task-1')).rejects.toThrow('任务放置冲突，请先重试失败任务')
+  })
+
+  it('maps a 401 to session expiry and a 404 to its own message', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(fetchProjects()).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 404 }))
+    await expect(fetchTasks('proj-missing')).rejects.toThrow('未找到该项目')
+  })
+
+  it('maps write 401 to session expiry and reports non-404 reads with their status', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(createProject({ name: '新项目', shape: 'center' })).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 500 }))
+    await expect(fetchProjects()).rejects.toThrow('HTTP 500')
   })
 })

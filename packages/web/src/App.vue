@@ -1,22 +1,30 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 import {
+  assignTask,
   cancelSession,
   changePassword,
+  createProject,
   createSession,
+  createTask,
   createToken,
   EXTERNAL_ACCESS_WARNING,
   fetchAgentSessions,
   fetchAgents,
+  fetchBindings,
   fetchDevices,
+  fetchExecutions,
+  fetchProjects,
   fetchSessionEvents,
   fetchSessions,
+  fetchTasks,
   fetchTokens,
   login,
   logout,
   probeInitialized,
   renameDevice,
   rescanAgents,
+  retryTask,
   revokeToken,
   SESSION_EXPIRED_MESSAGE,
   sendPrompt,
@@ -24,8 +32,12 @@ import {
   importSession,
   type AgentView,
   type AgentSessionView,
+  type BindingView,
   type ConversationEvent,
+  type ExecutionView,
+  type ProjectView,
   type SessionView,
+  type TaskView,
   type TokenView,
 } from './api'
 import JoinDevicePage from './components/JoinDevicePage.vue'
@@ -34,7 +46,10 @@ import AgentDetail from './components/AgentDetail.vue'
 import AgentTable from './components/AgentTable.vue'
 import PageShell from './components/PageShell.vue'
 import ConversationWorkspace from './components/ConversationWorkspace.vue'
+import ProjectPage from './components/ProjectPage.vue'
 import SessionImportDialog from './components/SessionImportDialog.vue'
+import TaskBoard from './components/TaskBoard.vue'
+import TaskDetail from './components/TaskDetail.vue'
 import { RESCAN_ERROR_PREFIX, RESCAN_LOADING_TEXT, RESCAN_SUBMITTED_TEXT } from './text'
 import type { DeviceView } from './device-status'
 import { PAGE_LABELS, PAGE_SHORTCUTS, type PageKey } from './page-key'
@@ -69,6 +84,17 @@ const passwordError = ref<string | undefined>(undefined)
 const agents = ref<AgentView[]>([])
 const agentsLoading = ref(false)
 const agentsError = ref<string | undefined>(undefined)
+/** Stage 1 data is scoped to the selected project; task detail adds execution history. */
+const projects = ref<ProjectView[]>([])
+const bindings = ref<BindingView[]>([])
+const projectsLoading = ref(false)
+const projectError = ref<string | undefined>(undefined)
+const tasks = ref<TaskView[]>([])
+const executions = ref<ExecutionView[]>([])
+const tasksLoading = ref(false)
+const taskError = ref<string | undefined>(undefined)
+const selectedProjectId = ref<string | null>(null)
+const selectedTaskId = ref<string | null>(null)
 const activePage = ref<PageKey>('device')
 /**
  * Theme is app-wide state, not shell-local: the shell only renders the switch
@@ -134,6 +160,13 @@ const hubUrl = computed(() => {
   return `${scheme}://${window.location.host}`
 })
 
+const selectedProject = computed(() =>
+  projects.value.find((project) => project.project_id === selectedProjectId.value),
+)
+const selectedTask = computed(() =>
+  tasks.value.find((task) => task.task_id === selectedTaskId.value),
+)
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -196,6 +229,16 @@ function clearSessionState(): void {
   resetSlot(deviceLoad)
   resetSlot(agentLoad)
   externalAccess.value = false
+  projects.value = []
+  bindings.value = []
+  projectsLoading.value = false
+  projectError.value = undefined
+  tasks.value = []
+  executions.value = []
+  tasksLoading.value = false
+  taskError.value = undefined
+  selectedProjectId.value = null
+  selectedTaskId.value = null
   activePage.value = 'device'
   resetTokenState()
 }
@@ -325,6 +368,139 @@ function loadAgents(): Promise<void> {
   return withInFlight(agentLoad, agentsLoading, agentsError, fetchAgents, (value) => {
     agents.value = value
   })
+}
+
+/** Stage 1 project list, then bindings for the selected (or first) project. */
+async function loadProjects(): Promise<void> {
+  await withLoader(
+    projectsLoading,
+    projectError,
+    '',
+    fetchProjects,
+    (value) => {
+      projects.value = value
+      if (selectedProjectId.value === null) {
+        const first = value.at(0)
+        if (first !== undefined) {
+          selectedProjectId.value = first.project_id
+        }
+      }
+    },
+  )
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    bindings.value = []
+    return
+  }
+  await withLoader(
+    projectsLoading,
+    projectError,
+    '',
+    () => fetchBindings(projectId),
+    (value) => {
+      bindings.value = value
+    },
+  )
+}
+
+/** Tasks and their executions are read together; assign/retry refresh both. */
+async function loadTasks(): Promise<void> {
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    tasks.value = []
+    executions.value = []
+    selectedTaskId.value = null
+    return
+  }
+  await withLoader(
+    tasksLoading,
+    taskError,
+    '',
+    () => fetchTasks(projectId),
+    (value) => {
+      tasks.value = value
+      if (selectedTaskId.value === null) {
+        selectedTaskId.value = value[0]?.task_id ?? null
+      }
+    },
+  )
+  const taskId = selectedTaskId.value
+  if (taskId === null) {
+    executions.value = []
+    return
+  }
+  await withLoader(
+    tasksLoading,
+    taskError,
+    '',
+    () => fetchExecutions(taskId),
+    (value) => {
+      executions.value = value
+    },
+  )
+}
+
+async function createNewProject(value: { name: string, shape: string }): Promise<void> {
+  await runAuthed(
+    () => createProject(value),
+    (caught) => {
+      projectError.value = message(caught)
+    },
+    (created) => {
+      projects.value = [created, ...projects.value]
+      selectedProjectId.value = created.project_id
+    },
+  )
+}
+
+async function createNewTask(value: {
+  title: string
+  prompt: string
+  done_when_description: string
+  done_when_criteria: string
+}): Promise<void> {
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    return
+  }
+  await runAuthed(
+    () => createTask(projectId, {
+      title: value.title,
+      prompt: value.prompt,
+      done_when_description: value.done_when_description,
+      done_when_criteria: value.done_when_criteria === '' ? undefined : value.done_when_criteria,
+      allowed_node_ids: [],
+      allowed_agent_ids: [],
+    }),
+    (caught) => {
+      taskError.value = message(caught)
+    },
+    (created) => {
+      tasks.value = [created, ...tasks.value]
+    },
+  )
+}
+
+async function assign(taskId: string): Promise<void> {
+  await runAuthed(
+    () => assignTask(taskId),
+    (caught) => {
+      taskError.value = message(caught)
+    },
+    () => undefined,
+  )
+  await loadTasks()
+}
+
+async function retry(taskId: string): Promise<void> {
+  await runAuthed(
+    () => retryTask(taskId),
+    (caught) => {
+      taskError.value = message(caught)
+    },
+    () => undefined,
+  )
+  await loadTasks()
 }
 
 /**
@@ -666,6 +842,15 @@ async function toggleAgents(nodeId: string): Promise<void> {
 
 async function navigate(page: PageKey): Promise<void> {
   activePage.value = page
+  if (page === 'project') {
+    await loadProjects()
+  }
+  if (page === 'task') {
+    if (selectedProjectId.value === null) {
+      await loadProjects()
+    }
+    await loadTasks()
+  }
   if (page === 'conversation') {
     await loadSessions()
   }
@@ -969,8 +1154,69 @@ onBeforeUnmount(() => {
         @setup="onSetup"
       />
       <template v-else>
+        <ProjectPage
+          v-if="activePage === 'project'"
+          :projects="projects"
+          :bindings="bindings"
+          :loading="projectsLoading"
+          :error="projectError"
+          @create-project="createNewProject"
+          @open-task="(projectId) => { selectedProjectId = projectId; void navigate('task') }"
+        />
         <div
-          v-if="activePage === 'device'"
+          v-else-if="activePage === 'task'"
+          class="fd-page fd-page--tasks-layout"
+        >
+          <div class="fd-task__toolbar">
+            <label
+              class="fd-field"
+              for="fd-task-project"
+            >
+              <span class="fd-label">项目</span>
+              <select
+                id="fd-task-project"
+                v-model="selectedProjectId"
+                class="fd-input"
+                @change="void loadTasks()"
+              >
+                <option
+                  v-for="project in projects"
+                  :key="project.project_id"
+                  :value="project.project_id"
+                >
+                  {{ project.name }}
+                </option>
+              </select>
+            </label>
+            <button
+              class="fd-button fd-button--quiet"
+              type="button"
+              @click="void navigate('project')"
+            >
+              项目列表
+            </button>
+          </div>
+          <TaskBoard
+            :tasks="tasks"
+            :executions="executions"
+            :project-name="selectedProject?.name ?? ''"
+            :loading="tasksLoading"
+            :error="taskError"
+            @create-task="createNewTask"
+            @assign="assign"
+            @retry="retry"
+            @open-task="(taskId) => { selectedTaskId = taskId; void loadTasks() }"
+          />
+          <TaskDetail
+            v-if="selectedTask !== undefined"
+            :task="selectedTask"
+            :executions="executions"
+            :loading="tasksLoading"
+            :error="taskError"
+          />
+        </div>
+        <div
+          v-else-if="activePage === 'device'"
           class="fd-page fd-page--devices"
         >
           <header class="fd-page__header">

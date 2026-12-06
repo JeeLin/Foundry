@@ -34,6 +34,72 @@ interface AgentPayload {
   scanned_at: number
 }
 
+/** Stage 1 project row from `GET /api/projects`. */
+export interface ProjectView {
+  project_id: string
+  name: string
+  shape: string
+  status: string
+  created_at: number
+  archived_at: number | null
+}
+
+/** Stage 1 task row; both `done_when` tracks are present on the wire. */
+export interface TaskView {
+  task_id: string
+  project_id: string
+  title: string
+  prompt: string
+  done_when_criteria: string | null
+  done_when_description: string
+  allowed_node_ids_json: string
+  allowed_agent_ids_json: string
+  needs_human_acceptance: boolean
+  state: string
+  failure_reason: string | null
+  created_at: number
+  updated_at: number
+}
+
+/** Stage 1 execution row from `GET /api/tasks/{id}/executions`. */
+export interface ExecutionView {
+  execution_id: string
+  task_id: string
+  project_id: string
+  node_id: string
+  agent_id: string
+  state: string
+  reason: string | null
+  output_json: string | null
+  created_at: number
+  started_at: number | null
+  finished_at: number | null
+}
+
+export interface BindingView {
+  binding_id: string
+  project_id: string
+  node_id: string
+  root_path: string
+  created_at: number
+}
+
+/** Request body for `POST /api/projects`; shape is one of the protocol shapes. */
+export interface CreateProjectRequest {
+  name: string
+  shape: string
+}
+
+/** Request body for `POST /api/projects/{id}/tasks`. */
+export interface CreateTaskRequest {
+  title: string
+  prompt: string
+  done_when_criteria?: string
+  done_when_description: string
+  allowed_node_ids?: string[]
+  allowed_agent_ids?: string[]
+}
+
 /** Agent row projection shared by the transport layer and the panel view. */
 export interface AgentView {
   scan_id: string
@@ -568,4 +634,96 @@ export async function cancelSession(sessionId: string): Promise<void> {
     credentials: 'same-origin',
   })
   ensureAuthedResponse(response, { notFoundMessage: SESSION_NOT_FOUND_MESSAGE })
+}
+
+/**
+ * Stage 1 reads and writes. Every failure carries the Hub's `error` body when
+ * present, so a 409 reason reaches the page verbatim instead of `HTTP 409`.
+ */
+async function readStage1Response<T>(response: Response, notFoundMessage: string): Promise<T> {
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (!response.ok) {
+    throw new Error(await readableHubError(response, response.status === HTTP_NOT_FOUND ? notFoundMessage : `HTTP ${response.status}`))
+  }
+  return (await response.json()) as T
+}
+
+async function writeStage1Response<T>(response: Response): Promise<T> {
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (!response.ok) {
+    throw new Error(await readableHubError(response, `HTTP ${response.status}`))
+  }
+  return (await response.json()) as T
+}
+
+export async function fetchProjects(): Promise<ProjectView[]> {
+  const response = await fetch('/api/projects', { credentials: 'same-origin' })
+  const payload = await readStage1Response<{ projects: ProjectView[] }>(response, '未找到项目')
+  return payload.projects
+}
+
+export async function fetchBindings(projectId: string): Promise<BindingView[]> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/bindings`, {
+    credentials: 'same-origin',
+  })
+  const payload = await readStage1Response<{ bindings: BindingView[] }>(response, '未找到该项目')
+  return payload.bindings
+}
+
+export async function createProject(request: CreateProjectRequest): Promise<ProjectView> {
+  const response = await fetch('/api/projects', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  return writeStage1Response<ProjectView>(response)
+}
+
+export async function fetchTasks(projectId: string): Promise<TaskView[]> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/tasks`, {
+    credentials: 'same-origin',
+  })
+  const payload = await readStage1Response<{ tasks: TaskView[] }>(response, '未找到该项目')
+  return payload.tasks
+}
+
+export async function createTask(projectId: string, request: CreateTaskRequest): Promise<TaskView> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/tasks`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  return writeStage1Response<TaskView>(response)
+}
+
+export async function assignTask(taskId: string): Promise<string> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/assign`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  const payload = await writeStage1Response<{ execution_id: string }>(response)
+  return payload.execution_id
+}
+
+export async function retryTask(taskId: string): Promise<string> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/retry`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  const payload = await writeStage1Response<{ execution_id: string }>(response)
+  return payload.execution_id
+}
+
+export async function fetchExecutions(taskId: string): Promise<ExecutionView[]> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/executions`, {
+    credentials: 'same-origin',
+  })
+  const payload = await readStage1Response<{ executions: ExecutionView[] }>(response, '未找到该任务')
+  return payload.executions
 }
