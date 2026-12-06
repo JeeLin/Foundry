@@ -5947,6 +5947,308 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_task_succeeds_when_placement_changes() {
+        let now = 1_700_000_100_000;
+        let fixture = fixture_with_clock(Arc::new(move || Ok(now)));
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        let failed = Task {
+            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            failure_reason: Some("node lost".to_owned()),
+            allowed_node_ids_json: "[\"node-1\"]".to_owned(),
+            allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
+            ..sample_task("project-retry", "task-retry")
+        };
+        insert_project_row(&fixture, &sample_project("project-retry"));
+        insert_task_row(&fixture, &failed);
+        let node =
+            setup_online_device(&fixture, now, &["session/list", "session/resume", "acp"]).await;
+        insert_agent_scan_with_caps(&fixture, &node.node_id, "dsh", "[\"acp\"]");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute(
+                "UPDATE device SET meta_json = ?1 WHERE node_id = ?2",
+                [
+                    r#"{"capabilities":["session/list","session/resume","acp"],"load":{"load_avg":0.25}}"#,
+                    node.node_id.as_str(),
+                ],
+            )
+            .expect("set device load");
+        insert_binding_row(
+            &fixture,
+            &Binding {
+                binding_id: "binding-retry-success".to_owned(),
+                project_id: "project-retry".to_owned(),
+                node_id: node.node_id.clone(),
+                cwd: "/workspace-new".to_owned(),
+                created_at: now,
+            },
+        );
+        insert_binding_row(
+            &fixture,
+            &Binding {
+                binding_id: "binding-retry-previous".to_owned(),
+                project_id: "project-retry".to_owned(),
+                node_id: "node-previous".to_owned(),
+                cwd: "/workspace-old".to_owned(),
+                created_at: now,
+            },
+        );
+        let mut previous = sample_execution("task-retry");
+        previous.project_id = "project-retry".to_owned();
+        previous.execution_id = "execution-prev".to_owned();
+        previous.node_id = "node-previous".to_owned();
+        previous.agent_id = "copilot".to_owned();
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .insert_execution(&previous)
+            .expect("insert previous execution");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("live lock")
+            .insert(node.node_id.clone(), tx);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-retry/retry",
+                "",
+                Some(&session),
+            )
+            .await;
+        let status = response.status();
+        let payload = body_json(response).await;
+        assert_eq!(status, StatusCode::OK, "retry payload: {payload}");
+        assert!(payload["execution_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        let frame = rx.recv().await.expect("task assign frame");
+        let value: serde_json::Value = serde_json::from_str(&frame).expect("json frame");
+        assert_eq!(value["command"], "task_assign");
+        let stored = fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .get_task_for_project("project-retry", "task-retry")
+            .expect("get task");
+        assert_eq!(stored.state, protocol::stage1::TASK_STATE_QUEUED);
+        assert!(stored.failure_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_task_error_paths_cover_missing_previous_and_send_failure() {
+        let now = 1_700_000_100_000;
+        let fixture = fixture_with_clock(Arc::new(move || Ok(now)));
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        let failed = Task {
+            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            failure_reason: Some("node lost".to_owned()),
+            allowed_node_ids_json: "[\"node-1\"]".to_owned(),
+            allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
+            ..sample_task("project-retry", "task-retry")
+        };
+        insert_project_row(&fixture, &sample_project("project-retry"));
+        insert_task_row(&fixture, &failed);
+        let node =
+            setup_online_device(&fixture, now, &["session/list", "session/resume", "acp"]).await;
+        insert_agent_scan_with_caps(&fixture, &node.node_id, "dsh", "[\"acp\"]");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute(
+                "UPDATE device SET meta_json = ?1 WHERE node_id = ?2",
+                [
+                    r#"{"capabilities":["session/list","session/resume","acp"],"load":{"load_avg":0.25}}"#,
+                    node.node_id.as_str(),
+                ],
+            )
+            .expect("set device load");
+        insert_binding_row(
+            &fixture,
+            &Binding {
+                binding_id: "binding-retry-errors".to_owned(),
+                project_id: "project-retry".to_owned(),
+                node_id: node.node_id.clone(),
+                cwd: "/workspace-new".to_owned(),
+                created_at: now,
+            },
+        );
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-retry/retry",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(response).await["error"],
+            "找不到上次执行记录，不能判断重试条件"
+        );
+
+        let mut previous = sample_execution("task-retry");
+        previous.project_id = "project-retry".to_owned();
+        previous.execution_id = "execution-prev".to_owned();
+        previous.node_id = node.node_id.clone();
+        previous.agent_id = "copilot".to_owned();
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .insert_execution(&previous)
+            .expect("insert previous execution");
+        fixture
+            .state
+            .live_txs
+            .lock()
+            .expect("live lock")
+            .remove(&node.node_id);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-retry/retry",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], NODE_OFFLINE);
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        fixture
+            .state
+            .live_txs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(node.node_id.clone(), tx);
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-retry/retry",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], NODE_OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn retry_task_live_lock_poison_returns_500() {
+        let now = 1_700_000_100_000;
+        let fixture = fixture_with_clock(Arc::new(move || Ok(now)));
+        let setup =
+            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+        let response = fixture
+            .request(Method::POST, "/api/setup", &setup, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session = session_from(&response);
+        let failed = Task {
+            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            failure_reason: Some("node lost".to_owned()),
+            allowed_node_ids_json: "[\"node-1\"]".to_owned(),
+            allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
+            ..sample_task("project-retry", "task-retry")
+        };
+        insert_project_row(&fixture, &sample_project("project-retry"));
+        insert_task_row(&fixture, &failed);
+        let device = Device {
+            node_id: "node-1".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+            display_name: String::new(),
+            status: storage::DEVICE_STATUS_ONLINE.to_owned(),
+            last_heartbeat: Some(now),
+            meta_json: serde_json::json!({"capabilities": ["acp"]}).to_string(),
+            created_at: now,
+        };
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .upsert_device(&device)
+            .expect("upsert device");
+        insert_agent_scan_with_caps(&fixture, "node-1", "dsh", "[\"acp\"]");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .storage_conn()
+            .execute(
+                "UPDATE device SET meta_json = ?1 WHERE node_id = ?2",
+                [
+                    r#"{"capabilities":["acp"],"load":{"load_avg":0.25}}"#,
+                    "node-1",
+                ],
+            )
+            .expect("set device load");
+        insert_binding_row(
+            &fixture,
+            &Binding {
+                binding_id: "binding-retry-poison".to_owned(),
+                project_id: "project-retry".to_owned(),
+                node_id: "node-1".to_owned(),
+                cwd: "/workspace-new".to_owned(),
+                created_at: now,
+            },
+        );
+        let mut previous = sample_execution("task-retry");
+        previous.project_id = "project-retry".to_owned();
+        previous.execution_id = "execution-prev".to_owned();
+        previous.node_id = "node-1".to_owned();
+        previous.agent_id = "copilot".to_owned();
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .insert_execution(&previous)
+            .expect("insert previous execution");
+        poison_lock(&fixture.state.live_txs, "live");
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/tasks/task-retry/retry",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"], "state lock poisoned");
+    }
+
+    #[tokio::test]
     async fn all_clock_failures_return_500() {
         let fixture = fixture_with_clock(clock_failure());
         let cases = [

@@ -180,6 +180,58 @@ join_device() {
   "$bin" join --hub "$hub_ws" --token "$TOKEN" || die 'fdnode join 失败；请确认 Hub 可达且 token 未被使用'
 }
 
+ensure_systemd_user_bus() {
+  command -v systemctl >/dev/null 2>&1 || die '未找到 systemctl，无法注册 fdnode 服务'
+  local uid user runtime bus attempt
+  uid="$(id -u)" || die '无法读取当前用户 uid'
+  user="$(id -un)" || die '无法读取当前用户名'
+
+  runtime="${XDG_RUNTIME_DIR:-}"
+  if [ -z "$runtime" ] || [ ! -d "$runtime" ]; then
+    runtime="/run/user/$uid"
+    if [ -d "$runtime" ]; then
+      export XDG_RUNTIME_DIR="$runtime"
+    fi
+  fi
+
+  bus="${DBUS_SESSION_BUS_ADDRESS:-}"
+  if [ -z "$bus" ] && [ -n "$runtime" ] && [ -S "$runtime/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+  fi
+
+  if systemctl --user daemon-reload >/dev/null 2>&1; then
+    return 0
+  fi
+
+  printf '%s\n' 'fdnode-install: systemd --user 未就绪，尝试启用 linger 并启动 user manager' >&2
+  if command -v loginctl >/dev/null 2>&1; then
+    if ! loginctl enable-linger "$user" >/dev/null 2>&1; then
+      printf '%s\n' "fdnode-install: loginctl enable-linger $user 失败（通常需要 root 或 polkit 授权）" >&2
+    fi
+  else
+    printf '%s\n' 'fdnode-install: 未找到 loginctl，无法为当前用户启用 linger' >&2
+  fi
+
+  if systemctl start "user@${uid}.service" >/dev/null 2>&1; then
+    if [ -z "$runtime" ] || [ ! -d "$runtime" ]; then
+      runtime="/run/user/$uid"
+    fi
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do
+      if [ -S "$runtime/bus" ]; then
+        export XDG_RUNTIME_DIR="$runtime"
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+        if systemctl --user daemon-reload >/dev/null 2>&1; then
+          return 0
+        fi
+        break
+      fi
+      sleep 0.1
+    done
+  fi
+
+  die "无法连接 systemd --user：请执行 sudo loginctl enable-linger $user && sudo systemctl start user@${uid}.service 后重试安装"
+}
+
 register_service() {
   local bin="$1"
   case "$TARGET_OS" in
@@ -198,6 +250,7 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 EOF
+      ensure_systemd_user_bus
       systemctl --user daemon-reload || die 'systemctl --user daemon-reload 失败'
       systemctl --user enable --now fdnode || die 'systemctl --user enable --now fdnode 失败'
       ;;
@@ -206,7 +259,7 @@ EOF
       mkdir -p "$(dirname "$plist")" || die "无法创建 LaunchAgents 目录：$(dirname "$plist")"
       cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist SYSTEM "file:///etc/XML/dtds/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
