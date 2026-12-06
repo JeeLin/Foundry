@@ -1,6 +1,7 @@
 //! `fdnode` node process: device identity, hub connection and heartbeat loop.
 
 pub mod session;
+pub mod task;
 pub mod update;
 
 use std::fs::{self, OpenOptions};
@@ -32,6 +33,8 @@ pub enum NodeError {
     Transport(String),
     /// Frame encoding or decoding failed.
     Protocol(String),
+    /// Task execution or task report construction failed with a readable reason.
+    Task(String),
     /// Node update download, verification or state staging failed.
     Update(String),
     /// Worker staged a verified update and handed off to the supervisor.
@@ -45,6 +48,7 @@ impl std::fmt::Display for NodeError {
             | Self::Address(msg)
             | Self::Transport(msg)
             | Self::Protocol(msg)
+            | Self::Task(msg)
             | Self::Update(msg) => write!(f, "{msg}"),
             Self::UpdateStaged => write!(f, "node update staged; supervisor handoff"),
         }
@@ -425,16 +429,18 @@ fn inbound_step(
 
 /// Handle one inbound frame from the Hub. Unknown commands are ignored; a
 /// scan request runs synchronously and returns one signed report per agent.
-async fn handle_inbound_command<S>(
+async fn handle_inbound_command<S, E>(
     stream: &mut WebSocketStream<S>,
     frame: Message,
     key_pair: &KeyPair,
     sessions: &mut session::SessionManager,
+    tasks: &mut task::TaskRunner<E>,
     current_exe: &Path,
     hub_base: &str,
 ) -> Result<(), NodeError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    E: task::TaskExecutor,
 {
     let text = match frame {
         Message::Text(text) => text,
@@ -530,6 +536,21 @@ where
             // the binary. `main.rs` owns that process exit side effect.
             Err(NodeError::UpdateStaged)
         }
+        Command::TaskAssign(request) => {
+            let trusted_node_id = identity::node_id(&key_pair.public_key());
+            let report = match task::run_assigned(tasks, sessions, &request, &trusted_node_id) {
+                Ok(report) => report,
+                Err(error) => task::failure_report(&request, &trusted_node_id, &error.to_string()),
+            };
+            let frame = protocol::encode(&Command::TaskStateReport(report))?;
+            stream
+                .send(Message::Text(frame.into()))
+                .await
+                .map_err(|error| {
+                    NodeError::Transport(format!("task report send failed: {error}"))
+                })?;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -572,6 +593,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut sessions = session::SessionManager::new();
+    let mut tasks = task::TaskRunner::new(task::SessionTaskExecutor);
     loop {
         tokio::select! {
             inbound = stream.next() => {
@@ -581,6 +603,7 @@ where
                     frame,
                     key_pair,
                     &mut sessions,
+                    &mut tasks,
                     current_exe,
                     hub_base,
                 )
@@ -1545,6 +1568,7 @@ mod tests {
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -1602,6 +1626,7 @@ mod tests {
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &exe,
             "http://127.0.0.1:1",
         )
@@ -2627,6 +2652,7 @@ done
             Message::Text(new_frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -2646,6 +2672,7 @@ done
             Message::Text(list_frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -2693,6 +2720,7 @@ done
                 Message::Text(frame.into()),
                 &key_pair,
                 &mut sessions,
+                &mut task::TaskRunner::new(task::SessionTaskExecutor),
                 &test_exe,
                 test_hub,
             )
@@ -2740,6 +2768,7 @@ done
             Message::Text(new_frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -2762,6 +2791,7 @@ done
             Message::Text(resume_frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -2816,6 +2846,7 @@ done
                 Message::Text(frame.into()),
                 &key_pair,
                 &mut sessions,
+                &mut task::TaskRunner::new(task::SessionTaskExecutor),
                 &test_exe,
                 test_hub,
             )
@@ -2876,6 +2907,7 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -2892,6 +2924,7 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -2907,6 +2940,7 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -2922,6 +2956,7 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -2979,6 +3014,7 @@ done
                 Message::Text(frame.into()),
                 &key_pair,
                 &mut sessions,
+                &mut task::TaskRunner::new(task::SessionTaskExecutor),
                 &test_exe,
                 test_hub,
             )
@@ -3020,6 +3056,7 @@ done
             Message::Text(frame.into()),
             &key_pair,
             &mut sessions,
+            &mut task::TaskRunner::new(task::SessionTaskExecutor),
             &test_exe,
             test_hub,
         )
@@ -3049,5 +3086,138 @@ done
         assert!(error
             .to_string()
             .contains("session frame send failed: broken pipe"));
+    }
+
+    struct FakeTaskExecutor;
+
+    impl task::TaskExecutor for FakeTaskExecutor {
+        fn start(
+            &mut self,
+            _sessions: &mut session::SessionManager,
+            _session_id: &str,
+            _cwd: &str,
+            _agent_bin: &str,
+        ) -> Result<(), NodeError> {
+            Ok(())
+        }
+
+        fn prompt(
+            &mut self,
+            _sessions: &mut session::SessionManager,
+            _session_id: &str,
+            _text: &str,
+        ) -> Result<String, NodeError> {
+            Ok("directed output".to_owned())
+        }
+
+        fn finish(
+            &mut self,
+            _sessions: &mut session::SessionManager,
+            _session_id: &str,
+        ) -> Result<(), NodeError> {
+            Ok(())
+        }
+    }
+
+    fn task_assign_frame(tmp: &ScanTmp, node_id: &str, worktree_path: &str) -> Message {
+        let request = protocol::TaskAssignRequest {
+            execution_id: "exec-directed".to_owned(),
+            task_id: "task-directed".to_owned(),
+            project_id: "proj-directed".to_owned(),
+            node_id: node_id.to_owned(),
+            agent_id: "fake-agent".to_owned(),
+            cwd: tmp.path(),
+            worktree_path: worktree_path.to_owned(),
+            prompt: "do the work".to_owned(),
+            done_when_criteria: None,
+            done_when_description: String::new(),
+            needs_human_acceptance: false,
+        };
+        Message::Text(
+            protocol::encode(&Command::TaskAssign(request))
+                .expect("encode TaskAssign")
+                .into(),
+        )
+    }
+
+    async fn next_task_report(
+        hub: &mut WebSocketStream<DuplexStream>,
+    ) -> protocol::TaskStateReportPacket {
+        let frame = hub.next().await.expect("task report frame").expect("frame");
+        let text = match frame {
+            Message::Text(text) => text,
+            other => panic!("expected text task report, got {other:?}"),
+        };
+        match protocol::decode::<Command>(&text).expect("decode task report") {
+            Command::TaskStateReport(report) => report,
+            other => panic!("expected TaskStateReport, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn task_assign_replies_with_task_state_report_frame() {
+        let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
+        let key_pair = KeyPair::generate();
+        let trusted_node_id = identity::node_id(&key_pair.public_key());
+        let tmp = ScanTmp::new();
+        let worktree = std::path::Path::new(&tmp.path())
+            .join(".worktrees")
+            .join("exec-directed");
+        let frame = task_assign_frame(&tmp, &trusted_node_id, &worktree.to_string_lossy());
+        let mut sessions = session::SessionManager::new();
+        let mut tasks = task::TaskRunner::new(FakeTaskExecutor);
+        handle_inbound_command(
+            &mut node,
+            frame,
+            &key_pair,
+            &mut sessions,
+            &mut tasks,
+            &test_exe,
+            test_hub,
+        )
+        .await
+        .expect("dispatch TaskAssign");
+        let report = next_task_report(&mut hub).await;
+        assert_eq!(report.execution_id, "exec-directed");
+        assert_eq!(report.task_id, "task-directed");
+        assert_eq!(report.node_id, trusted_node_id);
+        assert_eq!(report.state, protocol::stage1::TaskState::Review);
+        assert!(report
+            .output_json
+            .as_deref()
+            .expect("output_json")
+            .contains("directed output"));
+    }
+
+    #[tokio::test]
+    async fn task_assign_path_escape_replies_failed_without_killing_session() {
+        let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
+        let key_pair = KeyPair::generate();
+        let trusted_node_id = identity::node_id(&key_pair.public_key());
+        let tmp = ScanTmp::new();
+        let frame = task_assign_frame(&tmp, &trusted_node_id, "../escape");
+        let mut sessions = session::SessionManager::new();
+        let mut tasks = task::TaskRunner::new(FakeTaskExecutor);
+        handle_inbound_command(
+            &mut node,
+            frame,
+            &key_pair,
+            &mut sessions,
+            &mut tasks,
+            &test_exe,
+            test_hub,
+        )
+        .await
+        .expect("dispatch rejected TaskAssign");
+        let report = next_task_report(&mut hub).await;
+        assert_eq!(report.state, protocol::stage1::TaskState::Failed);
+        assert_eq!(report.output_json, None);
+        assert!(report
+            .reason
+            .as_deref()
+            .expect("readable reason")
+            .contains("拒绝执行"));
     }
 }

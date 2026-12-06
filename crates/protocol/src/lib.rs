@@ -28,6 +28,10 @@ pub const CAPABILITY_ACP: &str = "acp";
 /// cannot drift between the two sides.
 pub const CAPABILITY_UPDATE: &str = "update";
 
+/// Capability advertised once a node can execute assigned tasks in an isolated
+/// worktree. Shared by the node's capability list and Hub-side capability gate.
+pub const CAPABILITY_TASK: &str = "task";
+
 /// Errors from converting the system clock to a Unix-millisecond timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClockError {
@@ -1235,6 +1239,7 @@ mod tests {
     fn capability_constants_are_stable_wire_tokens() {
         assert_eq!(super::CAPABILITY_ACP, "acp");
         assert_eq!(super::CAPABILITY_UPDATE, "update");
+        assert_eq!(super::CAPABILITY_TASK, "task");
     }
 
     #[test]

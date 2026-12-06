@@ -673,6 +673,27 @@ impl SessionManager {
         std::mem::take(&mut self.outbound)
     }
 
+    /// Drain queued event frames for one Hub session, leaving other commands
+    /// untouched. A task session collects its text output here instead of
+    /// replaying the agent's private history.
+    pub fn take_events_for_session(&mut self, hub_session_id: &str) -> Vec<Command> {
+        self.poll();
+        let queued = self.take_outbound();
+        let mut selected = Vec::new();
+        for command in queued {
+            let matches = matches!(
+                &command,
+                Command::SessionEvent { session_id, .. } if session_id == hub_session_id
+            );
+            if matches {
+                selected.push(command);
+            } else {
+                self.outbound.push(command);
+            }
+        }
+        selected
+    }
+
     /// Record a dispatch failure as a Failed state plus a readable message.
     pub fn record_failure(&mut self, hub_session_id: &str, error: &SessionError) {
         self.push_state(hub_session_id, SessionState::Failed);
@@ -1423,6 +1444,33 @@ done
     fn drain(mgr: &mut SessionManager) -> Vec<Command> {
         mgr.poll();
         mgr.take_outbound()
+    }
+
+    #[test]
+    fn take_events_for_session_keeps_other_frames_queued() {
+        let mut mgr = SessionManager::new();
+        mgr.push_message("s1", "text", "first");
+        mgr.push_message("s2", "text", "other");
+        mgr.push_message("s1", "error", "second");
+        let selected = mgr.take_events_for_session("s1");
+        assert_eq!(selected.len(), 2);
+        assert!(matches!(
+            &selected[0],
+            Command::SessionEvent { session_id, kind, .. }
+                if session_id == "s1" && kind == "text"
+        ));
+        assert!(matches!(
+            &selected[1],
+            Command::SessionEvent { session_id, kind, .. }
+                if session_id == "s1" && kind == "error"
+        ));
+        let rest = mgr.take_outbound();
+        assert_eq!(rest.len(), 1);
+        assert!(matches!(
+            &rest[0],
+            Command::SessionEvent { session_id, kind, .. }
+                if session_id == "s2" && kind == "text"
+        ));
     }
 
     #[tokio::test]

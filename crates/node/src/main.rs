@@ -63,6 +63,7 @@ fn node_capabilities() -> Vec<String> {
     vec![
         protocol::CAPABILITY_ACP.to_owned(),
         protocol::CAPABILITY_UPDATE.to_owned(),
+        protocol::CAPABILITY_TASK.to_owned(),
     ]
 }
 
@@ -630,10 +631,11 @@ mod tests {
     fn node_capabilities_uses_protocol_wire_tokens() {
         assert_eq!(
             node_capabilities(),
-            vec!["acp".to_owned(), "update".to_owned()]
+            vec!["acp".to_owned(), "update".to_owned(), "task".to_owned()]
         );
         assert_eq!(protocol::CAPABILITY_ACP, "acp");
         assert_eq!(protocol::CAPABILITY_UPDATE, "update");
+        assert_eq!(protocol::CAPABILITY_TASK, "task");
     }
 
     #[test]
