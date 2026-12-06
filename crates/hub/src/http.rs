@@ -3329,7 +3329,12 @@ mod tests {
     }
 
     fn insert_agent_scan(fixture: &Fixture, node_id: &str, agent_id: &str) {
-        insert_agent_scan_with_caps(fixture, node_id, agent_id, r#"["acp"]"#);
+        insert_agent_scan_with_caps(
+            fixture,
+            node_id,
+            agent_id,
+            r#"["session/list","session/resume"]"#,
+        );
     }
 
     fn insert_schedulable_device(fixture: &Fixture, node_id: &str) {
