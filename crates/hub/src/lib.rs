@@ -8,6 +8,7 @@ pub const SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub mod auth;
 pub mod http;
 pub mod ingress;
+pub mod scheduling;
 
 static WEB_DIST: Dir<'_> = include_dir!("$FD_WEB_DIST");
 

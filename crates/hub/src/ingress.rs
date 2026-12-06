@@ -39,11 +39,43 @@ const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// node; without this expiry such a node would sit in `requested` forever.
 const UPDATE_REQUEST_TTL_MS: i64 = 120_000;
 
+/// Merge the protocol's validated load signals into the heartbeat's `load`
+/// object. Invalid values are left untouched so the read path can still see
+/// what the node sent, while valid ratios are normalised under their stable
+/// protocol keys.
+fn heartbeat_load_meta(hb: &protocol::Heartbeat) -> serde_json::Value {
+    let metrics = hb.load_metrics();
+    match hb.load.clone() {
+        serde_json::Value::Object(mut load) => {
+            if let Some(value) = metrics.load_avg {
+                load.insert(
+                    protocol::HEARTBEAT_LOAD_AVG.to_owned(),
+                    serde_json::json!(value),
+                );
+            }
+            if let Some(value) = metrics.memory_free_ratio {
+                load.insert(
+                    protocol::HEARTBEAT_MEMORY_FREE_RATIO.to_owned(),
+                    serde_json::json!(value),
+                );
+            }
+            if let Some(value) = metrics.cpu_usage {
+                load.insert(
+                    protocol::HEARTBEAT_CPU_USAGE.to_owned(),
+                    serde_json::json!(value),
+                );
+            }
+            serde_json::Value::Object(load)
+        }
+        other => other,
+    }
+}
+
 fn heartbeat_owned_meta(hb: &protocol::Heartbeat) -> [(&'static str, serde_json::Value); 4] {
     [
         ("node_version", serde_json::json!(hb.node_version)),
         ("capabilities", serde_json::json!(hb.capabilities)),
-        ("load", hb.load.clone()),
+        ("load", heartbeat_load_meta(hb)),
         ("sessions", serde_json::json!(hb.sessions)),
     ]
 }
@@ -1000,6 +1032,19 @@ mod tests {
         }
     }
 
+    fn heartbeat_packet_with_load(
+        key_pair: &KeyPair,
+        timestamp: i64,
+        load: serde_json::Value,
+    ) -> HeartbeatPacket {
+        let vk = key_pair.public_key();
+        let id = node_id(&vk);
+        let fp = fingerprint(&vk);
+        let mut hb = sample_heartbeat(&id, timestamp);
+        hb.load = load;
+        sign_heartbeat(key_pair, &id, &fp, hb)
+    }
+
     fn valid_heartbeat_packet(key_pair: &KeyPair, timestamp: i64) -> HeartbeatPacket {
         let vk = key_pair.public_key();
         let id = node_id(&vk);
@@ -1625,6 +1670,44 @@ mod tests {
             })
             .to_string()
         );
+    }
+
+    #[test]
+    fn heartbeat_merges_valid_load_metrics_and_tolerates_non_object_load() {
+        let db = ingress_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let key_pair = KeyPair::generate();
+        let packet = valid_packet(&key_pair);
+        handle_hello(&packet, &storage, 100).expect("handle hello");
+
+        let load = serde_json::json!({
+            "load_avg": 0.25,
+            "memory_free_ratio": 0.5,
+            "cpu_usage": 0.75,
+        });
+        let hb = heartbeat_packet_with_load(&key_pair, 1, load.clone());
+        handle_heartbeat(&hb, &storage).expect("handle heartbeat");
+        let meta: serde_json::Value = serde_json::from_str(
+            &storage
+                .get_device(&packet.hello.node_id)
+                .expect("get device")
+                .expect("device exists")
+                .meta_json,
+        )
+        .expect("parse meta");
+        assert_eq!(meta.get("load"), Some(&load));
+
+        let hb = heartbeat_packet_with_load(&key_pair, 2, serde_json::json!(42));
+        handle_heartbeat(&hb, &storage).expect("handle heartbeat");
+        let meta: serde_json::Value = serde_json::from_str(
+            &storage
+                .get_device(&packet.hello.node_id)
+                .expect("get device")
+                .expect("device exists")
+                .meta_json,
+        )
+        .expect("parse meta");
+        assert_eq!(meta.get("load"), Some(&serde_json::json!(42)));
     }
 
     #[test]

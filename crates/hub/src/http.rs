@@ -31,6 +31,7 @@ use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
 
 use crate::auth::{AuthError, AuthState};
 use crate::ingress::{self, IngressError};
+use crate::scheduling;
 use protocol::NODE_UPDATE_SHA256_FROM_HEADER;
 
 const SESSION_COOKIE: &str = "fd_session";
@@ -54,13 +55,6 @@ const INITIALIZED_HEADER: &str = "x-foundry-initialized";
 const INITIALIZED_HEADER_VALUE: &str = "1";
 /// Body text for paths that exist in neither the API nor the static bundle.
 const NOT_FOUND_MESSAGE: &str = "not found";
-/// A device counts as online only while the WebSocket it registered on is
-/// still open. The node sends a signed heartbeat every
-/// [`protocol::HEARTBEAT_INTERVAL_SECS`], so a gap of three intervals means two
-/// consecutive heartbeats were missed and the connection is presumed dead; one
-/// interval would make ordinary scheduling jitter flip a healthy device to
-/// offline between two heartbeats.
-const DEVICE_ONLINE_THRESHOLD_MS: i64 = (protocol::HEARTBEAT_INTERVAL_SECS * 3 * 1000) as i64;
 const NOSNIFF: &str = "nosniff";
 /// Defense in depth for embedded static responses: only same-origin script
 /// and style, `data:` images, and no framing or base rewriting.
@@ -115,13 +109,8 @@ const TASK_TITLE_REQUIRED: &str = "任务标题不能为空";
 const TASK_PROMPT_REQUIRED: &str = "任务提示词不能为空";
 const TASK_DONE_WHEN_REQUIRED: &str = "完成描述不能为空";
 const TASK_STATE_INVALID: &str = "非法任务状态迁移";
-const TASK_RETRY_CHANGED_REQUIRED: &str =
-    "retry requires a changed device, agent or worktree start";
+const TASK_RETRY_CHANGED_REQUIRED: &str = "重试必须更换设备、agent 或工作区根目录";
 const TASK_RETRY_REQUIRES_FAILED: &str = "只有失败任务可以重试";
-const TASK_CANDIDATE_NODE_REQUIRED: &str = "任务没有可执行的设备候选";
-const TASK_CANDIDATE_AGENT_REQUIRED: &str = "任务没有可执行的 agent 候选";
-const TASK_CANDIDATE_INVALID: &str = "任务执行候选格式错误";
-const TASK_BINDING_REQUIRED: &str = "该设备尚未绑定到项目";
 const NODE_OFFLINE: &str = "目标设备不在线，任务未下发";
 const SHAPE_INVALID: &str = "项目形态无效";
 const ARCHIVE_CONFLICT: &str = "项目已归档，不能重复归档";
@@ -1412,15 +1401,13 @@ async fn assign_task(
     if task.state != protocol::stage1::TASK_STATE_PENDING {
         return json_error(StatusCode::CONFLICT, TASK_STATE_INVALID);
     }
-    let (node_id, agent_id) = http_try!(select_initial_candidate(&task));
-    let binding = match http_try!(with_storage(
+    let candidate = http_try!(with_storage(
         state.storage.lock(),
-        |storage| storage.get_binding(&task.project_id, &node_id),
-        storage_error,
-    )) {
-        Some(binding) => binding,
-        None => return json_error(StatusCode::CONFLICT, TASK_BINDING_REQUIRED),
-    };
+        |storage| scheduling_candidates(storage, &task, now),
+        |error| error,
+    ));
+    let node_id = candidate.node_id.clone();
+    let binding = candidate.binding.clone();
     let sender = match state.live_txs.lock().map_err(lock_error) {
         Ok(guard) => match guard.get(&node_id).cloned() {
             Some(sender) => sender,
@@ -1433,7 +1420,7 @@ async fn assign_task(
         task_id: task.task_id.clone(),
         project_id: task.project_id.clone(),
         node_id: node_id.clone(),
-        agent_id,
+        agent_id: candidate.agent_id.clone(),
         state: protocol::stage1::EXECUTION_STATE_QUEUED.to_owned(),
         reason: None,
         output_json: None,
@@ -1473,9 +1460,9 @@ async fn assign_task(
     .into_response()
 }
 
-/// Reject a retry with an explicit readiness error. Subtask 5 owns the real
-/// retry algorithm (changed device/agent/worktree start); this version only
-/// verifies that the target is a failed task and never mutates state.
+/// Requeue a failed task only when the new placement differs from the last
+/// attempt in device, agent or workspace root. The execution is written before
+/// the frame is sent and removed again if the node cannot receive it.
 async fn retry_task(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     Path(task_id): Path<String>,
@@ -1496,7 +1483,97 @@ async fn retry_task(
     if task.state != protocol::stage1::TASK_STATE_FAILED {
         return json_error(StatusCode::CONFLICT, TASK_RETRY_REQUIRES_FAILED);
     }
-    json_error(StatusCode::CONFLICT, TASK_RETRY_CHANGED_REQUIRED)
+    let (candidate, previous) = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| -> Result<_, HttpError> {
+            let executions = storage
+                .list_executions(&task.task_id)
+                .map_err(storage_error)?;
+            let candidate = scheduling_candidates(storage, &task, now)?;
+            let previous = executions.last().map(|execution| {
+                (
+                    execution.node_id.clone(),
+                    execution.agent_id.clone(),
+                    storage
+                        .get_binding(&task.project_id, &execution.node_id)
+                        .ok()
+                        .flatten()
+                        .map(|binding| binding.cwd)
+                        .unwrap_or_default(),
+                )
+            });
+            Ok((candidate, previous))
+        },
+        |error| error,
+    ));
+    let Some(previous) = previous else {
+        return json_error(StatusCode::CONFLICT, "找不到上次执行记录，不能判断重试条件");
+    };
+    let next = (
+        candidate.node_id.as_str(),
+        candidate.agent_id.as_str(),
+        candidate.worktree_start.as_str(),
+    );
+    if !scheduling::retry_is_distinct(
+        (
+            previous.0.as_str(),
+            previous.1.as_str(),
+            previous.2.as_str(),
+        ),
+        next,
+    ) {
+        return json_error(StatusCode::CONFLICT, TASK_RETRY_CHANGED_REQUIRED);
+    }
+    let sender = match state.live_txs.lock().map_err(lock_error) {
+        Ok(guard) => match guard.get(&candidate.node_id).cloned() {
+            Some(sender) => sender,
+            None => return json_error(StatusCode::CONFLICT, NODE_OFFLINE),
+        },
+        Err(response) => return *response,
+    };
+    let execution = Execution {
+        execution_id: stage1_id("execution", now),
+        task_id: task.task_id.clone(),
+        project_id: task.project_id.clone(),
+        node_id: candidate.node_id.clone(),
+        agent_id: candidate.agent_id.clone(),
+        state: protocol::stage1::EXECUTION_STATE_QUEUED.to_owned(),
+        reason: None,
+        output_json: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+    };
+    http_try!(with_storage(
+        state.storage.lock(),
+        |storage| storage.insert_execution(&execution),
+        storage_error,
+    ));
+    let frame = http_try!(encode_task_assign(&task, &candidate.binding, &execution));
+    if sender.send(frame).is_err() {
+        http_try!(with_storage(
+            state.storage.lock(),
+            |storage| storage.delete_execution(&execution.execution_id),
+            storage_error,
+        ));
+        return json_error(StatusCode::CONFLICT, NODE_OFFLINE);
+    }
+    http_try!(with_storage(
+        state.storage.lock(),
+        |storage| {
+            storage.update_task_state(
+                &task.task_id,
+                protocol::stage1::TASK_STATE_QUEUED,
+                None,
+                now,
+            )
+        },
+        storage_error,
+    ));
+    Json(AssignmentPayload {
+        execution_id: execution.execution_id,
+    })
+    .into_response()
 }
 
 /// Read a task's execution history. The task lookup is ownership-safe: a
@@ -1650,30 +1727,44 @@ fn string_list_json(values: Vec<String>) -> String {
         .to_string()
 }
 
-fn parse_string_list(raw: &str) -> Result<Vec<String>, HttpError> {
-    serde_json::from_str::<Vec<String>>(raw)
-        .map_err(|_| Box::new(json_error(StatusCode::CONFLICT, TASK_CANDIDATE_INVALID)))
+fn schedule_error(error: scheduling::ScheduleError) -> HttpError {
+    match error {
+        scheduling::ScheduleError::NoCandidate { reasons } => {
+            Box::new(json_error(StatusCode::CONFLICT, &reasons.join("；")))
+        }
+    }
 }
 
-/// Pick the first node/agent pair from the task's own allow-lists. Real load
-/// and capability ranking is subtask 5; keeping this pure makes the temporary
-/// routing decision explicit and directly testable.
-fn select_initial_candidate(task: &Task) -> Result<(String, String), HttpError> {
-    let nodes = parse_string_list(&task.allowed_node_ids_json)?;
-    let agents = parse_string_list(&task.allowed_agent_ids_json)?;
-    let node_id = nodes.into_iter().next().ok_or_else(|| {
-        Box::new(json_error(
-            StatusCode::CONFLICT,
-            TASK_CANDIDATE_NODE_REQUIRED,
-        ))
-    })?;
-    let agent_id = agents.into_iter().next().ok_or_else(|| {
-        Box::new(json_error(
-            StatusCode::CONFLICT,
-            TASK_CANDIDATE_AGENT_REQUIRED,
-        ))
-    })?;
-    Ok((node_id, agent_id))
+/// Build a point-in-time view of devices and their agent scans. Grouping scans
+/// by node keeps the scheduling filter pure and prevents one device's scan from
+/// satisfying another device's capability check.
+fn scheduling_candidates(
+    storage: &Storage,
+    task: &Task,
+    now: i64,
+) -> Result<scheduling::Candidate, HttpError> {
+    let devices = storage.list_devices().map_err(storage_error)?;
+    let scans = storage.list_agent_scans().map_err(storage_error)?;
+    let bindings = storage
+        .list_bindings(&task.project_id)
+        .map_err(storage_error)?;
+    let snapshots = devices
+        .into_iter()
+        .map(|device| {
+            let agent_scans = scans
+                .iter()
+                .filter(|scan| scan.node_id == device.node_id)
+                .cloned()
+                .collect();
+            scheduling::DeviceSnapshot {
+                device,
+                agent_scans,
+            }
+        })
+        .collect::<Vec<_>>();
+    let candidates =
+        scheduling::filter_candidates(task, &snapshots, &bindings, now).map_err(schedule_error)?;
+    scheduling::first_candidate(candidates).map_err(schedule_error)
 }
 
 fn encode_task_assign(
@@ -2385,10 +2476,7 @@ async fn close_session(
 /// a clean disconnect. A heartbeat stamped in the future is not proof of life
 /// either (clock skew must not grant an unlimited online window).
 fn device_status(device: &Device, now: i64) -> &'static str {
-    let recent = device
-        .last_heartbeat
-        .is_some_and(|heartbeat| heartbeat <= now && now - heartbeat < DEVICE_ONLINE_THRESHOLD_MS);
-    if device.status == storage::DEVICE_STATUS_ONLINE && recent {
+    if scheduling::device_is_online(device, now) {
         storage::DEVICE_STATUS_ONLINE
     } else {
         storage::DEVICE_STATUS_OFFLINE
@@ -2410,17 +2498,7 @@ fn device_update_meta(meta_json: &str) -> (Option<String>, Option<String>) {
 /// read path and the node's write path from drifting. A missing, malformed or
 /// out-of-range field becomes `None`, never a fabricated number.
 fn device_load_meta(meta_json: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let meta = ingress::parse_meta_object(meta_json);
-    let load = meta.get("load").cloned().unwrap_or(serde_json::Value::Null);
-    let heartbeat = protocol::Heartbeat {
-        node_id: String::new(),
-        timestamp: 0,
-        node_version: String::new(),
-        capabilities: Vec::new(),
-        load,
-        sessions: Vec::new(),
-    };
-    let metrics = heartbeat.load_metrics();
+    let metrics = scheduling::load_metrics_from_meta(meta_json);
     (
         metrics.load_avg,
         metrics.memory_free_ratio,
@@ -3251,12 +3329,27 @@ mod tests {
     }
 
     fn insert_agent_scan(fixture: &Fixture, node_id: &str, agent_id: &str) {
-        insert_agent_scan_with_caps(
-            fixture,
-            node_id,
-            agent_id,
-            "[\"session/list\",\"session/resume\"]",
-        );
+        insert_agent_scan_with_caps(fixture, node_id, agent_id, r#"["acp"]"#);
+    }
+
+    fn insert_schedulable_device(fixture: &Fixture, node_id: &str) {
+        let now = protocol::now_millis().expect("clock");
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .upsert_device(&Device {
+                node_id: node_id.to_owned(),
+                fingerprint: format!("fp-{node_id}"),
+                display_name: node_id.to_owned(),
+                status: storage::DEVICE_STATUS_ONLINE.to_owned(),
+                last_heartbeat: Some(now),
+                meta_json: serde_json::json!({"load": {"load_avg": 0.25}}).to_string(),
+                created_at: now,
+            })
+            .expect("insert schedulable device");
+        insert_agent_scan_with_caps(fixture, node_id, "dsh", r#"["acp"]"#);
     }
 
     fn insert_agent_scan_with_caps(
@@ -3810,6 +3903,26 @@ mod tests {
             ..sample_task("project-owned", "task-failed")
         };
         insert_task_row(&fixture, &failed);
+        insert_schedulable_device(&fixture, "node-a");
+        insert_binding_row(
+            &fixture,
+            &Binding {
+                binding_id: "binding-retry".to_owned(),
+                project_id: "project-owned".to_owned(),
+                node_id: "node-a".to_owned(),
+                cwd: "/workspace".to_owned(),
+                created_at: 1_700_000_000_000,
+            },
+        );
+        let mut previous = sample_execution("task-failed");
+        previous.execution_id = "execution-prev".to_owned();
+        fixture
+            .state
+            .storage
+            .lock()
+            .expect("storage lock")
+            .insert_execution(&previous)
+            .expect("insert previous execution");
         let response = fixture
             .request(
                 Method::POST,
@@ -4253,6 +4366,7 @@ mod tests {
     #[tokio::test]
     async fn assignment_sends_task_assign_and_reports_failure_reason() {
         let (fixture, session) = signed_in_fixture().await;
+        insert_schedulable_device(&fixture, "node-a");
         insert_project_row(&fixture, &sample_project("project-owned"));
         insert_task_row(&fixture, &sample_task("project-owned", "task-assign"));
         insert_binding_row(
@@ -4326,6 +4440,7 @@ mod tests {
     #[tokio::test]
     async fn assignment_preserves_failure_reason_and_rejects_missing_targets() {
         let (fixture, session) = signed_in_fixture().await;
+        insert_schedulable_device(&fixture, "node-a");
         insert_project_row(&fixture, &sample_project("project-owned"));
         let failed = Task {
             state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
@@ -4393,12 +4508,13 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], TASK_CANDIDATE_INVALID);
+        assert_eq!(body_json(response).await["error"], "任务设备白名单格式错误");
     }
 
     #[tokio::test]
     async fn stage1_assignment_failure_paths_cover_missing_and_send_failures() {
         let (fixture, session) = signed_in_fixture().await;
+        insert_schedulable_device(&fixture, "node-a");
         insert_project_row(&fixture, &sample_project("project-owned"));
 
         let response = fixture
@@ -4422,7 +4538,10 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], TASK_BINDING_REQUIRED);
+        assert_eq!(
+            body_json(response).await["error"],
+            "设备 node-a 未绑定到项目 project-owned"
+        );
 
         let no_node = Task {
             allowed_node_ids_json: "[]".to_owned(),
@@ -4440,7 +4559,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             body_json(response).await["error"],
-            TASK_CANDIDATE_NODE_REQUIRED
+            "任务没有可执行的设备白名单"
         );
 
         insert_task_row(&fixture, &sample_task("project-owned", "task-send-fail"));
@@ -4516,31 +4635,6 @@ mod tests {
         assert_eq!(payload.created_at, 1_700_000_000_000);
         assert_eq!(payload.started_at, Some(1_700_000_001_000));
         assert_eq!(payload.finished_at, Some(1_700_000_002_000));
-    }
-
-    #[test]
-    fn select_initial_candidate_uses_first_allow_list_entries() {
-        let task = sample_task("project-owned", "task-candidate");
-        let (node_id, agent_id) = select_initial_candidate(&task).expect("candidate");
-        assert_eq!(node_id, "node-a");
-        assert_eq!(agent_id, "dsh");
-
-        let no_agents = Task {
-            allowed_agent_ids_json: "[]".to_owned(),
-            ..sample_task("project-owned", "task-candidate")
-        };
-        let error = select_initial_candidate(&no_agents).expect_err("missing agent");
-        let response = error.into_response();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let consumed = response.into_body();
-        let bytes = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime")
-            .block_on(to_bytes(consumed, usize::MAX))
-            .expect("collect body");
-        let body = String::from_utf8(bytes.to_vec()).expect("utf8");
-        assert!(body.contains(TASK_CANDIDATE_AGENT_REQUIRED));
     }
 
     #[test]
@@ -5143,14 +5237,14 @@ mod tests {
         let online = authenticated_devices(
             now,
             storage::DEVICE_STATUS_ONLINE,
-            Some(now - DEVICE_ONLINE_THRESHOLD_MS + 1),
+            Some(now - scheduling::DEVICE_ONLINE_THRESHOLD_MS + 1),
             1000,
         )
         .await;
         let stale = authenticated_devices(
             now,
             storage::DEVICE_STATUS_ONLINE,
-            Some(now - DEVICE_ONLINE_THRESHOLD_MS),
+            Some(now - scheduling::DEVICE_ONLINE_THRESHOLD_MS),
             1000,
         )
         .await;
@@ -5178,10 +5272,10 @@ mod tests {
         );
         assert_eq!(protocol::HEARTBEAT_INTERVAL_SECS, 15);
         assert_eq!(
-            DEVICE_ONLINE_THRESHOLD_MS,
+            scheduling::DEVICE_ONLINE_THRESHOLD_MS,
             (protocol::HEARTBEAT_INTERVAL_SECS * 3 * 1000) as i64
         );
-        assert_eq!(DEVICE_ONLINE_THRESHOLD_MS, 45_000);
+        assert_eq!(scheduling::DEVICE_ONLINE_THRESHOLD_MS, 45_000);
     }
 
     #[tokio::test]
@@ -5203,7 +5297,7 @@ mod tests {
         let devices = authenticated_devices(
             now,
             storage::DEVICE_STATUS_ONLINE,
-            Some(now - DEVICE_ONLINE_THRESHOLD_MS - 1),
+            Some(now - scheduling::DEVICE_ONLINE_THRESHOLD_MS - 1),
             1000,
         )
         .await;
