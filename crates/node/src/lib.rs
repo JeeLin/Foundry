@@ -3119,6 +3119,37 @@ done
         }
     }
 
+    struct FailingTaskExecutor;
+
+    impl task::TaskExecutor for FailingTaskExecutor {
+        fn start(
+            &mut self,
+            _sessions: &mut session::SessionManager,
+            _session_id: &str,
+            _cwd: &str,
+            _agent_bin: &str,
+        ) -> Result<(), NodeError> {
+            Err(NodeError::Task("fixture start refused".to_owned()))
+        }
+
+        fn prompt(
+            &mut self,
+            _sessions: &mut session::SessionManager,
+            _session_id: &str,
+            _text: &str,
+        ) -> Result<String, NodeError> {
+            Ok(String::new())
+        }
+
+        fn finish(
+            &mut self,
+            _sessions: &mut session::SessionManager,
+            _session_id: &str,
+        ) -> Result<(), NodeError> {
+            Ok(())
+        }
+    }
+
     fn task_assign_frame(tmp: &ScanTmp, node_id: &str, worktree_path: &str) -> Message {
         let request = protocol::TaskAssignRequest {
             execution_id: "exec-directed".to_owned(),
@@ -3143,15 +3174,57 @@ done
     async fn next_task_report(
         hub: &mut WebSocketStream<DuplexStream>,
     ) -> protocol::TaskStateReportPacket {
-        let frame = hub.next().await.expect("task report frame").expect("frame");
-        let text = match frame {
-            Message::Text(text) => text,
-            other => panic!("expected text task report, got {other:?}"),
-        };
-        match protocol::decode::<Command>(&text).expect("decode task report") {
-            Command::TaskStateReport(report) => report,
-            other => panic!("expected TaskStateReport, got {other:?}"),
+        loop {
+            let frame = hub.next().await.expect("task report frame").expect("frame");
+            let text = match frame {
+                Message::Text(text) => text,
+                _ => continue,
+            };
+            if let Command::TaskStateReport(report) =
+                protocol::decode::<Command>(&text).expect("decode task report")
+            {
+                return report;
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn task_assign_skips_non_report_frames_before_report() {
+        let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
+        let key_pair = KeyPair::generate();
+        let trusted_node_id = identity::node_id(&key_pair.public_key());
+        let tmp = ScanTmp::new();
+        let worktree = std::path::Path::new(&tmp.path())
+            .join(".worktrees")
+            .join("exec-skipped-frames");
+        let frame = task_assign_frame(&tmp, &trusted_node_id, &worktree.to_string_lossy());
+        let mut sessions = session::SessionManager::new();
+        let mut tasks = task::TaskRunner::new(FakeTaskExecutor);
+        handle_inbound_command(
+            &mut node,
+            frame,
+            &key_pair,
+            &mut sessions,
+            &mut tasks,
+            &test_exe,
+            test_hub,
+        )
+        .await
+        .expect("dispatch TaskAssign");
+        hub.send(Message::Binary(vec![1, 2, 3].into()))
+            .await
+            .expect("queue non-text frame");
+        hub.send(Message::Text(
+            protocol::encode(&Command::Shutdown)
+                .expect("encode Shutdown")
+                .into(),
+        ))
+        .await
+        .expect("queue non-report frame");
+        let report = next_task_report(&mut hub).await;
+        assert_eq!(report.execution_id, "exec-directed");
+        assert_eq!(report.state, protocol::stage1::TaskState::Review);
     }
 
     #[tokio::test]
@@ -3219,5 +3292,78 @@ done
             .as_deref()
             .expect("readable reason")
             .contains("拒绝执行"));
+    }
+
+    #[tokio::test]
+    async fn task_assign_executor_error_replies_failed_report() {
+        let (mut node, mut hub) = ack_pair().await;
+        let (test_exe, test_hub) = test_update_context();
+        let key_pair = KeyPair::generate();
+        let trusted_node_id = identity::node_id(&key_pair.public_key());
+        let tmp = ScanTmp::new();
+        let worktree = std::path::Path::new(&tmp.path())
+            .join(".worktrees")
+            .join("exec-error");
+        static DIRECT_FAILURES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        DIRECT_FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let frame = task_assign_frame(&tmp, &trusted_node_id, &worktree.to_string_lossy());
+        let mut sessions = session::SessionManager::new();
+        let mut tasks = task::TaskRunner::new(FailingTaskExecutor).with_failure(|| {
+            if DIRECT_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Some(NodeError::Task("runner refused".to_owned()))
+            } else {
+                None
+            }
+        });
+        handle_inbound_command(
+            &mut node,
+            frame,
+            &key_pair,
+            &mut sessions,
+            &mut tasks,
+            &test_exe,
+            test_hub,
+        )
+        .await
+        .expect("dispatch runner-error TaskAssign");
+        let report = next_task_report(&mut hub).await;
+        assert_eq!(report.state, protocol::stage1::TaskState::Failed);
+        assert!(report
+            .reason
+            .as_deref()
+            .expect("readable reason")
+            .contains("runner refused"));
+    }
+
+    #[tokio::test]
+    async fn task_assign_report_send_failure_is_readable() {
+        let (mut node, hub) = ack_pair().await;
+        drop(hub);
+        let (test_exe, test_hub) = test_update_context();
+        let key_pair = KeyPair::generate();
+        let trusted_node_id = identity::node_id(&key_pair.public_key());
+        let tmp = ScanTmp::new();
+        let worktree = std::path::Path::new(&tmp.path())
+            .join(".worktrees")
+            .join("exec-send-failure");
+        let frame = task_assign_frame(&tmp, &trusted_node_id, &worktree.to_string_lossy());
+        let mut sessions = session::SessionManager::new();
+        let mut tasks = task::TaskRunner::new(FakeTaskExecutor);
+        let error = handle_inbound_command(
+            &mut node,
+            frame,
+            &key_pair,
+            &mut sessions,
+            &mut tasks,
+            &test_exe,
+            test_hub,
+        )
+        .await
+        .expect_err("closed socket rejects task report");
+        assert!(
+            error.to_string().contains("task report send failed"),
+            "unexpected error: {error}"
+        );
     }
 }

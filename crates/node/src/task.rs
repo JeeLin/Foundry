@@ -90,6 +90,7 @@ pub struct TaskRunner<E> {
     executor: E,
     completed: HashMap<String, TaskStateReportPacket>,
     serializer: OutputSerializer,
+    failure: Option<fn() -> Option<NodeError>>,
 }
 
 impl<E> TaskRunner<E> {
@@ -102,6 +103,7 @@ impl<E> TaskRunner<E> {
             executor,
             completed,
             serializer: default_output_serializer,
+            failure: None,
         }
     }
 
@@ -109,6 +111,14 @@ impl<E> TaskRunner<E> {
     /// readable in production because the default serializer never changes.
     pub fn with_serializer(mut self, serializer: OutputSerializer) -> Self {
         self.serializer = serializer;
+        self
+    }
+
+    /// Inject a deterministic runner-level failure. Test-only contract: the
+    /// hook is never installed in production, so the injected error is always
+    /// reported through the same failure-report path as a real runner error.
+    pub fn with_failure(mut self, failure: fn() -> Option<NodeError>) -> Self {
+        self.failure = Some(failure);
         self
     }
 
@@ -128,6 +138,11 @@ impl<E: TaskExecutor> TaskRunner<E> {
     ) -> Result<TaskStateReportPacket, NodeError> {
         if let Some(report) = self.completed.get(&request.execution_id) {
             return Ok(report.clone());
+        }
+        if let Some(failure) = self.failure {
+            if let Some(error) = failure() {
+                return Err(error);
+            }
         }
         let report = self.execute(sessions, request, trusted_node_id);
         self.completed
@@ -381,6 +396,37 @@ mod tests {
 
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
+    const TASK_AGENT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
+
+    fn make_task_agent(tmp: &TaskTmp) -> String {
+        let path = tmp.dir.join("task-agent");
+        let body = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{TASK_AGENT_INIT_RESULT}}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agent-task"}}}}' ;;
+    *'"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session_notification","params":{{"sessionId":"agent-task","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"production executor output"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+      ;;
+  esac
+done
+"#
+        );
+        fs::write(&path, body).expect("write task agent script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&path)
+                .expect("task agent metadata")
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).expect("set task agent permissions");
+        }
+        path.to_string_lossy().into_owned()
+    }
+
     struct TaskTmp {
         dir: PathBuf,
     }
@@ -546,6 +592,31 @@ mod tests {
     }
 
     #[test]
+    fn resolve_worktree_rejects_symlink_escape() {
+        let tmp = TaskTmp::new();
+        let root = tmp.path();
+        let inside = tmp.dir.join("inside");
+        let outside = tmp
+            .dir
+            .parent()
+            .expect("temp root has a parent")
+            .join(format!(
+                "{}-symlink-outside",
+                tmp.dir.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        fs::create_dir_all(&inside).expect("create symlink source");
+        fs::create_dir_all(&outside).expect("create symlink target");
+        let link = tmp.dir.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).expect("create escape symlink");
+        let error = resolve_worktree(&root, "escape").expect_err("symlink escape rejected");
+        assert!(
+            error.to_string().contains("解析后越出绑定 cwd"),
+            "unexpected reason: {error}"
+        );
+        fs::remove_dir_all(&outside).expect("remove symlink target");
+    }
+
+    #[test]
     fn resolve_worktree_creates_then_reuses_directory() {
         let tmp = TaskTmp::new();
         let root = tmp.path();
@@ -582,8 +653,7 @@ mod tests {
             let error = resolve_worktree(&root, bad).expect_err("path must be rejected");
             assert!(
                 error.to_string().contains("拒绝执行")
-                    || error.to_string().contains("越出绑定 cwd")
-                    || error.to_string().contains("解析失败"),
+                    || error.to_string().contains("越出绑定 cwd"),
                 "unexpected reason: {error}"
             );
         }
@@ -822,5 +892,85 @@ mod tests {
             .run(&mut sessions, &assign, "node-1")
             .expect("failure report");
         assert_eq!(report.state, TaskState::Failed);
+    }
+
+    #[test]
+    fn collect_agent_text_ignores_non_text_and_unparsable_events() {
+        let mut sessions = SessionManager::new();
+        sessions.push_raw_event("task-event", "tool_call", r#"{"tool":"read"}"#);
+        sessions.push_raw_event("task-event", "text", "not json");
+        sessions.push_raw_event(
+            "task-event",
+            "text",
+            r#"{"sessionUpdate":"user_message_chunk","text":"ignored"}"#,
+        );
+        sessions.push_raw_event(
+            "task-event",
+            "text",
+            r#"{"sessionUpdate":"agent_message_chunk","text":"kept"}"#,
+        );
+        let text = collect_agent_text(&mut sessions, "task-event");
+        assert_eq!(text, "kept");
+    }
+
+    #[test]
+    fn session_executor_runs_real_session_manager_end_to_end() {
+        let tmp = TaskTmp::new();
+        let agent_bin = make_task_agent(&tmp);
+        let mut executor = SessionTaskExecutor;
+        let mut sessions = SessionManager::new();
+        let session_id = "task-production";
+        executor
+            .start(&mut sessions, session_id, &tmp.path(), &agent_bin)
+            .expect("production start");
+        let output = executor
+            .prompt(&mut sessions, session_id, "do production work")
+            .expect("production prompt");
+        assert_eq!(output, "production executor output");
+        executor
+            .prompt(&mut sessions, "other-session", "unrelated work")
+            .expect_err("unknown session stays outside production path");
+        executor
+            .finish(&mut sessions, session_id)
+            .expect("production finish");
+        assert!(sessions.is_empty());
+    }
+
+    #[test]
+    fn session_executor_wraps_session_manager_errors() {
+        let tmp = TaskTmp::new();
+        let mut executor = SessionTaskExecutor;
+        let mut sessions = SessionManager::new();
+        let start_error = executor
+            .start(
+                &mut sessions,
+                "missing-bin",
+                &tmp.path(),
+                "fdnode-missing-agent",
+            )
+            .expect_err("spawn failure");
+        assert!(start_error.to_string().contains("任务会话启动失败"));
+        let prompt_error = executor
+            .prompt(&mut sessions, "unknown-session", "do work")
+            .expect_err("unknown session");
+        assert!(prompt_error.to_string().contains("任务会话提示失败"));
+        let finish_error = executor
+            .finish(&mut sessions, "unknown-session")
+            .expect_err("unknown session");
+        assert!(finish_error.to_string().contains("任务会话关闭失败"));
+    }
+
+    #[test]
+    fn into_completed_hands_reports_back() {
+        let tmp = TaskTmp::new();
+        let assign = request(&tmp.path(), ".worktrees/completed");
+        let mut runner = TaskRunner::new(FakeExecutor::new());
+        let mut sessions = SessionManager::new();
+        runner
+            .run(&mut sessions, &assign, "node-1")
+            .expect("task report");
+        let completed = runner.into_completed();
+        assert_eq!(completed.len(), 1);
+        assert!(completed.contains_key("exec-1"));
     }
 }

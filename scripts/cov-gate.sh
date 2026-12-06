@@ -58,13 +58,13 @@ with open(path, encoding="utf-8", errors="replace") as fh:
         line = raw.rstrip("\n")
         if line.startswith("/") and line.endswith(":"):
             current = line[:-1]
-            files[current] = {}
+            files.setdefault(current, {})
             continue
         match = line_re.match(line)
         if match and current is not None:
-            ln = int(match.group(1))
-            count = int(match.group(2))
-            files[current][ln] = count
+            count = int(match.group(1))
+            ln = int(match.group(2))
+            files[current][ln] = max(files[current].get(ln, 0), count)
 
 uncovered = []
 total = 0

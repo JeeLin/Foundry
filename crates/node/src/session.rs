@@ -758,6 +758,20 @@ impl SessionManager {
             fd_finished_at: None,
         });
     }
+
+    /// Enqueue a raw session event payload for cross-module tests.
+    #[cfg(test)]
+    pub(crate) fn push_raw_event(&mut self, hub_session_id: &str, kind: &str, payload_json: &str) {
+        let seq = self.next_seq(hub_session_id);
+        self.outbound.push(Command::SessionEvent {
+            session_id: hub_session_id.to_owned(),
+            seq,
+            kind: kind.to_owned(),
+            payload_json: payload_json.to_owned(),
+            fd_started_at: None,
+            fd_finished_at: None,
+        });
+    }
 }
 
 impl Default for SessionManager {
