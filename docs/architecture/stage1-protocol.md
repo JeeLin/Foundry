@@ -131,11 +131,10 @@ that needs a value uses a constant or a `TaskState` variant.
 
 ## Project code flag and removed shape wire values
 
-Projects no longer have a `shape` field or a `ProjectShape` type. The only
-project form signal is `has_code: boolean`, stored as a SQLite integer and
-projected on the wire as a real JSON boolean. `ProjectRequest.has_code` is an
-optional boolean on create; the stored payload and API responses always carry
-`has_code`.
+Projects no longer have the old shape field or type. The only project form
+signal is `has_code: boolean`, stored as a SQLite integer and projected on the
+wire as a real JSON boolean. `ProjectRequest.has_code` is an optional boolean
+on create; the stored payload and API responses always carry `has_code`.
 
 The legacy wire values `center`, `mirror`, and `isolated` are rejected with a
 single-source message from `reject_legacy_project_shape` /
