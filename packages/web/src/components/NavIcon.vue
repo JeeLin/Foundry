@@ -4,7 +4,7 @@
  * type error instead of an invisible icon, and so stroke weight stays identical
  * across the rail (16px box, 1.5 stroke, no fills — the Linear/Vercel register).
  */
-export type NavIconName = 'conversation' | 'agent' | 'device' | 'join'
+export type NavIconName = 'home' | 'conversation' | 'agent' | 'device' | 'join'
 
 defineProps<{ name: NavIconName }>()
 </script>
@@ -21,7 +21,12 @@ defineProps<{ name: NavIconName }>()
     aria-hidden="true"
     focusable="false"
   >
-    <template v-if="name === 'conversation'">
+    <template v-if="name === 'home'">
+      <path d="M2.5 7.2 8 2.5l5.5 4.7" />
+      <path d="M4.2 8.4v4.5h7.6V8.4" />
+      <path d="M6.8 12.9V9.5h2.4v3.4" />
+    </template>
+    <template v-else-if="name === 'conversation'">
       <path d="M2.5 4.2A1.7 1.7 0 0 1 4.2 2.5h7.6a1.7 1.7 0 0 1 1.7 1.7v5.1a1.7 1.7 0 0 1-1.7 1.7H6.6L3.4 13.3v-2.3h-.9z" />
     </template>
     <template v-else-if="name === 'agent'">

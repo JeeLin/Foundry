@@ -660,10 +660,40 @@ async function writeStage1Response<T>(response: Response): Promise<T> {
   return (await response.json()) as T
 }
 
+export interface HomeCardView {
+  session_id: string
+  title: string
+  project_id: string | null
+  project_name: string | null
+  last_action: string
+  wait_seconds: number | null
+  failure_reason: string | null
+}
+
+export interface HomeRecentView {
+  session_id: string
+  label: string
+  last_action: string
+  updated_at: number
+}
+
+/** One aggregated read for the home page; the server owns the state filter. */
+export interface HomeView {
+  pending: HomeCardView[]
+  running: HomeCardView[]
+  review: HomeCardView[]
+  recent: HomeRecentView[]
+}
+
 export async function fetchProjects(): Promise<ProjectView[]> {
   const response = await fetch('/api/projects', { credentials: 'same-origin' })
   const payload = await readStage1Response<{ projects: ProjectView[] }>(response, '未找到项目')
   return payload.projects
+}
+
+export async function fetchHome(): Promise<HomeView> {
+  const response = await fetch('/api/home', { credentials: 'same-origin' })
+  return readStage1Response<HomeView>(response, '未找到首页数据')
 }
 
 export async function fetchBindings(projectId: string): Promise<BindingView[]> {
