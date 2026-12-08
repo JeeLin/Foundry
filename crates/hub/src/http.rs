@@ -2232,6 +2232,16 @@ async fn create_session(
         state: "Idle".to_owned(),
         created_at: now,
         last_seq: 0,
+        project_id: None,
+        prompt: None,
+        done_when_criteria: None,
+        done_when_description: None,
+        needs_human_acceptance: false,
+        failure_reason: None,
+        allowed_node_ids_json: None,
+        allowed_agent_ids_json: None,
+        current_execution_id: None,
+        updated_at: None,
     };
     if let Err(response) = with_storage(
         state.storage.lock(),
@@ -2392,6 +2402,16 @@ async fn import_session(
         state: "Idle".to_owned(),
         created_at: now,
         last_seq: 0,
+        project_id: None,
+        prompt: None,
+        done_when_criteria: None,
+        done_when_description: None,
+        needs_human_acceptance: false,
+        failure_reason: None,
+        allowed_node_ids_json: None,
+        allowed_agent_ids_json: None,
+        current_execution_id: None,
+        updated_at: None,
     };
     if let Err(response) = with_storage(
         state.storage.lock(),
@@ -3400,6 +3420,16 @@ mod tests {
                 state: "Idle".to_owned(),
                 created_at: now,
                 last_seq: 0,
+                project_id: None,
+                prompt: None,
+                done_when_criteria: None,
+                done_when_description: None,
+                needs_human_acceptance: false,
+                failure_reason: None,
+                allowed_node_ids_json: None,
+                allowed_agent_ids_json: None,
+                current_execution_id: None,
+                updated_at: None,
             })
             .expect("insert session");
     }

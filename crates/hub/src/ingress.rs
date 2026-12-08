@@ -1286,6 +1286,16 @@ mod tests {
             state: "Idle".to_owned(),
             created_at: 100,
             last_seq: 0,
+            project_id: None,
+            prompt: None,
+            done_when_criteria: None,
+            done_when_description: None,
+            needs_human_acceptance: false,
+            failure_reason: None,
+            allowed_node_ids_json: None,
+            allowed_agent_ids_json: None,
+            current_execution_id: None,
+            updated_at: None,
         }
     }
 
