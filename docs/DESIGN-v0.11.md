@@ -360,7 +360,7 @@ git_outbox                                 -- 唯一的对外写出口
 
 | 位置 | 现状 | 影响 |
 |---|---|---|
-| `crates/protocol/src/stage1.rs:60-85` | `ProjectShape::{Center, Mirror, Isolated}` + `ALL` + `from_wire` | 删除枚举，改 `has_code` 布尔；`from_wire` 对旧值返回 `None` |
+| `crates/protocol/src/vocabulary.rs:11-82` | `LEGACY_PROJECT_SHAPES` + `reject_legacy_project_shape` / `reject_project_shape_field` / `has_code_wire_value` | `ProjectShape` 已删除：旧值只由 `reject_legacy_project_shape`（第 64 行）负样本拒绝，`shape` 字段由 `reject_project_shape_field`（第 73 行）拒绝；`has_code_wire_value`（第 82 行）提供布尔投影 |
 | `crates/storage/src/lib.rs:449` | `CREATE TABLE project(..., shape, ...)` | 迁移为 `has_code` |
 | `crates/storage/src/lib.rs:465` | `CREATE TABLE task(...)` | 演化为 `session` 表（加任务属性可空） |
 | `crates/storage/src/lib.rs:480` | `CREATE TABLE execution(task_id, ...)` | 改 `session_id` |

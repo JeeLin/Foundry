@@ -21,9 +21,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use storage::{
-    AgentScan, Binding, Device, Execution, NewEvent, Project, Session, Storage, StorageError, Task,
-};
+use storage::{AgentScan, Binding, Device, Execution, Project, Session, Storage, StorageError, Task};
 use tokio::sync::mpsc;
 use tower_cookies::cookie::time::Duration;
 use tower_cookies::cookie::SameSite;
@@ -112,7 +110,6 @@ const TASK_STATE_INVALID: &str = "非法任务状态迁移";
 const TASK_RETRY_CHANGED_REQUIRED: &str = "重试必须更换设备、agent 或工作区根目录";
 const TASK_RETRY_REQUIRES_FAILED: &str = "只有失败任务可以重试";
 const NODE_OFFLINE: &str = "目标设备不在线，任务未下发";
-const SHAPE_INVALID: &str = "项目形态无效";
 const ARCHIVE_CONFLICT: &str = "项目已归档，不能重复归档";
 const STAGE1_STATUS_INVALID: &str = "项目状态无效";
 const BINDING_NODE_REQUIRED: &str = "设备 node_id 不能为空";
@@ -120,10 +117,6 @@ const BINDING_ROOT_REQUIRED: &str = "固定根目录不能为空";
 const BINDING_NODE_NOT_FOUND: &str = "设备不存在";
 const BINDING_NODE_OFFLINE: &str = "目标设备不在线，不能绑定";
 const BINDING_CONFLICT: &str = "该设备已绑定到其他固定目录";
-const PUSHED_COMMIT_REQUIRED: &str = "迁移到中心式必须记录已推送 commit";
-const SHAPE_MIGRATION_NOT_ALLOWED: &str = "只有隔离式项目可以迁移到中心式";
-const SHAPE_EVENT_KIND: &str = "project_shape_migrated";
-const SHAPE_EVENT_NODE: &str = "hub";
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
 
@@ -299,14 +292,17 @@ struct RenameDeviceRequest {
 #[derive(Deserialize)]
 struct ProjectRequest {
     name: String,
-    shape: String,
+    #[serde(default)]
+    has_code: Option<bool>,
+    #[serde(default)]
+    shape: Option<String>,
 }
 
 #[derive(Serialize)]
 struct ProjectPayload {
     project_id: String,
     name: String,
-    shape: String,
+    has_code: bool,
     status: String,
     created_at: i64,
     archived_at: Option<i64>,
@@ -401,24 +397,6 @@ enum BindingWrite {
     Created(Binding),
     Unchanged(Binding),
     Conflict,
-}
-
-#[derive(Debug, Deserialize)]
-struct ShapeRequest {
-    #[serde(default)]
-    shape: String,
-    pushed_commit: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct ShapeMigrationPayload {
-    project_id: String,
-    name: String,
-    shape: String,
-    status: String,
-    created_at: i64,
-    archived_at: Option<i64>,
-    pushed_commit: String,
 }
 
 #[derive(Serialize)]
@@ -632,7 +610,6 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
             "/api/projects/{project_id}/bindings",
             get(project_bindings).post(create_binding),
         )
-        .route("/api/projects/{project_id}/shape", post(migrate_shape))
         .route("/api/tasks/{task_id}/assign", post(assign_task))
         .route("/api/tasks/{task_id}/retry", post(retry_task))
         .route("/api/tasks/{task_id}/executions", get(task_executions))
@@ -1029,14 +1006,16 @@ async fn create_project(
     if request.name.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, TASK_NAME_REQUIRED);
     }
-    if protocol::stage1::ProjectShape::from_wire(&request.shape).is_none() {
-        return json_error(StatusCode::BAD_REQUEST, SHAPE_INVALID);
+    if let Some(value) = request.shape.as_deref() {
+        let reason = protocol::vocabulary::reject_project_shape_field(value)
+            .expect_err("removed shape field must be rejected");
+        return json_error(StatusCode::BAD_REQUEST, &reason);
     }
     let project = Project {
         project_id: stage1_id("project", now),
         name: request.name.trim().to_owned(),
-        shape: request.shape,
-        status: protocol::stage1::PROJECT_STATUS_ACTIVE.to_owned(),
+        has_code: request.has_code.unwrap_or(false),
+        status: protocol::vocabulary::PROJECT_STATUS_ACTIVE.to_owned(),
         created_at: now,
         archived_at: None,
     };
@@ -1120,7 +1099,7 @@ async fn create_task(
         allowed_node_ids_json: string_list_json(request.allowed_node_ids),
         allowed_agent_ids_json: string_list_json(request.allowed_agent_ids),
         needs_human_acceptance,
-        state: protocol::stage1::TASK_STATE_PENDING.to_owned(),
+        state: protocol::vocabulary::TASK_STATE_PENDING.to_owned(),
         failure_reason: None,
         created_at: now,
         updated_at: now,
@@ -1130,11 +1109,11 @@ async fn create_task(
         state.storage.lock(),
         |storage| match storage.get_project(&project_id)? {
             None => Ok(Err(())),
-            Some(project) if project.status == protocol::stage1::PROJECT_STATUS_ARCHIVED => {
+            Some(project) if project.status == protocol::vocabulary::PROJECT_STATUS_ARCHIVED => {
                 Ok(Err(()))
             }
             Some(project)
-                if protocol::stage1::ProjectStatus::from_wire(&project.status).is_none() =>
+                if protocol::vocabulary::ProjectStatus::from_wire(&project.status).is_none() =>
             {
                 Ok(Err(()))
             }
@@ -1153,7 +1132,8 @@ async fn create_task(
             match project {
                 None => json_error(StatusCode::NOT_FOUND, PROJECT_NOT_FOUND),
                 Some(project)
-                    if protocol::stage1::ProjectStatus::from_wire(&project.status).is_none() =>
+                    if protocol::vocabulary::ProjectStatus::from_wire(&project.status)
+                        .is_none() =>
                 {
                     json_error(StatusCode::CONFLICT, STAGE1_STATUS_INVALID)
                 }
@@ -1179,27 +1159,27 @@ async fn archive_project(
         state.storage.lock(),
         |storage| match storage.get_project(&project_id)? {
             None => Ok(None),
-            Some(project) if project.status == protocol::stage1::PROJECT_STATUS_ARCHIVED => {
+            Some(project) if project.status == protocol::vocabulary::PROJECT_STATUS_ARCHIVED => {
                 Ok(Some(None))
             }
             Some(project)
-                if protocol::stage1::ProjectStatus::from_wire(&project.status).is_none() =>
+                if protocol::vocabulary::ProjectStatus::from_wire(&project.status).is_none() =>
             {
                 Ok(Some(Some(None)))
             }
-            Some(_) => {
+            Some(project) => {
                 storage.archive_project(&project_id, now)?;
-                Ok(Some(Some(Some(()))))
+                Ok(Some(Some(Some(project.has_code))))
             }
         },
         storage_error,
     );
     match result {
-        Ok(Some(Some(Some(())))) => Json(ProjectPayload {
+        Ok(Some(Some(Some(has_code)))) => Json(ProjectPayload {
             project_id,
             name: String::new(),
-            shape: String::new(),
-            status: protocol::stage1::PROJECT_STATUS_ARCHIVED.to_owned(),
+            has_code,
+            status: protocol::vocabulary::PROJECT_STATUS_ARCHIVED.to_owned(),
             created_at: now,
             archived_at: Some(now),
         })
@@ -1292,78 +1272,6 @@ async fn create_binding(
     }
 }
 
-/// Allow `isolated -> center` only when the caller can name the commit it has
-/// already pushed. The commit is written as an event before the shape column
-/// changes, so a migration without an audit record is impossible.
-async fn migrate_shape(
-    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
-    Path(project_id): Path<String>,
-    cookies: Cookies,
-    Json(request): Json<ShapeRequest>,
-) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    let project = http_try!(active_project(&state, &project_id));
-    if request.shape != protocol::stage1::PROJECT_SHAPE_CENTER {
-        return json_error(StatusCode::BAD_REQUEST, SHAPE_INVALID);
-    }
-    let pushed_commit = request
-        .pushed_commit
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let Some(pushed_commit) = pushed_commit else {
-        return json_error(StatusCode::BAD_REQUEST, PUSHED_COMMIT_REQUIRED);
-    };
-    if project.shape != protocol::stage1::PROJECT_SHAPE_ISOLATED {
-        return json_error(StatusCode::CONFLICT, SHAPE_MIGRATION_NOT_ALLOWED);
-    }
-    let result = with_storage(
-        state.storage.lock(),
-        |storage| {
-            let event = NewEvent {
-                session_id: project_id.clone(),
-                node_id: SHAPE_EVENT_NODE.to_owned(),
-                kind: SHAPE_EVENT_KIND.to_owned(),
-                payload_json: serde_json::json!({
-                    "project_id": project_id,
-                    "from": protocol::stage1::PROJECT_SHAPE_ISOLATED,
-                    "to": request.shape,
-                    "pushed_commit": pushed_commit,
-                })
-                .to_string(),
-                fd_started_at: Some(now),
-                fd_finished_at: Some(now),
-            };
-            storage.append_event(&event)?;
-            storage
-                .storage_conn()
-                .execute(
-                    "UPDATE project SET shape = ?1 WHERE project_id = ?2",
-                    [request.shape.as_str(), project_id.as_str()],
-                )
-                .map_err(storage::StorageError::Query)?;
-            Ok(())
-        },
-        storage_error,
-    );
-    match result {
-        Ok(()) => Json(ShapeMigrationPayload {
-            project_id: project.project_id,
-            name: project.name,
-            shape: request.shape,
-            status: project.status,
-            created_at: project.created_at,
-            archived_at: project.archived_at,
-            pushed_commit: pushed_commit.to_owned(),
-        })
-        .into_response(),
-        Err(response) => *response,
-    }
-}
-
 /// Find a task without trusting a client-supplied project id. Storage exposes
 /// ownership-scoped reads but no bare `get_task`, so the project list is the
 /// authoritative index; a task can only be found through its real owner.
@@ -1398,7 +1306,7 @@ async fn assign_task(
         Some(task) => task,
         None => return json_error(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
     };
-    if task.state != protocol::stage1::TASK_STATE_PENDING {
+    if task.state != protocol::vocabulary::TASK_STATE_PENDING {
         return json_error(StatusCode::CONFLICT, TASK_STATE_INVALID);
     }
     let candidate = http_try!(with_storage(
@@ -1421,7 +1329,7 @@ async fn assign_task(
         project_id: task.project_id.clone(),
         node_id: node_id.clone(),
         agent_id: candidate.agent_id.clone(),
-        state: protocol::stage1::EXECUTION_STATE_QUEUED.to_owned(),
+        state: protocol::vocabulary::EXECUTION_STATE_QUEUED.to_owned(),
         reason: None,
         output_json: None,
         created_at: now,
@@ -1447,7 +1355,7 @@ async fn assign_task(
         |storage| {
             storage.update_task_state(
                 &task.task_id,
-                protocol::stage1::TASK_STATE_QUEUED,
+                protocol::vocabulary::TASK_STATE_QUEUED,
                 None,
                 now,
             )
@@ -1480,7 +1388,7 @@ async fn retry_task(
         Some(task) => task,
         None => return json_error(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
     };
-    if task.state != protocol::stage1::TASK_STATE_FAILED {
+    if task.state != protocol::vocabulary::TASK_STATE_FAILED {
         return json_error(StatusCode::CONFLICT, TASK_RETRY_REQUIRES_FAILED);
     }
     let (candidate, previous) = http_try!(with_storage(
@@ -1537,7 +1445,7 @@ async fn retry_task(
         project_id: task.project_id.clone(),
         node_id: candidate.node_id.clone(),
         agent_id: candidate.agent_id.clone(),
-        state: protocol::stage1::EXECUTION_STATE_QUEUED.to_owned(),
+        state: protocol::vocabulary::EXECUTION_STATE_QUEUED.to_owned(),
         reason: None,
         output_json: None,
         created_at: now,
@@ -1563,7 +1471,7 @@ async fn retry_task(
         |storage| {
             storage.update_task_state(
                 &task.task_id,
-                protocol::stage1::TASK_STATE_QUEUED,
+                protocol::vocabulary::TASK_STATE_QUEUED,
                 None,
                 now,
             )
@@ -1622,7 +1530,7 @@ fn project_payload(project: Project) -> ProjectPayload {
     ProjectPayload {
         project_id: project.project_id,
         name: project.name,
-        shape: project.shape,
+        has_code: project.has_code,
         status: project.status,
         created_at: project.created_at,
         archived_at: project.archived_at,
@@ -1652,10 +1560,12 @@ fn active_project(state: &AppState, project_id: &str) -> Result<Project, HttpErr
             StatusCode::NOT_FOUND,
             PROJECT_NOT_FOUND,
         ))),
-        Some(project) if project.status == protocol::stage1::PROJECT_STATUS_ARCHIVED => {
+        Some(project) if project.status == protocol::vocabulary::PROJECT_STATUS_ARCHIVED => {
             Err(Box::new(json_error(StatusCode::CONFLICT, PROJECT_ARCHIVED)))
         }
-        Some(project) if protocol::stage1::ProjectStatus::from_wire(&project.status).is_none() => {
+        Some(project)
+            if protocol::vocabulary::ProjectStatus::from_wire(&project.status).is_none() =>
+        {
             Err(Box::new(json_error(
                 StatusCode::CONFLICT,
                 STAGE1_STATUS_INVALID,
@@ -3515,8 +3425,8 @@ mod tests {
         Project {
             project_id: project_id.to_owned(),
             name: "Atlas".to_owned(),
-            shape: protocol::stage1::PROJECT_SHAPE_CENTER.to_owned(),
-            status: protocol::stage1::PROJECT_STATUS_ACTIVE.to_owned(),
+            has_code: true,
+            status: protocol::vocabulary::PROJECT_STATUS_ACTIVE.to_owned(),
             created_at: 1_700_000_000_000,
             archived_at: None,
         }
@@ -3533,7 +3443,7 @@ mod tests {
             allowed_node_ids_json: "[\"node-a\"]".to_owned(),
             allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
             needs_human_acceptance: false,
-            state: protocol::stage1::TASK_STATE_PENDING.to_owned(),
+            state: protocol::vocabulary::TASK_STATE_PENDING.to_owned(),
             failure_reason: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
@@ -3575,7 +3485,7 @@ mod tests {
             project_id: "project-owned".to_owned(),
             node_id: "node-a".to_owned(),
             agent_id: "dsh".to_owned(),
-            state: protocol::stage1::EXECUTION_STATE_DONE.to_owned(),
+            state: protocol::vocabulary::EXECUTION_STATE_DONE.to_owned(),
             reason: Some("finished".to_owned()),
             output_json: Some(r#"{"summary":"ok"}"#.to_owned()),
             created_at: 1_700_000_000_000,
@@ -3602,7 +3512,7 @@ mod tests {
             .request(
                 Method::POST,
                 "/api/projects",
-                r#"{"name":"Atlas","shape":"center"}"#,
+                r#"{"name":"Atlas","has_code":true}"#,
                 Some(&session),
             )
             .await;
@@ -3612,7 +3522,10 @@ mod tests {
             .as_str()
             .expect("project id")
             .to_owned();
-        assert_eq!(project["status"], protocol::stage1::PROJECT_STATUS_ACTIVE);
+        assert_eq!(
+            project["status"],
+            protocol::vocabulary::PROJECT_STATUS_ACTIVE
+        );
 
         let tasks = fixture
             .request(
@@ -3637,7 +3550,7 @@ mod tests {
         assert_eq!(created_task.status(), StatusCode::CREATED);
         let task = body_json(created_task).await;
         let task_id = task["task_id"].as_str().expect("task id").to_owned();
-        assert_eq!(task["state"], protocol::stage1::TASK_STATE_PENDING);
+        assert_eq!(task["state"], protocol::vocabulary::TASK_STATE_PENDING);
         assert_eq!(task["done_when_criteria"], "cargo test passes");
         assert_eq!(task["done_when_description"], "reviewed output");
         assert_eq!(task["needs_human_acceptance"], false);
@@ -3681,14 +3594,14 @@ mod tests {
         assert_eq!(archive.status(), StatusCode::OK);
         assert_eq!(
             body_json(archive).await["status"],
-            protocol::stage1::PROJECT_STATUS_ARCHIVED
+            protocol::vocabulary::PROJECT_STATUS_ARCHIVED
         );
 
         assert_stage1_unauthorized(Method::GET, "/api/projects", "").await;
         assert_stage1_unauthorized(
             Method::POST,
             "/api/projects",
-            r#"{"name":"x","shape":"center"}"#,
+            r#"{"name":"x","has_code":true}"#,
         )
         .await;
         assert_stage1_unauthorized(
@@ -3719,24 +3632,44 @@ mod tests {
     #[tokio::test]
     async fn stage1_create_and_archive_validation_covers_invalid_inputs() {
         let (fixture, session) = signed_in_fixture().await;
-        let empty_name = serde_json::json!({ "name": "   ", "shape": "center" }).to_string();
+        let empty_name = serde_json::json!({ "name": "   ", "has_code": true }).to_string();
         let response = fixture
             .request(Method::POST, "/api/projects", &empty_name, Some(&session))
             .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(response).await["error"], TASK_NAME_REQUIRED);
 
-        let invalid_shape = serde_json::json!({ "name": "Atlas", "shape": "triangle" }).to_string();
+        for value in protocol::vocabulary::LEGACY_PROJECT_SHAPES {
+            let body = serde_json::json!({ "name": "Atlas", "shape": value }).to_string();
+            let response = fixture
+                .request(Method::POST, "/api/projects", &body, Some(&session))
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body_json(response).await["error"],
+                format!(
+                    "{}: {value}",
+                    protocol::vocabulary::LEGACY_PROJECT_SHAPE_REJECTED
+                )
+            );
+        }
+        let unknown_shape = serde_json::json!({ "name": "Atlas", "shape": "triangle" }).to_string();
         let response = fixture
             .request(
                 Method::POST,
                 "/api/projects",
-                &invalid_shape,
+                &unknown_shape,
                 Some(&session),
             )
             .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["error"], SHAPE_INVALID);
+        assert_eq!(
+            body_json(response).await["error"],
+            format!(
+                "{}: triangle",
+                protocol::vocabulary::PROJECT_SHAPE_FIELD_REJECTED
+            )
+        );
 
         insert_project_row(&fixture, &sample_project("project-invalid"));
         set_project_status(&fixture, "project-invalid", "bogus");
@@ -3815,7 +3748,7 @@ mod tests {
         assert_eq!(body_json(response).await["error"], TASK_DONE_WHEN_REQUIRED);
 
         let archived = Project {
-            status: protocol::stage1::PROJECT_STATUS_ARCHIVED.to_owned(),
+            status: protocol::vocabulary::PROJECT_STATUS_ARCHIVED.to_owned(),
             archived_at: Some(1_700_000_001_000),
             ..sample_project("project-archived")
         };
@@ -3873,7 +3806,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let archived = Project {
-            status: protocol::stage1::PROJECT_STATUS_ARCHIVED.to_owned(),
+            status: protocol::vocabulary::PROJECT_STATUS_ARCHIVED.to_owned(),
             archived_at: Some(1_700_000_001_000),
             ..sample_project("project-archived")
         };
@@ -3903,7 +3836,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let running = Task {
-            state: protocol::stage1::TASK_STATE_RUNNING.to_owned(),
+            state: protocol::vocabulary::TASK_STATE_RUNNING.to_owned(),
             ..sample_task("project-owned", "task-running")
         };
         insert_task_row(&fixture, &running);
@@ -3933,7 +3866,7 @@ mod tests {
         );
 
         let failed = Task {
-            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
             failure_reason: Some("node lost".to_owned()),
             ..sample_task("project-owned", "task-failed")
         };
@@ -3978,7 +3911,7 @@ mod tests {
             .expect("storage lock")
             .get_task_for_project("project-owned", "task-failed")
             .expect("get task");
-        assert_eq!(stored.state, protocol::stage1::TASK_STATE_FAILED);
+        assert_eq!(stored.state, protocol::vocabulary::TASK_STATE_FAILED);
         assert_eq!(stored.failure_reason.as_deref(), Some("node lost"));
     }
 
@@ -4176,7 +4109,7 @@ mod tests {
         set_project_status(
             &fixture,
             "project-bound",
-            protocol::stage1::PROJECT_STATUS_ARCHIVED,
+            protocol::vocabulary::PROJECT_STATUS_ARCHIVED,
         );
         let response = fixture.request(Method::GET, URI, "", Some(&session)).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -4198,166 +4131,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shape_migration_records_pushed_commit_and_rejects_invalid_transitions() {
-        let now = 1_700_000_100_000;
-        let fixture = fixture_with_clock(Arc::new(move || Ok(now)));
-        let setup =
-            serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
-        let response = fixture
-            .request(Method::POST, "/api/setup", &setup, None)
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let session = session_from(&response);
-        let mut isolated = sample_project("project-isolated");
-        isolated.shape = protocol::stage1::PROJECT_SHAPE_ISOLATED.to_owned();
-        insert_project_row(&fixture, &isolated);
-        insert_project_row(&fixture, &sample_project("project-centered"));
-        const URI: &str = "/api/projects/project-isolated/shape";
-        let valid = serde_json::json!({
-            "shape": protocol::stage1::PROJECT_SHAPE_CENTER,
-            "pushed_commit": "abc123",
-        })
-        .to_string();
-
-        let response = fixture.request(Method::POST, URI, &valid, None).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-
-        let response = fixture
-            .request(Method::POST, URI, &valid, Some(&session))
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let migrated = body_json(response).await;
-        assert_eq!(migrated["project_id"], "project-isolated");
-        assert_eq!(migrated["name"], "Atlas");
-        assert_eq!(migrated["shape"], "center");
-        assert_eq!(migrated["status"], "active");
-        assert_eq!(migrated["created_at"], isolated.created_at);
-        assert!(migrated["archived_at"].is_null());
-        assert_eq!(migrated["pushed_commit"], "abc123");
-
-        let stored = fixture
-            .state
-            .storage
-            .lock()
-            .expect("storage lock")
-            .get_project("project-isolated")
-            .expect("get project")
-            .expect("project exists");
-        assert_eq!(stored.shape, protocol::stage1::PROJECT_SHAPE_CENTER);
-        assert_eq!(stored.status, protocol::stage1::PROJECT_STATUS_ACTIVE);
-
-        let events = fixture
-            .state
-            .storage
-            .lock()
-            .expect("storage lock")
-            .events_after("project-isolated", 0)
-            .expect("events");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].node_id, "hub");
-        assert_eq!(events[0].kind, SHAPE_EVENT_KIND);
-        assert_eq!(events[0].fd_started_at, Some(now));
-        assert_eq!(events[0].fd_finished_at, Some(now));
-        let payload: serde_json::Value =
-            serde_json::from_str(&events[0].payload_json).expect("event payload");
-        assert_eq!(payload["project_id"], "project-isolated");
-        assert_eq!(payload["from"], "isolated");
-        assert_eq!(payload["to"], "center");
-        assert_eq!(payload["pushed_commit"], "abc123");
-
-        let response = fixture
-            .request(
-                Method::POST,
-                URI,
-                &serde_json::json!({"shape": "center"}).to_string(),
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["error"], PUSHED_COMMIT_REQUIRED);
-        let response = fixture
-            .request(
-                Method::POST,
-                URI,
-                &serde_json::json!({"shape": "center", "pushed_commit": "   "}).to_string(),
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["error"], PUSHED_COMMIT_REQUIRED);
-        let response = fixture
-            .request(
-                Method::POST,
-                URI,
-                &serde_json::json!({"shape": "isolated", "pushed_commit": "abc123"}).to_string(),
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["error"], SHAPE_INVALID);
-        let response = fixture
-            .request(Method::POST, URI, &valid, Some(&session))
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            body_json(response).await["error"],
-            SHAPE_MIGRATION_NOT_ALLOWED
-        );
-
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-centered/shape",
-                &valid,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            body_json(response).await["error"],
-            SHAPE_MIGRATION_NOT_ALLOWED
-        );
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-missing/shape",
-                &valid,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(body_json(response).await["error"], PROJECT_NOT_FOUND);
-
-        set_project_status(
-            &fixture,
-            "project-centered",
-            protocol::stage1::PROJECT_STATUS_ARCHIVED,
-        );
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-centered/shape",
-                &valid,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], PROJECT_ARCHIVED);
-        set_project_status(&fixture, "project-centered", "quarantined");
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-centered/shape",
-                &valid,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
-    }
-
-    #[tokio::test]
-    async fn binding_and_shape_routes_report_poisoned_storage() {
+    async fn binding_routes_report_poisoned_storage() {
         let mut fixture = fixture();
         let setup =
             serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
@@ -4383,15 +4157,6 @@ mod tests {
                 Method::POST,
                 "/api/projects/project-any/bindings",
                 &serde_json::json!({"node_id": "node-1", "root_path": "/srv/atlas"}).to_string(),
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-any/shape",
-                &serde_json::json!({"shape": "center", "pushed_commit": "abc123"}).to_string(),
                 Some(&session),
             )
             .await;
@@ -4456,7 +4221,7 @@ mod tests {
             .expect("storage lock")
             .get_task_for_project("project-owned", "task-assign")
             .expect("get task");
-        assert_eq!(stored.state, protocol::stage1::TASK_STATE_QUEUED);
+        assert_eq!(stored.state, protocol::vocabulary::TASK_STATE_QUEUED);
         let executions = fixture
             .state
             .storage
@@ -4467,7 +4232,7 @@ mod tests {
         assert_eq!(executions.len(), 1);
         assert_eq!(
             executions[0].state,
-            protocol::stage1::EXECUTION_STATE_QUEUED
+            protocol::vocabulary::EXECUTION_STATE_QUEUED
         );
         assert!(executions[0].reason.is_none());
     }
@@ -4478,7 +4243,7 @@ mod tests {
         insert_schedulable_device(&fixture, "node-a");
         insert_project_row(&fixture, &sample_project("project-owned"));
         let failed = Task {
-            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
             failure_reason: Some("agent crashed".to_owned()),
             ..sample_task("project-owned", "task-failed")
         };
@@ -4504,7 +4269,7 @@ mod tests {
             .expect("storage lock")
             .get_task_for_project("project-owned", "task-failed")
             .expect("get task");
-        assert_eq!(stored.state, protocol::stage1::TASK_STATE_FAILED);
+        assert_eq!(stored.state, protocol::vocabulary::TASK_STATE_FAILED);
         assert_eq!(stored.failure_reason.as_deref(), Some("agent crashed"));
 
         insert_task_row(&fixture, &sample_task("project-owned", "task-pending"));
@@ -4664,7 +4429,7 @@ mod tests {
         assert_eq!(payload.project_id, "project-owned");
         assert_eq!(payload.node_id, "node-a");
         assert_eq!(payload.agent_id, "dsh");
-        assert_eq!(payload.state, protocol::stage1::EXECUTION_STATE_DONE);
+        assert_eq!(payload.state, protocol::vocabulary::EXECUTION_STATE_DONE);
         assert_eq!(payload.reason.as_deref(), Some("finished"));
         assert_eq!(payload.output_json.as_deref(), Some(r#"{"summary":"ok"}"#));
         assert_eq!(payload.created_at, 1_700_000_000_000);
@@ -4721,7 +4486,7 @@ mod tests {
             (
                 Method::POST,
                 "/api/projects",
-                r#"{"name":"Clock","shape":"center"}"#,
+                r#"{"name":"Clock","has_code":true}"#,
             ),
             (Method::GET, "/api/projects/p/tasks", ""),
             (
@@ -4752,7 +4517,7 @@ mod tests {
             (
                 Method::POST,
                 "/api/projects",
-                r#"{"name":"Storage","shape":"center"}"#,
+                r#"{"name":"Storage","has_code":true}"#,
             ),
             (Method::GET, "/api/projects/project-owned/tasks", ""),
             (
@@ -5880,7 +5645,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage1_binding_and_shape_routes_report_storage_failures_after_guards() {
+    async fn stage1_binding_routes_report_storage_failures_after_guards() {
         let now = 1_700_000_100_000;
         let fixture = fixture_with_clock(Arc::new(move || Ok(now)));
         let setup =
@@ -5892,9 +5657,6 @@ mod tests {
         let session = session_from(&response);
         setup_online_device(&fixture, now, &["copilot"]).await;
         insert_project_row(&fixture, &sample_project("project-bound"));
-        let mut isolated = sample_project("project-isolated");
-        isolated.shape = protocol::stage1::PROJECT_SHAPE_ISOLATED.to_owned();
-        insert_project_row(&fixture, &isolated);
 
         fixture
             .state
@@ -5920,25 +5682,6 @@ mod tests {
                 Method::POST,
                 "/api/projects/project-bound/bindings",
                 &serde_json::json!({"node_id": "node-1", "root_path": "/srv/atlas"}).to_string(),
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body_json(response).await["error"], "storage error");
-
-        fixture
-            .state
-            .storage
-            .lock()
-            .expect("storage lock")
-            .storage_conn()
-            .execute_batch("DROP TABLE event")
-            .expect("drop event table");
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-isolated/shape",
-                &serde_json::json!({"shape": "center", "pushed_commit": "abc123"}).to_string(),
                 Some(&session),
             )
             .await;
@@ -5988,7 +5731,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_from(&response);
         let failed = Task {
-            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
             failure_reason: Some("node lost".to_owned()),
             allowed_node_ids_json: "[\"node-1\"]".to_owned(),
             allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
@@ -6077,7 +5820,7 @@ mod tests {
             .expect("storage lock")
             .get_task_for_project("project-retry", "task-retry")
             .expect("get task");
-        assert_eq!(stored.state, protocol::stage1::TASK_STATE_QUEUED);
+        assert_eq!(stored.state, protocol::vocabulary::TASK_STATE_QUEUED);
         assert!(stored.failure_reason.is_none());
     }
 
@@ -6093,7 +5836,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_from(&response);
         let failed = Task {
-            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
             failure_reason: Some("node lost".to_owned()),
             allowed_node_ids_json: "[\"node-1\"]".to_owned(),
             allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
@@ -6204,7 +5947,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_from(&response);
         let failed = Task {
-            state: protocol::stage1::TASK_STATE_FAILED.to_owned(),
+            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
             failure_reason: Some("node lost".to_owned()),
             allowed_node_ids_json: "[\"node-1\"]".to_owned(),
             allowed_agent_ids_json: "[\"dsh\"]".to_owned(),

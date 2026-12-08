@@ -254,7 +254,7 @@ pub fn retry_is_distinct(previous: (&str, &str, &str), next: (&str, &str, &str))
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::stage1::{TASK_STATE_FAILED, TASK_STATE_PENDING};
+    use protocol::vocabulary::{TASK_STATE_FAILED, TASK_STATE_PENDING};
 
     fn task(node_allow: &str, agent_allow: &str) -> Task {
         Task {

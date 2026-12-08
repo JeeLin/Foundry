@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use protocol::stage1::TaskState;
+use protocol::vocabulary::TaskState;
 use protocol::{now_millis, TaskAssignRequest, TaskStateReportPacket};
 
 use crate::session::SessionManager;

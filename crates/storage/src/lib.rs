@@ -1,9 +1,9 @@
 use std::fmt;
 use std::path::Path;
 
-use protocol::stage1::{
-    ExecutionState, ProjectShape, ProjectStatus, TaskState, EXECUTION_STATE_FAILED,
-    PROJECT_STATUS_ARCHIVED, TASK_STATE_FAILED,
+use protocol::vocabulary::{
+    ExecutionState, ProjectStatus, TaskState, EXECUTION_STATE_FAILED, PROJECT_STATUS_ARCHIVED,
+    TASK_STATE_FAILED,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
@@ -269,14 +269,14 @@ pub struct JoinToken {
     pub used_at: Option<i64>,
 }
 
-/// A project is the primary axis of Foundry. `shape` is one of the protocol
-/// project-shape constants; `status` is active until archived. Archiving never
+/// A project is the primary axis of Foundry. `has_code` decides whether the
+/// code area is shown; `status` is active until archived. Archiving never
 /// deletes the row, so historical tasks and executions stay readable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub project_id: String,
     pub name: String,
-    pub shape: String,
+    pub has_code: bool,
     pub status: String,
     pub created_at: i64,
     pub archived_at: Option<i64>,
@@ -418,7 +418,7 @@ pub struct EnvProfileSkill {
     pub skill_id: String,
 }
 
-const PROJECT_COLUMNS: &str = "project_id, name, shape, status, created_at, archived_at";
+const PROJECT_COLUMNS: &str = "project_id, name, has_code, status, created_at, archived_at";
 const BINDING_COLUMNS: &str = "binding_id, project_id, node_id, cwd, created_at";
 const TASK_COLUMNS: &str =
     "task_id, project_id, title, prompt, done_when_criteria, done_when_description, \
@@ -445,7 +445,7 @@ fn map_project(row: &Row<'_>) -> Result<Project, rusqlite::Error> {
     Ok(Project {
         project_id: row.get(0)?,
         name: row.get(1)?,
-        shape: row.get(2)?,
+        has_code: row.get::<_, i64>(2)? != 0,
         status: row.get(3)?,
         created_at: row.get(4)?,
         archived_at: row.get(5)?,
@@ -688,31 +688,14 @@ fn migrate_task_rows(conn: &rusqlite::Connection) -> Result<(), StorageError> {
 }
 
 fn migrate_project_shapes(conn: &rusqlite::Connection) -> Result<(), StorageError> {
-    let mut stmt = conn
-        .prepare("SELECT project_id, shape FROM project")
-        .map_err(StorageError::Query)?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .map_err(StorageError::Query)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(StorageError::Query)?;
-    drop(stmt);
-    for (project_id, shape) in rows {
-        let has_code = match shape.as_str() {
-            "center" | "mirror" => 1,
-            "isolated" => 0,
-            other => {
-                return Err(invalid(format!(
-                    "cannot migrate project {project_id}: unknown shape {other}"
-                )))
-            }
-        };
-        conn.execute(
-            "UPDATE project SET has_code = ?2 WHERE project_id = ?1",
-            rusqlite::params![project_id, has_code],
-        )
-        .map_err(StorageError::Query)?;
+    if !table_columns(conn, "project")?
+        .iter()
+        .any(|column| column == "shape")
+    {
+        return Ok(());
     }
+    conn.execute("ALTER TABLE project DROP COLUMN shape", [])
+        .map_err(StorageError::Query)?;
     Ok(())
 }
 
@@ -772,8 +755,8 @@ impl Storage {
         let had_task_table = table_exists(&self.conn, "task")?;
 
         // One transaction for the whole upgrade: schema, data, version. A
-        // readable failure (e.g. an unknown legacy shape) rolls everything
-        // back instead of leaving a half-migrated database behind.
+        // readable failure rolls everything back instead of leaving a
+        // half-migrated database behind.
         let tx = self
             .conn
             .unchecked_transaction()
@@ -840,7 +823,6 @@ impl Storage {
              CREATE TABLE IF NOT EXISTS project (
                 project_id TEXT PRIMARY KEY,
                  name TEXT NOT NULL,
-                 shape TEXT NOT NULL,
                  status TEXT NOT NULL,
                  created_at INTEGER NOT NULL,
                  archived_at INTEGER,
@@ -981,13 +963,15 @@ impl Storage {
             .map_err(StorageError::Query)?;
         }
 
-        if user_version == 0 {
-            if had_task_table {
-                migrate_task_rows(&tx)?;
-                migrate_project_shapes(&tx)?;
+        if user_version < 2 {
+            if user_version == 0 {
+                if had_task_table {
+                    migrate_task_rows(&tx)?;
+                }
                 insert_migration_audit(&tx, had_task_table)?;
             }
-            tx.pragma_update(None, "user_version", &1)
+            migrate_project_shapes(&tx)?;
+            tx.pragma_update(None, "user_version", &2)
                 .map_err(StorageError::Query)?;
         }
         tx.commit().map_err(StorageError::Query)?;
@@ -1301,12 +1285,9 @@ impl Storage {
         Ok(())
     }
 
-    /// Insert a project. Shape and status are validated against the protocol
-    /// constants so no other layer can persist a typo.
+    /// Insert a project. Status is validated against the protocol constants so
+    /// no other layer can persist a typo; `has_code` is a plain boolean.
     pub fn insert_project(&self, project: &Project) -> Result<(), StorageError> {
-        if ProjectShape::from_wire(&project.shape).is_none() {
-            return Err(invalid(format!("invalid project shape {}", project.shape)));
-        }
         if ProjectStatus::from_wire(&project.status).is_none() {
             return Err(invalid(format!(
                 "invalid project status {}",
@@ -1323,7 +1304,7 @@ impl Storage {
             rusqlite::params![
                 project.project_id,
                 project.name,
-                project.shape,
+                i64::from(project.has_code),
                 project.status,
                 project.created_at,
                 project.archived_at,
@@ -2926,7 +2907,7 @@ mod tests {
         Project {
             project_id: id.to_string(),
             name: "Foundry".to_string(),
-            shape: "center".to_string(),
+            has_code: true,
             status: "active".to_string(),
             created_at: 10,
             archived_at: None,
@@ -3021,10 +3002,18 @@ mod tests {
             vec![project.clone()]
         );
 
-        let mut bad_shape = project.clone();
-        bad_shape.project_id = "bad-shape".to_string();
-        bad_shape.shape = "sphere".to_string();
-        assert_invalid(storage.insert_project(&bad_shape), "invalid project shape");
+        let code_free = Project {
+            project_id: "code-free".to_string(),
+            has_code: false,
+            ..project.clone()
+        };
+        storage
+            .insert_project(&code_free)
+            .expect("insert code-free project");
+        assert_eq!(
+            storage.get_project("code-free").expect("get code-free"),
+            Some(code_free)
+        );
 
         let mut bad_status = project.clone();
         bad_status.project_id = "bad-status".to_string();
@@ -3455,8 +3444,8 @@ mod tests {
         storage
             .conn
             .execute(
-                "INSERT INTO project (project_id, name, shape, status, created_at, archived_at)
-                 VALUES ('p2', 'x', 'center', 'bogus', 1, NULL)",
+                "INSERT INTO project (project_id, name, has_code, status, created_at, archived_at)
+                 VALUES ('p2', 'x', 1, 'bogus', 1, NULL)",
                 [],
             )
             .expect("insert corrupt row");
@@ -3516,7 +3505,11 @@ mod tests {
     fn fresh_database_is_version_one_without_task_migration() {
         let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open fresh db");
-        assert_eq!(user_version(&storage.conn), 1);
+        assert_eq!(user_version(&storage.conn), 2);
+        assert!(!table_columns(&storage.conn, "project")
+            .expect("project columns")
+            .iter()
+            .any(|column| column == "shape"));
         assert!(!table_exists(&storage.conn, "task_marker").unwrap_or(false));
         assert!(table_exists(&storage.conn, "task").expect("task compat table"));
         let columns = table_columns(&storage.conn, "session").expect("session columns");
@@ -3550,7 +3543,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_maps_task_rows_shapes_and_execution_ids() {
+    fn migration_drops_shape_column_and_maps_task_rows() {
         let db = storage_temp_db();
         {
             let conn = rusqlite::Connection::open(db.path()).expect("open legacy db");
@@ -3573,7 +3566,11 @@ mod tests {
             .expect("insert legacy rows");
         }
         let storage = Storage::open(&db.path()).expect("migrate legacy db");
-        assert_eq!(user_version(&storage.conn), 1);
+        assert_eq!(user_version(&storage.conn), 2);
+        assert!(!table_columns(&storage.conn, "project")
+            .expect("project columns")
+            .iter()
+            .any(|column| column == "shape"));
         let migrated = storage.get_session("t1").expect("get migrated session");
         assert_eq!(
             migrated,
@@ -3619,8 +3616,8 @@ mod tests {
         assert_eq!(
             has_code,
             vec![
-                ("p1".to_owned(), 1),
-                ("p2".to_owned(), 1),
+                ("p1".to_owned(), 0),
+                ("p2".to_owned(), 0),
                 ("p3".to_owned(), 0),
             ]
         );
@@ -3634,11 +3631,14 @@ mod tests {
             .expect("collect events");
         assert_eq!(
             audit,
-            vec![("hub-schema-migration".to_owned(), "schema_migrated".to_owned())]
+            vec![(
+                "hub-schema-migration".to_owned(),
+                "schema_migrated".to_owned()
+            )]
         );
         drop(storage);
         let reopened = Storage::open(&db.path()).expect("reopen migrated db");
-        assert_eq!(user_version(&reopened.conn), 1);
+        assert_eq!(user_version(&reopened.conn), 2);
         assert!(reopened.get_session("t1").expect("get session").is_some());
     }
 
@@ -3674,7 +3674,7 @@ mod tests {
             .expect("insert colliding rows");
         }
         let storage = Storage::open(&db.path()).expect("migrate collision db");
-        assert_eq!(user_version(&storage.conn), 1);
+        assert_eq!(user_version(&storage.conn), 2);
         assert!(storage
             .get_session("t1")
             .expect("original session")
@@ -3699,48 +3699,17 @@ mod tests {
     }
 
     #[test]
-    fn migration_rejects_unknown_shape_without_panicking() {
-        let db = storage_temp_db();
-        {
-            let conn = rusqlite::Connection::open(db.path()).expect("open legacy db");
-            conn.execute_batch(legacy_schema_sql())
-                .expect("create legacy schema");
-            conn.execute(
-                "INSERT INTO project (project_id, name, shape, status, created_at)
-                 VALUES ('bad','bad project','unexpected','active',1)",
-                [],
-            )
-            .expect("insert bad project");
-        }
-        let error = match Storage::open(&db.path()) {
-            Ok(_) => panic!("unknown shape must fail migration"),
-            Err(error) => error,
-        };
-        let reason = invalid_reason(&error).expect("readable error reason");
-        assert!(
-            reason.contains("unknown shape unexpected"),
-            "reason: {reason}"
-        );
-        let conn = rusqlite::Connection::open(db.path()).expect("reopen after failed migration");
-        assert_eq!(user_version(&conn), 0);
-        let task_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM task", [], |row| row.get(0))
-            .expect("count task rows");
-        assert_eq!(task_count, 0);
-    }
-
-    #[test]
-    fn added_project_has_code_defaults_to_zero() {
+    fn project_has_code_defaults_to_zero_for_direct_insert() {
         let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
         storage
             .conn
             .execute(
-                "INSERT INTO project (project_id, name, shape, status, created_at)
-                 VALUES ('p','x','center','active',1)",
+                "INSERT INTO project (project_id, name, status, created_at)
+                 VALUES ('p','x','active',1)",
                 [],
             )
-            .expect("insert project without has_code");
+            .expect("insert project without explicit has_code");
         let has_code: i64 = storage
             .conn
             .query_row(

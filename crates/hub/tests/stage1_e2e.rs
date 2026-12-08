@@ -276,7 +276,7 @@ async fn two_tasks_route_to_two_devices_with_isolated_worktrees() {
         .request(
             "POST",
             "/api/projects",
-            Some(json!({ "name": "e2e", "shape": "center" })),
+            Some(json!({ "name": "e2e", "has_code": true })),
         )
         .await;
     let project_id = project["project_id"].as_str().expect("project id");
@@ -404,7 +404,7 @@ async fn retry_with_same_conditions_is_refused() {
         .request(
             "POST",
             "/api/projects",
-            Some(json!({ "name": "retry-e2e", "shape": "center" })),
+            Some(json!({ "name": "retry-e2e", "has_code": true })),
         )
         .await;
     let project_id = project["project_id"].as_str().expect("project id");
@@ -445,7 +445,7 @@ async fn retry_with_same_conditions_is_refused() {
     storage
         .update_task_state(
             task_id,
-            protocol::stage1::TASK_STATE_FAILED,
+            protocol::vocabulary::TASK_STATE_FAILED,
             Some("simulated failure".to_owned()),
             now(),
         )

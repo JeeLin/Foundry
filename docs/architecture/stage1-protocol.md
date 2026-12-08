@@ -2,11 +2,12 @@
 
 This document is the wire contract for the v0.10.0 subtask 2 additions. It
 covers the `Command` variants used for task dispatch, the shared task-state
-vocabulary from `stage1`, and the optional load signals inside a heartbeat.
-The single source of truth for Rust types and constants is
-`crates/protocol/src/lib.rs` and `crates/protocol/src/stage1.rs`; this page
-exists so other crates and reviewers can check field names, wire spellings,
-and missing-value semantics without re-deriving them.
+vocabulary from `crates/protocol/src/vocabulary.rs`, the boolean `has_code`
+project flag, and the optional load signals inside a heartbeat. The single
+source of truth for Rust types and constants is `crates/protocol/src/lib.rs`
+and `crates/protocol/src/vocabulary.rs`; this page exists so other crates and
+reviewers can check field names, wire spellings, and missing-value semantics
+without re-deriving them.
 
 ## Command variants
 
@@ -75,7 +76,7 @@ node → Hub. Reports the state and optional output of a dispatched execution.
 
 The `reason`, `output_json`, and `finished_at` keys are always emitted; their
 value is `null` when the node has nothing to report. The `state` key is
-typed as `stage1::TaskState`; serde delegates to `TaskState::from_wire`, so a
+typed as `vocabulary::TaskState`; serde delegates to `TaskState::from_wire`, so a
 `"state": "cancelled"` (or a non-string state) fails decoding as a
 `ProtocolError::Decode` with the rejected value in the message.
 
@@ -109,7 +110,7 @@ ignored. Fields: `project_id` (string), `ok` (boolean), `error`
 
 ## Shared state wire values
 
-`TaskState` is defined once in `crates/protocol/src/stage1.rs`; the execution
+`TaskState` is defined once in `crates/protocol/src/vocabulary.rs`; the execution
 state constants mirror the same strings. `TaskStateReportPacket.state`
 serializes through `TaskState::as_str` and deserializes through
 `TaskState::from_wire` — there is no second hardcoded mapping in the wire
@@ -125,8 +126,24 @@ layer.
 | `Failed`            | `failed`   | `TASK_STATE_FAILED`      | `EXECUTION_STATE_FAILED`      |
 
 Any other string is invalid on the wire and must be rejected at decode time.
-No state literals are written outside `stage1.rs`; code that needs a value
-uses a constant or a `TaskState` variant.
+No state literals are written outside `crates/protocol/src/vocabulary.rs`; code
+that needs a value uses a constant or a `TaskState` variant.
+
+## Project code flag and removed shape wire values
+
+Projects no longer have a `shape` field or a `ProjectShape` type. The only
+project form signal is `has_code: boolean`, stored as a SQLite integer and
+projected on the wire as a real JSON boolean. `ProjectRequest.has_code` is an
+optional boolean on create; the stored payload and API responses always carry
+`has_code`.
+
+The legacy wire values `center`, `mirror`, and `isolated` are rejected with a
+single-source message from `reject_legacy_project_shape` /
+`reject_project_shape_field` in `crates/protocol/src/vocabulary.rs`; no legacy
+value is mapped to `has_code`, and there is no shape migration endpoint. Any
+request carrying a `shape` field is rejected with HTTP 400, including unknown
+values. This is a deliberate product decision for the current development
+stage: old content is not migrated, only refused.
 
 ## Heartbeat load signals
 
@@ -182,4 +199,7 @@ example `cpu`) are ignored by `load_metrics` and keep working as before.
   panics.
 - Tests in `crates/protocol/src/lib.rs` cover exact wire strings, round-trips,
   unknown-state rejection, all three load cases (missing/present/abnormal),
-  and the `stage1` constant mapping.
+  and the vocabulary constant mapping.
+- `crates/protocol/src/vocabulary.rs` tests cover all three legacy shape
+  values, unknown shape rejection, and `has_code` boolean projection; Hub tests
+  verify that the same rejections are surfaced on POST `/api/projects`.

@@ -4,7 +4,7 @@
 //! renamed. `payload` carries an ACP projection as `serde_json::Value` without
 //! wrapping it in a second layer of custom semantics.
 
-pub mod stage1;
+pub mod vocabulary;
 
 use std::error::Error;
 use std::fmt;
@@ -449,18 +449,18 @@ pub struct HelloPacket {
 /// state strings. Implementing serde here (in the same crate) keeps the wire
 /// spelling tied to `as_str`/`from_wire` instead of a second hardcoded table,
 /// and makes an unknown state a normal decode error rather than a panic.
-impl Serialize for stage1::TaskState {
+impl Serialize for vocabulary::TaskState {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
     }
 }
 
-impl<'de> Deserialize<'de> for stage1::TaskState {
+impl<'de> Deserialize<'de> for vocabulary::TaskState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
         match Self::from_wire(&value) {
             Some(state) => Ok(state),
-            None => Err(serde::de::Error::custom(stage1::UnknownStateError {
+            None => Err(serde::de::Error::custom(vocabulary::UnknownStateError {
                 kind: "task state",
                 value,
             })),
@@ -501,7 +501,7 @@ pub struct TaskStateReportPacket {
     pub execution_id: String,
     pub task_id: String,
     pub node_id: String,
-    pub state: stage1::TaskState,
+    pub state: vocabulary::TaskState,
     pub reason: Option<String>,
     pub output_json: Option<String>,
     pub finished_at: Option<i64>,
@@ -727,7 +727,7 @@ mod tests {
             execution_id: "exec-1".to_owned(),
             task_id: "task-1".to_owned(),
             node_id: "node-a".to_owned(),
-            state: stage1::TaskState::Running,
+            state: vocabulary::TaskState::Running,
             reason: None,
             output_json: None,
             finished_at: None,
@@ -1276,7 +1276,7 @@ mod tests {
 
     #[test]
     fn task_state_report_wire_tag_and_fields_round_trip() {
-        use stage1::{TaskState, TASK_STATE_FAILED, TASK_STATE_REVIEW};
+        use vocabulary::{TaskState, TASK_STATE_FAILED, TASK_STATE_REVIEW};
 
         let finished = TaskStateReportPacket {
             state: TaskState::from_wire(TASK_STATE_REVIEW).expect("review state"),
@@ -1433,7 +1433,7 @@ mod tests {
 
     #[test]
     fn stage1_wire_constants_and_task_state_mapping_are_shared() {
-        use stage1::{
+        use vocabulary::{
             TaskState, EXECUTION_STATE_DONE, EXECUTION_STATE_FAILED, EXECUTION_STATE_PENDING,
             EXECUTION_STATE_QUEUED, EXECUTION_STATE_REVIEW, EXECUTION_STATE_RUNNING,
             TASK_STATE_DONE, TASK_STATE_FAILED, TASK_STATE_PENDING, TASK_STATE_QUEUED,

@@ -1,4 +1,4 @@
-//! Stage 1 project / task / execution wire vocabulary.
+//! Foundry wire vocabulary: project flags, session states and execution states.
 //!
 //! These constants are the single source of truth for the strings persisted by
 //! storage, sent over the wire by the Hub/node, and mapped to labels by the UI.
@@ -6,12 +6,13 @@
 
 use std::fmt;
 
-/// Project layout: a single shared workspace.
-pub const PROJECT_SHAPE_CENTER: &str = "center";
-/// Project layout: each device mirrors the same workspace.
-pub const PROJECT_SHAPE_MIRROR: &str = "mirror";
-/// Project layout: every task gets an isolated workspace.
-pub const PROJECT_SHAPE_ISOLATED: &str = "isolated";
+/// Legacy project layouts retained only so the API can reject them with one
+/// stable message. They are never accepted as input and are not migrated.
+pub const LEGACY_PROJECT_SHAPES: [&str; 3] = ["center", "mirror", "isolated"];
+/// Stable rejection text for any legacy project-shape wire value.
+pub const LEGACY_PROJECT_SHAPE_REJECTED: &str = "旧项目形态已取消，请用 has_code 决定代码区开关";
+/// Stable rejection text for an unknown value in the removed `shape` field.
+pub const PROJECT_SHAPE_FIELD_REJECTED: &str = "shape 字段已取消，请用 has_code 决定代码区开关";
 
 /// Project is available for new tasks.
 pub const PROJECT_STATUS_ACTIVE: &str = "active";
@@ -59,39 +60,32 @@ impl fmt::Display for UnknownStateError {
 
 impl std::error::Error for UnknownStateError {}
 
-/// The three supported project layouts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectShape {
-    Center,
-    Mirror,
-    Isolated,
-}
-
-impl ProjectShape {
-    pub const ALL: [Self; 3] = [Self::Center, Self::Mirror, Self::Isolated];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Center => PROJECT_SHAPE_CENTER,
-            Self::Mirror => PROJECT_SHAPE_MIRROR,
-            Self::Isolated => PROJECT_SHAPE_ISOLATED,
-        }
-    }
-
-    pub fn from_wire(value: &str) -> Option<Self> {
-        match value {
-            PROJECT_SHAPE_CENTER => Some(Self::Center),
-            PROJECT_SHAPE_MIRROR => Some(Self::Mirror),
-            PROJECT_SHAPE_ISOLATED => Some(Self::Isolated),
-            _ => None,
-        }
+/// Reject a legacy project-shape wire value with the single stable message.
+pub fn reject_legacy_project_shape(value: &str) -> Result<(), String> {
+    if LEGACY_PROJECT_SHAPES.contains(&value) {
+        Err(format!("{LEGACY_PROJECT_SHAPE_REJECTED}: {value}"))
+    } else {
+        Ok(())
     }
 }
 
-impl fmt::Display for ProjectShape {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+/// Reject any value supplied through the removed `shape` request field.
+pub fn reject_project_shape_field(value: &str) -> Result<(), String> {
+    if LEGACY_PROJECT_SHAPES.contains(&value) {
+        Err(format!("{LEGACY_PROJECT_SHAPE_REJECTED}: {value}"))
+    } else {
+        Err(format!("{PROJECT_SHAPE_FIELD_REJECTED}: {value}"))
     }
+}
+
+/// Wire projection of the project code-area switch.
+pub fn has_code_wire_value(has_code: bool) -> bool {
+    has_code
+}
+
+/// True when `value` is one of the six task-state wire values used by `session.state`.
+pub fn is_session_task_state(value: &str) -> bool {
+    TaskState::from_wire(value).is_some()
 }
 
 /// Lifecycle status of a project row.
@@ -230,17 +224,6 @@ impl fmt::Display for ExecutionState {
     }
 }
 
-impl std::str::FromStr for ProjectShape {
-    type Err = UnknownStateError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::from_wire(value).ok_or_else(|| UnknownStateError {
-            kind: "project shape",
-            value: value.to_owned(),
-        })
-    }
-}
-
 impl std::str::FromStr for ProjectStatus {
     type Err = UnknownStateError;
 
@@ -281,11 +264,6 @@ mod tests {
 
     #[test]
     fn constants_are_distinct_single_source_values() {
-        let shapes = [
-            PROJECT_SHAPE_CENTER,
-            PROJECT_SHAPE_MIRROR,
-            PROJECT_SHAPE_ISOLATED,
-        ];
         let project_statuses = [PROJECT_STATUS_ACTIVE, PROJECT_STATUS_ARCHIVED];
         let task_states = [
             TASK_STATE_PENDING,
@@ -303,7 +281,7 @@ mod tests {
             EXECUTION_STATE_DONE,
             EXECUTION_STATE_FAILED,
         ];
-        assert_eq!(shapes, ["center", "mirror", "isolated"]);
+        assert_eq!(LEGACY_PROJECT_SHAPES, ["center", "mirror", "isolated"]);
         assert_eq!(project_statuses, ["active", "archived"]);
         assert_eq!(
             task_states,
@@ -315,23 +293,44 @@ mod tests {
     }
 
     #[test]
-    fn project_shape_round_trips_all_values() {
-        for shape in ProjectShape::ALL {
-            assert_eq!(ProjectShape::from_str(shape.as_str()), Ok(shape));
-            assert_eq!(ProjectShape::from_wire(&shape.to_string()), Some(shape));
+    fn legacy_project_shapes_are_all_rejected_with_one_message() {
+        for value in LEGACY_PROJECT_SHAPES {
+            let error = reject_legacy_project_shape(value)
+                .expect_err("legacy project shape must be rejected");
+            assert_eq!(error, format!("{LEGACY_PROJECT_SHAPE_REJECTED}: {value}"));
+            let field_error =
+                reject_project_shape_field(value).expect_err("legacy shape field must be rejected");
+            assert_eq!(
+                field_error,
+                format!("{LEGACY_PROJECT_SHAPE_REJECTED}: {value}")
+            );
         }
-        assert_eq!(ProjectShape::from_wire("shared"), None);
+        assert_eq!(reject_legacy_project_shape("shared"), Ok(()));
         assert_eq!(
-            ProjectShape::from_str("shared"),
-            Err(UnknownStateError {
-                kind: "project shape",
-                value: "shared".to_owned(),
-            })
+            reject_project_shape_field("triangle"),
+            Err(format!("{PROJECT_SHAPE_FIELD_REJECTED}: triangle"))
         );
-        assert!(ProjectShape::from_str("shared")
-            .expect_err("unknown shape")
-            .to_string()
-            .contains("shared"));
+        assert_eq!(has_code_wire_value(true), true);
+        assert_eq!(has_code_wire_value(false), false);
+        assert!(is_session_task_state(TASK_STATE_PENDING));
+        assert!(!is_session_task_state("cancelled"));
+    }
+
+    #[test]
+    fn task_state_all_has_exactly_six_distinct_literals() {
+        let states = TaskState::ALL;
+        assert_eq!(states.len(), 6);
+        assert_eq!(
+            [
+                states[0].as_str(),
+                states[1].as_str(),
+                states[2].as_str(),
+                states[3].as_str(),
+                states[4].as_str(),
+                states[5].as_str(),
+            ],
+            ["pending", "queued", "running", "review", "done", "failed"]
+        );
     }
 
     #[test]

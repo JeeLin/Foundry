@@ -3247,7 +3247,7 @@ done
         .expect("queue non-report frame");
         let report = next_task_report(&mut hub).await;
         assert_eq!(report.execution_id, "exec-directed");
-        assert_eq!(report.state, protocol::stage1::TaskState::Review);
+        assert_eq!(report.state, protocol::vocabulary::TaskState::Review);
     }
 
     #[tokio::test]
@@ -3278,7 +3278,7 @@ done
         assert_eq!(report.execution_id, "exec-directed");
         assert_eq!(report.task_id, "task-directed");
         assert_eq!(report.node_id, trusted_node_id);
-        assert_eq!(report.state, protocol::stage1::TaskState::Review);
+        assert_eq!(report.state, protocol::vocabulary::TaskState::Review);
         assert!(report
             .output_json
             .as_deref()
@@ -3308,7 +3308,7 @@ done
         .await
         .expect("dispatch rejected TaskAssign");
         let report = next_task_report(&mut hub).await;
-        assert_eq!(report.state, protocol::stage1::TaskState::Failed);
+        assert_eq!(report.state, protocol::vocabulary::TaskState::Failed);
         assert_eq!(report.output_json, None);
         assert!(report
             .reason
@@ -3351,7 +3351,7 @@ done
         .await
         .expect("dispatch runner-error TaskAssign");
         let report = next_task_report(&mut hub).await;
-        assert_eq!(report.state, protocol::stage1::TaskState::Failed);
+        assert_eq!(report.state, protocol::vocabulary::TaskState::Failed);
         assert!(report
             .reason
             .as_deref()
