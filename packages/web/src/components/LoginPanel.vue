@@ -1,10 +1,11 @@
+<script lang="ts">
+export type AuthMode = 'login' | 'setup'
+</script>
+
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { LOGIN_HINT, SETUP_TOKEN_FILE_HINT, SETUP_TOKEN_HINT } from '../api'
 import PasswordToggle from './PasswordToggle.vue'
-
-/** Auth surface the panel can open on; `setup` is the first-run form only. */
-export type AuthMode = 'login' | 'setup'
 
 const props = withDefaults(
   defineProps<{

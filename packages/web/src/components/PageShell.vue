@@ -1,3 +1,10 @@
+<script lang="ts">
+export interface SidebarConversation {
+  session_id: string
+  label: string
+}
+</script>
+
 <script setup lang="ts">
 import type { PageKey } from '../page-key'
 import { PAGE_KEYS, PAGE_LABELS } from '../page-key'
@@ -8,12 +15,6 @@ import type { Theme } from '../theme'
 import { THEMES, themeLabel } from '../theme'
 import type { ConversationEvent } from '../api'
 import PermissionPanel from './PermissionPanel.vue'
-
-/** One conversation row: `label` is the `agent @ device` shape the spec asks for. */
-export interface SidebarConversation {
-  session_id: string
-  label: string
-}
 
 interface Props {
   active: PageKey

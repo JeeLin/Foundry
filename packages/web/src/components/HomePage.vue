@@ -1,3 +1,20 @@
+<script lang="ts">
+export function formatHomeWait(seconds: number | null): string {
+  if (seconds === null) {
+    return '—'
+  }
+  if (seconds < 60) {
+    return `${seconds} 秒`
+  }
+  return `${Math.floor(seconds / 60)} 分`
+}
+
+export function formatHomeTime(value: number): string {
+  const date = new Date(value < 1_000_000_000_000 ? value * 1000 : value)
+  return Number.isNaN(date.getTime()) ? '—' : date.toISOString()
+}
+</script>
+
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { HomeCardView, HomeView, ProjectView } from '../api'
@@ -46,21 +63,6 @@ function submit(): void {
   draftError.value = undefined
   emit('submit', result.payload)
   prompt.value = ''
-}
-
-export function formatHomeWait(seconds: number | null): string {
-  if (seconds === null) {
-    return '—'
-  }
-  if (seconds < 60) {
-    return `${seconds} 秒`
-  }
-  return `${Math.floor(seconds / 60)} 分`
-}
-
-export function formatHomeTime(value: number): string {
-  const date = new Date(value < 1_000_000_000_000 ? value * 1000 : value)
-  return Number.isNaN(date.getTime()) ? '—' : date.toISOString()
 }
 
 function projectLabel(card: HomeCardView): string {

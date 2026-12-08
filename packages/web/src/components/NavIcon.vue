@@ -1,11 +1,13 @@
+<script lang="ts">
+export type NavIconName = 'home' | 'conversation' | 'agent' | 'device' | 'join'
+</script>
+
 <script setup lang="ts">
 /**
  * Sidebar glyphs. Kept as one component with a closed name union so a typo is a
  * type error instead of an invisible icon, and so stroke weight stays identical
  * across the rail (16px box, 1.5 stroke, no fills — the Linear/Vercel register).
  */
-export type NavIconName = 'home' | 'conversation' | 'agent' | 'device' | 'join'
-
 defineProps<{ name: NavIconName }>()
 </script>
 
