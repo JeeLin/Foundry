@@ -1,37 +1,22 @@
-# 环境档：资源库、环境声明与物化
+# 环境档：资源库、项目级 profile 与会话物化
 
-> **状态：提案（草案）。** 本文是 `DESIGN-v0.11.md` §5 的下沉细节，尚未实施。
-> 相关：`DESIGN-v0.11.md`、`capability-grant.md`、`stage3-git.md`、`stage3-asset.md`
+> 状态：本文按 v0.10.0 子任务 5/6 的已拍板设计更新。资源库与环境档的数据表见 [stage1-data.md](stage1-data.md)；本文描述的 CRUD API、物化器、三态判定与启动前动作**按 v0.10.0 设计，待实现确认**，不表示已经落地。
+> 相关：[stage1-execution.md](stage1-execution.md)、[stage1-api.md](stage1-api.md)、[DESIGN-v0.11.md](../DESIGN-v0.11.md)
 
-## 1. 要解决的问题
+## 1. 边界与命名
 
-一个任务能不能复现，取决于三件事：
+按 v0.10.0 设计，待实现确认：
 
-```text
-代码就位（代码区）   ← 已有设计
-agent 能起（扫描 + 握手） ← 已有设计
-agent 怎么配（模型 / MCP / 技能） ← 本文
-```
+- 这是一套「资源库 → 项目级环境档 → 会话工作目录」的单向物化机制，不做「同步」：没有「另一台设备上的目录」概念，也没有设备到 Hub 的回流。
+- 资源库是全局可复用资源；环境档挂在具体项目下；会话创建时可以选择一个环境档，node 在本次会话的隔离目录里物化。
+- 物化范围只在会话 worktree：`<root_path>/.worktrees/fd-<session_id>/`。项目根 `<root_path>/.foundry/` 不是物化目标，也不应因物化而出现。
+- 不改 agent 实现、不写 `if agent == "claude"` 这类分支；目录、文件与指路方式由 agent 支持清单里的 `workspace_config` 声明。支持清单编译进二进制，不联网更新。
 
-第三件现在是「用户自己在每台机器上配好」，于是**同一个任务在不同设备上跑出的结果不同**，
-而这台设备上「碰巧配对了」这件事没有任何记录。验收因此失去意义。
+## 2. 资源库四类资源
 
-## 2. 命名边界：这不是「同步」
+按 v0.10.0 设计，待实现确认：接口统一为 `GET/POST/DELETE /api/resources/{kind}`，`kind ∈ {provider, mcp, skill, config}`。`config` 对应可复用的 agent 配置片段（数据模型中的 `resource_config`）。
 
-一旦叫「同步」，就会立刻滑向「设备间文件传输 / 通用同步引擎」，那是 `PRODUCT.md` 的
-明确不做项。本文的机制是：
-
-> **任务级的环境声明 → Hub 编译成物化动作 → node 在工作目录里物化。**
-
-- 没有「另一台设备上的目录」这个概念，只有「Hub 上的资源库 + 项目里的引用」；
-- 不搬依赖目录（沿用 `PRODUCT.md` 的不做项）；
-- **物化是单向的**：Hub → 设备。设备上的改动不回流，要改就改资源库。
-
-## 3. 资源库（设置里统一管理）
-
-四类可复用资源，全局一份，项目引用。
-
-### 3.1 provider（模型提供商）
+### 2.1 provider
 
 | 字段 | 说明 |
 |---|---|
@@ -39,10 +24,10 @@ agent 怎么配（模型 / MCP / 技能） ← 本文
 | `name` | 展示名 |
 | `kind` | `openai` / `anthropic` / `openai_compatible` |
 | `base_url` | 上游地址 |
-| `credential_id` | 指向 `credential`，**不存明文** |
-| `default_model` | 可选 |
+| `credential_id` | 指向凭证，**不存明文** |
+| `default_model` | 可选默认模型 |
 
-### 3.2 mcp_server
+### 2.2 mcp
 
 | 字段 | 说明 |
 |---|---|
@@ -51,95 +36,84 @@ agent 怎么配（模型 / MCP / 技能） ← 本文
 | `transport` | `stdio` / `http` |
 | `command` / `args_json` | `stdio` 时必填 |
 | `url` | `http` 时必填 |
-| `credential_id` | 可选 |
-| `env_json` | 可选；**值里不许出现 secret 明文**，只许引用 |
+| `credential_id` | 可选凭证引用 |
+| `env_json` | 可选；值里不许出现 secret 明文，只许引用 |
 
-### 3.3 skill
+### 2.3 skill
 
 | 字段 | 说明 |
 |---|---|
 | `skill_id` | 主键 |
 | `name` | 展示名 |
 | `description` | 说明 |
-| `files_json` | 文件清单（相对路径 + sha256）；内容存内容区（`asset`）或内置模板 |
+| `files_json` | 相对路径 + sha256 清单；内容来自内容区或内置模板 |
 | `builtin` | 内置模板标记 |
 
-### 3.4 agent_config（配置片段）
+### 2.4 config
 
 | 字段 | 说明 |
 |---|---|
 | `config_id` | 主键 |
 | `agent_kind` | 适用 agent 类型，`*` 表示通用 |
 | `format` | `json` / `toml` / `text` |
-| `body` | 片段内容 |
+| `body` | 配置片段内容 |
 
-### 3.5 credential（四类共用）
+## 3. 凭证：只存指纹与 0600 文件
 
-```sql
-CREATE TABLE credential (
-  credential_id TEXT PRIMARY KEY,
-  name          TEXT NOT NULL,
-  kind          TEXT NOT NULL,          -- provider | mcp | remote | generic
-  username      TEXT,
-  secret_ref    TEXT NOT NULL,          -- 文件名，不存明文
-  fingerprint   TEXT NOT NULL,          -- sha256[:12]，API 只回这个
-  created_at    INTEGER NOT NULL
-);
-```
+按 v0.10.0 设计，待实现确认：
 
-文件落在 `<data_dir>/secrets/<credential_id>`，文件 `0600`、目录 `0700`。
-API 响应里**只有 `fingerprint`**；日志、轨迹、审计事件里**只有 `fingerprint`**。
+- 创建资源时如果带 secret，写入 `<data_dir>/secrets/<credential_id>`；文件权限 `0600`，目录权限 `0700`。
+- `credential` 表只保存 `secret_ref`（文件名）与 `fingerprint`，指纹格式为 `sha256[:12]`。明文 secret 不进数据库。
+- API 响应中的凭证信息**只有 `fingerprint`**；日志、审计事件、轨迹与物化产物里也只有指纹，不出现 secret 明文。
+- 创建带凭证的资源时写审计事件；删除资源时若仍被环境档引用，返回 `409` 并给出可读原因，不做静默解绑。
+- 明文只允许存在于 `0600` secret 文件与运行时内存 / agent 进程环境；不得写入 `.foundry/`、agent 配置目录、前端响应或持久化状态。
 
-## 4. 环境档（项目级引用）
+测试口径按 v0.10.0 设计，待实现确认：对响应体、日志、审计事件和物化产物做 secret 子串 `grep`，命中即失败。
 
-```sql
-CREATE TABLE env_profile (
-  profile_id   TEXT PRIMARY KEY,
-  project_id   TEXT NOT NULL,
-  name         TEXT NOT NULL,
-  agent_id     TEXT NOT NULL,           -- 指向支持清单里的 agent
-  provider_id  TEXT,
-  config_id    TEXT,
-  pre_actions_json TEXT,                -- 白名单启动前动作，见 §6
-  created_at   INTEGER NOT NULL,
-  updated_at   INTEGER NOT NULL
-);
+## 4. 项目级环境档
 
-CREATE TABLE env_profile_mcp (
-  profile_id TEXT NOT NULL,
-  mcp_id     TEXT NOT NULL,
-  PRIMARY KEY (profile_id, mcp_id)
-);
+按 v0.10.0 设计，待实现确认：
 
-CREATE TABLE env_profile_skill (
-  profile_id TEXT NOT NULL,
-  skill_id   TEXT NOT NULL,
-  PRIMARY KEY (profile_id, skill_id)
-);
-```
+- 环境档挂在 `project_id` 下，不做全局默认；一个项目可有多个环境档。
+- 环境档引用 provider、config、零或多个 mcp 与 skill。
+- 端点：`GET/POST /api/projects/{id}/profiles`、`PUT/DELETE /api/projects/{id}/profiles/{pid}`；写操作走审计。
+- 会话创建 body 增加可选 `profile_id?: string`。未选择 profile 时按当前设备原样运行，页面明确提示「本会话未声明环境，结果不可复现」。
+- 所有端点要求登录 cookie；项目级端点另做项目归属检查，未知项目返回可读的 `404`，归档项目不可写。
 
-- **项目级，不做全局默认。** 全局默认会变成「悄悄改变了所有任务」的隐藏变量。
-- 一个项目可有多个环境档；会话创建时选一个，**不选就是「用设备当前原样」**，
-  此时页面上明确标「本会话未声明环境，结果不可复现」。
+## 5. 物化范围与流程
 
-## 5. 物化：放在哪、agent 怎么读到
+### 5.1 只有会话 worktree 内的位置有效
 
-### 5.1 只有工作目录内的位置有效
+按 v0.10.0 设计，待实现确认：node 启动 agent 时的 `cwd` 是 `<root_path>/.worktrees/fd-<session_id>/`，agent 读不到 `cwd` 之外的东西。
 
-node 启动 agent 时的 `cwd` 是 `<root_path>/.worktrees/<session_id>/`。
-**agent 读不到 `cwd` 之外的任何东西**，所以：
+| 位置 | agent 能读到 | 是否物化目标 |
+|---|---|---|
+| `<root_path>/.foundry/` | 不能 | 否 |
+| `<root_path>/.worktrees/fd-<sid>/.foundry/` | 能 | 是 |
+| `<root_path>/.worktrees/fd-<sid>/<agent 配置目录>` | 能 | 是，按 `workspace_config` 放置 |
 
-| 位置 | agent 能读到 |
-|---|---|
-| `<root_path>/.foundry/`（项目根） | 不能，不在 `cwd` 内 |
-| `<root_path>/.worktrees/<sid>/.foundry/` | 能 |
+物化只在 `.worktrees/fd-<sid>/` 内发生；会话结束时随 worktree 一起清除。项目根不产生 `.foundry/`，其他会话的 worktree 不受影响。
 
-物化只在**会话工作目录内**发生，会话结束随 worktree 一起清掉，不留残留。
+### 5.2 物化步骤
 
-### 5.2 目录由 agent 决定
+按 v0.10.0 设计，待实现确认，物化器在 node 侧执行：
 
-不同 agent 认不同的目录名与文件名（`.claude/`、`CLAUDE.md`、`AGENTS.md`、自己的配置目录……）。
-**我们不自建适配器，也不在代码里写 `if agent == "claude"`。** 由支持清单声明：
+1. 解析所选环境档及其引用的资源。
+2. 在 `<worktree>/.foundry/profile.json` 写入本次会话归属（骨架由执行链路先写，见 [stage1-execution.md](stage1-execution.md)），并填入所选 `profile_id`；不写任何 secret。
+3. 生成 `<worktree>/.foundry/skills/...` 技能文件副本。
+4. 按 `workspace_config.dirs` / `workspace_config.files` 放置目录与文件。
+5. 按 `workspace_config.entry` 指路：
+   - `auto`：到此为止，agent 自己会读；
+   - `prompt`：首条提示追加「配置与技能在工作目录，请先读」；
+   - `arg`：启动参数追加 `--config <worktree>/.foundry`。
+6. `workspace_config.env` 声明需要环境变量指路的项目；值只引用凭证或运行时注入，不落明文。
+7. 将物化结果三态写入执行记录（见第 6 节）。
+
+物化是单向覆盖：重新物化以资源库内容覆盖工作目录副本，设备侧改动不回流。物化产物里 grep 不到 secret。
+
+## 6. `workspace_config` 三态
+
+按 v0.10.0 设计，待实现确认：支持清单中的 agent 声明形如：
 
 ```toml
 [[agent]]
@@ -147,95 +121,62 @@ id   = "claude-agent-acp"
 kind = "acp"
 
 [agent.workspace_config]
-dirs  = [".claude"]                # 沙箱内要放的目录名
-files = ["CLAUDE.md", "AGENTS.md"] # 要写的文件名
+dirs  = [".claude"]                # 工作目录内要放的目录
+files = ["CLAUDE.md", "AGENTS.md"] # 要写的文件
 entry = "auto"                     # auto | prompt | arg
 env   = []                         # 需要环境变量指路的写这里
 ```
 
-物化器（node 侧）：
+三态写执行记录，页面用三色标签：
+
+| 状态 | 含义 | 标签 | 行为 |
+|---|---|---|---|
+| `已生效` | 物化后确认 agent 读取了配置（回读断言 / 日志验证） | 绿 | 允许声称配置生效 |
+| `已放置` | 已写入声明位置，但无法验证 agent 读取 | 黄 | 附「未验证」 |
+| `不支持` | 该 agent 声明里没有 `workspace_config` | 灰 | **不物化** |
+
+`不支持` 必须附固定文案：**「该 agent 未声明配置约定，未物化」**。不得把「文件放进去了」直接说成「agent 已用上」；缺少声明时也不得猜测一个目录去写。
+
+## 7. 启动前动作白名单
+
+按 v0.10.0 设计，待实现确认：
+
+- 启动前动作由 **node 在启动 ACP 之前执行**，退出码与耗时进执行轨迹；**不得交给 agent 自己跑**，否则等于给 agent terminal host capability，违反阶段 0 已拍板第 8 条。
+- 只允许白名单命令，例如：
+  ```text
+  npm ci
+  pnpm install --frozen-lockfile
+  pip install -r <file>
+  cargo fetch --locked
+  ```
+- 必须存在对应 lockfile，否则拒绝并给可读原因；白名单外命令一律拒绝，不提供「自定义命令」入口。
+- 动作失败按执行失败处理；不伪造进度，不把安装动作写成 agent 的自主行为。
+
+## 8. 端点汇总（最小集）
+
+按 v0.10.0 设计，待实现确认：
 
 ```text
-1. 生成 <worktree>/.foundry/profile.json   物化记录（审计用）
-2. 生成 <worktree>/.foundry/skills/...     技能文件副本
-3. 按 workspace_config.dirs / files 放置
-4. 按 entry 决定是否额外指路：
-   auto   → 到此为止，agent 自己会读
-   prompt → 首条提示里追加「配置与技能在工作目录，请先读」
-   arg    → 启动参数加 --config <worktree>/.foundry
-5. 记录物化结果（见 §5.3）
-```
-
-### 5.3 三态判定：不假设「放进去就生效」
-
-| 状态 | 含义 | 页面 |
-|---|---|---|
-| `已生效` | 物化后 agent 确实读取了（回读断言 / 日志验证） | 绿 |
-| `已放置` | 已写入声明位置，但无法验证它读了 | 黄，附「未验证」 |
-| `不支持` | 该 agent 声明里没有 `workspace_config` | 灰，**且不物化** |
-
-**第三态必须存在。** 否则我们会宣称「配好了」而 agent 根本没看——比不配更糟，
-因为用户会信任一个不成立的配置。
-
-> 取舍：支持清单编译进二进制、不联网更新，所以新 agent 的 `workspace_config`
-> 要靠一次版本发布来补。换来的是行为一致、可审计；代价是新 agent 支持慢一拍。
-
-## 6. 启动前动作（白名单）
-
-任务常常需要「依赖就位」。允许，但**只走白名单**：
-
-```text
-npm ci            （要求 lockfile 存在）
-pnpm install --frozen-lockfile
-pip install -r <file>
-cargo fetch --locked
-```
-
-- 必须带 lockfile，否则拒绝并给可读原因；
-- 记审计事件（命令、退出码、耗时）；
-- **不在白名单里的一律拒绝**，不做「自定义命令」入口。
-
-理由：不允许它跑，任务就只能指望「设备上碰巧装好了」——那比白名单更不可控。
-
-## 7. 两条硬约束
-
-1. **凭证永不物化。** provider key、MCP token 只存在于 node 内存与 agent 进程环境。
-   物化产物（`.foundry/` 与 agent 目录）里**不许出现任何 secret**。
-   必须有一条负样本用例钉住：物化后对产物做 `grep`，命中即失败。
-2. **物化单向。** 设备上的 agent 目录不回流。要改配置就改资源库。
-
-## 8. 端点（最小集）
-
-```text
-GET    /api/resources/providers           列表（只回 fingerprint）
-POST   /api/resources/providers           新建
-DELETE /api/resources/providers/{id}
-GET    /api/resources/mcp
-POST   /api/resources/mcp
-GET    /api/resources/skills
-POST   /api/resources/skills
-GET    /api/resources/configs
-POST   /api/resources/configs
+GET    /api/resources/{kind}                 # kind = provider | mcp | skill | config
+POST   /api/resources/{kind}
+DELETE /api/resources/{kind}/{resource_id}
 GET    /api/projects/{id}/profiles
 POST   /api/projects/{id}/profiles
 PUT    /api/projects/{id}/profiles/{pid}
 DELETE /api/projects/{id}/profiles/{pid}
 ```
 
-全部走登录 cookie + 项目归属检查；写操作进审计事件。
+会话创建沿用 `POST /api/sessions`，body 可带 `profile_id?: string`。全部端点要求登录 cookie；写操作进审计；凭证响应只有 `fingerprint`。
 
 ## 9. 测试面
 
-1. **物化位置**：断言只写在 `.worktrees/<sid>/` 内，`<root_path>/.foundry/` 不存在。
-2. **三态**：`workspace_config` 缺失时判 `不支持` 且**不物化**（负样本）。
-3. **凭证泄漏**：物化产物全目录 grep secret 子串，命中即红；日志与审计事件同样断言。
-4. **单向**：改设备上的物化文件后重新物化，产物被覆盖（行为即证据）。
-5. **白名单**：不在白名单的命令被拒且理由可读；白名单命令缺 lockfile 被拒。
+按 v0.10.0 设计，待实现确认，实现完成后应能验证：
+
+1. **物化位置**：产物只写在 `.worktrees/fd-<sid>/` 内，`<root_path>/.foundry/` 不存在。
+2. **三态**：`workspace_config` 缺失时判 `不支持`、不物化，并出现固定文案「该 agent 未声明配置约定，未物化」。
+3. **凭证泄漏**：物化产物全目录 `grep` secret 子串命中即失败；日志与审计事件同样断言。
+4. **单向覆盖**：改设备上的物化文件后重新物化，产物被资源库内容覆盖。
+5. **白名单**：白名单外命令被拒且理由可读；白名单命令缺 lockfile 被拒；动作由 node 执行、退出码与耗时进轨迹。
 6. **清理**：会话结束后 worktree 与物化产物都不存在。
-
-## 10. 分期
-
-本设计对应 `DESIGN-v0.11.md` 的 **D2.5**，必须早于代码区（D3）。
-
-理由：没有它，任务在设备上跑出的结果不可复现，后面所有「验收」都不成立——
-diff 对了也可能只是设备碰巧配对了。
+7. **引用保护**：被环境档引用的资源删除返回 `409` 且原因可读。
+8. 100% 行覆盖。
