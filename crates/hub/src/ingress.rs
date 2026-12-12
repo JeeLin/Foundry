@@ -30,6 +30,9 @@ const AGENT_SCAN_REJECTED: &str = "agent scan identity or signature rejected";
 /// sessions belonging to other devices.
 const SESSION_REJECTED: &str = "session report rejected";
 
+/// Event kind recorded for each applied task-state report.
+const TASK_STATE_REPORT_KIND: &str = "task_state_report";
+
 /// Version the Hub will update nodes to. The Hub and fdnode ship from the same
 /// workspace, so its own crate version is the target version.
 const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -107,8 +110,8 @@ fn update_phase_allows_request(
 }
 
 /// The single best-effort reader for device `meta_json`. Malformed JSON and
-/// non-object JSON degrade to an empty map (the legacy behaviour) but are now
-/// reported instead of being silently swallowed at every call site.
+/// non-object JSON degrade to an empty map and are reported instead of being
+/// silently swallowed at every call site.
 pub(crate) fn parse_meta_object(meta_json: &str) -> serde_json::Map<String, serde_json::Value> {
     match serde_json::from_str::<serde_json::Value>(meta_json) {
         Ok(serde_json::Value::Object(map)) => map,
@@ -125,7 +128,7 @@ pub(crate) fn parse_meta_object(meta_json: &str) -> serde_json::Map<String, serd
 
 /// Read `update_phase` from a parsed device meta object. A missing or
 /// non-string key is treated as `idle` so a bad stored value can never wedge
-/// updates permanently; the caller never panics on legacy data.
+/// updates permanently; the caller never panics on malformed data.
 fn meta_update_phase(meta: &serde_json::Map<String, serde_json::Value>) -> String {
     meta.get("update_phase")
         .and_then(serde_json::Value::as_str)
@@ -486,6 +489,7 @@ enum CommandDecision {
     AgentScan(AgentScanReportPacket),
     SessionEvent(SessionEventReport),
     SessionState(SessionStateReport),
+    TaskState(TaskStateReport),
     UpdateStatus(UpdateStatusReport),
     Shutdown,
     Ignore,
@@ -509,6 +513,21 @@ struct SessionStateReport {
     node_id: String,
     session_id: String,
     state: String,
+}
+
+/// An execution report accepted from the registered node. `task_id` is the
+/// session id in the stage-1 model, so the write target is always the session
+/// the execution belonged to; the frame's `node_id` is only an unverified
+/// claim checked against the connection identity before any write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskStateReport {
+    node_id: String,
+    execution_id: String,
+    session_id: String,
+    state: protocol::vocabulary::TaskState,
+    reason: Option<String>,
+    output_json: Option<String>,
+    finished_at: Option<i64>,
 }
 
 /// An update-progress report accepted from the registered node. `node_id`
@@ -554,7 +573,61 @@ fn handle_session_state(
     if !session_owner_matches(storage, &report.session_id, &report.node_id) {
         return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
     }
-    storage.update_session_state(&report.session_id, &report.state)?;
+    // storage::update_session_state refuses to move a session out of a
+    // terminal state (done/failed): a late or out-of-order report lands
+    // here as `false` and is rejected instead of regressing the session.
+    if !storage.update_session_state(&report.session_id, &report.state)? {
+        return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+    }
+    Ok(())
+}
+
+/// Apply a task execution report to its execution row and the authoritative
+/// session state. The execution must belong to the same node as the signed
+/// connection before anything is written. HTTP-created task sessions carry an
+/// empty `session.node_id`, so the execution row is the node-ownership truth
+/// for this path; plain session events still use `session_owner_matches`. The
+/// write is atomic
+/// (storage::apply_task_state_report) and guarded by the session's current
+/// state: a duplicate or out-of-order report after a terminal state matches
+/// no row and is rejected instead of regressing the session. A zero-row
+/// session update is likewise an error, never silent success.
+fn handle_task_state(report: &TaskStateReport, storage: &Storage) -> Result<(), IngressError> {
+    let execution = storage
+        .get_execution(&report.session_id, &report.execution_id)?
+        .ok_or_else(|| IngressError::Unauthorized(SESSION_REJECTED.into()))?;
+    if execution.node_id != report.node_id {
+        return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+    }
+    let session = storage
+        .get_session(&report.session_id)?
+        .ok_or_else(|| IngressError::Unauthorized(SESSION_REJECTED.into()))?;
+    let expected = session
+        .state
+        .clone()
+        .ok_or_else(|| IngressError::Unauthorized(SESSION_REJECTED.into()))?;
+    let state = report.state.as_str();
+    let payload = serde_json::json!({
+        "execution_id": report.execution_id,
+        "state": state,
+        "reason": report.reason,
+        "finished_at": report.finished_at,
+    })
+    .to_string();
+    let applied = storage.apply_task_state_report(&storage::TaskStateReport {
+        session_id: report.session_id.clone(),
+        expected_state: expected,
+        execution_id: report.execution_id.clone(),
+        state: state.to_owned(),
+        reason: report.reason.clone(),
+        output_json: report.output_json.clone(),
+        finished_at: report.finished_at,
+        kind: TASK_STATE_REPORT_KIND.to_owned(),
+        payload_json: payload,
+    })?;
+    if !applied {
+        return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+    }
     Ok(())
 }
 
@@ -562,7 +635,7 @@ fn handle_session_state(
 /// The node identity was already verified in `decide_command`; this function
 /// only merges the two update keys and preserves all other metadata. A
 /// missing/malformed stored value is replaced with an empty object, so a bad
-/// legacy value cannot block status writes or crash the ingress.
+/// value cannot block status writes or crash the ingress.
 fn handle_update_status(
     report: &UpdateStatusReport,
     storage: &Storage,
@@ -653,6 +726,23 @@ fn decide_command(
                 state,
             }))
         }
+        Ok(Command::TaskStateReport(packet)) => {
+            let Some(node_id) = registered.clone() else {
+                return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+            };
+            if !packet.node_id_matches(&node_id) {
+                return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+            }
+            Ok(CommandDecision::TaskState(TaskStateReport {
+                node_id,
+                execution_id: packet.execution_id,
+                session_id: packet.task_id,
+                state: packet.state,
+                reason: packet.reason,
+                output_json: packet.output_json,
+                finished_at: packet.finished_at,
+            }))
+        }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
         // UpdateStatus is node → Hub. The frame's self-reported node_id is
         // checked against the identity established at hello: a mismatch is
@@ -684,7 +774,6 @@ fn decide_command(
         // the "unknown message does not crash" contract.
         Ok(Command::UpdateRequest { .. })
         | Ok(Command::TaskAssign(_))
-        | Ok(Command::TaskStateReport(_))
         | Ok(Command::ProjectArchiveAck { .. }) => Ok(CommandDecision::Ignore),
         // A node sending one to the Hub is ignored rather than treated as
         // fatal, matching the "unknown message does not crash" contract.
@@ -742,6 +831,10 @@ pub fn handle_command(
         }
         CommandDecision::SessionState(report) => {
             handle_session_state(&report, storage)?;
+            Ok((None, false))
+        }
+        CommandDecision::TaskState(report) => {
+            handle_task_state(&report, storage)?;
             Ok((None, false))
         }
         CommandDecision::UpdateStatus(report) => {
@@ -823,6 +916,14 @@ impl StorageActor {
             CommandDecision::SessionState(report) => {
                 self.apply(move |storage| {
                     handle_session_state(&report, storage)?;
+                    Ok(String::new())
+                })
+                .await?;
+                Ok((None, false))
+            }
+            CommandDecision::TaskState(report) => {
+                self.apply(move |storage| {
+                    handle_task_state(&report, storage)?;
                     Ok(String::new())
                 })
                 .await?;
@@ -1207,7 +1308,7 @@ mod tests {
         );
         assert!(
             update_phase_allows_request("committed", None, HUB_VERSION),
-            "a legacy committed record has no evidence it targeted this Hub version"
+            "a committed record has no evidence it targeted this Hub version"
         );
         for phase in [
             "requested",
@@ -1283,7 +1384,7 @@ mod tests {
             origin: "fd_created".to_owned(),
             title: Some("first question".to_owned()),
             cwd: "/workspace".to_owned(),
-            state: "Idle".to_owned(),
+            state: None,
             created_at: 100,
             last_seq: 0,
             project_id: None,
@@ -1294,6 +1395,7 @@ mod tests {
             failure_reason: None,
             allowed_node_ids_json: None,
             allowed_agent_ids_json: None,
+            profile_id: None,
             current_execution_id: None,
             updated_at: None,
         }
@@ -2087,8 +2189,9 @@ mod tests {
                 .get_session("own")
                 .expect("get own")
                 .expect("own exists")
-                .state,
-            "Running"
+                .state
+                .as_deref(),
+            Some("Running")
         );
 
         // A node cannot claim another device's session even if it knows the
@@ -2120,8 +2223,9 @@ mod tests {
                 .get_session("other")
                 .expect("get other")
                 .expect("other exists")
-                .state,
-            "Idle"
+                .state
+                .as_deref(),
+            None
         );
 
         // An unknown session must not be auto-created by a report.
@@ -2459,7 +2563,7 @@ mod tests {
         let mut registered = Some(node.clone());
         let now = now_millis().expect("clock");
 
-        // A legacy `requested` without a timestamp cannot be proven stale.
+        // An un-timestamped `requested` cannot be proven stale.
         set_device_meta(
             &storage,
             &node,
@@ -2757,8 +2861,9 @@ mod tests {
                 .get_session("s")
                 .expect("get actor session")
                 .expect("actor session exists")
-                .state,
-            "Running"
+                .state
+                .as_deref(),
+            Some("Running")
         );
 
         // A heartbeat without a prior hello must be rejected by the actor too.

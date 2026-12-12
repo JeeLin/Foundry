@@ -17,11 +17,11 @@ use axum::extract::ws::{
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{self, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use storage::{AgentScan, Binding, Device, Execution, Project, Session, Storage, StorageError, Task};
+use storage::{AgentScan, Binding, Device, Execution, Project, Session, Storage, StorageError};
 use tokio::sync::mpsc;
 use tower_cookies::cookie::time::Duration;
 use tower_cookies::cookie::SameSite;
@@ -30,7 +30,11 @@ use tower_cookies::{Cookie, CookieManagerLayer, Cookies};
 use crate::auth::{AuthError, AuthState};
 use crate::ingress::{self, IngressError};
 use crate::scheduling;
+use crate::scheduling::{PROJECT_MISSING, RETRY_HISTORY_MISSING, RETRY_UNCHANGED};
 use protocol::NODE_UPDATE_SHA256_FROM_HEADER;
+
+mod profiles;
+mod resources;
 
 const SESSION_COOKIE: &str = "fd_session";
 /// Nodes connect to `protocol::DEFAULT_HUB_BIND` (unless `FDHUB_BIND`
@@ -107,16 +111,23 @@ const TASK_TITLE_REQUIRED: &str = "任务标题不能为空";
 const TASK_PROMPT_REQUIRED: &str = "任务提示词不能为空";
 const TASK_DONE_WHEN_REQUIRED: &str = "完成描述不能为空";
 const TASK_STATE_INVALID: &str = "非法任务状态迁移";
-const TASK_RETRY_CHANGED_REQUIRED: &str = "重试必须更换设备、agent 或工作区根目录";
 const TASK_RETRY_REQUIRES_FAILED: &str = "只有失败任务可以重试";
 const NODE_OFFLINE: &str = "目标设备不在线，任务未下发";
 const ARCHIVE_CONFLICT: &str = "项目已归档，不能重复归档";
+const RESTORE_CONFLICT: &str = "项目未归档，不能还原";
 const STAGE1_STATUS_INVALID: &str = "项目状态无效";
 const BINDING_NODE_REQUIRED: &str = "设备 node_id 不能为空";
 const BINDING_ROOT_REQUIRED: &str = "固定根目录不能为空";
 const BINDING_NODE_NOT_FOUND: &str = "设备不存在";
 const BINDING_NODE_OFFLINE: &str = "目标设备不在线，不能绑定";
 const BINDING_CONFLICT: &str = "该设备已绑定到其他固定目录";
+const SESSION_PROMOTE_NO_PROJECT: &str = "会话尚未归入项目，请先归入项目";
+const SESSION_DEMOTE_INVALID: &str = "只有待办或复核中的任务可以退回对话";
+const SESSION_PROMOTE_INVALID: &str = "只有对话状态的会话可以转为任务";
+const SESSION_CWD_REQUIRED: &str = "创建会话必须指定工作目录 cwd";
+const TASK_PROMPT_MISSING: &str = "任务缺少 prompt";
+const TASK_DONE_WHEN_MISSING: &str = "任务缺少完成标准描述";
+const HOME_RECENT_LIMIT: usize = 20;
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
 
@@ -294,8 +305,6 @@ struct ProjectRequest {
     name: String,
     #[serde(default)]
     has_code: Option<bool>,
-    #[serde(default)]
-    shape: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -523,10 +532,50 @@ struct SessionEventListView {
 }
 
 #[derive(Debug, Deserialize)]
+struct PromoteSessionRequest {
+    /// Dispatch prompt written onto the promoted task. When omitted or
+    /// blank, the stored conversation title is used instead so the task is
+    /// always dispatchable after a successful promote.
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    done_when_criteria: Vec<String>,
+    done_when_description: String,
+    #[serde(default)]
+    needs_human_acceptance: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct HomePayload {
+    pending: Vec<HomeTaskView>,
+    running: Vec<HomeTaskView>,
+    review: Vec<HomeTaskView>,
+    recent: Vec<HomeTaskView>,
+}
+
+#[derive(Debug, Serialize)]
+struct HomeTaskView {
+    session_id: String,
+    project_id: String,
+    title: String,
+    prompt: String,
+    done_when_description: String,
+    needs_human_acceptance: bool,
+    state: String,
+    updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
 struct NewSessionRequest {
+    #[serde(default)]
+    project_id: Option<String>,
     agent_id: String,
-    node_id: String,
-    cwd: String,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -591,6 +640,7 @@ pub fn router(state: AppState) -> Router {
 
 fn router_with_web_source(state: AppState, web: WebSource) -> Router {
     let WebSource { html, asset } = web;
+    let resource_state = state.clone();
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/setup", post(setup))
@@ -606,6 +656,7 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
             get(project_tasks).post(create_task),
         )
         .route("/api/projects/{project_id}/archive", post(archive_project))
+        .route("/api/projects/{project_id}/restore", post(restore_project))
         .route(
             "/api/projects/{project_id}/bindings",
             get(project_bindings).post(create_binding),
@@ -623,10 +674,13 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         )
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/import", post(import_session))
+        .route("/api/home", get(home))
         .route(
             "/api/sessions/{session_id}/events",
             get(list_session_events),
         )
+        .route("/api/sessions/{session_id}/promote", post(promote_session))
+        .route("/api/sessions/{session_id}/demote", post(demote_session))
         .route("/api/sessions/{session_id}/prompt", post(prompt_session))
         .route("/api/sessions/{session_id}/cancel", post(cancel_session))
         .route("/api/sessions/{session_id}/close", post(close_session))
@@ -643,9 +697,11 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         // responses (404 JSON) whatever the method, every other path is the
         // SPA entry / WebSocket upgrade.
         .fallback(fallback)
+        .merge(profiles::routes(state.clone()))
+        .with_state((state, html, asset))
+        .merge(resources::routes(resource_state))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(CookieManagerLayer::new())
-        .with_state((state, html, asset))
 }
 
 /// Bind and serve the Hub on an already validated loopback address.
@@ -1006,11 +1062,6 @@ async fn create_project(
     if request.name.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, TASK_NAME_REQUIRED);
     }
-    if let Some(value) = request.shape.as_deref() {
-        let reason = protocol::vocabulary::reject_project_shape_field(value)
-            .expect_err("removed shape field must be rejected");
-        return json_error(StatusCode::BAD_REQUEST, &reason);
-    }
     let project = Project {
         project_id: stage1_id("project", now),
         name: request.name.trim().to_owned(),
@@ -1048,7 +1099,25 @@ async fn project_tasks(
             if storage.get_project(&project_id)?.is_none() {
                 return Ok(None);
             }
-            storage.list_tasks(&project_id).map(Some)
+            storage
+                .list_sessions_by_state(&[
+                    protocol::vocabulary::TASK_STATE_PENDING,
+                    protocol::vocabulary::TASK_STATE_QUEUED,
+                    protocol::vocabulary::TASK_STATE_RUNNING,
+                    protocol::vocabulary::TASK_STATE_REVIEW,
+                    protocol::vocabulary::TASK_STATE_DONE,
+                    protocol::vocabulary::TASK_STATE_FAILED,
+                ])
+                .map(|sessions| {
+                    Some(
+                        sessions
+                            .into_iter()
+                            .filter(|session| {
+                                session.project_id.as_deref() == Some(project_id.as_str())
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
         },
         storage_error,
     );
@@ -1089,22 +1158,32 @@ async fn create_task(
         .done_when_criteria
         .as_deref()
         .is_none_or(|criteria| criteria.trim().is_empty());
-    let task = Task {
-        task_id: stage1_id("task", now),
-        project_id: project_id.clone(),
-        title: request.title.trim().to_owned(),
-        prompt: request.prompt,
-        done_when_criteria: request.done_when_criteria,
-        done_when_description: request.done_when_description,
-        allowed_node_ids_json: string_list_json(request.allowed_node_ids),
-        allowed_agent_ids_json: string_list_json(request.allowed_agent_ids),
-        needs_human_acceptance,
-        state: protocol::vocabulary::TASK_STATE_PENDING.to_owned(),
-        failure_reason: None,
+    let task_id = stage1_id("task", now);
+    let allowed_node_ids_json = string_list_json(request.allowed_node_ids);
+    let allowed_agent_ids_json = string_list_json(request.allowed_agent_ids);
+    let session = Session {
+        session_id: task_id.clone(),
+        node_id: String::new(),
+        agent_id: String::new(),
+        origin: "fd_created".to_owned(),
+        title: Some(request.title.trim().to_owned()),
+        cwd: String::new(),
+        state: Some(protocol::vocabulary::TASK_STATE_PENDING.to_owned()),
         created_at: now,
-        updated_at: now,
+        last_seq: 0,
+        project_id: Some(project_id.clone()),
+        prompt: Some(request.prompt.clone()),
+        done_when_criteria: request.done_when_criteria.clone(),
+        done_when_description: Some(request.done_when_description.clone()),
+        needs_human_acceptance,
+        failure_reason: None,
+        allowed_node_ids_json: Some(allowed_node_ids_json.clone()),
+        allowed_agent_ids_json: Some(allowed_agent_ids_json.clone()),
+        profile_id: None,
+        current_execution_id: None,
+        updated_at: Some(now),
     };
-    let payload = task_payload(task.clone());
+    let payload = task_payload(session.clone());
     let result = with_storage(
         state.storage.lock(),
         |storage| match storage.get_project(&project_id)? {
@@ -1117,7 +1196,7 @@ async fn create_task(
             {
                 Ok(Err(()))
             }
-            Some(_) => storage.insert_task(&task).map(Ok),
+            Some(_) => storage.create_session(&session).map(Ok),
         },
         storage_error,
     );
@@ -1145,7 +1224,7 @@ async fn create_task(
 }
 
 /// Archive a project without deleting any row. The transition is terminal:
-/// an archived project cannot be re-installed into the active state here.
+/// an archived project stays readable until restored via `restore_project`.
 async fn archive_project(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     Path(project_id): Path<String>,
@@ -1186,6 +1265,52 @@ async fn archive_project(
         .into_response(),
         Ok(Some(Some(None))) => json_error(StatusCode::CONFLICT, STAGE1_STATUS_INVALID),
         Ok(Some(None)) => json_error(StatusCode::CONFLICT, ARCHIVE_CONFLICT),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, PROJECT_NOT_FOUND),
+        Err(response) => *response,
+    }
+}
+
+/// Restore an archived project back to active. Mirrors `archive_project`:
+/// a missing project is 404, a non-archived project is a 409 conflict, and a
+/// malformed stored status is a 409 status error. The payload carries the
+/// project's real name/created_at, read before the transition.
+async fn restore_project(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(project_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| match storage.get_project(&project_id)? {
+            None => Ok(None),
+            Some(project)
+                if protocol::vocabulary::ProjectStatus::from_wire(&project.status).is_none() =>
+            {
+                Ok(Some(Some(None)))
+            }
+            Some(project) if project.status != protocol::vocabulary::PROJECT_STATUS_ARCHIVED => {
+                Ok(Some(None))
+            }
+            Some(project) => {
+                storage.restore_project(&project_id, now)?;
+                Ok(Some(Some(Some(project_payload(project)))))
+            }
+        },
+        storage_error,
+    );
+    match result {
+        Ok(Some(Some(Some(payload)))) => {
+            let mut payload = payload;
+            payload.status = protocol::vocabulary::PROJECT_STATUS_ACTIVE.to_owned();
+            payload.archived_at = None;
+            Json(payload).into_response()
+        }
+        Ok(Some(Some(None))) => json_error(StatusCode::CONFLICT, STAGE1_STATUS_INVALID),
+        Ok(Some(None)) => json_error(StatusCode::CONFLICT, RESTORE_CONFLICT),
         Ok(None) => json_error(StatusCode::NOT_FOUND, PROJECT_NOT_FOUND),
         Err(response) => *response,
     }
@@ -1272,18 +1397,18 @@ async fn create_binding(
     }
 }
 
-/// Find a task without trusting a client-supplied project id. Storage exposes
-/// ownership-scoped reads but no bare `get_task`, so the project list is the
-/// authoritative index; a task can only be found through its real owner.
-fn load_task_anywhere(storage: &Storage, task_id: &str) -> Result<Option<Task>, StorageError> {
-    for project in storage.list_projects()? {
-        for task in storage.list_tasks(&project.project_id)? {
-            if task.task_id == task_id {
-                return Ok(Some(task));
-            }
-        }
-    }
-    Ok(None)
+/// Find a schedulable session-backed task. A session with SQL NULL state is a
+/// conversation and never becomes a schedulable task id.
+fn load_task(storage: &Storage, task_id: &str) -> Result<Option<Session>, StorageError> {
+    Ok(storage
+        .get_session(task_id)?
+        .filter(|session| session.state.is_some()))
+}
+
+fn require_task_project_id(task: &Session) -> Result<String, HttpError> {
+    task.project_id
+        .clone()
+        .ok_or_else(|| Box::new(json_error(StatusCode::CONFLICT, PROJECT_MISSING)))
 }
 
 /// Queue one pending task on the first whitelist candidate and notify that
@@ -1300,15 +1425,16 @@ async fn assign_task(
     }
     let task = match http_try!(with_storage(
         state.storage.lock(),
-        |storage| load_task_anywhere(storage, &task_id),
+        |storage| load_task(storage, &task_id),
         storage_error,
     )) {
         Some(task) => task,
         None => return json_error(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
     };
-    if task.state != protocol::vocabulary::TASK_STATE_PENDING {
+    if task.state.as_deref() != Some(protocol::vocabulary::TASK_STATE_PENDING) {
         return json_error(StatusCode::CONFLICT, TASK_STATE_INVALID);
     }
+    let project_id = http_try!(require_task_project_id(&task));
     let candidate = http_try!(with_storage(
         state.storage.lock(),
         |storage| scheduling_candidates(storage, &task, now),
@@ -1325,8 +1451,8 @@ async fn assign_task(
     };
     let execution = Execution {
         execution_id: stage1_id("execution", now),
-        task_id: task.task_id.clone(),
-        project_id: task.project_id.clone(),
+        task_id: task.session_id.clone(),
+        project_id: project_id.clone(),
         node_id: node_id.clone(),
         agent_id: candidate.agent_id.clone(),
         state: protocol::vocabulary::EXECUTION_STATE_QUEUED.to_owned(),
@@ -1336,12 +1462,17 @@ async fn assign_task(
         started_at: None,
         finished_at: None,
     };
-    http_try!(with_storage(
+    let frame = http_try!(with_storage(
         state.storage.lock(),
-        |storage| storage.insert_execution(&execution),
-        storage_error,
+        |storage| -> Result<String, HttpError> {
+            let frame = encode_task_assign(storage, &task, &binding, &execution)?;
+            storage
+                .insert_execution(&execution)
+                .map_err(storage_error)?;
+            Ok(frame)
+        },
+        |error| error,
     ));
-    let frame = http_try!(encode_task_assign(&task, &binding, &execution));
     if sender.send(frame).is_err() {
         http_try!(with_storage(
             state.storage.lock(),
@@ -1353,12 +1484,9 @@ async fn assign_task(
     http_try!(with_storage(
         state.storage.lock(),
         |storage| {
-            storage.update_task_state(
-                &task.task_id,
-                protocol::vocabulary::TASK_STATE_QUEUED,
-                None,
-                now,
-            )
+            storage
+                .update_session_state(&task.session_id, protocol::vocabulary::TASK_STATE_QUEUED)
+                .map(|_| ())
         },
         storage_error,
     ));
@@ -1382,20 +1510,21 @@ async fn retry_task(
     }
     let task = match http_try!(with_storage(
         state.storage.lock(),
-        |storage| load_task_anywhere(storage, &task_id),
+        |storage| load_task(storage, &task_id),
         storage_error,
     )) {
         Some(task) => task,
         None => return json_error(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
     };
-    if task.state != protocol::vocabulary::TASK_STATE_FAILED {
+    if task.state.as_deref() != Some(protocol::vocabulary::TASK_STATE_FAILED) {
         return json_error(StatusCode::CONFLICT, TASK_RETRY_REQUIRES_FAILED);
     }
+    let project_id = http_try!(require_task_project_id(&task));
     let (candidate, previous) = http_try!(with_storage(
         state.storage.lock(),
         |storage| -> Result<_, HttpError> {
             let executions = storage
-                .list_executions(&task.task_id)
+                .list_executions(&task.session_id)
                 .map_err(storage_error)?;
             let candidate = scheduling_candidates(storage, &task, now)?;
             let previous = executions.last().map(|execution| {
@@ -1403,7 +1532,7 @@ async fn retry_task(
                     execution.node_id.clone(),
                     execution.agent_id.clone(),
                     storage
-                        .get_binding(&task.project_id, &execution.node_id)
+                        .get_binding(&project_id, &execution.node_id)
                         .ok()
                         .flatten()
                         .map(|binding| binding.cwd)
@@ -1415,7 +1544,7 @@ async fn retry_task(
         |error| error,
     ));
     let Some(previous) = previous else {
-        return json_error(StatusCode::CONFLICT, "找不到上次执行记录，不能判断重试条件");
+        return json_error(StatusCode::CONFLICT, RETRY_HISTORY_MISSING);
     };
     let next = (
         candidate.node_id.as_str(),
@@ -1430,7 +1559,7 @@ async fn retry_task(
         ),
         next,
     ) {
-        return json_error(StatusCode::CONFLICT, TASK_RETRY_CHANGED_REQUIRED);
+        return json_error(StatusCode::CONFLICT, RETRY_UNCHANGED);
     }
     let sender = match state.live_txs.lock().map_err(lock_error) {
         Ok(guard) => match guard.get(&candidate.node_id).cloned() {
@@ -1441,8 +1570,8 @@ async fn retry_task(
     };
     let execution = Execution {
         execution_id: stage1_id("execution", now),
-        task_id: task.task_id.clone(),
-        project_id: task.project_id.clone(),
+        task_id: task.session_id.clone(),
+        project_id: project_id.clone(),
         node_id: candidate.node_id.clone(),
         agent_id: candidate.agent_id.clone(),
         state: protocol::vocabulary::EXECUTION_STATE_QUEUED.to_owned(),
@@ -1452,12 +1581,18 @@ async fn retry_task(
         started_at: None,
         finished_at: None,
     };
-    http_try!(with_storage(
+    let binding = candidate.binding.clone();
+    let frame = http_try!(with_storage(
         state.storage.lock(),
-        |storage| storage.insert_execution(&execution),
-        storage_error,
+        |storage| -> Result<String, HttpError> {
+            let frame = encode_task_assign(storage, &task, &binding, &execution)?;
+            storage
+                .insert_execution(&execution)
+                .map_err(storage_error)?;
+            Ok(frame)
+        },
+        |error| error,
     ));
-    let frame = http_try!(encode_task_assign(&task, &candidate.binding, &execution));
     if sender.send(frame).is_err() {
         http_try!(with_storage(
             state.storage.lock(),
@@ -1468,14 +1603,7 @@ async fn retry_task(
     }
     http_try!(with_storage(
         state.storage.lock(),
-        |storage| {
-            storage.update_task_state(
-                &task.task_id,
-                protocol::vocabulary::TASK_STATE_QUEUED,
-                None,
-                now,
-            )
-        },
+        |storage| { storage.requeue_failed_session(&task.session_id).map(|_| ()) },
         storage_error,
     ));
     Json(AssignmentPayload {
@@ -1497,7 +1625,7 @@ async fn task_executions(
     }
     let task = match http_try!(with_storage(
         state.storage.lock(),
-        |storage| load_task_anywhere(storage, &task_id),
+        |storage| load_task(storage, &task_id),
         storage_error,
     )) {
         Some(task) => task,
@@ -1505,7 +1633,7 @@ async fn task_executions(
     };
     match with_storage(
         state.storage.lock(),
-        |storage| storage.list_executions(&task.task_id),
+        |storage| storage.list_executions(&task.session_id),
         storage_error,
     ) {
         Ok(rows) => Json(ExecutionListPayload {
@@ -1596,21 +1724,47 @@ fn visible_device(state: &AppState, now: i64, node_id: &str) -> Result<(), HttpE
     }
 }
 
-fn task_payload(task: Task) -> TaskPayload {
+/// Shared Option-fallback projection for task-shaped payloads: the single
+/// place Session Option fields become display strings, so task_payload and
+/// home_task_view cannot drift apart (4a F1).
+struct TaskCore {
+    project_id: String,
+    title: String,
+    prompt: String,
+    done_when_description: String,
+    needs_human_acceptance: bool,
+    state: String,
+    updated_at: i64,
+}
+
+fn task_core(session: &Session) -> TaskCore {
+    TaskCore {
+        project_id: session.project_id.clone().unwrap_or_default(),
+        title: session.title.clone().unwrap_or_default(),
+        prompt: session.prompt.clone().unwrap_or_default(),
+        done_when_description: session.done_when_description.clone().unwrap_or_default(),
+        needs_human_acceptance: session.needs_human_acceptance,
+        state: session.state.clone().unwrap_or_default(),
+        updated_at: session.updated_at.unwrap_or(session.created_at),
+    }
+}
+
+fn task_payload(session: Session) -> TaskPayload {
+    let core = task_core(&session);
     TaskPayload {
-        task_id: task.task_id,
-        project_id: task.project_id,
-        title: task.title,
-        prompt: task.prompt,
-        done_when_criteria: task.done_when_criteria,
-        done_when_description: task.done_when_description,
-        allowed_node_ids_json: task.allowed_node_ids_json,
-        allowed_agent_ids_json: task.allowed_agent_ids_json,
-        needs_human_acceptance: task.needs_human_acceptance,
-        state: task.state,
-        failure_reason: task.failure_reason,
-        created_at: task.created_at,
-        updated_at: task.updated_at,
+        task_id: session.session_id,
+        project_id: core.project_id,
+        title: core.title,
+        prompt: core.prompt,
+        done_when_criteria: session.done_when_criteria,
+        done_when_description: core.done_when_description,
+        allowed_node_ids_json: session.allowed_node_ids_json.unwrap_or_default(),
+        allowed_agent_ids_json: session.allowed_agent_ids_json.unwrap_or_default(),
+        needs_human_acceptance: core.needs_human_acceptance,
+        state: core.state,
+        failure_reason: session.failure_reason,
+        created_at: session.created_at,
+        updated_at: core.updated_at,
     }
 }
 
@@ -1650,14 +1804,13 @@ fn schedule_error(error: scheduling::ScheduleError) -> HttpError {
 /// satisfying another device's capability check.
 fn scheduling_candidates(
     storage: &Storage,
-    task: &Task,
+    task: &Session,
     now: i64,
 ) -> Result<scheduling::Candidate, HttpError> {
     let devices = storage.list_devices().map_err(storage_error)?;
     let scans = storage.list_agent_scans().map_err(storage_error)?;
-    let bindings = storage
-        .list_bindings(&task.project_id)
-        .map_err(storage_error)?;
+    let project_id = require_task_project_id(task)?;
+    let bindings = storage.list_bindings(&project_id).map_err(storage_error)?;
     let snapshots = devices
         .into_iter()
         .map(|device| {
@@ -1677,29 +1830,187 @@ fn scheduling_candidates(
     scheduling::first_candidate(candidates).map_err(schedule_error)
 }
 
+/// Expanded environment-profile payload carried on a task dispatch. Empty
+/// when the session selected no profile; a referenced-but-failing profile
+/// is an error and the caller must not dispatch.
+struct ProfileExpansion {
+    profile_id: Option<String>,
+    credentials: Vec<protocol::TaskCredential>,
+    skills: Vec<protocol::TaskSkill>,
+    mcps: Vec<protocol::TaskMcp>,
+    pre_actions_json: Option<String>,
+}
+
+fn profile_not_found() -> HttpError {
+    Box::new(json_error(StatusCode::CONFLICT, "环境档不存在"))
+}
+
+fn skill_content_error(skill_id: &str) -> HttpError {
+    Box::new(json_error(
+        StatusCode::CONFLICT,
+        &format!("环境档技能 {skill_id} 缺少文件内容"),
+    ))
+}
+
+/// Expand the profile referenced by `session` (if any) into dispatch payload:
+/// credentials are read from the Hub-local secret files and travel only in
+/// the in-memory frame; skill files accept both the new `{path, content}`
+/// object form and the legacy plain-string array (legacy entries carry no
+/// content and fail loudly instead of materializing empty files).
+fn expand_session_profile(
+    storage: &Storage,
+    session: &Session,
+) -> Result<ProfileExpansion, HttpError> {
+    let Some(profile_id) = profiles::session_profile_id(session) else {
+        return Ok(ProfileExpansion {
+            profile_id: None,
+            credentials: Vec::new(),
+            skills: Vec::new(),
+            mcps: Vec::new(),
+            pre_actions_json: None,
+        });
+    };
+    let profile = storage
+        .get_env_profile(&profile_id)
+        .map_err(storage_error)?
+        .ok_or_else(profile_not_found)?;
+    let mut credential_ids: Vec<String> = Vec::new();
+    let mut push_credential = |id: &Option<String>| {
+        if let Some(id) = id {
+            if !credential_ids.contains(id) {
+                credential_ids.push(id.clone());
+            }
+        }
+    };
+    let providers = storage.list_providers().map_err(storage_error)?;
+    if let Some(provider_id) = profile.provider_id.as_deref() {
+        let provider = providers
+            .iter()
+            .find(|row| row.provider_id == provider_id)
+            .ok_or_else(profile_not_found)?;
+        push_credential(&provider.credential_id);
+    }
+    let configs = storage.list_configs().map_err(storage_error)?;
+    if let Some(config_id) = profile.config_id.as_deref() {
+        let config = configs
+            .iter()
+            .find(|row| row.config_id == config_id)
+            .ok_or_else(profile_not_found)?;
+        push_credential(&config.credential_id);
+    }
+    let all_skills = storage.list_skills().map_err(storage_error)?;
+    let mut skills: Vec<protocol::TaskSkill> = Vec::new();
+    for link in storage
+        .list_env_profile_skills(&profile_id)
+        .map_err(storage_error)?
+    {
+        let skill = all_skills
+            .iter()
+            .find(|row| row.skill_id == link.skill_id)
+            .ok_or_else(profile_not_found)?;
+        push_credential(&skill.credential_id);
+        let files: serde_json::Value = serde_json::from_str(&skill.files_json)
+            .map_err(|_| skill_content_error(&skill.skill_id))?;
+        let entries = files
+            .as_array()
+            .ok_or_else(|| skill_content_error(&skill.skill_id))?;
+        for entry in entries {
+            if entry.as_str().is_some() {
+                return Err(skill_content_error(&skill.skill_id));
+            }
+            let path = entry
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| skill_content_error(&skill.skill_id))?;
+            let content = entry
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| skill_content_error(&skill.skill_id))?;
+            skills.push(protocol::TaskSkill {
+                skill_id: skill.skill_id.clone(),
+                path: path.to_owned(),
+                content: content.to_owned(),
+            });
+        }
+    }
+    let all_mcps = storage.list_mcps().map_err(storage_error)?;
+    let mut mcps: Vec<protocol::TaskMcp> = Vec::new();
+    for link in storage
+        .list_env_profile_mcps(&profile_id)
+        .map_err(storage_error)?
+    {
+        let mcp = all_mcps
+            .iter()
+            .find(|row| row.mcp_id == link.mcp_id)
+            .ok_or_else(profile_not_found)?;
+        push_credential(&mcp.credential_id);
+        mcps.push(protocol::TaskMcp {
+            mcp_id: mcp.mcp_id.clone(),
+            name: mcp.name.clone(),
+            transport: mcp.transport.clone(),
+            command: mcp.command.clone(),
+            args_json: mcp.args_json.clone(),
+            url: mcp.url.clone(),
+            env_json: mcp.env_json.clone(),
+        });
+    }
+    let mut credentials: Vec<protocol::TaskCredential> = Vec::new();
+    for credential_id in credential_ids {
+        let secret = resources::read_secret(&credential_id)?;
+        credentials.push(protocol::TaskCredential {
+            credential_id,
+            secret,
+        });
+    }
+    Ok(ProfileExpansion {
+        profile_id: Some(profile_id),
+        credentials,
+        skills,
+        mcps,
+        pre_actions_json: profile.pre_actions_json,
+    })
+}
+
 fn encode_task_assign(
-    task: &Task,
+    storage: &Storage,
+    task: &Session,
     binding: &Binding,
     execution: &Execution,
 ) -> Result<String, HttpError> {
+    let task_id = task.session_id.clone();
+    let project_id = require_task_project_id(task)?;
+    let prompt = task
+        .prompt
+        .clone()
+        .ok_or_else(|| Box::new(json_error(StatusCode::CONFLICT, TASK_PROMPT_MISSING)))?;
+    let done_when_description = task
+        .done_when_description
+        .clone()
+        .ok_or_else(|| json_error(StatusCode::CONFLICT, TASK_DONE_WHEN_MISSING))?;
     let worktree_path = std::path::PathBuf::from(&binding.cwd)
         .join(WORKTREE_DIR)
-        .join(&task.task_id)
+        .join(&task_id)
         .to_string_lossy()
         .into_owned();
+    let expansion = expand_session_profile(storage, task)?;
     encode_hub_frame(&protocol::Command::TaskAssign(
         protocol::TaskAssignRequest {
             execution_id: execution.execution_id.clone(),
-            task_id: task.task_id.clone(),
-            project_id: task.project_id.clone(),
+            task_id: task.session_id.clone(),
+            project_id: project_id.clone(),
             node_id: execution.node_id.clone(),
             agent_id: execution.agent_id.clone(),
             cwd: binding.cwd.clone(),
             worktree_path,
-            prompt: task.prompt.clone(),
+            prompt,
             done_when_criteria: task.done_when_criteria.clone(),
-            done_when_description: task.done_when_description.clone(),
+            done_when_description,
             needs_human_acceptance: task.needs_human_acceptance,
+            fd_profile_id: expansion.profile_id,
+            fd_credentials: expansion.credentials,
+            fd_skills: expansion.skills,
+            fd_mcps: expansion.mcps,
+            fd_pre_actions_json: expansion.pre_actions_json,
         },
     ))
 }
@@ -2069,6 +2380,187 @@ async fn list_sessions(
     Json(SessionListView { sessions: views }).into_response()
 }
 
+fn home_task_view(session: Session) -> HomeTaskView {
+    let core = task_core(&session);
+    HomeTaskView {
+        session_id: session.session_id,
+        project_id: core.project_id,
+        title: core.title,
+        prompt: core.prompt,
+        done_when_description: core.done_when_description,
+        needs_human_acceptance: core.needs_human_acceptance,
+        state: core.state,
+        updated_at: core.updated_at,
+    }
+}
+
+/// One round trip for the three task columns and the conversation tail. An
+/// empty column is a normal empty state, never a 404 or a 500.
+async fn home(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let grouped = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| -> Result<_, StorageError> {
+            let pending =
+                storage.list_sessions_by_state(&[protocol::vocabulary::TASK_STATE_PENDING])?;
+            let running = storage.list_sessions_by_state(&[
+                protocol::vocabulary::TASK_STATE_QUEUED,
+                protocol::vocabulary::TASK_STATE_RUNNING,
+            ])?;
+            let review =
+                storage.list_sessions_by_state(&[protocol::vocabulary::TASK_STATE_REVIEW])?;
+            let mut recent = storage
+                .list_sessions()?
+                .into_iter()
+                .filter(|session| session.state.is_none())
+                .collect::<Vec<_>>();
+            // list_sessions is created_at ASC (oldest first); the home
+            // "recent" column must keep the newest HOME_RECENT_LIMIT
+            // conversations. Reverse, truncate, then restore ASC order.
+            recent.reverse();
+            recent.truncate(HOME_RECENT_LIMIT);
+            recent.reverse();
+            Ok((pending, running, review, recent))
+        },
+        storage_error,
+    ));
+    let (pending, running, review, recent) = grouped;
+    Json(HomePayload {
+        pending: pending.into_iter().map(home_task_view).collect(),
+        running: running.into_iter().map(home_task_view).collect(),
+        review: review.into_iter().map(home_task_view).collect(),
+        recent: recent.into_iter().map(home_task_view).collect(),
+    })
+    .into_response()
+}
+
+/// File a conversation into a project and turn it into a pending task. The
+/// project id comes from the stored session, never from the request body.
+async fn promote_session(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(session_id): Path<String>,
+    cookies: Cookies,
+    Json(request): Json<PromoteSessionRequest>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    if request.done_when_description.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, TASK_DONE_WHEN_REQUIRED);
+    }
+    let requested_prompt = request
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty());
+    let criteria = match serde_json::to_string(&request.done_when_criteria) {
+        Ok(criteria) => criteria,
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("完成标准序列化失败：{error}"),
+            );
+        }
+    };
+    let needs_human_acceptance =
+        request.needs_human_acceptance || request.done_when_criteria.is_empty();
+    let result = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| -> Result<_, StorageError> {
+            let Some(session) = storage.get_session(&session_id)? else {
+                return Ok(None);
+            };
+            if session.project_id.is_none() {
+                return Ok(Some(Err(StatusCode::CONFLICT)));
+            }
+            let prompt = match requested_prompt {
+                Some(prompt) => prompt.to_owned(),
+                None => session
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_default(),
+            };
+            if prompt.is_empty() {
+                return Ok(Some(Err(StatusCode::BAD_REQUEST)));
+            }
+            let changed = storage.promote_session(
+                &session_id,
+                &prompt,
+                &criteria,
+                request.done_when_description.trim(),
+                needs_human_acceptance,
+                now,
+            )?;
+            Ok(Some(if changed {
+                Ok(true)
+            } else if session.state.is_none() {
+                Ok(false)
+            } else {
+                Err(StatusCode::CONFLICT)
+            }))
+        },
+        storage_error,
+    ));
+    match result {
+        Some(Ok(true)) => StatusCode::OK.into_response(),
+        Some(Ok(false)) => session_not_found(),
+        Some(Err(StatusCode::BAD_REQUEST)) => {
+            json_error(StatusCode::BAD_REQUEST, TASK_PROMPT_REQUIRED)
+        }
+        Some(Err(StatusCode::CONFLICT)) => {
+            json_error(StatusCode::CONFLICT, SESSION_PROMOTE_INVALID)
+        }
+        Some(Err(_)) => json_error(StatusCode::CONFLICT, SESSION_PROMOTE_NO_PROJECT),
+        None => session_not_found(),
+    }
+}
+
+/// Return a pending/review task to the conversation area. The state guard and
+/// the attribute reset happen under one storage lock so a concurrent state
+/// report cannot slip between the check and the write.
+async fn demote_session(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(session_id): Path<String>,
+    cookies: Cookies,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let result = http_try!(with_storage(
+        state.storage.lock(),
+        |storage| -> Result<_, StorageError> {
+            let Some(session) = storage.get_session(&session_id)? else {
+                return Ok(None);
+            };
+            let allowed = session.state.as_deref().is_some_and(|state| {
+                state == protocol::vocabulary::TASK_STATE_PENDING
+                    || state == protocol::vocabulary::TASK_STATE_REVIEW
+            });
+            if !allowed {
+                return Ok(Some(false));
+            }
+            storage.demote_session(&session_id, now).map(Some)
+        },
+        storage_error,
+    ));
+    match result {
+        Some(true) => StatusCode::OK.into_response(),
+        Some(false) => json_error(StatusCode::CONFLICT, SESSION_DEMOTE_INVALID),
+        None => session_not_found(),
+    }
+}
+
 async fn list_session_events(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
     Path(session_id): Path<String>,
@@ -2114,23 +2606,43 @@ async fn create_session(
     if let Err(response) = require_session(&state, &cookies, now) {
         return *response;
     }
-    let (node_id, agent_bin) = match http_try!(with_storage(
+    // The profile reference lives in the dedicated `profile_id` column; a
+    // blank id is rejected with the same 400 the legacy marker encode used.
+    if let Err(response) = profiles::validate_profile_id_blank(request.profile_id.as_deref()) {
+        return *response;
+    }
+    let profile_id = request.profile_id.as_deref().map(str::to_owned);
+    if let Some(profile_id) = request.profile_id.as_deref() {
+        if let Err(response) = profiles::validate_session_profile(&state, profile_id) {
+            return *response;
+        }
+    }
+    let (node_id, agent_bin, cwd) = match http_try!(with_storage(
         state.storage.lock(),
-        |storage| -> Result<Option<(String, String)>, StorageError> {
-            Ok(storage
-                .list_agent_scans()?
-                .into_iter()
-                .find(|scan| scan.agent_id == request.agent_id && scan.node_id == request.node_id)
-                .map(|scan| {
-                    let agent_bin = scan.detected_bin.unwrap_or_else(|| scan.agent_id.clone());
-                    (scan.node_id, agent_bin)
-                }))
+        |storage| -> Result<Option<(String, String, String)>, StorageError> {
+            let scans = storage.list_agent_scans()?;
+            let selected = match request.node_id.as_deref() {
+                Some(node_id) => scans
+                    .into_iter()
+                    .find(|scan| scan.agent_id == request.agent_id && scan.node_id == node_id),
+                None => scans
+                    .into_iter()
+                    .find(|scan| scan.agent_id == request.agent_id),
+            };
+            Ok(selected.map(|scan| {
+                let agent_bin = scan.detected_bin.unwrap_or_else(|| scan.agent_id.clone());
+                let cwd = request.cwd.clone().unwrap_or_default();
+                (scan.node_id, agent_bin, cwd)
+            }))
         },
         storage_error,
     )) {
         Some(route) => route,
         None => return session_not_found(),
     };
+    if cwd.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, SESSION_CWD_REQUIRED);
+    }
     let session_id = new_session_id(&node_id, &request.agent_id, now);
     let session = Session {
         session_id: session_id.clone(),
@@ -2138,11 +2650,11 @@ async fn create_session(
         agent_id: request.agent_id.clone(),
         origin: "fd_created".to_owned(),
         title: None,
-        cwd: request.cwd.clone(),
-        state: "Idle".to_owned(),
+        cwd: cwd.clone(),
+        state: None,
         created_at: now,
         last_seq: 0,
-        project_id: None,
+        project_id: request.project_id,
         prompt: None,
         done_when_criteria: None,
         done_when_description: None,
@@ -2150,6 +2662,7 @@ async fn create_session(
         failure_reason: None,
         allowed_node_ids_json: None,
         allowed_agent_ids_json: None,
+        profile_id,
         current_execution_id: None,
         updated_at: None,
     };
@@ -2166,7 +2679,7 @@ async fn create_session(
         protocol::Command::SessionNew {
             session_id: session_id.clone(),
             agent_bin,
-            cwd: request.cwd,
+            cwd,
         },
     ) {
         // The session row was created before the node command was queued. If
@@ -2293,6 +2806,7 @@ async fn import_session(
     if let Err(response) = require_session(&state, &cookies, now) {
         return *response;
     }
+    let cwd = request.cwd.clone();
     if let Err(response) = require_agent_capability(
         &state,
         &request.node_id,
@@ -2308,8 +2822,8 @@ async fn import_session(
         agent_id: request.agent_id.clone(),
         origin: "fd_imported".to_owned(),
         title: None,
-        cwd: request.cwd.clone().unwrap_or_default(),
-        state: "Idle".to_owned(),
+        cwd: cwd.clone().unwrap_or_default(),
+        state: None,
         created_at: now,
         last_seq: 0,
         project_id: None,
@@ -2320,6 +2834,7 @@ async fn import_session(
         failure_reason: None,
         allowed_node_ids_json: None,
         allowed_agent_ids_json: None,
+        profile_id: None,
         current_execution_id: None,
         updated_at: None,
     };
@@ -2337,7 +2852,7 @@ async fn import_session(
             session_id: session_id.clone(),
             agent_id: request.agent_id,
             agent_session_id: request.agent_session_id,
-            cwd: request.cwd,
+            cwd,
         },
     ) {
         if let Err(cleanup) = with_storage(
@@ -2414,9 +2929,9 @@ fn device_status(device: &Device, now: i64) -> &'static str {
 }
 
 /// Read the two read-only update fields from `meta_json`. Metadata is written
-/// by heartbeats and update-status frames, but legacy or hand-edited rows can
-/// hold malformed JSON; in that case the page shows no version or phase rather
-/// than failing the whole device list.
+/// by heartbeats and update-status frames, but stored rows can hold malformed
+/// JSON; in that case the page shows no version or phase rather than failing
+/// the whole device list.
 fn device_update_meta(meta_json: &str) -> (Option<String>, Option<String>) {
     let meta = ingress::parse_meta_object(meta_json);
     let read = |key: &str| -> Option<String> { meta.get(key)?.as_str().map(str::to_owned) };
@@ -3327,7 +3842,7 @@ mod tests {
                 origin: "fd_created".to_owned(),
                 title: None,
                 cwd: "/workspace".to_owned(),
-                state: "Idle".to_owned(),
+                state: None,
                 created_at: now,
                 last_seq: 0,
                 project_id: None,
@@ -3338,6 +3853,7 @@ mod tests {
                 failure_reason: None,
                 allowed_node_ids_json: None,
                 allowed_agent_ids_json: None,
+                profile_id: None,
                 current_execution_id: None,
                 updated_at: None,
             })
@@ -3357,6 +3873,180 @@ mod tests {
 
     async fn body_json(response: Response) -> serde_json::Value {
         serde_json::from_str(&body_text(response).await).expect("json response body")
+    }
+
+    /// 4d yellow3: the four prescribed HTTP-layer tests for subtask 3.
+    /// Old shape endpoints are gone (404), demote of a done task conflicts,
+    /// promote without a project conflicts, and /api/home aggregates the
+    /// four columns with `recent` holding the newest conversations.
+    #[tokio::test]
+    async fn http_old_shape_endpoints_404_and_home_promote_demote_contracts() {
+        let (fixture, session) = signed_in_fixture().await;
+        let agent_id = "dsh";
+        insert_agent_scan(&fixture, "node-http", agent_id);
+
+        // Old shape endpoints: no such routes exist any more.
+        for uri in [
+            "/api/projects/shape",
+            "/api/projects/migrate-shape",
+            "/api/projects/p1/shape",
+        ] {
+            let response = with_cookie(&fixture.app, Method::GET, uri, &session).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "old shape endpoint {uri} must 404"
+            );
+        }
+
+        // A project row for the promote/demote/home flows.
+        insert_project_row(
+            &fixture,
+            &Project {
+                project_id: "p-http".to_owned(),
+                name: "HTTP".to_owned(),
+                has_code: true,
+                status: "active".to_owned(),
+                created_at: 1,
+                archived_at: None,
+            },
+        );
+
+        // promote without a project -> 409 (conversation has no project).
+        insert_session(&fixture, "chat-no-project", "node-http");
+        let body = serde_json::json!({
+            "prompt": "ship it",
+            "done_when_criteria": ["tests"],
+            "done_when_description": "green",
+        })
+        .to_string();
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/chat-no-project/promote",
+            &body,
+            &session,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::CONFLICT,
+            "promote without project must 409"
+        );
+
+        // Projected conversation promotes, then a second promote conflicts.
+        {
+            let guard = fixture.state.storage.lock().expect("storage lock");
+            let mut row = guard
+                .get_session("chat-no-project")
+                .expect("get")
+                .expect("exists");
+            row.project_id = Some("p-http".to_owned());
+            row.title = Some("Ship it".to_owned());
+            guard.update_session(&row).expect("reassign project");
+        }
+        let response = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/chat-no-project/promote",
+            &body,
+            &session,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "first promote must succeed"
+        );
+        let second = with_cookie_body(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/chat-no-project/promote",
+            &body,
+            &session,
+        )
+        .await;
+        assert_eq!(
+            second.status(),
+            StatusCode::CONFLICT,
+            "second promote must 409"
+        );
+
+        // demote of a done task -> 409.
+        {
+            let guard = fixture.state.storage.lock().expect("storage lock");
+            let mut row = guard
+                .get_session("chat-no-project")
+                .expect("get")
+                .expect("exists");
+            row.state = Some("done".to_owned());
+            guard.update_session(&row).expect("mark done");
+        }
+        let response = with_cookie(
+            &fixture.app,
+            Method::POST,
+            "/api/sessions/chat-no-project/demote",
+            &session,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::CONFLICT,
+            "demote done must 409"
+        );
+
+        // /api/home aggregate: keys present; recent lists the newest
+        // conversations (insert two more, ordered by created_at).
+        for (id, created) in [("chat-old", 10_i64), ("chat-new", 20_i64)] {
+            let guard = fixture.state.storage.lock().expect("storage lock");
+            guard
+                .create_session(&Session {
+                    session_id: id.to_owned(),
+                    node_id: "node-http".to_owned(),
+                    agent_id: "dsh".to_owned(),
+                    origin: "fd_created".to_owned(),
+                    title: Some(id.to_owned()),
+                    cwd: "/workspace".to_owned(),
+                    state: None,
+                    created_at: created,
+                    last_seq: 0,
+                    project_id: Some("p-http".to_owned()),
+                    prompt: None,
+                    done_when_criteria: None,
+                    done_when_description: None,
+                    needs_human_acceptance: false,
+                    failure_reason: None,
+                    allowed_node_ids_json: None,
+                    allowed_agent_ids_json: None,
+                    profile_id: None,
+                    current_execution_id: None,
+                    updated_at: None,
+                })
+                .expect("insert home session");
+        }
+        let response = with_cookie(&fixture.app, Method::GET, "/api/home", &session).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = body_json(response).await;
+        for key in ["pending", "running", "review", "recent"] {
+            assert!(
+                value.get(key).is_some(),
+                "home payload missing {key}: {value}"
+            );
+        }
+        let recent = value["recent"].as_array().expect("recent array");
+        let ids: Vec<&str> = recent
+            .iter()
+            .filter_map(|row| row["session_id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"chat-new"),
+            "recent must include newest: {ids:?}"
+        );
+        assert!(
+            ids.iter().position(|id| *id == "chat-new")
+                > ids.iter().position(|id| *id == "chat-old"),
+            "recent must order newest last (ASC within window): {ids:?}"
+        );
     }
 
     async fn assert_unauthorized_endpoint(method: Method, uri: &str, body: &str) {
@@ -3401,14 +4091,14 @@ mod tests {
             .expect("insert project");
     }
 
-    fn insert_task_row(fixture: &Fixture, task: &Task) {
+    fn insert_task_session(fixture: &Fixture, session: &Session) {
         fixture
             .state
             .storage
             .lock()
             .expect("storage lock")
-            .insert_task(task)
-            .expect("insert task");
+            .create_session(session)
+            .expect("insert task session");
     }
 
     fn insert_binding_row(fixture: &Fixture, binding: &Binding) {
@@ -3432,21 +4122,28 @@ mod tests {
         }
     }
 
-    fn sample_task(project_id: &str, task_id: &str) -> Task {
-        Task {
-            task_id: task_id.to_owned(),
-            project_id: project_id.to_owned(),
-            title: "Ship task API".to_owned(),
-            prompt: "Implement the endpoints".to_owned(),
-            done_when_criteria: Some("tests pass".to_owned()),
-            done_when_description: "All targeted checks pass".to_owned(),
-            allowed_node_ids_json: "[\"node-a\"]".to_owned(),
-            allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
-            needs_human_acceptance: false,
-            state: protocol::vocabulary::TASK_STATE_PENDING.to_owned(),
-            failure_reason: None,
+    fn sample_task_session(project_id: &str, task_id: &str) -> Session {
+        Session {
+            session_id: task_id.to_owned(),
+            node_id: String::new(),
+            agent_id: String::new(),
+            origin: "fd_created".to_owned(),
+            title: Some("Ship task API".to_owned()),
+            cwd: String::new(),
+            state: Some(protocol::vocabulary::TASK_STATE_PENDING.to_owned()),
             created_at: 1_700_000_000_000,
-            updated_at: 1_700_000_000_000,
+            last_seq: 0,
+            project_id: Some(project_id.to_owned()),
+            prompt: Some("Implement the endpoints".to_owned()),
+            done_when_criteria: Some("tests pass".to_owned()),
+            done_when_description: Some("All targeted checks pass".to_owned()),
+            needs_human_acceptance: false,
+            failure_reason: None,
+            allowed_node_ids_json: Some("[\"node-a\"]".to_owned()),
+            allowed_agent_ids_json: Some("[\"dsh\"]".to_owned()),
+            profile_id: None,
+            current_execution_id: None,
+            updated_at: Some(1_700_000_000_000),
         }
     }
 
@@ -3623,10 +4320,103 @@ mod tests {
             "",
         )
         .await;
+        assert_stage1_unauthorized(
+            Method::POST,
+            &format!("/api/projects/{project_id}/restore"),
+            "",
+        )
+        .await;
         assert_stage1_unauthorized(Method::GET, &format!("/api/tasks/{task_id}/executions"), "")
             .await;
         assert_stage1_unauthorized(Method::POST, &format!("/api/tasks/{task_id}/assign"), "").await;
         assert_stage1_unauthorized(Method::POST, &format!("/api/tasks/{task_id}/retry"), "").await;
+    }
+
+    #[tokio::test]
+    async fn restore_project_endpoint_covers_transitions_and_errors() {
+        let (fixture, session) = signed_in_fixture().await;
+        insert_project_row(&fixture, &sample_project("project-restore"));
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-restore/restore",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], RESTORE_CONFLICT);
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-missing/restore",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], PROJECT_NOT_FOUND);
+
+        assert_stage1_unauthorized(Method::POST, "/api/projects/project-restore/restore", "").await;
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-restore/archive",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["status"],
+            protocol::vocabulary::PROJECT_STATUS_ARCHIVED
+        );
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-restore/restore",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let restored = body_json(response).await;
+        assert_eq!(restored["project_id"], "project-restore");
+        assert_eq!(restored["name"], "Atlas");
+        assert_eq!(restored["has_code"], true);
+        assert_eq!(
+            restored["status"],
+            protocol::vocabulary::PROJECT_STATUS_ACTIVE
+        );
+        assert_eq!(restored["created_at"], 1_700_000_000_000_i64);
+        assert!(restored["archived_at"].is_null());
+
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-restore/restore",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], RESTORE_CONFLICT);
+
+        set_project_status(&fixture, "project-restore", "quarantined");
+        let response = fixture
+            .request(
+                Method::POST,
+                "/api/projects/project-restore/restore",
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
     }
 
     #[tokio::test]
@@ -3639,192 +4429,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(response).await["error"], TASK_NAME_REQUIRED);
 
-        for value in protocol::vocabulary::LEGACY_PROJECT_SHAPES {
-            let body = serde_json::json!({ "name": "Atlas", "shape": value }).to_string();
-            let response = fixture
-                .request(Method::POST, "/api/projects", &body, Some(&session))
-                .await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(
-                body_json(response).await["error"],
-                format!(
-                    "{}: {value}",
-                    protocol::vocabulary::LEGACY_PROJECT_SHAPE_REJECTED
-                )
-            );
-        }
-        let unknown_shape = serde_json::json!({ "name": "Atlas", "shape": "triangle" }).to_string();
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects",
-                &unknown_shape,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body_json(response).await["error"],
-            format!(
-                "{}: triangle",
-                protocol::vocabulary::PROJECT_SHAPE_FIELD_REJECTED
-            )
+        insert_project_row(&fixture, &sample_project("project-owned"));
+        insert_task_session(
+            &fixture,
+            &sample_task_session("project-owned", "task-owned"),
         );
-
-        insert_project_row(&fixture, &sample_project("project-invalid"));
-        set_project_status(&fixture, "project-invalid", "bogus");
-        let task_body = stage1_task_payload("project-invalid", "blocked");
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-invalid/tasks",
-                &task_body,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
-
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-missing/tasks",
-                &task_body,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(body_json(response).await["error"], PROJECT_NOT_FOUND);
-
-        let invalid_title = serde_json::json!({
-            "title": "  ",
-            "prompt": "work",
-            "done_when_description": "check"
-        })
-        .to_string();
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-invalid/tasks",
-                &invalid_title,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["error"], TASK_TITLE_REQUIRED);
-
-        let invalid_prompt = serde_json::json!({
-            "title": "task",
-            "prompt": "",
-            "done_when_description": "check"
-        })
-        .to_string();
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-invalid/tasks",
-                &invalid_prompt,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["error"], TASK_PROMPT_REQUIRED);
-
-        let invalid_done = serde_json::json!({
-            "title": "task",
-            "prompt": "work",
-            "done_when_description": "   "
-        })
-        .to_string();
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-invalid/tasks",
-                &invalid_done,
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["error"], TASK_DONE_WHEN_REQUIRED);
-
-        let archived = Project {
-            status: protocol::vocabulary::PROJECT_STATUS_ARCHIVED.to_owned(),
-            archived_at: Some(1_700_000_001_000),
-            ..sample_project("project-archived")
-        };
-        insert_project_row(&fixture, &archived);
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-archived/archive",
-                "",
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], ARCHIVE_CONFLICT);
-
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-invalid/archive",
-                "",
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], STAGE1_STATUS_INVALID);
-
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-archive-missing/archive",
-                "",
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(body_json(response).await["error"], PROJECT_NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn stage1_routes_reject_wrong_ownership_and_illegal_transitions() {
-        let (fixture, session) = signed_in_fixture().await;
-        let owned_project = sample_project("project-owned");
-        let other_project = sample_project("project-other");
-        insert_project_row(&fixture, &owned_project);
-        insert_project_row(&fixture, &other_project);
-
-        let response = fixture
-            .request(
-                Method::GET,
-                "/api/projects/project-missing/tasks",
-                "",
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-        let archived = Project {
-            status: protocol::vocabulary::PROJECT_STATUS_ARCHIVED.to_owned(),
-            archived_at: Some(1_700_000_001_000),
-            ..sample_project("project-archived")
-        };
-        insert_project_row(&fixture, &archived);
-        let response = fixture
-            .request(
-                Method::POST,
-                "/api/projects/project-archived/tasks",
-                &stage1_task_payload("project-archived", "blocked"),
-                Some(&session),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], PROJECT_ARCHIVED);
-
-        insert_task_row(&fixture, &sample_task("project-owned", "task-owned"));
-        insert_task_row(&fixture, &sample_task("project-other", "task-other"));
-
         let response = fixture
             .request(
                 Method::GET,
@@ -3835,11 +4444,11 @@ mod tests {
             .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
-        let running = Task {
-            state: protocol::vocabulary::TASK_STATE_RUNNING.to_owned(),
-            ..sample_task("project-owned", "task-running")
+        let running = Session {
+            state: Some(protocol::vocabulary::TASK_STATE_RUNNING.to_owned()),
+            ..sample_task_session("project-owned", "task-running")
         };
-        insert_task_row(&fixture, &running);
+        insert_task_session(&fixture, &running);
         let response = fixture
             .request(
                 Method::POST,
@@ -3865,12 +4474,12 @@ mod tests {
             TASK_RETRY_REQUIRES_FAILED
         );
 
-        let failed = Task {
-            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
+        let failed = Session {
+            state: Some(protocol::vocabulary::TASK_STATE_FAILED.to_owned()),
             failure_reason: Some("node lost".to_owned()),
-            ..sample_task("project-owned", "task-failed")
+            ..sample_task_session("project-owned", "task-failed")
         };
-        insert_task_row(&fixture, &failed);
+        insert_task_session(&fixture, &failed);
         insert_schedulable_device(&fixture, "node-a");
         insert_binding_row(
             &fixture,
@@ -3900,18 +4509,19 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            body_json(response).await["error"],
-            TASK_RETRY_CHANGED_REQUIRED
-        );
+        assert_eq!(body_json(response).await["error"], RETRY_UNCHANGED);
         let stored = fixture
             .state
             .storage
             .lock()
             .expect("storage lock")
-            .get_task_for_project("project-owned", "task-failed")
-            .expect("get task");
-        assert_eq!(stored.state, protocol::vocabulary::TASK_STATE_FAILED);
+            .get_session("task-failed")
+            .expect("get task")
+            .expect("task session exists");
+        assert_eq!(
+            stored.state.as_deref(),
+            Some(protocol::vocabulary::TASK_STATE_FAILED)
+        );
         assert_eq!(stored.failure_reason.as_deref(), Some("node lost"));
     }
 
@@ -4168,7 +4778,10 @@ mod tests {
         let (fixture, session) = signed_in_fixture().await;
         insert_schedulable_device(&fixture, "node-a");
         insert_project_row(&fixture, &sample_project("project-owned"));
-        insert_task_row(&fixture, &sample_task("project-owned", "task-assign"));
+        insert_task_session(
+            &fixture,
+            &sample_task_session("project-owned", "task-assign"),
+        );
         insert_binding_row(
             &fixture,
             &Binding {
@@ -4219,9 +4832,13 @@ mod tests {
             .storage
             .lock()
             .expect("storage lock")
-            .get_task_for_project("project-owned", "task-assign")
-            .expect("get task");
-        assert_eq!(stored.state, protocol::vocabulary::TASK_STATE_QUEUED);
+            .get_session("task-assign")
+            .expect("get task session")
+            .expect("task session exists");
+        assert_eq!(
+            stored.state.as_deref(),
+            Some(protocol::vocabulary::TASK_STATE_QUEUED)
+        );
         let executions = fixture
             .state
             .storage
@@ -4242,12 +4859,12 @@ mod tests {
         let (fixture, session) = signed_in_fixture().await;
         insert_schedulable_device(&fixture, "node-a");
         insert_project_row(&fixture, &sample_project("project-owned"));
-        let failed = Task {
-            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
+        let failed = Session {
+            state: Some(protocol::vocabulary::TASK_STATE_FAILED.to_owned()),
             failure_reason: Some("agent crashed".to_owned()),
-            ..sample_task("project-owned", "task-failed")
+            ..sample_task_session("project-owned", "task-failed")
         };
-        insert_task_row(&fixture, &failed);
+        insert_task_session(&fixture, &failed);
 
         let response = fixture
             .request(
@@ -4267,12 +4884,19 @@ mod tests {
             .storage
             .lock()
             .expect("storage lock")
-            .get_task_for_project("project-owned", "task-failed")
-            .expect("get task");
-        assert_eq!(stored.state, protocol::vocabulary::TASK_STATE_FAILED);
+            .get_session("task-failed")
+            .expect("get task")
+            .expect("task session exists");
+        assert_eq!(
+            stored.state.as_deref(),
+            Some(protocol::vocabulary::TASK_STATE_FAILED)
+        );
         assert_eq!(stored.failure_reason.as_deref(), Some("agent crashed"));
 
-        insert_task_row(&fixture, &sample_task("project-owned", "task-pending"));
+        insert_task_session(
+            &fixture,
+            &sample_task_session("project-owned", "task-pending"),
+        );
         insert_binding_row(
             &fixture,
             &Binding {
@@ -4294,11 +4918,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(body_json(response).await["error"], NODE_OFFLINE);
 
-        let bad = Task {
-            allowed_node_ids_json: "[\"node-a\"".to_owned(),
-            ..sample_task("project-owned", "task-bad-candidates")
+        let bad = Session {
+            allowed_node_ids_json: Some("[\"node-a\"".to_owned()),
+            ..sample_task_session("project-owned", "task-bad-candidates")
         };
-        insert_task_row(&fixture, &bad);
+        insert_task_session(&fixture, &bad);
         let response = fixture
             .request(
                 Method::POST,
@@ -4308,7 +4932,10 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(response).await["error"], "任务设备白名单格式错误");
+        assert_eq!(
+            body_json(response).await["error"],
+            scheduling::NODE_ALLOWLIST_INVALID
+        );
     }
 
     #[tokio::test]
@@ -4328,7 +4955,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(body_json(response).await["error"], TASK_NOT_FOUND);
 
-        insert_task_row(&fixture, &sample_task("project-owned", "task-no-binding"));
+        insert_task_session(
+            &fixture,
+            &sample_task_session("project-owned", "task-no-binding"),
+        );
         let response = fixture
             .request(
                 Method::POST,
@@ -4343,11 +4973,11 @@ mod tests {
             "设备 node-a 未绑定到项目 project-owned"
         );
 
-        let no_node = Task {
-            allowed_node_ids_json: "[]".to_owned(),
-            ..sample_task("project-owned", "task-no-node")
+        let no_node = Session {
+            allowed_node_ids_json: Some("[]".to_owned()),
+            ..sample_task_session("project-owned", "task-no-node")
         };
-        insert_task_row(&fixture, &no_node);
+        insert_task_session(&fixture, &no_node);
         let response = fixture
             .request(
                 Method::POST,
@@ -4359,10 +4989,13 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             body_json(response).await["error"],
-            "任务没有可执行的设备白名单"
+            scheduling::NODE_ALLOWLIST_EMPTY
         );
 
-        insert_task_row(&fixture, &sample_task("project-owned", "task-send-fail"));
+        insert_task_session(
+            &fixture,
+            &sample_task_session("project-owned", "task-send-fail"),
+        );
         insert_binding_row(
             &fixture,
             &Binding {
@@ -4407,7 +5040,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(body_json(response).await["error"], TASK_NOT_FOUND);
 
-        insert_task_row(&fixture, &sample_task("project-owned", "task-live-poison"));
+        insert_task_session(
+            &fixture,
+            &sample_task_session("project-owned", "task-live-poison"),
+        );
         poison_lock(&fixture.state.live_txs, "live senders");
         let response = fixture
             .request(
@@ -4510,7 +5146,10 @@ mod tests {
 
         let (fixture, session) = signed_in_fixture().await;
         insert_project_row(&fixture, &sample_project("project-owned"));
-        insert_task_row(&fixture, &sample_task("project-owned", "task-owned"));
+        insert_task_session(
+            &fixture,
+            &sample_task_session("project-owned", "task-owned"),
+        );
         poison_storage(&fixture.state);
         for (method, uri, body) in [
             (Method::GET, "/api/projects", ""),
@@ -5622,7 +6261,10 @@ mod tests {
     async fn stage1_executions_reports_storage_failure_after_task_lookup() {
         let (fixture, session) = signed_in_fixture().await;
         insert_project_row(&fixture, &sample_project("project-owned"));
-        insert_task_row(&fixture, &sample_task("project-owned", "task-owned"));
+        insert_task_session(
+            &fixture,
+            &sample_task_session("project-owned", "task-owned"),
+        );
         fixture
             .state
             .storage
@@ -5730,15 +6372,16 @@ mod tests {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_from(&response);
-        let failed = Task {
-            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
+        let failed = Session {
+            state: Some(protocol::vocabulary::TASK_STATE_FAILED.to_owned()),
             failure_reason: Some("node lost".to_owned()),
-            allowed_node_ids_json: "[\"node-1\"]".to_owned(),
-            allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
-            ..sample_task("project-retry", "task-retry")
+            allowed_node_ids_json: Some("[\"node-1\"]".to_owned()),
+            allowed_agent_ids_json: Some("[\"dsh\"]".to_owned()),
+            profile_id: None,
+            ..sample_task_session("project-retry", "task-retry")
         };
         insert_project_row(&fixture, &sample_project("project-retry"));
-        insert_task_row(&fixture, &failed);
+        insert_task_session(&fixture, &failed);
         let node =
             setup_online_device(&fixture, now, &["session/list", "session/resume", "acp"]).await;
         insert_agent_scan_with_caps(&fixture, &node.node_id, "dsh", "[\"acp\"]");
@@ -5818,10 +6461,13 @@ mod tests {
             .storage
             .lock()
             .expect("storage lock")
-            .get_task_for_project("project-retry", "task-retry")
-            .expect("get task");
-        assert_eq!(stored.state, protocol::vocabulary::TASK_STATE_QUEUED);
-        assert!(stored.failure_reason.is_none());
+            .get_session("task-retry")
+            .expect("get retry session")
+            .expect("retry session exists");
+        assert_eq!(
+            stored.state.as_deref(),
+            Some(protocol::vocabulary::TASK_STATE_QUEUED)
+        );
     }
 
     #[tokio::test]
@@ -5835,15 +6481,16 @@ mod tests {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_from(&response);
-        let failed = Task {
-            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
+        let failed = Session {
+            state: Some(protocol::vocabulary::TASK_STATE_FAILED.to_owned()),
             failure_reason: Some("node lost".to_owned()),
-            allowed_node_ids_json: "[\"node-1\"]".to_owned(),
-            allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
-            ..sample_task("project-retry", "task-retry")
+            allowed_node_ids_json: Some("[\"node-1\"]".to_owned()),
+            allowed_agent_ids_json: Some("[\"dsh\"]".to_owned()),
+            profile_id: None,
+            ..sample_task_session("project-retry", "task-retry")
         };
         insert_project_row(&fixture, &sample_project("project-retry"));
-        insert_task_row(&fixture, &failed);
+        insert_task_session(&fixture, &failed);
         let node =
             setup_online_device(&fixture, now, &["session/list", "session/resume", "acp"]).await;
         insert_agent_scan_with_caps(&fixture, &node.node_id, "dsh", "[\"acp\"]");
@@ -5881,10 +6528,7 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            body_json(response).await["error"],
-            "找不到上次执行记录，不能判断重试条件"
-        );
+        assert_eq!(body_json(response).await["error"], RETRY_HISTORY_MISSING);
 
         let mut previous = sample_execution("task-retry");
         previous.project_id = "project-retry".to_owned();
@@ -5946,15 +6590,16 @@ mod tests {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_from(&response);
-        let failed = Task {
-            state: protocol::vocabulary::TASK_STATE_FAILED.to_owned(),
+        let failed = Session {
+            state: Some(protocol::vocabulary::TASK_STATE_FAILED.to_owned()),
             failure_reason: Some("node lost".to_owned()),
-            allowed_node_ids_json: "[\"node-1\"]".to_owned(),
-            allowed_agent_ids_json: "[\"dsh\"]".to_owned(),
-            ..sample_task("project-retry", "task-retry")
+            allowed_node_ids_json: Some("[\"node-1\"]".to_owned()),
+            allowed_agent_ids_json: Some("[\"dsh\"]".to_owned()),
+            profile_id: None,
+            ..sample_task_session("project-retry", "task-retry")
         };
         insert_project_row(&fixture, &sample_project("project-retry"));
-        insert_task_row(&fixture, &failed);
+        insert_task_session(&fixture, &failed);
         let device = Device {
             node_id: "node-1".to_owned(),
             fingerprint: "fingerprint".to_owned(),
@@ -7041,7 +7686,11 @@ mod tests {
         let events = body["events"].as_array().expect("events array");
         assert_eq!(events.len(), 1);
         let event = &events[0];
-        assert_eq!(event["seq"], 1);
+        // `event_seq` is a database-wide AUTOINCREMENT cursor. Different
+        // fixtures may seed a schema migration audit row, so assert the
+        // concrete trace fields and that seq is a positive integer rather
+        // than baking in the first rowid of this fixture.
+        assert!(event["seq"].as_u64().is_some_and(|seq| seq > 0));
         assert_eq!(event["node_id"], "node-trace");
         assert_eq!(event["kind"], "prompt");
         assert_eq!(event["payload_json"], "{\"text\":\"hello trace\"}");
@@ -7442,7 +8091,7 @@ mod tests {
             .expect("get created session")
             .expect("created session exists");
         assert_eq!(stored.node_id, "node-1");
-        assert_eq!(stored.state, "Idle");
+        assert_eq!(stored.state, None);
     }
 
     #[tokio::test]

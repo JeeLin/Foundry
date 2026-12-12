@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use crate::ingress;
 use protocol::{AgentState, CAPABILITY_ACP};
-use storage::{AgentScan, Binding, Device, Task};
+use storage::{AgentScan, Binding, Device, Session};
 
 /// A device plus the agent scans reported by that device at scheduling time.
 ///
@@ -46,6 +46,7 @@ pub const AGENT_ALLOWLIST_EMPTY: &str = "任务没有可执行的 agent 白名�
 pub const NODE_ALLOWLIST_INVALID: &str = "任务设备白名单格式错误";
 pub const AGENT_ALLOWLIST_INVALID: &str = "任务 agent 白名单格式错误";
 pub const NO_CANDIDATE: &str = "没有满足全部硬过滤条件的执行候选";
+pub const PROJECT_MISSING: &str = "任务缺少所属项目";
 pub const RETRY_UNCHANGED: &str = "重试必须更换设备、agent 或工作区根目录";
 pub const RETRY_HISTORY_MISSING: &str = "找不到上次执行记录，不能判断重试条件";
 pub const DEVICE_OFFLINE: &str = "设备不在线";
@@ -86,10 +87,35 @@ fn parse_allow_list(
     empty_reason: &'static str,
     invalid_reason: &'static str,
 ) -> Result<Vec<String>, ScheduleError> {
-    let values: Vec<String> =
-        serde_json::from_str(raw).map_err(|_| ScheduleError::NoCandidate {
-            reasons: vec![invalid_reason.to_owned()],
-        })?;
+    // A missing column never reaches here (callers pass ""); blank text and an
+    // empty array both mean "no whitelist configured". A single JSON object
+    // is legacy dirty data: the old environment-profile marker
+    // (`{"fd_profile_id":...}`) that create_session no longer writes (it
+    // stores the dedicated profile_id column now; storage backfills the
+    // legacy marker into that column on open). The object carries no
+    // whitelist restriction, so it expands to the empty reason instead of a
+    // misleading invalid — a defensive read, not a current write path.
+    if raw.trim().is_empty() {
+        return Err(ScheduleError::NoCandidate {
+            reasons: vec![empty_reason.to_owned()],
+        });
+    }
+    let values: Vec<String> = match serde_json::from_str(raw) {
+        Ok(values) => values,
+        Err(_) => {
+            if serde_json::from_str::<serde_json::Value>(raw)
+                .map(|v| v.is_object())
+                .unwrap_or(false)
+            {
+                return Err(ScheduleError::NoCandidate {
+                    reasons: vec![empty_reason.to_owned()],
+                });
+            }
+            return Err(ScheduleError::NoCandidate {
+                reasons: vec![invalid_reason.to_owned()],
+            });
+        }
+    };
     if values.is_empty() {
         return Err(ScheduleError::NoCandidate {
             reasons: vec![empty_reason.to_owned()],
@@ -102,18 +128,26 @@ fn parse_allow_list(
 /// and isolation, then device capability/load. Never relax a filter to produce
 /// a candidate; return every reason gathered at the first failing stage.
 pub fn filter_candidates(
-    task: &Task,
+    task: &Session,
     devices: &[DeviceSnapshot],
     bindings: &[Binding],
     now: i64,
 ) -> Result<Vec<Candidate>, ScheduleError> {
+    let project_id = task
+        .project_id
+        .as_deref()
+        .ok_or_else(|| ScheduleError::NoCandidate {
+            reasons: vec![PROJECT_MISSING.to_owned()],
+        })?;
+    let allowed_node_ids = task.allowed_node_ids_json.as_deref().unwrap_or("");
+    let allowed_agent_ids = task.allowed_agent_ids_json.as_deref().unwrap_or("");
     let allowed_nodes = parse_allow_list(
-        &task.allowed_node_ids_json,
+        allowed_node_ids,
         NODE_ALLOWLIST_EMPTY,
         NODE_ALLOWLIST_INVALID,
     )?;
     let allowed_agents = parse_allow_list(
-        &task.allowed_agent_ids_json,
+        allowed_agent_ids,
         AGENT_ALLOWLIST_EMPTY,
         AGENT_ALLOWLIST_INVALID,
     )?;
@@ -141,8 +175,7 @@ pub fn filter_candidates(
             bindings
                 .iter()
                 .find(|binding| {
-                    binding.project_id == task.project_id
-                        && binding.node_id == snapshot.device.node_id
+                    binding.project_id == project_id && binding.node_id == snapshot.device.node_id
                 })
                 .map(|binding| (*snapshot, binding))
         })
@@ -153,7 +186,7 @@ pub fn filter_candidates(
             .map(|snapshot| {
                 format!(
                     "设备 {} 未绑定到项目 {}",
-                    snapshot.device.node_id, task.project_id
+                    snapshot.device.node_id, project_id
                 )
             })
             .collect();
@@ -256,21 +289,28 @@ mod tests {
     use super::*;
     use protocol::vocabulary::{TASK_STATE_FAILED, TASK_STATE_PENDING};
 
-    fn task(node_allow: &str, agent_allow: &str) -> Task {
-        Task {
-            task_id: "task-1".to_owned(),
-            project_id: "project-1".to_owned(),
-            title: "title".to_owned(),
-            prompt: "prompt".to_owned(),
-            done_when_criteria: None,
-            done_when_description: "done".to_owned(),
-            allowed_node_ids_json: node_allow.to_owned(),
-            allowed_agent_ids_json: agent_allow.to_owned(),
-            needs_human_acceptance: false,
-            state: TASK_STATE_FAILED.to_owned(),
-            failure_reason: Some("boom".to_owned()),
+    fn task(node_allow: &str, agent_allow: &str) -> Session {
+        Session {
+            session_id: "task-1".to_owned(),
+            node_id: "node-a".to_owned(),
+            agent_id: "dsh".to_owned(),
+            origin: "fd_created".to_owned(),
+            title: Some("title".to_owned()),
+            cwd: "/workspace".to_owned(),
+            state: Some(TASK_STATE_FAILED.to_owned()),
             created_at: 1,
-            updated_at: 1,
+            last_seq: 0,
+            project_id: Some("project-1".to_owned()),
+            prompt: Some("prompt".to_owned()),
+            done_when_criteria: None,
+            done_when_description: Some("done".to_owned()),
+            needs_human_acceptance: false,
+            failure_reason: Some("boom".to_owned()),
+            allowed_node_ids_json: Some(node_allow.to_owned()),
+            allowed_agent_ids_json: Some(agent_allow.to_owned()),
+            profile_id: None,
+            current_execution_id: None,
+            updated_at: Some(1),
         }
     }
 
@@ -599,8 +639,57 @@ mod tests {
     #[test]
     fn pending_task_fixture_is_constructible() {
         let mut pending = task(r#"["node-a"]"#, r#"["dsh"]"#);
-        pending.state = TASK_STATE_PENDING.to_owned();
+        pending.state = Some(TASK_STATE_PENDING.to_owned());
         pending.failure_reason = None;
-        assert_eq!(pending.state, TASK_STATE_PENDING);
+        assert_eq!(pending.state.as_deref(), Some(TASK_STATE_PENDING));
+    }
+
+    #[test]
+    fn profile_marker_object_is_empty_allow_list_not_invalid() {
+        // Legacy dirty data defence: a single JSON object in the agent
+        // column is the old environment-profile marker (`{"fd_profile_id":...}`)
+        // that create_session no longer writes (it stores the dedicated
+        // profile_id column now; storage backfills the legacy marker into
+        // that column on open). The object carries no whitelist restriction,
+        // so scheduling must report the
+        // *empty* allow-list reason — never the misleading invalid-format
+        // reason — at both the parse helper and the filter entry point.
+        let marker = r#"{"fd_profile_id":"env-1"}"#;
+        let agent_errors = parse_allow_list(marker, AGENT_ALLOWLIST_EMPTY, AGENT_ALLOWLIST_INVALID)
+            .expect_err("profile marker carries no agent whitelist");
+        assert_eq!(reasons(agent_errors), vec![AGENT_ALLOWLIST_EMPTY]);
+        let node_errors = parse_allow_list(marker, NODE_ALLOWLIST_EMPTY, NODE_ALLOWLIST_INVALID)
+            .expect_err("profile marker carries no node whitelist");
+        assert_eq!(reasons(node_errors), vec![NODE_ALLOWLIST_EMPTY]);
+
+        let now = 1000;
+        let bound = binding("node-a", "project-1", "/workspace");
+        let good = device(
+            "node-a",
+            storage::DEVICE_STATUS_ONLINE,
+            serde_json::json!({ "load": { "load_avg": 0.25 } }),
+        );
+        let marked = task(r#"["node-a"]"#, marker);
+        let errors = reasons(
+            filter_candidates(
+                &marked,
+                std::slice::from_ref(&good),
+                std::slice::from_ref(&bound),
+                now,
+            )
+            .expect_err("profile marker must not schedule"),
+        );
+        assert_eq!(errors, vec![AGENT_ALLOWLIST_EMPTY]);
+        assert!(
+            !errors.iter().any(|reason| reason.contains("格式错误")),
+            "profile marker must not produce an invalid-format reason: {errors:?}"
+        );
+
+        let marked_nodes = task(marker, r#"["dsh"]"#);
+        let errors = reasons(
+            filter_candidates(&marked_nodes, &[good], &[bound], now)
+                .expect_err("profile marker must not schedule"),
+        );
+        assert_eq!(errors, vec![NODE_ALLOWLIST_EMPTY]);
     }
 }

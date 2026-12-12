@@ -2,11 +2,18 @@ use std::fmt;
 use std::path::Path;
 
 use protocol::vocabulary::{
-    ExecutionState, ProjectStatus, TaskState, EXECUTION_STATE_FAILED, PROJECT_STATUS_ARCHIVED,
-    TASK_STATE_FAILED,
+    ExecutionState, ProjectStatus, TaskState, EXECUTION_STATE_FAILED, PROJECT_STATUS_ACTIVE,
+    PROJECT_STATUS_ARCHIVED, TASK_STATE_DONE, TASK_STATE_FAILED,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
+
+/// Audit kind recorded once when a pre-v0.10 database finishes migrating.
+const SCHEMA_MIGRATED_KIND: &str = "schema_migrated";
+
+/// Latest `PRAGMA user_version` written by `Storage::migrate`. The migrate
+/// chain bumps 2 → 3 → 4, so an opened database always lands here.
+const SCHEMA_VERSION: i32 = 4;
 
 /// Canonical device status values shared by all producers.
 pub const DEVICE_STATUS_ONLINE: &str = "online";
@@ -88,6 +95,41 @@ fn invalid(reason: impl Into<String>) -> StorageError {
     StorageError::Query(rusqlite::Error::InvalidParameterName(reason.into()))
 }
 
+/// The single execution-state validation rule shared by insert and update
+/// paths: the wire state must be known, and a failed execution must carry
+/// a readable reason. (F7)
+fn validate_execution_state(state: &str, reason: &Option<String>) -> Result<(), StorageError> {
+    if ExecutionState::from_wire(state).is_none() {
+        return Err(invalid(format!("invalid execution state {state}")));
+    }
+    if state == EXECUTION_STATE_FAILED && reason.is_none() {
+        return Err(invalid("failed execution requires a reason".to_owned()));
+    }
+    Ok(())
+}
+
+/// Map a legacy `task.state` value onto the session-state vocabulary.
+/// `Idle` (and empty, for rows written before states existed) becomes SQL
+/// NULL (a conversation); `todo` becomes `pending`; every other known
+/// legacy state must already be a valid `TaskState` wire value. An unknown
+/// value fails the migration loudly instead of silently discarding the
+/// task's real state. (4b #15)
+fn legacy_task_state(old: &str) -> Result<Option<String>, StorageError> {
+    let normalized = old.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "idle" => Ok(None),
+        "todo" => Ok(Some(
+            protocol::vocabulary::TASK_STATE_PENDING.to_owned(),
+        )),
+        _ => match TaskState::from_wire(&normalized) {
+            Some(state) => Ok(Some(state.as_str().to_owned())),
+            None => Err(invalid(format!(
+                "unknown legacy task state '{old}': cannot migrate without guessing its session state"
+            ))),
+        },
+    }
+}
+
 fn map_agent_scan(row: &Row<'_>) -> Result<AgentScan, rusqlite::Error> {
     Ok(AgentScan {
         scan_id: row.get(0)?,
@@ -162,7 +204,9 @@ pub struct Session {
     pub origin: String,
     pub title: Option<String>,
     pub cwd: String,
-    pub state: String,
+    /// `None` is a plain conversation; task states are lowercase protocol
+    /// values such as `pending`, `running`, `review`, `done`.
+    pub state: Option<String>,
     pub created_at: i64,
     /// Highest `event.event_seq` appended for this session. Redundant by
     /// design: it lets the API answer "where do I resume" without a MAX query.
@@ -170,7 +214,7 @@ pub struct Session {
     /// Owning project. `None` means the session has not been filed into a
     /// project yet (the home-page draft area).
     pub project_id: Option<String>,
-    /// Initial user prompt, carried over from the legacy `task` table.
+    /// Initial user prompt carried into the session schema.
     pub prompt: Option<String>,
     /// Machine-checkable acceptance criteria (JSON text).
     pub done_when_criteria: Option<String>,
@@ -184,10 +228,39 @@ pub struct Session {
     pub allowed_node_ids_json: Option<String>,
     /// JSON array of allowed agent ids.
     pub allowed_agent_ids_json: Option<String>,
+    /// Environment profile selected at session creation. A dedicated column
+    /// (not a marker inside `allowed_agent_ids_json`): legacy marker rows are
+    /// backfilled into this column on every open, and resolution reads this
+    /// column only.
+    pub profile_id: Option<String>,
     /// Most recent execution id, if the session has been dispatched.
     pub current_execution_id: Option<String>,
     /// Last task-attribute update timestamp.
     pub updated_at: Option<i64>,
+}
+
+/// Outcome of [`Storage::delete_env_profile_if_unreferenced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileDeleteOutcome {
+    Deleted,
+    NotFound,
+    InUse,
+}
+
+/// One node task-state report plus its audit event, applied atomically by
+/// [`Storage::apply_task_state_report`]. `expected_state` is the session
+/// state the reporter observed; a mismatch changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskStateReport {
+    pub session_id: String,
+    pub expected_state: String,
+    pub execution_id: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub output_json: Option<String>,
+    pub finished_at: Option<i64>,
+    pub kind: String,
+    pub payload_json: String,
 }
 
 /// Fields supplied by a node report. `event_seq` is assigned by SQLite, not
@@ -218,7 +291,8 @@ pub struct SessionEvent {
 const SESSION_COLUMNS: &str =
     "session_id, node_id, agent_id, origin, title, cwd, state, created_at, last_seq, \
      project_id, prompt, done_when_criteria, done_when_description, needs_human_acceptance, \
-     failure_reason, allowed_node_ids_json, allowed_agent_ids_json, current_execution_id, updated_at";
+     failure_reason, allowed_node_ids_json, allowed_agent_ids_json, profile_id, \
+     current_execution_id, updated_at";
 const EVENT_COLUMNS: &str =
     "event_seq, session_id, node_id, kind, payload_json, fd_started_at, fd_finished_at";
 
@@ -241,8 +315,9 @@ fn map_session(row: &Row<'_>) -> Result<Session, rusqlite::Error> {
         failure_reason: row.get(14)?,
         allowed_node_ids_json: row.get(15)?,
         allowed_agent_ids_json: row.get(16)?,
-        current_execution_id: row.get(17)?,
-        updated_at: row.get(18)?,
+        profile_id: row.get(17)?,
+        current_execution_id: row.get(18)?,
+        updated_at: row.get(19)?,
     })
 }
 
@@ -293,30 +368,29 @@ pub struct Binding {
     pub created_at: i64,
 }
 
-/// A unit of work inside a project. `state` is one of the six task-state
-/// constants; `failure_reason` is mandatory when the state is `failed`.
+/// The pre-v0.10 task table exists only during the one-time migration. Its
+/// rows are projected into the session table and this type is never part of
+/// the runtime storage API.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Task {
-    pub task_id: String,
-    pub project_id: String,
-    pub title: String,
-    pub prompt: String,
-    pub done_when_criteria: Option<String>,
-    pub done_when_description: String,
-    /// JSON array of node ids; empty means unconstrained.
-    pub allowed_node_ids_json: String,
-    /// JSON array of agent ids; empty means unconstrained.
-    pub allowed_agent_ids_json: String,
-    pub needs_human_acceptance: bool,
-    pub state: String,
-    pub failure_reason: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
+struct LegacyTaskRow {
+    task_id: String,
+    project_id: String,
+    title: String,
+    prompt: String,
+    done_when_criteria: Option<String>,
+    done_when_description: String,
+    allowed_node_ids_json: String,
+    allowed_agent_ids_json: String,
+    needs_human_acceptance: bool,
+    state: String,
+    failure_reason: Option<String>,
+    created_at: i64,
+    updated_at: i64,
 }
 
-/// One attempt of a task on a device. `Task : Execution = 1:N`; keeping the
-/// `project_id` on the execution makes the ownership check independent of a
-/// JOIN and explicit in the API.
+/// One attempt of a task on a device. `Session : Execution = 1:N`; keeping
+/// the `project_id` on the execution makes the ownership check independent
+/// of a JOIN and explicit in the API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Execution {
     pub execution_id: String,
@@ -378,6 +452,7 @@ pub struct ResourceSkill {
     pub description: String,
     pub files_json: String,
     pub builtin: bool,
+    pub credential_id: Option<String>,
 }
 
 /// A reusable configuration snippet for a given agent kind (`*` = generic).
@@ -387,6 +462,7 @@ pub struct ResourceConfig {
     pub agent_kind: String,
     pub format: String,
     pub body: String,
+    pub credential_id: Option<String>,
 }
 
 /// A project-level environment declaration, materialised into a session
@@ -419,8 +495,9 @@ pub struct EnvProfileSkill {
 }
 
 const PROJECT_COLUMNS: &str = "project_id, name, has_code, status, created_at, archived_at";
+const JOIN_TOKEN_COLUMNS: &str = "token_id, token_hash, created_at, used_at";
 const BINDING_COLUMNS: &str = "binding_id, project_id, node_id, cwd, created_at";
-const TASK_COLUMNS: &str =
+const LEGACY_TASK_COLUMNS: &str =
     "task_id, project_id, title, prompt, done_when_criteria, done_when_description, \
      allowed_node_ids_json, allowed_agent_ids_json, needs_human_acceptance, state, \
      failure_reason, created_at, updated_at";
@@ -433,13 +510,64 @@ const RESOURCE_PROVIDER_COLUMNS: &str =
     "provider_id, name, kind, base_url, credential_id, default_model";
 const RESOURCE_MCP_COLUMNS: &str =
     "mcp_id, name, transport, command, args_json, url, credential_id, env_json";
-const RESOURCE_SKILL_COLUMNS: &str = "skill_id, name, description, files_json, builtin";
-const RESOURCE_CONFIG_COLUMNS: &str = "config_id, agent_kind, format, body";
+const RESOURCE_SKILL_COLUMNS: &str =
+    "skill_id, name, description, files_json, builtin, credential_id";
+const RESOURCE_CONFIG_COLUMNS: &str = "config_id, agent_kind, format, body, credential_id";
 const ENV_PROFILE_COLUMNS: &str =
     "profile_id, project_id, name, agent_id, provider_id, config_id, pre_actions_json, \
      created_at, updated_at";
 const ENV_PROFILE_MCP_COLUMNS: &str = "profile_id, mcp_id";
 const ENV_PROFILE_SKILL_COLUMNS: &str = "profile_id, skill_id";
+
+/// Parameterize one resource row so the INSERT values are never string-built
+/// (F6). `column_count` drives the `?1, ?2, ...` placeholders; the caller
+/// supplies one `rusqlite::types::Value` per column, in column order.
+fn insert_sql(table: &str, columns: &str, column_count: usize) -> String {
+    let placeholders = (1..=column_count)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO {table} ({columns}) VALUES ({placeholders})")
+}
+
+fn execute_insert(
+    conn: &rusqlite::Connection,
+    table: &str,
+    columns: &str,
+    column_count: usize,
+    values: &[rusqlite::types::Value],
+) -> Result<(), StorageError> {
+    let sql = insert_sql(table, columns, column_count);
+    conn.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+    Ok(())
+}
+
+/// Delete one resource row by its primary key (F6 single-resource path).
+fn delete_by_pk(
+    conn: &rusqlite::Connection,
+    table: &str,
+    pk_column: &str,
+    pk_value: &str,
+) -> Result<bool, StorageError> {
+    let sql = format!("DELETE FROM {table} WHERE {pk_column} = ?1");
+    let changed = conn.execute(&sql, rusqlite::params![pk_value])?;
+    Ok(changed > 0)
+}
+
+/// Delete one link row keyed by its two-column natural key (the env-profile
+/// link tables have no surrogate primary key to delete by).
+fn delete_link(
+    conn: &rusqlite::Connection,
+    table: &str,
+    first_column: &str,
+    first_value: &str,
+    second_column: &str,
+    second_value: &str,
+) -> Result<bool, StorageError> {
+    let sql = format!("DELETE FROM {table} WHERE {first_column} = ?1 AND {second_column} = ?2");
+    let changed = conn.execute(&sql, rusqlite::params![first_value, second_value])?;
+    Ok(changed > 0)
+}
 
 fn map_project(row: &Row<'_>) -> Result<Project, rusqlite::Error> {
     Ok(Project {
@@ -462,8 +590,8 @@ fn map_binding(row: &Row<'_>) -> Result<Binding, rusqlite::Error> {
     })
 }
 
-fn map_task(row: &Row<'_>) -> Result<Task, rusqlite::Error> {
-    Ok(Task {
+fn map_legacy_task_row(row: &Row<'_>) -> Result<LegacyTaskRow, rusqlite::Error> {
+    Ok(LegacyTaskRow {
         task_id: row.get(0)?,
         project_id: row.get(1)?,
         title: row.get(2)?,
@@ -539,6 +667,7 @@ fn map_resource_skill(row: &Row<'_>) -> Result<ResourceSkill, rusqlite::Error> {
         description: row.get(2)?,
         files_json: row.get(3)?,
         builtin: row.get(4)?,
+        credential_id: row.get(5)?,
     })
 }
 
@@ -548,6 +677,7 @@ fn map_resource_config(row: &Row<'_>) -> Result<ResourceConfig, rusqlite::Error>
         agent_kind: row.get(1)?,
         format: row.get(2)?,
         body: row.get(3)?,
+        credential_id: row.get(4)?,
     })
 }
 
@@ -626,6 +756,62 @@ fn ensure_columns(
     Ok(())
 }
 
+/// A session's `state` became nullable in schema version 3. SQLite cannot
+/// alter a column constraint in place, so rebuild the table with the exact
+/// same column set and copy every row. `session_new` is a fresh name for this
+/// call; using `CREATE TABLE IF NOT EXISTS` here would hide a partially
+/// migrated database and skip the data copy, so this function always fails
+/// when the scratch table already exists.
+fn migrate_session_state_nullable(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
+    if table_exists(tx, "session_new")? {
+        return Err(invalid(
+            "session state migration failed: session_new already exists",
+        ));
+    }
+    tx.execute_batch(
+        "CREATE TABLE session_new (
+            session_id TEXT PRIMARY KEY,
+            node_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            origin TEXT NOT NULL,
+            title TEXT,
+            cwd TEXT NOT NULL,
+            state TEXT,
+            created_at INTEGER NOT NULL,
+            last_seq INTEGER NOT NULL,
+            project_id TEXT,
+            prompt TEXT,
+            done_when_criteria TEXT,
+            done_when_description TEXT,
+            needs_human_acceptance INTEGER NOT NULL DEFAULT 0,
+            failure_reason TEXT,
+            allowed_node_ids_json TEXT,
+            allowed_agent_ids_json TEXT,
+            profile_id TEXT,
+            current_execution_id TEXT,
+            updated_at INTEGER
+         );
+         INSERT INTO session_new (
+            session_id, node_id, agent_id, origin, title, cwd, state, created_at, last_seq,
+            project_id, prompt, done_when_criteria, done_when_description,
+            needs_human_acceptance, failure_reason, allowed_node_ids_json,
+            allowed_agent_ids_json, profile_id, current_execution_id, updated_at
+         )
+         SELECT
+            session_id, node_id, agent_id, origin, title, cwd,
+            CASE WHEN UPPER(state) = 'IDLE' THEN NULL ELSE state END,
+            created_at, last_seq,
+            project_id, prompt, done_when_criteria, done_when_description,
+            needs_human_acceptance, failure_reason, allowed_node_ids_json,
+            allowed_agent_ids_json, NULL, current_execution_id, updated_at
+         FROM session;
+         DROP TABLE session;
+         ALTER TABLE session_new RENAME TO session;",
+    )
+    .map_err(StorageError::Query)?;
+    Ok(())
+}
+
 fn session_record_exists(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -641,10 +827,10 @@ fn session_record_exists(
 }
 
 fn migrate_task_rows(conn: &rusqlite::Connection) -> Result<(), StorageError> {
-    let sql = format!("SELECT {TASK_COLUMNS} FROM task ORDER BY task_id");
+    let sql = format!("SELECT {LEGACY_TASK_COLUMNS} FROM task ORDER BY task_id");
     let mut stmt = conn.prepare(&sql).map_err(StorageError::Query)?;
-    let tasks: Vec<Task> = stmt
-        .query_map([], map_task)
+    let tasks: Vec<LegacyTaskRow> = stmt
+        .query_map([], map_legacy_task_row)
         .map_err(StorageError::Query)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(StorageError::Query)?;
@@ -655,13 +841,14 @@ fn migrate_task_rows(conn: &rusqlite::Connection) -> Result<(), StorageError> {
         while session_record_exists(conn, &session_id)? {
             session_id = format!("task-{session_id}");
         }
+        let state = legacy_task_state(&task.state)?;
         conn.execute(
             "INSERT INTO session (session_id, node_id, agent_id, origin, title, cwd, state, \
                                   created_at, last_seq, project_id, prompt, done_when_criteria, \
                                   done_when_description, needs_human_acceptance, failure_reason, \
-                                  allowed_node_ids_json, allowed_agent_ids_json, \
+                                  allowed_node_ids_json, allowed_agent_ids_json, profile_id, \
                                   current_execution_id, updated_at)
-             VALUES (?1, '', '', 'task', ?2, '', 'Idle', ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)",
+             VALUES (?1, '', '', 'task', ?2, '', ?13, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12)",
             rusqlite::params![
                 session_id,
                 task.title,
@@ -675,6 +862,7 @@ fn migrate_task_rows(conn: &rusqlite::Connection) -> Result<(), StorageError> {
                 task.allowed_node_ids_json,
                 task.allowed_agent_ids_json,
                 task.updated_at,
+                state,
             ],
         )
         .map_err(StorageError::Query)?;
@@ -694,6 +882,48 @@ fn migrate_project_shapes(conn: &rusqlite::Connection) -> Result<(), StorageErro
     {
         return Ok(());
     }
+    // Legacy `shape` values carry the pre-v0.10 workspace layout; only the
+    // value-bearing mapping below may survive, everything else stops the
+    // migration with a readable reason instead of silent data loss.
+    let legacy: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT project_id, shape FROM project")
+            .map_err(StorageError::Query)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(StorageError::Query)?;
+        let mut collected = Vec::new();
+        for row in rows {
+            let (project_id, shape) = row.map_err(StorageError::Query)?;
+            match shape {
+                Some(value) => collected.push((project_id, value)),
+                None => {
+                    return Err(invalid(format!(
+                        "project {project_id} has an empty legacy shape;                          confirm whether it contains code before migrating"
+                    )))
+                }
+            }
+        }
+        collected
+    };
+    for (project_id, shape) in &legacy {
+        let has_code = match shape.as_str() {
+            "center" => 1_i64,
+            "mirror" | "isolated" => 0_i64,
+            other => {
+                return Err(invalid(format!(
+                    "project {project_id} has unknown legacy shape `{other}`;                      confirm whether it contains code before migrating"
+                )))
+            }
+        };
+        conn.execute(
+            "UPDATE project SET has_code = ?1 WHERE project_id = ?2",
+            rusqlite::params![has_code, project_id],
+        )
+        .map_err(StorageError::Query)?;
+    }
     conn.execute("ALTER TABLE project DROP COLUMN shape", [])
         .map_err(StorageError::Query)?;
     Ok(())
@@ -704,10 +934,10 @@ fn insert_migration_audit(
     had_task_table: bool,
 ) -> Result<(), StorageError> {
     let payload =
-        format!("{{\"kind\":\"schema_migrated\",\"legacy_task_table\":{had_task_table}}}");
+        format!("{{\"kind\":\"{SCHEMA_MIGRATED_KIND}\",\"legacy_task_table\":{had_task_table}}}");
     conn.execute(
-        "INSERT INTO event (session_id, node_id, kind, payload_json) VALUES ('hub-schema-migration', 'hub', 'schema_migrated', ?1)",
-        rusqlite::params![payload],
+        "INSERT INTO event (session_id, node_id, kind, payload_json) VALUES ('hub-schema-migration', 'hub', ?2, ?1)",
+        rusqlite::params![payload, SCHEMA_MIGRATED_KIND],
     )
     .map_err(StorageError::Query)?;
     Ok(())
@@ -736,33 +966,11 @@ impl Storage {
     }
 }
 
-impl Storage {
-    pub fn open(path: &Path) -> Result<Self, StorageError> {
-        let conn = rusqlite::Connection::open(path).map_err(StorageError::Open)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
-        let storage = Self { conn };
-        storage.migrate()?;
-        Ok(storage)
-    }
-
-    fn migrate(&self) -> Result<(), StorageError> {
-        let user_version: i32 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(StorageError::Query)?;
-        // Detect the legacy task table *before* the DDL below creates the
-        // compatibility copy. A fresh database has no task rows to migrate.
-        let had_task_table = table_exists(&self.conn, "task")?;
-
-        // One transaction for the whole upgrade: schema, data, version. A
-        // readable failure rolls everything back instead of leaving a
-        // half-migrated database behind.
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StorageError::Query)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS device (
+/// Create every table of the current schema inside the migration transaction.
+/// Kept out of `migrate` so the version orchestration stays readable.
+fn create_core_tables(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS device (
                 node_id TEXT PRIMARY KEY,
                 fingerprint TEXT NOT NULL,
                 display_name TEXT NOT NULL DEFAULT '',
@@ -789,7 +997,7 @@ impl Storage {
                 origin TEXT NOT NULL,
                 title TEXT,
                 cwd TEXT NOT NULL,
-                state TEXT NOT NULL,
+                state TEXT,
                 created_at INTEGER NOT NULL,
                 last_seq INTEGER NOT NULL,
                 project_id TEXT,
@@ -800,6 +1008,7 @@ impl Storage {
                 failure_reason TEXT,
                 allowed_node_ids_json TEXT,
                 allowed_agent_ids_json TEXT,
+                profile_id TEXT,
                 current_execution_id TEXT,
                 updated_at INTEGER
               );
@@ -818,8 +1027,8 @@ impl Storage {
                 created_at INTEGER NOT NULL,
                 used_at INTEGER
              );
-             -- Stage 1: project / binding / task / execution. No foreign keys;
-             -- ownership is checked explicitly by the storage methods.
+             -- Stage 1: project / binding / session / execution. No foreign
+             -- keys; ownership is checked explicitly by the storage methods.
              CREATE TABLE IF NOT EXISTS project (
                 project_id TEXT PRIMARY KEY,
                  name TEXT NOT NULL,
@@ -835,21 +1044,6 @@ impl Storage {
                 cwd TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 UNIQUE(project_id, node_id)
-             );
-             CREATE TABLE IF NOT EXISTS task (
-                task_id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                prompt TEXT NOT NULL,
-                done_when_criteria TEXT,
-                done_when_description TEXT NOT NULL,
-                allowed_node_ids_json TEXT NOT NULL,
-                allowed_agent_ids_json TEXT NOT NULL,
-                needs_human_acceptance INTEGER NOT NULL,
-                state TEXT NOT NULL,
-                failure_reason TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS execution (
                 execution_id TEXT PRIMARY KEY,
@@ -896,13 +1090,15 @@ impl Storage {
                  name TEXT NOT NULL,
                  description TEXT NOT NULL,
                  files_json TEXT NOT NULL,
-                 builtin INTEGER NOT NULL
+                 builtin INTEGER NOT NULL,
+                 credential_id TEXT
               );
               CREATE TABLE IF NOT EXISTS resource_config (
                  config_id TEXT PRIMARY KEY,
                  agent_kind TEXT NOT NULL,
                  format TEXT NOT NULL,
-                 body TEXT NOT NULL
+                 body TEXT NOT NULL,
+                 credential_id TEXT
               );
               CREATE TABLE IF NOT EXISTS env_profile (
                  profile_id TEXT PRIMARY KEY,
@@ -925,8 +1121,37 @@ impl Storage {
                  skill_id TEXT NOT NULL,
                  PRIMARY KEY (profile_id, skill_id)
               );",
-        )
-        .map_err(StorageError::Query)?;
+    )
+    .map_err(StorageError::Query)?;
+    Ok(())
+}
+
+impl Storage {
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
+        let conn = rusqlite::Connection::open(path).map_err(StorageError::Open)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
+        let storage = Self { conn };
+        storage.migrate()?;
+        Ok(storage)
+    }
+
+    fn migrate(&self) -> Result<(), StorageError> {
+        let user_version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(StorageError::Query)?;
+        // Detect the pre-migration task table *before* the DDL below creates
+        // the migration copy. A fresh database has no task rows to migrate.
+        let had_task_table = table_exists(&self.conn, "task")?;
+
+        // One transaction for the whole upgrade: schema, data, version. A
+        // readable failure rolls everything back instead of leaving a
+        // half-migrated database behind.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StorageError::Query)?;
+        create_core_tables(&tx)?;
 
         // `CREATE TABLE IF NOT EXISTS` never alters an existing table. Add
         // every new column idempotently so v0.10 databases upgrade in place.
@@ -942,6 +1167,7 @@ impl Storage {
                 ("failure_reason", "TEXT"),
                 ("allowed_node_ids_json", "TEXT"),
                 ("allowed_agent_ids_json", "TEXT"),
+                ("profile_id", "TEXT"),
                 ("current_execution_id", "TEXT"),
                 ("updated_at", "INTEGER"),
             ],
@@ -951,6 +1177,10 @@ impl Storage {
             "project",
             &[("has_code", "INTEGER NOT NULL DEFAULT 0")],
         )?;
+        // v0.10 resource rows gained an optional credential reference so all
+        // four resource kinds can project the same fingerprint-only view.
+        ensure_columns(&tx, "resource_skill", &[("credential_id", "TEXT")])?;
+        ensure_columns(&tx, "resource_config", &[("credential_id", "TEXT")])?;
 
         // Databases created by v0.3.0 have a `device` table without
         // `display_name`. Inspecting `table_info` makes this idempotent too.
@@ -964,16 +1194,39 @@ impl Storage {
         }
 
         if user_version < 2 {
-            if user_version == 0 {
-                if had_task_table {
-                    migrate_task_rows(&tx)?;
-                }
+            if user_version == 0 && had_task_table {
+                migrate_task_rows(&tx)?;
                 insert_migration_audit(&tx, had_task_table)?;
+                tx.execute("DROP TABLE task", [])
+                    .map_err(StorageError::Query)?;
             }
             migrate_project_shapes(&tx)?;
-            tx.pragma_update(None, "user_version", &2)
+            tx.pragma_update(None, "user_version", 2)
                 .map_err(StorageError::Query)?;
         }
+        if user_version < 3 {
+            migrate_session_state_nullable(&tx)?;
+            tx.pragma_update(None, "user_version", 3)
+                .map_err(StorageError::Query)?;
+        }
+        if user_version < SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(StorageError::Query)?;
+        }
+        // Backfill the dedicated profile column from legacy marker rows for
+        // every upgrade generation (including the state-nullable rebuild,
+        // whose profile_id starts NULL). `json_valid` guards malformed JSON
+        // so a bad legacy row cannot abort the whole migration. The marker
+        // itself stays in `allowed_agent_ids_json` until a session rewrite;
+        // resolution no longer depends on it.
+        tx.execute(
+            "UPDATE session SET profile_id = json_extract(allowed_agent_ids_json, '$.fd_profile_id') \
+             WHERE profile_id IS NULL AND allowed_agent_ids_json IS NOT NULL \
+               AND json_valid(allowed_agent_ids_json) \
+               AND json_extract(allowed_agent_ids_json, '$.fd_profile_id') IS NOT NULL",
+            [],
+        )
+        .map_err(StorageError::Query)?;
         tx.commit().map_err(StorageError::Query)?;
         Ok(())
     }
@@ -1061,46 +1314,41 @@ impl Storage {
     /// error from SQLite rather than a silent overwrite: the id is generated
     /// by the Hub and must never be aliased to another session.
     pub fn create_session(&self, session: &Session) -> Result<(), StorageError> {
-        self.conn.execute(
-            "INSERT INTO session (session_id, node_id, agent_id, origin, title, cwd, state, created_at, last_seq,
-                                  project_id, prompt, done_when_criteria, done_when_description,
-                                  needs_human_acceptance, failure_reason, allowed_node_ids_json,
-                                  allowed_agent_ids_json, current_execution_id, updated_at)
-              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-            rusqlite::params![
-                session.session_id,
-                session.node_id,
-                session.agent_id,
-                session.origin,
-                session.title,
-                session.cwd,
-                session.state,
-                session.created_at,
-                session.last_seq,
-                session.project_id,
-                session.prompt,
-                session.done_when_criteria,
-                session.done_when_description,
-                session.needs_human_acceptance,
-                session.failure_reason,
-                session.allowed_node_ids_json,
-                session.allowed_agent_ids_json,
-                session.current_execution_id,
-                session.updated_at,
+        execute_insert(
+            &self.conn,
+            "session",
+            SESSION_COLUMNS,
+            20,
+            &[
+                session.session_id.clone().into(),
+                session.node_id.clone().into(),
+                session.agent_id.clone().into(),
+                session.origin.clone().into(),
+                session.title.clone().into(),
+                session.cwd.clone().into(),
+                session.state.clone().into(),
+                session.created_at.into(),
+                session.last_seq.into(),
+                session.project_id.clone().into(),
+                session.prompt.clone().into(),
+                session.done_when_criteria.clone().into(),
+                session.done_when_description.clone().into(),
+                session.needs_human_acceptance.into(),
+                session.failure_reason.clone().into(),
+                session.allowed_node_ids_json.clone().into(),
+                session.allowed_agent_ids_json.clone().into(),
+                session.profile_id.clone().into(),
+                session.current_execution_id.clone().into(),
+                session.updated_at.into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     /// Remove a session row. Returns `false` when the id was already absent;
     /// the Hub uses this to roll back a session whose node command could not
     /// be queued.
     pub fn delete_session(&self, session_id: &str) -> Result<bool, StorageError> {
-        let deleted = self.conn.execute(
-            "DELETE FROM session WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        Ok(deleted > 0)
+        delete_by_pk(&self.conn, "session", "session_id", session_id)
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<Option<Session>, StorageError> {
@@ -1122,18 +1370,137 @@ impl Storage {
             .map_err(StorageError::Query)
     }
 
+    /// Rewrite a full session row (all mutable columns). The row must
+    /// already exist; `false` means the session was unknown. Production
+    /// callers use the narrower transitions below; this exists for tests
+    /// and fixture seeding that reshape a row wholesale.
+    pub fn update_session(&self, session: &Session) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE session SET node_id = ?2, agent_id = ?3, origin = ?4, title = ?5,
+             cwd = ?6, state = ?7, created_at = ?8, last_seq = ?9, project_id = ?10,
+             prompt = ?11, done_when_criteria = ?12, done_when_description = ?13,
+             needs_human_acceptance = ?14, failure_reason = ?15,
+             allowed_node_ids_json = ?16, allowed_agent_ids_json = ?17,
+             profile_id = ?18, current_execution_id = ?19, updated_at = ?20
+             WHERE session_id = ?1",
+            rusqlite::params![
+                session.session_id,
+                session.node_id,
+                session.agent_id,
+                session.origin,
+                session.title,
+                session.cwd,
+                session.state,
+                session.created_at,
+                session.last_seq,
+                session.project_id,
+                session.prompt,
+                session.done_when_criteria,
+                session.done_when_description,
+                session.needs_human_acceptance,
+                session.failure_reason,
+                session.allowed_node_ids_json,
+                session.allowed_agent_ids_json,
+                session.profile_id,
+                session.current_execution_id,
+                session.updated_at,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Apply a state transition reported by a node. `false` means the session
-    /// was unknown; the caller must not invent a session row from a report.
+    /// was unknown or already in a terminal state; the caller must not invent
+    /// a session row from a report, and a terminal session never regresses.
     pub fn update_session_state(
         &self,
         session_id: &str,
         state: &str,
     ) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
-            "UPDATE session SET state = ?2 WHERE session_id = ?1",
-            rusqlite::params![session_id, state],
+            "UPDATE session SET state = ?2 WHERE session_id = ?1 \
+             AND state IS NOT ?3 AND state IS NOT ?4",
+            rusqlite::params![session_id, state, TASK_STATE_DONE, TASK_STATE_FAILED],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Requeue a failed session for a Hub-initiated retry. This is the one
+    /// sanctioned exit from a terminal state: only `failed` sessions move,
+    /// and only to `queued`, so a node report can never use it to regress a
+    /// `done` task. `false` means the session was missing or not failed.
+    pub fn requeue_failed_session(&self, session_id: &str) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE session SET state = ?2 WHERE session_id = ?1 AND state = ?3",
+            rusqlite::params![
+                session_id,
+                protocol::vocabulary::TASK_STATE_QUEUED,
+                TASK_STATE_FAILED
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Promote a conversation into a task. The three task attributes, the
+    /// dispatch prompt and the pending state are written in one statement,
+    /// guarded by `state IS NULL` so an already-promoted task can never be
+    /// silently re-promoted. `false` means no conversation matched (missing
+    /// or already a task); callers distinguish the two with a follow-up read.
+    pub fn promote_session(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        done_when_criteria: &str,
+        done_when_description: &str,
+        needs_human_acceptance: bool,
+        now: i64,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE session SET prompt = ?2, done_when_criteria = ?3, \
+             done_when_description = ?4, needs_human_acceptance = ?5, state = ?6, \
+             updated_at = ?7 \
+             WHERE session_id = ?1 AND state IS NULL",
+            rusqlite::params![
+                session_id,
+                prompt,
+                done_when_criteria,
+                done_when_description,
+                needs_human_acceptance,
+                protocol::vocabulary::TASK_STATE_PENDING,
+                now,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Return a session to a plain conversation. Task attributes are cleared
+    /// and `state` becomes SQL NULL. `false` means the session does not exist.
+    pub fn demote_session(&self, session_id: &str, now: i64) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE session SET done_when_criteria = NULL, done_when_description = NULL, \
+             needs_human_acceptance = 0, failure_reason = NULL, current_execution_id = NULL, \
+             state = NULL, updated_at = ?2 WHERE session_id = ?1",
+            rusqlite::params![session_id, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// List session-backed tasks in the given protocol states. This is the
+    /// authoritative candidate source for scheduling: plain conversations
+    /// have SQL NULL state and are never returned.
+    pub fn list_sessions_by_state(&self, states: &[&str]) -> Result<Vec<Session>, StorageError> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; states.len()].join(", ");
+        let sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM session WHERE state IS NOT NULL AND state IN ({placeholders}) \
+             ORDER BY created_at, session_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(states.iter()), map_session)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
     }
 
     /// Append one event and advance the session's resume cursor in the same
@@ -1182,17 +1549,18 @@ impl Storage {
     }
 
     pub fn insert_join_token(&self, token: &JoinToken) -> Result<(), StorageError> {
-        self.conn.execute(
-            "INSERT INTO join_token (token_id, token_hash, created_at, used_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                token.token_id,
-                token.token_hash,
-                token.created_at,
-                token.used_at,
+        execute_insert(
+            &self.conn,
+            "join_token",
+            JOIN_TOKEN_COLUMNS,
+            4,
+            &[
+                token.token_id.clone().into(),
+                token.token_hash.clone().into(),
+                token.created_at.into(),
+                token.used_at.into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn list_join_tokens(&self) -> Result<Vec<JoinToken>, StorageError> {
@@ -1213,11 +1581,7 @@ impl Storage {
     }
 
     pub fn delete_join_token(&self, token_id: &str) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM join_token WHERE token_id = ?1",
-            rusqlite::params![token_id],
-        )?;
-        Ok(changed > 0)
+        delete_by_pk(&self.conn, "join_token", "token_id", token_id)
     }
 
     /// Atomically redeem an unused token by hash. A single conditional UPDATE
@@ -1269,22 +1633,6 @@ impl Storage {
             })
     }
 
-    fn require_active_project(&self, project_id: &str) -> Result<(), StorageError> {
-        let project = self.load_project(project_id)?;
-        if project.status == PROJECT_STATUS_ARCHIVED {
-            return Err(invalid(format!(
-                "project {project_id} is archived; new tasks are not allowed"
-            )));
-        }
-        if ProjectStatus::from_wire(&project.status).is_none() {
-            return Err(invalid(format!(
-                "project {project_id} has invalid status {}",
-                project.status
-            )));
-        }
-        Ok(())
-    }
-
     /// Insert a project. Status is validated against the protocol constants so
     /// no other layer can persist a typo; `has_code` is a plain boolean.
     pub fn insert_project(&self, project: &Project) -> Result<(), StorageError> {
@@ -1297,20 +1645,20 @@ impl Storage {
         if project.status == PROJECT_STATUS_ARCHIVED && project.archived_at.is_none() {
             return Err(invalid("archived project requires archived_at".to_owned()));
         }
-        let sql =
-            format!("INSERT INTO project ({PROJECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                project.project_id,
-                project.name,
-                i64::from(project.has_code),
-                project.status,
-                project.created_at,
-                project.archived_at,
+        execute_insert(
+            &self.conn,
+            "project",
+            PROJECT_COLUMNS,
+            6,
+            &[
+                project.project_id.clone().into(),
+                project.name.clone().into(),
+                i64::from(project.has_code).into(),
+                project.status.clone().into(),
+                project.created_at.into(),
+                project.archived_at.into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn get_project(&self, project_id: &str) -> Result<Option<Project>, StorageError> {
@@ -1336,6 +1684,14 @@ impl Storage {
         Ok(changed > 0)
     }
 
+    /// Restore an archived project to active and clear `archived_at`.
+    /// Returns `false` when the project is not currently archived.
+    pub fn restore_project(&self, project_id: &str, now: i64) -> Result<bool, StorageError> {
+        self.load_project(project_id)?;
+        let changed = restore_project_stmt(&self.conn, project_id, now)?;
+        Ok(changed > 0)
+    }
+
     /// Insert a `(project, device)` binding. The project must exist.
     pub fn insert_binding(&self, binding: &Binding) -> Result<(), StorageError> {
         if !self.project_exists(&binding.project_id)? {
@@ -1344,18 +1700,19 @@ impl Storage {
                 binding.project_id, binding.node_id
             )));
         }
-        let sql = format!("INSERT INTO binding ({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5)");
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                binding.binding_id,
-                binding.project_id,
-                binding.node_id,
-                binding.cwd,
-                binding.created_at,
+        execute_insert(
+            &self.conn,
+            "binding",
+            BINDING_COLUMNS,
+            5,
+            &[
+                binding.binding_id.clone().into(),
+                binding.project_id.clone().into(),
+                binding.node_id.clone().into(),
+                binding.cwd.clone().into(),
+                binding.created_at.into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn get_binding(
@@ -1385,120 +1742,26 @@ impl Storage {
     /// Remove a device binding. Unlike a project, a binding is configuration
     /// and can be re-created; no task or execution row is touched.
     pub fn delete_binding(&self, binding_id: &str) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM binding WHERE binding_id = ?1",
-            rusqlite::params![binding_id],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// Create a task in an active project. A `failed` task must carry a reason
-    /// even at insertion time; the invariant is shared with
-    /// [`Storage::update_task_state`].
-    pub fn insert_task(&self, task: &Task) -> Result<(), StorageError> {
-        self.require_active_project(&task.project_id)?;
-        if TaskState::from_wire(&task.state).is_none() {
-            return Err(invalid(format!("invalid task state {}", task.state)));
-        }
-        if task.state == TASK_STATE_FAILED && task.failure_reason.is_none() {
-            return Err(invalid("failed task requires a reason".to_owned()));
-        }
-        let sql = format!("INSERT INTO task ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)");
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                task.task_id,
-                task.project_id,
-                task.title,
-                task.prompt,
-                task.done_when_criteria,
-                task.done_when_description,
-                task.allowed_node_ids_json,
-                task.allowed_agent_ids_json,
-                task.needs_human_acceptance,
-                task.state,
-                task.failure_reason,
-                task.created_at,
-                task.updated_at,
-            ],
-        )?;
-        Ok(())
-    }
-
-    fn load_task(&self, task_id: &str) -> Result<Task, StorageError> {
-        let sql = format!("SELECT {TASK_COLUMNS} FROM task WHERE task_id = ?1");
-        self.conn
-            .query_row(&sql, rusqlite::params![task_id], map_task)
-            .map_err(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => {
-                    invalid(format!("task {task_id} does not exist"))
-                }
-                other => StorageError::Query(other),
-            })
-    }
-
-    /// Read a task only when it belongs to `project_id`; a mismatch is a
-    /// readable ownership error rather than a silent cross-project read.
-    pub fn get_task_for_project(
-        &self,
-        project_id: &str,
-        task_id: &str,
-    ) -> Result<Task, StorageError> {
-        let task = self.load_task(task_id)?;
-        if task.project_id != project_id {
-            return Err(invalid(format!(
-                "task {task_id} belongs to project {}, not {project_id}",
-                task.project_id
-            )));
-        }
-        Ok(task)
-    }
-
-    pub fn list_tasks(&self, project_id: &str) -> Result<Vec<Task>, StorageError> {
-        let sql = format!(
-            "SELECT {TASK_COLUMNS} FROM task WHERE project_id = ?1 ORDER BY created_at, task_id"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params![project_id], map_task)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::Query)
-    }
-
-    /// Transition a task to a protocol state. `TASK_STATE_FAILED` requires a
-    /// reason; a failed task never auto-returns to pending here.
-    pub fn update_task_state(
-        &self,
-        task_id: &str,
-        state: &str,
-        reason: Option<String>,
-        now: i64,
-    ) -> Result<(), StorageError> {
-        self.load_task(task_id)?;
-        if TaskState::from_wire(state).is_none() {
-            return Err(invalid(format!("invalid task state {state}")));
-        }
-        if state == TASK_STATE_FAILED && reason.is_none() {
-            return Err(invalid("failed task requires a reason".to_owned()));
-        }
-        update_task_state_stmt(&self.conn, task_id, state, reason, now)?;
-        Ok(())
-    }
-
-    /// Remove a task and all its executions (no foreign keys, so the cascade
-    /// is explicit). Returns `false` when the task id was already absent.
-    pub fn delete_task(&self, task_id: &str) -> Result<bool, StorageError> {
-        delete_task_executions_stmt(&self.conn, task_id)?;
-        delete_task_stmt(&self.conn, task_id)
+        delete_by_pk(&self.conn, "binding", "binding_id", binding_id)
     }
 
     /// Create an execution for a task. Both the task and its owning project
     /// must exist and agree; a binding for `(project, node)` must also exist.
     pub fn insert_execution(&self, execution: &Execution) -> Result<(), StorageError> {
-        let task = self.load_task(&execution.task_id)?;
-        if task.project_id != execution.project_id {
+        let task = self
+            .get_session(&execution.task_id)?
+            .filter(|session| session.state.is_some())
+            .ok_or_else(|| invalid(format!("task {} does not exist", execution.task_id)))?;
+        let Some(task_project_id) = task.project_id.as_deref() else {
+            return Err(invalid(format!(
+                "task {} has no project",
+                execution.task_id
+            )));
+        };
+        if task_project_id != execution.project_id {
             return Err(invalid(format!(
                 "task {} belongs to project {}, not {}",
-                execution.task_id, task.project_id, execution.project_id
+                execution.task_id, task_project_id, execution.project_id
             )));
         }
         let binding = self.get_binding(&execution.project_id, &execution.node_id)?;
@@ -1508,35 +1771,26 @@ impl Storage {
                 execution.node_id, execution.project_id
             )));
         }
-        if ExecutionState::from_wire(&execution.state).is_none() {
-            return Err(invalid(format!(
-                "invalid execution state {}",
-                execution.state
-            )));
-        }
-        if execution.state == EXECUTION_STATE_FAILED && execution.reason.is_none() {
-            return Err(invalid("failed execution requires a reason".to_owned()));
-        }
-        let sql = format!(
-            "INSERT INTO execution ({EXECUTION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
-        );
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                execution.execution_id,
-                execution.task_id,
-                execution.project_id,
-                execution.node_id,
-                execution.agent_id,
-                execution.state,
-                execution.reason,
-                execution.output_json,
-                execution.created_at,
-                execution.started_at,
-                execution.finished_at,
+        validate_execution_state(&execution.state, &execution.reason)?;
+        execute_insert(
+            &self.conn,
+            "execution",
+            EXECUTION_COLUMNS,
+            11,
+            &[
+                execution.execution_id.clone().into(),
+                execution.task_id.clone().into(),
+                execution.project_id.clone().into(),
+                execution.node_id.clone().into(),
+                execution.agent_id.clone().into(),
+                execution.state.clone().into(),
+                execution.reason.clone().into(),
+                execution.output_json.clone().into(),
+                execution.created_at.into(),
+                execution.started_at.into(),
+                execution.finished_at.into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn get_execution(
@@ -1572,27 +1826,77 @@ impl Storage {
         reason: Option<String>,
         output_json: Option<String>,
         finished_at: Option<i64>,
-    ) -> Result<(), StorageError> {
-        if ExecutionState::from_wire(state).is_none() {
-            return Err(invalid(format!("invalid execution state {state}")));
-        }
-        if state == EXECUTION_STATE_FAILED && reason.is_none() {
-            return Err(invalid("failed execution requires a reason".to_owned()));
-        }
-        self.conn.execute(
+    ) -> Result<bool, StorageError> {
+        validate_execution_state(state, &reason)?;
+        let changed = self.conn.execute(
             "UPDATE execution SET state = ?2, reason = ?3, output_json = ?4, finished_at = ?5
              WHERE execution_id = ?1",
             rusqlite::params![execution_id, state, reason, output_json, finished_at],
         )?;
-        Ok(())
+        Ok(changed > 0)
+    }
+
+    /// Apply one node task-state report atomically: execution row, session
+    /// state and an audit event commit together or not at all. A report
+    /// whose expected current session state no longer matches (duplicate or
+    /// out-of-order delivery after a terminal state) changes nothing and
+    /// returns `false`, so the caller can reject it instead of silently
+    /// regressing the session. A session already in a terminal state
+    /// (done/failed) never regresses or advances to a different state,
+    /// even when the expected state matches the terminal one.
+    pub fn apply_task_state_report(&self, report: &TaskStateReport) -> Result<bool, StorageError> {
+        validate_execution_state(&report.state, &report.reason)?;
+        let tx = self.conn.unchecked_transaction()?;
+        // `failure_reason` is the session-level projection the task API and
+        // UI read, while `execution.reason` stays the per-attempt truth. A
+        // failed report writes the reason into both rows in the same
+        // transaction; any non-failed report clears a stale reason left by
+        // an earlier failed attempt so the projection cannot contradict the
+        // current state.
+        let failure_reason = if report.state == TASK_STATE_FAILED {
+            report.reason.as_deref()
+        } else {
+            None
+        };
+        let changed = tx.execute(
+            "UPDATE session SET state = ?2, failure_reason = ?6 WHERE session_id = ?1 AND state = ?3 \
+             AND NOT ((state IS ?4 OR state IS ?5) AND ?2 IS NOT state)",
+            rusqlite::params![
+                report.session_id,
+                report.state,
+                report.expected_state,
+                TASK_STATE_DONE,
+                TASK_STATE_FAILED,
+                failure_reason
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE execution SET state = ?2, reason = ?3, output_json = ?4, finished_at = ?5
+             WHERE execution_id = ?1",
+            rusqlite::params![
+                report.execution_id,
+                report.state,
+                report.reason,
+                report.output_json,
+                report.finished_at
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO event (session_id, node_id, kind, payload_json) VALUES (?1, 'hub', ?2, ?3)",
+            rusqlite::params![report.session_id, report.kind, report.payload_json],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn delete_execution(&self, execution_id: &str) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM execution WHERE execution_id = ?1",
-            rusqlite::params![execution_id],
-        )?;
-        Ok(changed > 0)
+        delete_by_pk(&self.conn, "execution", "execution_id", execution_id)
     }
 
     // ---- Resource library and environment profiles -------------------------
@@ -1600,22 +1904,21 @@ impl Storage {
     /// Store a credential's file name and fingerprint. The plaintext secret
     /// is never passed to this layer — it lives in `<data_dir>/secrets/`.
     pub fn insert_credential(&self, credential: &Credential) -> Result<(), StorageError> {
-        let sql = format!(
-            "INSERT INTO credential ({CREDENTIAL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
-        );
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                credential.credential_id,
-                credential.name,
-                credential.kind,
-                credential.username,
-                credential.secret_ref,
-                credential.fingerprint,
-                credential.created_at,
+        execute_insert(
+            &self.conn,
+            "credential",
+            CREDENTIAL_COLUMNS,
+            7,
+            &[
+                credential.credential_id.clone().into(),
+                credential.name.clone().into(),
+                credential.kind.clone().into(),
+                credential.username.clone().into(),
+                credential.secret_ref.clone().into(),
+                credential.fingerprint.clone().into(),
+                credential.created_at.into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn get_credential(&self, credential_id: &str) -> Result<Option<Credential>, StorageError> {
@@ -1628,38 +1931,44 @@ impl Storage {
         }
     }
 
-    pub fn list_credentials(&self) -> Result<Vec<Credential>, StorageError> {
-        let sql = format!("SELECT {CREDENTIAL_COLUMNS} FROM credential ORDER BY credential_id");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], map_credential)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::Query)
+    pub fn delete_credential(&self, credential_id: &str) -> Result<bool, StorageError> {
+        delete_by_pk(&self.conn, "credential", "credential_id", credential_id)
     }
 
-    pub fn delete_credential(&self, credential_id: &str) -> Result<bool, StorageError> {
+    /// Update a credential's mutable fields (name, kind, username, secret
+    /// reference and fingerprint). `false` means the credential was unknown.
+    /// The id and creation timestamp are immutable.
+    pub fn update_credential(&self, credential: &Credential) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
-            "DELETE FROM credential WHERE credential_id = ?1",
-            rusqlite::params![credential_id],
+            "UPDATE credential SET name = ?2, kind = ?3, username = ?4, secret_ref = ?5, \
+             fingerprint = ?6 WHERE credential_id = ?1",
+            rusqlite::params![
+                credential.credential_id,
+                credential.name,
+                credential.kind,
+                credential.username,
+                credential.secret_ref,
+                credential.fingerprint,
+            ],
         )?;
         Ok(changed > 0)
     }
 
     pub fn insert_provider(&self, provider: &ResourceProvider) -> Result<(), StorageError> {
-        let sql = format!(
-            "INSERT INTO resource_provider ({RESOURCE_PROVIDER_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-        );
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                provider.provider_id,
-                provider.name,
-                provider.kind,
-                provider.base_url,
-                provider.credential_id,
-                provider.default_model,
+        execute_insert(
+            &self.conn,
+            "resource_provider",
+            RESOURCE_PROVIDER_COLUMNS,
+            6,
+            &[
+                provider.provider_id.clone().into(),
+                provider.name.clone().into(),
+                provider.kind.clone().into(),
+                provider.base_url.clone().into(),
+                provider.credential_id.clone().into(),
+                provider.default_model.clone().into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn list_providers(&self) -> Result<Vec<ResourceProvider>, StorageError> {
@@ -1673,31 +1982,44 @@ impl Storage {
     }
 
     pub fn delete_provider(&self, provider_id: &str) -> Result<bool, StorageError> {
+        delete_by_pk(&self.conn, "resource_provider", "provider_id", provider_id)
+    }
+
+    /// Update the mutable fields of a provider. `false` means the provider
+    /// was unknown.
+    pub fn update_provider(&self, provider: &ResourceProvider) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
-            "DELETE FROM resource_provider WHERE provider_id = ?1",
-            rusqlite::params![provider_id],
+            "UPDATE resource_provider SET name = ?2, kind = ?3, base_url = ?4, \
+             credential_id = ?5, default_model = ?6 WHERE provider_id = ?1",
+            rusqlite::params![
+                provider.provider_id,
+                provider.name,
+                provider.kind,
+                provider.base_url,
+                provider.credential_id,
+                provider.default_model,
+            ],
         )?;
         Ok(changed > 0)
     }
 
     pub fn insert_mcp(&self, mcp: &ResourceMcp) -> Result<(), StorageError> {
-        let sql = format!(
-            "INSERT INTO resource_mcp ({RESOURCE_MCP_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
-        );
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                mcp.mcp_id,
-                mcp.name,
-                mcp.transport,
-                mcp.command,
-                mcp.args_json,
-                mcp.url,
-                mcp.credential_id,
-                mcp.env_json,
+        execute_insert(
+            &self.conn,
+            "resource_mcp",
+            RESOURCE_MCP_COLUMNS,
+            8,
+            &[
+                mcp.mcp_id.clone().into(),
+                mcp.name.clone().into(),
+                mcp.transport.clone().into(),
+                mcp.command.clone().into(),
+                mcp.args_json.clone().into(),
+                mcp.url.clone().into(),
+                mcp.credential_id.clone().into(),
+                mcp.env_json.clone().into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn list_mcps(&self) -> Result<Vec<ResourceMcp>, StorageError> {
@@ -1709,28 +2031,44 @@ impl Storage {
     }
 
     pub fn delete_mcp(&self, mcp_id: &str) -> Result<bool, StorageError> {
+        delete_by_pk(&self.conn, "resource_mcp", "mcp_id", mcp_id)
+    }
+
+    /// Update the mutable fields of an MCP entry. `false` means the entry
+    /// was unknown.
+    pub fn update_mcp(&self, mcp: &ResourceMcp) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
-            "DELETE FROM resource_mcp WHERE mcp_id = ?1",
-            rusqlite::params![mcp_id],
+            "UPDATE resource_mcp SET name = ?2, transport = ?3, command = ?4, \
+             args_json = ?5, url = ?6, credential_id = ?7, env_json = ?8 WHERE mcp_id = ?1",
+            rusqlite::params![
+                mcp.mcp_id,
+                mcp.name,
+                mcp.transport,
+                mcp.command,
+                mcp.args_json,
+                mcp.url,
+                mcp.credential_id,
+                mcp.env_json,
+            ],
         )?;
         Ok(changed > 0)
     }
 
     pub fn insert_skill(&self, skill: &ResourceSkill) -> Result<(), StorageError> {
-        let sql = format!(
-            "INSERT INTO resource_skill ({RESOURCE_SKILL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5)"
-        );
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                skill.skill_id,
-                skill.name,
-                skill.description,
-                skill.files_json,
-                skill.builtin,
+        execute_insert(
+            &self.conn,
+            "resource_skill",
+            RESOURCE_SKILL_COLUMNS,
+            6,
+            &[
+                skill.skill_id.clone().into(),
+                skill.name.clone().into(),
+                skill.description.clone().into(),
+                skill.files_json.clone().into(),
+                skill.builtin.into(),
+                skill.credential_id.clone().into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn list_skills(&self) -> Result<Vec<ResourceSkill>, StorageError> {
@@ -1742,27 +2080,41 @@ impl Storage {
     }
 
     pub fn delete_skill(&self, skill_id: &str) -> Result<bool, StorageError> {
+        delete_by_pk(&self.conn, "resource_skill", "skill_id", skill_id)
+    }
+
+    /// Update the mutable fields of a skill. `false` means the skill was
+    /// unknown.
+    pub fn update_skill(&self, skill: &ResourceSkill) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
-            "DELETE FROM resource_skill WHERE skill_id = ?1",
-            rusqlite::params![skill_id],
+            "UPDATE resource_skill SET name = ?2, description = ?3, files_json = ?4, \
+             builtin = ?5, credential_id = ?6 WHERE skill_id = ?1",
+            rusqlite::params![
+                skill.skill_id,
+                skill.name,
+                skill.description,
+                skill.files_json,
+                skill.builtin,
+                skill.credential_id,
+            ],
         )?;
         Ok(changed > 0)
     }
 
     pub fn insert_config(&self, config: &ResourceConfig) -> Result<(), StorageError> {
-        let sql = format!(
-            "INSERT INTO resource_config ({RESOURCE_CONFIG_COLUMNS}) VALUES (?1, ?2, ?3, ?4)"
-        );
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                config.config_id,
-                config.agent_kind,
-                config.format,
-                config.body,
+        execute_insert(
+            &self.conn,
+            "resource_config",
+            RESOURCE_CONFIG_COLUMNS,
+            5,
+            &[
+                config.config_id.clone().into(),
+                config.agent_kind.clone().into(),
+                config.format.clone().into(),
+                config.body.clone().into(),
+                config.credential_id.clone().into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn list_configs(&self) -> Result<Vec<ResourceConfig>, StorageError> {
@@ -1775,32 +2127,44 @@ impl Storage {
     }
 
     pub fn delete_config(&self, config_id: &str) -> Result<bool, StorageError> {
+        delete_by_pk(&self.conn, "resource_config", "config_id", config_id)
+    }
+
+    /// Update the mutable fields of a config entry. `false` means the entry
+    /// was unknown.
+    pub fn update_config(&self, config: &ResourceConfig) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
-            "DELETE FROM resource_config WHERE config_id = ?1",
-            rusqlite::params![config_id],
+            "UPDATE resource_config SET agent_kind = ?2, format = ?3, body = ?4, \
+             credential_id = ?5 WHERE config_id = ?1",
+            rusqlite::params![
+                config.config_id,
+                config.agent_kind,
+                config.format,
+                config.body,
+                config.credential_id,
+            ],
         )?;
         Ok(changed > 0)
     }
 
     pub fn insert_env_profile(&self, profile: &EnvProfile) -> Result<(), StorageError> {
-        let sql = format!(
-            "INSERT INTO env_profile ({ENV_PROFILE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-        );
-        self.conn.execute(
-            &sql,
-            rusqlite::params![
-                profile.profile_id,
-                profile.project_id,
-                profile.name,
-                profile.agent_id,
-                profile.provider_id,
-                profile.config_id,
-                profile.pre_actions_json,
-                profile.created_at,
-                profile.updated_at,
+        execute_insert(
+            &self.conn,
+            "env_profile",
+            ENV_PROFILE_COLUMNS,
+            9,
+            &[
+                profile.profile_id.clone().into(),
+                profile.project_id.clone().into(),
+                profile.name.clone().into(),
+                profile.agent_id.clone().into(),
+                profile.provider_id.clone().into(),
+                profile.config_id.clone().into(),
+                profile.pre_actions_json.clone().into(),
+                profile.created_at.into(),
+                profile.updated_at.into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn get_env_profile(&self, profile_id: &str) -> Result<Option<EnvProfile>, StorageError> {
@@ -1842,33 +2206,51 @@ impl Storage {
         Ok(changed > 0)
     }
 
+    /// Delete an environment profile only when no session references it.
+    /// Existence, the `session.profile_id` scan, and the delete run under the
+    /// caller's storage lock, so a concurrent `create_session` cannot sneak a
+    /// reference between check and delete (the 4b TOCTOU fix).
+    pub fn delete_env_profile_if_unreferenced(
+        &self,
+        profile_id: &str,
+    ) -> Result<ProfileDeleteOutcome, StorageError> {
+        if self.get_env_profile(profile_id)?.is_none() {
+            return Ok(ProfileDeleteOutcome::NotFound);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM session WHERE profile_id = ?1 LIMIT 1")?;
+        let referenced = stmt.exists(rusqlite::params![profile_id])?;
+        drop(stmt);
+        if referenced {
+            return Ok(ProfileDeleteOutcome::InUse);
+        }
+        match self.delete_env_profile(profile_id)? {
+            true => Ok(ProfileDeleteOutcome::Deleted),
+            false => Ok(ProfileDeleteOutcome::NotFound),
+        }
+    }
+
     pub fn delete_env_profile(&self, profile_id: &str) -> Result<bool, StorageError> {
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(StorageError::Query)?;
-        tx.execute(
-            "DELETE FROM env_profile_mcp WHERE profile_id = ?1",
-            rusqlite::params![profile_id],
-        )?;
-        tx.execute(
-            "DELETE FROM env_profile_skill WHERE profile_id = ?1",
-            rusqlite::params![profile_id],
-        )?;
-        let changed = tx.execute(
-            "DELETE FROM env_profile WHERE profile_id = ?1",
-            rusqlite::params![profile_id],
-        )?;
+        delete_by_pk(&tx, "env_profile_mcp", "profile_id", profile_id)?;
+        delete_by_pk(&tx, "env_profile_skill", "profile_id", profile_id)?;
+        let changed = delete_by_pk(&tx, "env_profile", "profile_id", profile_id)?;
         tx.commit().map_err(StorageError::Query)?;
-        Ok(changed > 0)
+        Ok(changed)
     }
 
     pub fn insert_env_profile_mcp(&self, link: &EnvProfileMcp) -> Result<(), StorageError> {
-        let sql =
-            format!("INSERT INTO env_profile_mcp ({ENV_PROFILE_MCP_COLUMNS}) VALUES (?1, ?2)");
-        self.conn
-            .execute(&sql, rusqlite::params![link.profile_id, link.mcp_id])?;
-        Ok(())
+        execute_insert(
+            &self.conn,
+            "env_profile_mcp",
+            ENV_PROFILE_MCP_COLUMNS,
+            2,
+            &[link.profile_id.clone().into(), link.mcp_id.clone().into()],
+        )
     }
 
     pub fn list_env_profile_mcps(
@@ -1885,19 +2267,24 @@ impl Storage {
     }
 
     pub fn delete_env_profile_mcp(&self, link: &EnvProfileMcp) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM env_profile_mcp WHERE profile_id = ?1 AND mcp_id = ?2",
-            rusqlite::params![link.profile_id, link.mcp_id],
-        )?;
-        Ok(changed > 0)
+        delete_link(
+            &self.conn,
+            "env_profile_mcp",
+            "profile_id",
+            &link.profile_id,
+            "mcp_id",
+            &link.mcp_id,
+        )
     }
 
     pub fn insert_env_profile_skill(&self, link: &EnvProfileSkill) -> Result<(), StorageError> {
-        let sql =
-            format!("INSERT INTO env_profile_skill ({ENV_PROFILE_SKILL_COLUMNS}) VALUES (?1, ?2)");
-        self.conn
-            .execute(&sql, rusqlite::params![link.profile_id, link.skill_id])?;
-        Ok(())
+        execute_insert(
+            &self.conn,
+            "env_profile_skill",
+            ENV_PROFILE_SKILL_COLUMNS,
+            2,
+            &[link.profile_id.clone().into(), link.skill_id.clone().into()],
+        )
     }
 
     pub fn list_env_profile_skills(
@@ -1914,11 +2301,14 @@ impl Storage {
     }
 
     pub fn delete_env_profile_skill(&self, link: &EnvProfileSkill) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM env_profile_skill WHERE profile_id = ?1 AND skill_id = ?2",
-            rusqlite::params![link.profile_id, link.skill_id],
-        )?;
-        Ok(changed > 0)
+        delete_link(
+            &self.conn,
+            "env_profile_skill",
+            "profile_id",
+            &link.profile_id,
+            "skill_id",
+            &link.skill_id,
+        )
     }
 }
 
@@ -1940,39 +2330,19 @@ fn archive_project_stmt(
     .map_err(StorageError::Query)
 }
 
-fn update_task_state_stmt(
+/// Restore only from the archived state, mirroring `archive_project_stmt` but
+/// clearing `archived_at` instead of stamping it. `now` is accepted for
+/// signature parity with `archive_project`; the restore does not persist it.
+fn restore_project_stmt(
     conn: &rusqlite::Connection,
-    task_id: &str,
-    state: &str,
-    reason: Option<String>,
-    now: i64,
-) -> Result<(), StorageError> {
+    project_id: &str,
+    _now: i64,
+) -> Result<usize, StorageError> {
     conn.execute(
-        "UPDATE task SET state = ?2, failure_reason = ?3, updated_at = ?4 WHERE task_id = ?1",
-        rusqlite::params![task_id, state, reason, now],
+        "UPDATE project SET status = ?2, archived_at = NULL
+         WHERE project_id = ?1 AND status = ?3",
+        rusqlite::params![project_id, PROJECT_STATUS_ACTIVE, PROJECT_STATUS_ARCHIVED],
     )
-    .map(|_| ())
-    .map_err(StorageError::Query)
-}
-
-fn delete_task_executions_stmt(
-    conn: &rusqlite::Connection,
-    task_id: &str,
-) -> Result<(), StorageError> {
-    conn.execute(
-        "DELETE FROM execution WHERE task_id = ?1",
-        rusqlite::params![task_id],
-    )
-    .map(|_| ())
-    .map_err(StorageError::Query)
-}
-
-fn delete_task_stmt(conn: &rusqlite::Connection, task_id: &str) -> Result<bool, StorageError> {
-    conn.execute(
-        "DELETE FROM task WHERE task_id = ?1",
-        rusqlite::params![task_id],
-    )
-    .map(|changed| changed > 0)
     .map_err(StorageError::Query)
 }
 
@@ -2003,6 +2373,7 @@ impl From<rusqlite::Error> for StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::vocabulary::TASK_STATE_PENDING;
     use test_support::TempDb;
 
     fn storage_temp_db() -> TempDb {
@@ -2541,7 +2912,7 @@ mod tests {
             origin: "fd_created".to_owned(),
             title: Some("first question".to_owned()),
             cwd: "/workspace".to_owned(),
-            state: "Idle".to_owned(),
+            state: None,
             created_at,
             last_seq: 0,
             project_id: None,
@@ -2552,6 +2923,7 @@ mod tests {
             failure_reason: None,
             allowed_node_ids_json: None,
             allowed_agent_ids_json: None,
+            profile_id: None,
             current_execution_id: None,
             updated_at: None,
         }
@@ -2608,13 +2980,348 @@ mod tests {
                 .get_session("s-1")
                 .expect("get after replay")
                 .expect("session exists")
-                .state,
-            "Running"
+                .state
+                .as_deref(),
+            Some("Running")
         );
         assert!(!storage
             .update_session_state("missing", "Failed")
             .expect("unknown session unchanged"));
         assert_eq!(storage.get_session("missing").expect("still missing"), None);
+    }
+
+    #[test]
+    fn session_promote_demote_and_state_filter_cover_task_attributes() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let mut conversation = sample_session("chat", "node", 1);
+        conversation.state = None;
+        storage
+            .create_session(&conversation)
+            .expect("create conversation");
+        let mut task = sample_session("task", "node", 2);
+        task.state = Some(protocol::vocabulary::TASK_STATE_REVIEW.to_owned());
+        task.done_when_description = Some("review me".to_owned());
+        storage.create_session(&task).expect("create task");
+
+        assert!(storage
+            .list_sessions_by_state(&[])
+            .expect("empty states")
+            .is_empty());
+        let review = storage
+            .list_sessions_by_state(&[protocol::vocabulary::TASK_STATE_REVIEW])
+            .expect("list review");
+        assert_eq!(
+            review
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["task"]
+        );
+        assert!(storage
+            .list_sessions_by_state(&[protocol::vocabulary::TASK_STATE_PENDING])
+            .expect("no pending")
+            .is_empty());
+        assert_eq!(
+            storage
+                .get_session("chat")
+                .expect("conversation")
+                .expect("conversation exists")
+                .state,
+            None
+        );
+
+        assert!(storage
+            .promote_session("chat", "fix the bug", "[\"c1\"]", "done", false, 50)
+            .expect("promote conversation"));
+        let promoted = storage
+            .get_session("chat")
+            .expect("promoted")
+            .expect("exists");
+        assert_eq!(
+            promoted.state.as_deref(),
+            Some(protocol::vocabulary::TASK_STATE_PENDING)
+        );
+        assert_eq!(promoted.done_when_criteria.as_deref(), Some("[\"c1\"]"));
+        assert_eq!(promoted.done_when_description.as_deref(), Some("done"));
+        assert!(!promoted.needs_human_acceptance);
+        assert_eq!(promoted.updated_at, Some(50));
+        assert!(!storage
+            .promote_session("missing", "p", "[]", "gone", true, 51)
+            .expect("promote missing"));
+
+        assert!(storage
+            .demote_session("chat", 60)
+            .expect("demote promoted task"));
+        let demoted = storage
+            .get_session("chat")
+            .expect("demoted")
+            .expect("exists");
+        assert_eq!(demoted.state, None);
+        assert_eq!(demoted.done_when_criteria, None);
+        assert_eq!(demoted.done_when_description, None);
+        assert!(!demoted.needs_human_acceptance);
+        assert_eq!(demoted.updated_at, Some(60));
+        assert!(!storage
+            .demote_session("missing", 61)
+            .expect("demote missing"));
+
+        storage
+            .conn
+            .execute_batch("DROP TABLE session")
+            .expect("drop session table");
+        assert!(matches!(
+            storage.promote_session("chat", "p", "[]", "x", false, 62),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.demote_session("chat", 62),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.list_sessions_by_state(&["pending"]),
+            Err(StorageError::Query(_))
+        ));
+    }
+
+    #[test]
+    fn session_state_nullable_migration_preserves_rows_and_rejects_residue() {
+        let db = storage_temp_db();
+        {
+            let conn = rusqlite::Connection::open(db.path()).expect("open legacy db");
+            conn.execute_batch(
+                "PRAGMA user_version = 2;
+                 CREATE TABLE session (
+                    session_id TEXT PRIMARY KEY,
+                    node_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    origin TEXT NOT NULL,
+                    title TEXT,
+                    cwd TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    last_seq INTEGER NOT NULL,
+                    project_id TEXT,
+                    prompt TEXT,
+                    done_when_criteria TEXT,
+                    done_when_description TEXT,
+                    needs_human_acceptance INTEGER NOT NULL DEFAULT 0,
+                    failure_reason TEXT,
+                    allowed_node_ids_json TEXT,
+                    allowed_agent_ids_json TEXT,
+                    current_execution_id TEXT,
+                    updated_at INTEGER
+                 );
+                 INSERT INTO session (
+                    session_id, node_id, agent_id, origin, title, cwd, state, created_at,
+                    last_seq, project_id, prompt, done_when_criteria, done_when_description,
+                    needs_human_acceptance, failure_reason, allowed_node_ids_json,
+                    allowed_agent_ids_json, current_execution_id, updated_at
+                 )
+                 VALUES ('s1','n1','a1','fd_created','title','/work','Idle',1,0,NULL,NULL,NULL,NULL,0,NULL,NULL,NULL,NULL,NULL);",
+            )
+            .expect("create version-2 session schema");
+        }
+        let storage = Storage::open(&db.path()).expect("migrate to current version");
+        assert_eq!(user_version(&storage.conn), SCHEMA_VERSION);
+        assert!(!table_exists(&storage.conn, "session_new").expect("check residue"));
+        let migrated = storage
+            .get_session("s1")
+            .expect("get migrated session")
+            .expect("row preserved");
+        assert_eq!(migrated.state, None);
+        assert_eq!(migrated.title.as_deref(), Some("title"));
+        assert!(storage
+            .demote_session("s1", 2)
+            .expect("nullable after migration"));
+        assert_eq!(
+            storage
+                .get_session("s1")
+                .expect("get demoted")
+                .expect("exists")
+                .state,
+            None
+        );
+
+        let blocked = storage_temp_db();
+        {
+            let conn = rusqlite::Connection::open(blocked.path()).expect("open blocked db");
+            conn.execute_batch(
+                "PRAGMA user_version = 2;
+                 CREATE TABLE session (session_id TEXT PRIMARY KEY);
+                 CREATE TABLE session_new (session_id TEXT PRIMARY KEY);",
+            )
+            .expect("create residue");
+        }
+        let error = match Storage::open(&blocked.path()) {
+            Ok(_) => panic!("residue must fail migration"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("session state migration failed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn unknown_legacy_project_shape_fails_open_without_advancing_version() {
+        // A pre-v2 database whose project shape is neither center, mirror nor
+        // isolated (or is the empty string) cannot be migrated safely: the
+        // `has_code` mapping is unknowable, so open must fail and the whole
+        // migration transaction must roll back, leaving user_version unmoved.
+        for shape in ["sphere", ""] {
+            let db = storage_temp_db();
+            {
+                let conn = rusqlite::Connection::open(db.path()).expect("open legacy db");
+                conn.execute(
+                    "CREATE TABLE project (
+                         project_id TEXT PRIMARY KEY,
+                         name TEXT NOT NULL,
+                         status TEXT NOT NULL DEFAULT 'active',
+                         shape TEXT NOT NULL DEFAULT 'center',
+                         summary TEXT,
+                         created_at INTEGER NOT NULL,
+                         updated_at INTEGER NOT NULL
+                     )",
+                    [],
+                )
+                .expect("create legacy project table");
+                conn.execute(
+                    "INSERT INTO project (project_id, name, shape, created_at, updated_at) \
+                     VALUES ('p1', 'legacy', ?1, 1, 1)",
+                    rusqlite::params![shape],
+                )
+                .expect("insert legacy project");
+            }
+            let error = match Storage::open(&db.path()) {
+                Ok(_) => panic!("unknown legacy shape must fail migration"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("unknown legacy shape"),
+                "unexpected error for shape {shape:?}: {error}"
+            );
+            let conn = rusqlite::Connection::open(db.path()).expect("reopen legacy db");
+            assert_eq!(
+                user_version(&conn),
+                0,
+                "user_version must not advance when shape {shape:?} migration fails"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_session_state_never_regresses() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("p1"))
+            .expect("create project");
+        storage
+            .insert_binding(&sample_binding("b1", "p1", "node"))
+            .expect("create binding");
+        let mut session = sample_session("task", "node", 1);
+        session.state = Some(protocol::vocabulary::TASK_STATE_PENDING.to_owned());
+        session.project_id = Some("p1".to_owned());
+        storage.create_session(&session).expect("create task");
+
+        assert!(storage
+            .update_session_state("task", protocol::vocabulary::TASK_STATE_DONE)
+            .expect("pending to done"));
+        assert!(!storage
+            .update_session_state("task", protocol::vocabulary::TASK_STATE_PENDING)
+            .expect("done must refuse pending"));
+        assert!(!storage
+            .update_session_state("task", protocol::vocabulary::TASK_STATE_FAILED)
+            .expect("done must refuse failed"));
+        assert_eq!(
+            storage
+                .get_session("task")
+                .expect("get session")
+                .expect("session exists")
+                .state
+                .as_deref(),
+            Some(protocol::vocabulary::TASK_STATE_DONE)
+        );
+
+        // The atomic report path enforces the same rule: a report whose
+        // expected state is the terminal state itself still cannot move the
+        // session to a different state, and nothing else is written.
+        let execution = Execution {
+            execution_id: "e1".to_owned(),
+            task_id: "task".to_owned(),
+            project_id: "p1".to_owned(),
+            node_id: "node".to_owned(),
+            agent_id: "dsh".to_owned(),
+            state: protocol::vocabulary::TASK_STATE_PENDING.to_owned(),
+            reason: None,
+            output_json: None,
+            created_at: 2,
+            started_at: None,
+            finished_at: None,
+        };
+        storage
+            .insert_execution(&execution)
+            .expect("create execution");
+        let events_before = storage
+            .events_after("task", 0)
+            .expect("events before")
+            .len();
+        let report = TaskStateReport {
+            session_id: "task".to_owned(),
+            expected_state: protocol::vocabulary::TASK_STATE_DONE.to_owned(),
+            execution_id: "e1".to_owned(),
+            state: protocol::vocabulary::TASK_STATE_PENDING.to_owned(),
+            reason: None,
+            output_json: None,
+            finished_at: None,
+            kind: "task_state_reported".to_owned(),
+            payload_json: "{}".to_owned(),
+        };
+        assert!(!storage
+            .apply_task_state_report(&report)
+            .expect("terminal report refused"));
+        assert_eq!(
+            storage
+                .get_session("task")
+                .expect("get session after report")
+                .expect("session exists")
+                .state
+                .as_deref(),
+            Some(protocol::vocabulary::TASK_STATE_DONE)
+        );
+        assert_eq!(
+            storage.events_after("task", 0).expect("events after").len(),
+            events_before,
+            "refused report must not write an audit event"
+        );
+
+        // Hub-initiated retry is the one sanctioned terminal exit: a failed
+        // session requeues, while done/pending/missing sessions refuse.
+        let mut failed = sample_session("task-retry", "node", 1);
+        failed.state = Some(protocol::vocabulary::TASK_STATE_FAILED.to_owned());
+        storage.create_session(&failed).expect("create failed task");
+        assert!(storage
+            .requeue_failed_session("task-retry")
+            .expect("failed requeues"));
+        assert_eq!(
+            storage
+                .get_session("task-retry")
+                .expect("get retried session")
+                .expect("session exists")
+                .state
+                .as_deref(),
+            Some(protocol::vocabulary::TASK_STATE_QUEUED)
+        );
+        assert!(!storage
+            .requeue_failed_session("task")
+            .expect("done must not requeue"));
+        assert!(!storage
+            .requeue_failed_session("task-retry")
+            .expect("queued must not requeue again"));
+        assert!(!storage
+            .requeue_failed_session("missing")
+            .expect("missing must not requeue"));
     }
 
     #[test]
@@ -2924,21 +3631,28 @@ mod tests {
         }
     }
 
-    fn sample_task(id: &str, project_id: &str) -> Task {
-        Task {
-            task_id: id.to_string(),
-            project_id: project_id.to_string(),
-            title: "Implement stage1".to_string(),
-            prompt: "Read the milestone".to_string(),
-            done_when_criteria: Some("tests pass".to_string()),
-            done_when_description: "All gates green".to_string(),
-            allowed_node_ids_json: "[]".to_string(),
-            allowed_agent_ids_json: "[]".to_string(),
-            needs_human_acceptance: true,
-            state: "pending".to_string(),
-            failure_reason: None,
+    fn sample_task_session(id: &str, project_id: &str) -> Session {
+        Session {
+            session_id: id.to_string(),
+            node_id: "node-1".to_string(),
+            agent_id: "dsh".to_string(),
+            origin: "fd_created".to_string(),
+            title: Some("Implement stage1".to_string()),
+            cwd: "/workspace".to_string(),
+            state: Some(TASK_STATE_PENDING.to_string()),
             created_at: 12,
-            updated_at: 12,
+            last_seq: 0,
+            project_id: Some(project_id.to_string()),
+            prompt: Some("Read the milestone".to_string()),
+            done_when_criteria: Some("tests pass".to_string()),
+            done_when_description: Some("All gates green".to_string()),
+            needs_human_acceptance: true,
+            failure_reason: None,
+            allowed_node_ids_json: Some("[]".to_string()),
+            allowed_agent_ids_json: Some("[]".to_string()),
+            profile_id: None,
+            current_execution_id: None,
+            updated_at: Some(12),
         }
     }
 
@@ -3047,9 +3761,21 @@ mod tests {
             .expect("row exists");
         assert_eq!(read_back.status, "archived");
         assert_eq!(read_back.archived_at, Some(30));
-        assert_eq!(storage.list_projects().expect("list").len(), 2);
+        assert_eq!(storage.list_projects().expect("list").len(), 3);
 
         assert_invalid(storage.archive_project("missing", 30), "does not exist");
+
+        assert!(storage.restore_project("p1", 40).expect("restore"));
+        assert!(!storage.restore_project("p1", 41).expect("restore again"));
+        let restored = storage
+            .get_project("p1")
+            .expect("get restored")
+            .expect("row exists");
+        assert_eq!(restored.status, "active");
+        assert_eq!(restored.archived_at, None);
+        assert_eq!(restored.name, project.name);
+        assert_eq!(restored.created_at, project.created_at);
+        assert_invalid(storage.restore_project("missing", 40), "does not exist");
     }
 
     #[test]
@@ -3073,6 +3799,10 @@ mod tests {
         ));
         assert!(matches!(
             storage.archive_project("p1", 30),
+            Err(StorageError::Query(_))
+        ));
+        assert!(matches!(
+            storage.restore_project("p1", 40),
             Err(StorageError::Query(_))
         ));
         assert!(matches!(
@@ -3140,143 +3870,6 @@ mod tests {
     }
 
     #[test]
-    fn stage1_task_crud_states_and_archive() {
-        let db = storage_temp_db();
-        let storage = Storage::open(&db.path()).expect("open storage");
-        storage
-            .insert_project(&sample_project("p1"))
-            .expect("insert project");
-        let task = sample_task("t1", "p1");
-        storage.insert_task(&task).expect("insert task");
-        assert_eq!(storage.get_task_for_project("p1", "t1").expect("get"), task);
-        assert_eq!(storage.list_tasks("p1").expect("list"), vec![task.clone()]);
-        assert_invalid(
-            storage.get_task_for_project("p2", "t1"),
-            "belongs to project p1, not p2",
-        );
-        assert_invalid(
-            storage.get_task_for_project("p1", "missing"),
-            "does not exist",
-        );
-
-        // All six task states are accepted by the storage layer.
-        for (index, state) in ["pending", "queued", "running", "review", "done", "failed"]
-            .iter()
-            .enumerate()
-        {
-            let mut candidate = sample_task(&format!("t-{index}"), "p1");
-            candidate.state = (*state).to_string();
-            if *state == "failed" {
-                candidate.failure_reason = Some("boom".to_string());
-            }
-            storage.insert_task(&candidate).expect("insert valid state");
-        }
-
-        let mut invalid = sample_task("t-invalid", "p1");
-        invalid.state = "unknown".to_string();
-        assert_invalid(storage.insert_task(&invalid), "invalid task state");
-
-        let mut failed_without_reason = sample_task("t-fail", "p1");
-        failed_without_reason.state = "failed".to_string();
-        assert_invalid(
-            storage.insert_task(&failed_without_reason),
-            "requires a reason",
-        );
-
-        // update_task_state shares the invariant.
-        storage
-            .update_task_state("t1", "running", None, 100)
-            .expect("update state");
-        let updated = storage.get_task_for_project("p1", "t1").expect("get");
-        assert_eq!(updated.state, "running");
-        assert_eq!(updated.updated_at, 100);
-        assert_invalid(
-            storage.update_task_state("t1", "unknown", None, 101),
-            "invalid task state",
-        );
-        assert_invalid(
-            storage.update_task_state("t1", "failed", None, 101),
-            "requires a reason",
-        );
-        assert_invalid(
-            storage.update_task_state("missing", "done", None, 101),
-            "does not exist",
-        );
-        storage
-            .update_task_state("t1", "failed", Some("oops".to_string()), 102)
-            .expect("fail with reason");
-        let failed = storage.get_task_for_project("p1", "t1").expect("get");
-        assert_eq!(failed.state, "failed");
-        assert_eq!(failed.failure_reason.as_deref(), Some("oops"));
-
-        assert!(storage.archive_project("p1", 200).expect("archive"));
-        let archived_task = storage
-            .get_task_for_project("p1", "t1")
-            .expect("history readable");
-        assert_eq!(archived_task.state, "failed");
-        let mut new_task = sample_task("t-after-archive", "p1");
-        assert_invalid(
-            storage.insert_task(&new_task),
-            "archived; new tasks are not allowed",
-        );
-        new_task.project_id = "missing".to_string();
-        assert_invalid(storage.insert_task(&new_task), "does not exist");
-    }
-
-    #[test]
-    fn stage1_task_query_errors_propagate() {
-        let db = storage_temp_db();
-        let storage = Storage::open(&db.path()).expect("open storage");
-        storage
-            .insert_project(&sample_project("p1"))
-            .expect("insert project");
-        storage
-            .insert_task(&sample_task("t1", "p1"))
-            .expect("insert task");
-        storage
-            .conn
-            .execute_batch("DROP TABLE task")
-            .expect("drop task");
-        assert!(matches!(
-            storage.get_task_for_project("p1", "t1"),
-            Err(StorageError::Query(_))
-        ));
-        assert!(matches!(
-            storage.list_tasks("p1"),
-            Err(StorageError::Query(_))
-        ));
-        assert!(matches!(
-            storage.insert_task(&sample_task("t2", "p1")),
-            Err(StorageError::Query(_))
-        ));
-        assert!(matches!(
-            storage.update_task_state("t1", "done", None, 1),
-            Err(StorageError::Query(_))
-        ));
-    }
-
-    #[test]
-    fn stage1_task_delete_cascades_executions() {
-        let db = storage_temp_db();
-        let storage = Storage::open(&db.path()).expect("open storage");
-        storage
-            .insert_project(&sample_project("p1"))
-            .expect("insert project");
-        storage
-            .insert_binding(&sample_binding("b1", "p1", "node-1"))
-            .expect("insert binding");
-        storage
-            .insert_task(&sample_task("t1", "p1"))
-            .expect("insert task");
-        storage
-            .insert_execution(&sample_execution("e1", "t1", "p1", "node-1"))
-            .expect("insert execution");
-        assert!(storage.delete_task("t1").expect("delete task"));
-        assert!(!storage.delete_task("t1").expect("delete task again"));
-        assert!(storage.list_executions("t1").expect("list").is_empty());
-    }
-
-    #[test]
     fn stage1_execution_crud_and_ownership() {
         let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open storage");
@@ -3290,8 +3883,8 @@ mod tests {
             .insert_binding(&sample_binding("b1", "p1", "node-1"))
             .expect("insert binding");
         storage
-            .insert_task(&sample_task("t1", "p1"))
-            .expect("insert task");
+            .create_session(&sample_task_session("t1", "p1"))
+            .expect("insert task session");
         let execution = sample_execution("e1", "t1", "p1", "node-1");
         storage
             .insert_execution(&execution)
@@ -3327,14 +3920,12 @@ mod tests {
             .insert_execution(&mismatch)
             .expect("failed execution with reason");
 
-        assert_invalid(
-            storage.get_task_for_project("p2", "t1"),
-            "belongs to project p1, not p2",
-        );
-        assert_invalid(
-            storage.get_task_for_project("p1", "missing-task"),
-            "does not exist",
-        );
+        let task = storage
+            .get_session("t1")
+            .expect("get task session")
+            .expect("row");
+        assert_eq!(task.state.as_deref(), Some(TASK_STATE_PENDING));
+        assert!(storage.get_session("missing-task").expect("get").is_none());
     }
 
     #[test]
@@ -3348,8 +3939,8 @@ mod tests {
             .insert_binding(&sample_binding("b1", "p1", "node-1"))
             .expect("insert binding");
         storage
-            .insert_task(&sample_task("t1", "p1"))
-            .expect("insert task");
+            .create_session(&sample_task_session("t1", "p1"))
+            .expect("insert task session");
         storage
             .insert_execution(&sample_execution("e1", "t1", "p1", "node-1"))
             .expect("insert execution");
@@ -3379,10 +3970,10 @@ mod tests {
             storage.update_execution_state("e1", "failed", None, None, None),
             "requires a reason",
         );
-        // Updating a non-existent execution is a no-op, not a panic.
-        storage
+        // Updating a non-existent execution reports no change, not false success.
+        assert!(!storage
             .update_execution_state("missing", "done", None, None, None)
-            .expect("no-op update");
+            .expect("no-op update"));
 
         assert!(storage.delete_execution("e1").expect("delete"));
         assert!(!storage.delete_execution("e1").expect("delete again"));
@@ -3400,8 +3991,8 @@ mod tests {
             .insert_binding(&sample_binding("b1", "p1", "node-1"))
             .expect("insert binding");
         storage
-            .insert_task(&sample_task("t1", "p1"))
-            .expect("insert task");
+            .create_session(&sample_task_session("t1", "p1"))
+            .expect("insert task session");
         storage
             .insert_execution(&sample_execution("e1", "t1", "p1", "node-1"))
             .expect("insert execution");
@@ -3429,30 +4020,6 @@ mod tests {
             storage.insert_execution(&sample_execution("e2", "t1", "p1", "node-1")),
             Err(StorageError::Query(_))
         ));
-    }
-
-    #[test]
-    fn stage1_require_active_project_rejects_invalid_stored_status() {
-        let db = storage_temp_db();
-        let storage = Storage::open(&db.path()).expect("open storage");
-        let mut project = sample_project("p1");
-        project.status = "bogus".to_string();
-        storage
-            .insert_project(&project)
-            .expect_err("validation rejects invalid status");
-        // Persist it directly to simulate a legacy/corrupt row.
-        storage
-            .conn
-            .execute(
-                "INSERT INTO project (project_id, name, has_code, status, created_at, archived_at)
-                 VALUES ('p2', 'x', 1, 'bogus', 1, NULL)",
-                [],
-            )
-            .expect("insert corrupt row");
-        let mut task = sample_task("t1", "p2");
-        assert_invalid(storage.insert_task(&task), "invalid status");
-        task.project_id = "missing".to_string();
-        assert_invalid(storage.insert_task(&task), "does not exist");
     }
 
     // ---- v0.10 schema migration -------------------------------------------
@@ -3502,16 +4069,20 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_is_version_one_without_task_migration() {
+    fn fresh_database_is_current_version_without_task_migration() {
         let db = storage_temp_db();
         let storage = Storage::open(&db.path()).expect("open fresh db");
-        assert_eq!(user_version(&storage.conn), 2);
+        assert_eq!(user_version(&storage.conn), SCHEMA_VERSION);
         assert!(!table_columns(&storage.conn, "project")
             .expect("project columns")
             .iter()
             .any(|column| column == "shape"));
-        assert!(!table_exists(&storage.conn, "task_marker").unwrap_or(false));
-        assert!(table_exists(&storage.conn, "task").expect("task compat table"));
+        let version: i64 = storage
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read user_version");
+        assert_eq!(version, SCHEMA_VERSION as i64);
+        assert!(!table_exists(&storage.conn, "task").expect("task table check"));
         let columns = table_columns(&storage.conn, "session").expect("session columns");
         for column in [
             "project_id",
@@ -3566,7 +4137,7 @@ mod tests {
             .expect("insert legacy rows");
         }
         let storage = Storage::open(&db.path()).expect("migrate legacy db");
-        assert_eq!(user_version(&storage.conn), 2);
+        assert_eq!(user_version(&storage.conn), SCHEMA_VERSION);
         assert!(!table_columns(&storage.conn, "project")
             .expect("project columns")
             .iter()
@@ -3581,7 +4152,7 @@ mod tests {
                 origin: "task".to_owned(),
                 title: Some("title".to_owned()),
                 cwd: String::new(),
-                state: "Idle".to_owned(),
+                state: Some(protocol::vocabulary::TASK_STATE_PENDING.to_owned()),
                 created_at: 10,
                 last_seq: 0,
                 project_id: Some("p1".to_owned()),
@@ -3592,6 +4163,7 @@ mod tests {
                 failure_reason: None,
                 allowed_node_ids_json: Some("[\"n1\"]".to_owned()),
                 allowed_agent_ids_json: Some("[\"a1\"]".to_owned()),
+                profile_id: None,
                 current_execution_id: None,
                 updated_at: Some(11),
             })
@@ -3616,10 +4188,14 @@ mod tests {
         assert_eq!(
             has_code,
             vec![
-                ("p1".to_owned(), 0),
+                ("p1".to_owned(), 1),
                 ("p2".to_owned(), 0),
                 ("p3".to_owned(), 0),
             ]
+        );
+        assert!(
+            !table_exists(&storage.conn, "task").expect("check task table"),
+            "legacy task table must be dropped after its rows are migrated"
         );
         let audit: Vec<(String, String)> = storage
             .conn
@@ -3633,12 +4209,12 @@ mod tests {
             audit,
             vec![(
                 "hub-schema-migration".to_owned(),
-                "schema_migrated".to_owned()
+                SCHEMA_MIGRATED_KIND.to_owned()
             )]
         );
         drop(storage);
         let reopened = Storage::open(&db.path()).expect("reopen migrated db");
-        assert_eq!(user_version(&reopened.conn), 2);
+        assert_eq!(user_version(&reopened.conn), SCHEMA_VERSION);
         assert!(reopened.get_session("t1").expect("get session").is_some());
     }
 
@@ -3674,7 +4250,7 @@ mod tests {
             .expect("insert colliding rows");
         }
         let storage = Storage::open(&db.path()).expect("migrate collision db");
-        assert_eq!(user_version(&storage.conn), 2);
+        assert_eq!(user_version(&storage.conn), SCHEMA_VERSION);
         assert!(storage
             .get_session("t1")
             .expect("original session")
@@ -3696,6 +4272,60 @@ mod tests {
             )
             .expect("read execution");
         assert_eq!(execution, "task-t1");
+    }
+
+    #[test]
+    fn migration_adds_credential_id_to_existing_resource_tables() {
+        let db = storage_temp_db();
+        {
+            let conn = rusqlite::Connection::open(db.path()).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE resource_skill (
+                    skill_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    files_json TEXT NOT NULL,
+                    builtin INTEGER NOT NULL
+                 );
+                 CREATE TABLE resource_config (
+                    config_id TEXT PRIMARY KEY,
+                    agent_kind TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    body TEXT NOT NULL
+                 );",
+            )
+            .expect("create legacy resource tables");
+            conn.pragma_update(None, "user_version", 3)
+                .expect("set current session schema version");
+        }
+        let storage = Storage::open(&db.path()).expect("migrate resource tables");
+        assert_eq!(user_version(&storage.conn), SCHEMA_VERSION);
+        for table in ["resource_skill", "resource_config"] {
+            let columns = table_columns(&storage.conn, table).expect("table columns");
+            assert!(
+                columns.iter().any(|column| column == "credential_id"),
+                "missing credential_id on {table}"
+            );
+        }
+        let skill = sample_skill();
+        storage.insert_skill(&skill).expect("insert migrated skill");
+        assert_eq!(
+            storage.list_skills().expect("list migrated skills"),
+            vec![skill]
+        );
+        let config = sample_config();
+        storage
+            .insert_config(&config)
+            .expect("insert migrated config");
+        assert_eq!(
+            storage.list_configs().expect("list migrated configs"),
+            vec![config]
+        );
+        drop(storage);
+        let reopened = Storage::open(&db.path()).expect("reopen migrated db");
+        assert_eq!(user_version(&reopened.conn), SCHEMA_VERSION);
+        assert_eq!(reopened.list_skills().expect("reopen skills").len(), 1);
+        assert_eq!(reopened.list_configs().expect("reopen configs").len(), 1);
     }
 
     #[test]
@@ -3776,6 +4406,7 @@ mod tests {
             description: "review code".to_owned(),
             files_json: "[\"SKILL.md\"]".to_owned(),
             builtin: true,
+            credential_id: Some("cred-skill".to_owned()),
         }
     }
 
@@ -3785,6 +4416,7 @@ mod tests {
             agent_kind: "dsh".to_owned(),
             format: "toml".to_owned(),
             body: "[agent]\nmodel = \"dsh\"".to_owned(),
+            credential_id: Some("cred-config".to_owned()),
         }
     }
 
@@ -3815,7 +4447,10 @@ mod tests {
             Some(credential.clone())
         );
         assert_eq!(
-            storage.list_credentials().expect("list credentials"),
+            vec![storage
+                .get_credential("cred-1")
+                .expect("get cred")
+                .expect("cred exists")],
             vec![credential]
         );
         let provider = sample_provider();
@@ -3941,10 +4576,10 @@ mod tests {
             storage.get_credential("cred-1").expect("get credential"),
             None
         );
-        assert!(storage
-            .list_credentials()
-            .expect("list credentials")
-            .is_empty());
+        assert_eq!(
+            storage.get_credential("cred-1").expect("get credential"),
+            None
+        );
         assert!(storage.list_providers().expect("list providers").is_empty());
         assert!(storage.list_mcps().expect("list mcps").is_empty());
         assert!(storage.list_skills().expect("list skills").is_empty());
@@ -3978,13 +4613,19 @@ mod tests {
             .collect::<Result<_, _>>()
             .expect("collect credential dump");
         let dump = rows.join("\n");
-        assert!(
-            dump.contains("sha256:deadbeef"),
-            "fingerprint must be stored"
+        // Exact shape: one row whose values are only id/name/kind/username/
+        // secret_ref/fingerprint/timestamp. A plaintext column would add a
+        // value and break this equality (the old contains() check could not).
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            "Text(\"cred-secret\")|Text(\"api key\")|Text(\"api_key\")|Text(\"alice\")|Text(\"secrets/secret-cred.json\")|Text(\"sha256:deadbeef\")|Integer(100)",
+            "credential row must contain exactly the seven stored columns"
         );
-        assert!(
-            !dump.contains("supersecret-value"),
-            "plaintext must not be stored"
-        );
+        // `dump` is the joined row asserted above; keep it referenced so a
+        // future column addition breaks this equality instead of silently
+        // passing (the old plaintext `contains` checks were vacuous: the
+        // sample never wrote the secret string).
+        assert_eq!(dump, rows[0]);
     }
 }

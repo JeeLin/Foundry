@@ -6,14 +6,6 @@
 
 use std::fmt;
 
-/// Legacy project layouts retained only so the API can reject them with one
-/// stable message. They are never accepted as input and are not migrated.
-pub const LEGACY_PROJECT_SHAPES: [&str; 3] = ["center", "mirror", "isolated"];
-/// Stable rejection text for any legacy project-shape wire value.
-pub const LEGACY_PROJECT_SHAPE_REJECTED: &str = "旧项目形态已取消，请用 has_code 决定代码区开关";
-/// Stable rejection text for an unknown value in the removed `shape` field.
-pub const PROJECT_SHAPE_FIELD_REJECTED: &str = "shape 字段已取消，请用 has_code 决定代码区开关";
-
 /// Project is available for new tasks.
 pub const PROJECT_STATUS_ACTIVE: &str = "active";
 /// Project is archived: historical rows remain readable, no new tasks.
@@ -59,34 +51,6 @@ impl fmt::Display for UnknownStateError {
 }
 
 impl std::error::Error for UnknownStateError {}
-
-/// Reject a legacy project-shape wire value with the single stable message.
-pub fn reject_legacy_project_shape(value: &str) -> Result<(), String> {
-    if LEGACY_PROJECT_SHAPES.contains(&value) {
-        Err(format!("{LEGACY_PROJECT_SHAPE_REJECTED}: {value}"))
-    } else {
-        Ok(())
-    }
-}
-
-/// Reject any value supplied through the removed `shape` request field.
-pub fn reject_project_shape_field(value: &str) -> Result<(), String> {
-    if LEGACY_PROJECT_SHAPES.contains(&value) {
-        Err(format!("{LEGACY_PROJECT_SHAPE_REJECTED}: {value}"))
-    } else {
-        Err(format!("{PROJECT_SHAPE_FIELD_REJECTED}: {value}"))
-    }
-}
-
-/// Wire projection of the project code-area switch.
-pub fn has_code_wire_value(has_code: bool) -> bool {
-    has_code
-}
-
-/// True when `value` is one of the six task-state wire values used by `session.state`.
-pub fn is_session_task_state(value: &str) -> bool {
-    TaskState::from_wire(value).is_some()
-}
 
 /// Lifecycle status of a project row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +245,6 @@ mod tests {
             EXECUTION_STATE_DONE,
             EXECUTION_STATE_FAILED,
         ];
-        assert_eq!(LEGACY_PROJECT_SHAPES, ["center", "mirror", "isolated"]);
         assert_eq!(project_statuses, ["active", "archived"]);
         assert_eq!(
             task_states,
@@ -290,30 +253,6 @@ mod tests {
         assert_eq!(execution_states, task_states);
         assert_eq!(TASK_STATE_FAILED, "failed");
         assert_eq!(EXECUTION_STATE_FAILED, "failed");
-    }
-
-    #[test]
-    fn legacy_project_shapes_are_all_rejected_with_one_message() {
-        for value in LEGACY_PROJECT_SHAPES {
-            let error = reject_legacy_project_shape(value)
-                .expect_err("legacy project shape must be rejected");
-            assert_eq!(error, format!("{LEGACY_PROJECT_SHAPE_REJECTED}: {value}"));
-            let field_error =
-                reject_project_shape_field(value).expect_err("legacy shape field must be rejected");
-            assert_eq!(
-                field_error,
-                format!("{LEGACY_PROJECT_SHAPE_REJECTED}: {value}")
-            );
-        }
-        assert_eq!(reject_legacy_project_shape("shared"), Ok(()));
-        assert_eq!(
-            reject_project_shape_field("triangle"),
-            Err(format!("{PROJECT_SHAPE_FIELD_REJECTED}: triangle"))
-        );
-        assert_eq!(has_code_wire_value(true), true);
-        assert_eq!(has_code_wire_value(false), false);
-        assert!(is_session_task_state(TASK_STATE_PENDING));
-        assert!(!is_session_task_state("cancelled"));
     }
 
     #[test]
@@ -331,6 +270,11 @@ mod tests {
             ],
             ["pending", "queued", "running", "review", "done", "failed"]
         );
+        assert_eq!(
+            TaskState::from_wire(TASK_STATE_PENDING),
+            Some(TaskState::Pending)
+        );
+        assert_eq!(TaskState::from_wire("cancelled"), None);
     }
 
     #[test]

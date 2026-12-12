@@ -445,7 +445,7 @@ pub struct HelloPacket {
 
 /// Wire (de)serialization for the shared task-state vocabulary.
 ///
-/// `TaskState` is defined in `stage1` as the single source of truth for the six
+/// `TaskState` is defined in `vocabulary` as the single source of truth for the six
 /// state strings. Implementing serde here (in the same crate) keeps the wire
 /// spelling tied to `as_str`/`from_wire` instead of a second hardcoded table,
 /// and makes an unknown state a normal decode error rather than a panic.
@@ -487,6 +487,52 @@ pub struct TaskAssignRequest {
     pub done_when_criteria: Option<String>,
     pub done_when_description: String,
     pub needs_human_acceptance: bool,
+    /// Environment-profile expansion dispatched by the Hub (fd_ prefix per
+    /// the wire convention). All three default when absent so frames written
+    /// before profiles existed keep deserializing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_profile_id: Option<String>,
+    #[serde(default)]
+    pub fd_credentials: Vec<TaskCredential>,
+    #[serde(default)]
+    pub fd_skills: Vec<TaskSkill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fd_mcps: Vec<TaskMcp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_pre_actions_json: Option<String>,
+}
+
+/// One credential expanded by the Hub for a task dispatch. The plaintext
+/// secret travels only in this in-memory frame; it is never persisted by the
+/// Hub database, audit log, or event payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCredential {
+    pub credential_id: String,
+    pub secret: String,
+}
+
+/// One MCP server linked to the environment profile, expanded by the Hub
+/// for a task dispatch. `command`/`args` apply to stdio transports and
+/// `url` to http transports; `env` is the server environment JSON kept
+/// verbatim (the node materializes, never spawns, an MCP process).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskMcp {
+    pub mcp_id: String,
+    pub name: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args_json: Option<String>,
+    pub url: Option<String>,
+    pub env_json: Option<String>,
+}
+
+/// One skill file expanded by the Hub for a task dispatch. `content` is the
+/// exact file body the node materializes under `.foundry/skills/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSkill {
+    pub skill_id: String,
+    pub path: String,
+    pub content: String,
 }
 
 /// node → Hub: report the state and optional output of a dispatched execution.
@@ -719,6 +765,11 @@ mod tests {
             done_when_criteria: Some("tests pass".to_owned()),
             done_when_description: "all checks green".to_owned(),
             needs_human_acceptance: true,
+            fd_profile_id: None,
+            fd_credentials: Vec::new(),
+            fd_skills: Vec::new(),
+            fd_mcps: Vec::new(),
+            fd_pre_actions_json: None,
         }
     }
 
@@ -1247,7 +1298,7 @@ mod tests {
         let cases: Vec<(TaskAssignRequest, &str)> = vec![
             (
                 sample_task_assign(),
-                r#"{"command":"task_assign","execution_id":"exec-1","task_id":"task-1","project_id":"proj-1","node_id":"node-a","agent_id":"dsh","cwd":"/work/proj","worktree_path":"/work/proj/.worktrees/task-1","prompt":"implement feature","done_when_criteria":"tests pass","done_when_description":"all checks green","needs_human_acceptance":true}"#,
+                r#"{"command":"task_assign","execution_id":"exec-1","task_id":"task-1","project_id":"proj-1","node_id":"node-a","agent_id":"dsh","cwd":"/work/proj","worktree_path":"/work/proj/.worktrees/task-1","prompt":"implement feature","done_when_criteria":"tests pass","done_when_description":"all checks green","needs_human_acceptance":true,"fd_credentials":[],"fd_skills":[]}"#,
             ),
             (
                 TaskAssignRequest {
@@ -1255,7 +1306,7 @@ mod tests {
                     needs_human_acceptance: false,
                     ..sample_task_assign()
                 },
-                r#"{"command":"task_assign","execution_id":"exec-1","task_id":"task-1","project_id":"proj-1","node_id":"node-a","agent_id":"dsh","cwd":"/work/proj","worktree_path":"/work/proj/.worktrees/task-1","prompt":"implement feature","done_when_criteria":null,"done_when_description":"all checks green","needs_human_acceptance":false}"#,
+                r#"{"command":"task_assign","execution_id":"exec-1","task_id":"task-1","project_id":"proj-1","node_id":"node-a","agent_id":"dsh","cwd":"/work/proj","worktree_path":"/work/proj/.worktrees/task-1","prompt":"implement feature","done_when_criteria":null,"done_when_description":"all checks green","needs_human_acceptance":false,"fd_credentials":[],"fd_skills":[]}"#,
             ),
         ];
 
@@ -1265,12 +1316,57 @@ mod tests {
                 frame.contains(r#""command":"task_assign""#),
                 "task_assign must use snake_case tag: {frame}"
             );
+            assert!(
+                !frame.contains("fd_profile_id"),
+                "absent profile fields stay off the legacy wire shape: {frame}"
+            );
             assert_eq!(
                 frame, expected_frame,
                 "task_assign wire shape must stay exact"
             );
+            let legacy: TaskAssignRequest =
+                serde_json::from_str(&expected_frame[expected_frame.find('{').expect("object")..])
+                    .expect("legacy frame without profile fields decodes");
+            assert_eq!(legacy, request, "serde defaults keep old frames readable");
             let decoded: Command = decode(&frame).expect("decode task assign");
             assert_eq!(decoded, Command::TaskAssign(request));
+        }
+    }
+
+    #[test]
+    fn task_assign_profile_fields_round_trip() {
+        let request = TaskAssignRequest {
+            fd_profile_id: Some("profile-1".to_owned()),
+            fd_credentials: vec![TaskCredential {
+                credential_id: "cred-1".to_owned(),
+                secret: "s3cret".to_owned(),
+            }],
+            fd_skills: vec![TaskSkill {
+                skill_id: "skill-1".to_owned(),
+                path: "SKILL.md".to_owned(),
+                content: "# skill".to_owned(),
+            }],
+            fd_mcps: vec![TaskMcp {
+                mcp_id: "mcp-1".to_owned(),
+                name: "filesystem".to_owned(),
+                transport: "stdio".to_owned(),
+                command: Some("npx".to_owned()),
+                args_json: Some("[\"-y\",\"server\"]".to_owned()),
+                url: None,
+                env_json: None,
+            }],
+            fd_pre_actions_json: Some(r#"["npm ci"]"#.to_owned()),
+            ..sample_task_assign()
+        };
+        let frame = encode(&Command::TaskAssign(request.clone())).expect("encode profile frame");
+        assert!(frame.contains(r#""fd_profile_id":"profile-1""#), "{frame}");
+        assert!(frame.contains(r#""credential_id":"cred-1""#), "{frame}");
+        assert!(frame.contains(r#""skill_id":"skill-1""#), "{frame}");
+        assert!(frame.contains(r#""mcp_id":"mcp-1""#), "{frame}");
+        assert!(frame.contains(r#""command":"npx""#), "{frame}");
+        match decode(&frame).expect("decode profile frame") {
+            Command::TaskAssign(decoded) => assert_eq!(decoded, request),
+            other => panic!("expected TaskAssign, got {other:?}"),
         }
     }
 

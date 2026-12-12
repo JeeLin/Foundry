@@ -9,6 +9,7 @@ use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use hub::auth::AuthState;
 use hub::http::AppState;
+use hub::scheduling::RETRY_UNCHANGED;
 use serde_json::{json, Value};
 use storage::Storage;
 use tokio::net::TcpListener;
@@ -426,9 +427,10 @@ async fn retry_with_same_conditions_is_refused() {
         )
         .await;
     let task_id = task["task_id"].as_str().expect("task id");
-    fixture
+    let assigned = fixture
         .request("POST", &format!("/api/tasks/{task_id}/assign"), None)
         .await;
+    let execution_id = assigned["execution_id"].as_str().expect("execution id");
     let frame = timeout(Duration::from_secs(2), socket.next())
         .await
         .expect("retry frame timeout")
@@ -437,22 +439,62 @@ async fn retry_with_same_conditions_is_refused() {
     let Message::Text(text) = frame else {
         panic!("non-text retry frame")
     };
-    assert!(matches!(
-        protocol::decode::<protocol::Command>(&text).expect("decode retry frame"),
-        protocol::Command::TaskAssign(_)
-    ));
-    let storage = Storage::open(&fixture._db.path()).expect("open retry storage");
-    storage
-        .update_task_state(
-            task_id,
-            protocol::vocabulary::TASK_STATE_FAILED,
-            Some("simulated failure".to_owned()),
-            now(),
-        )
-        .expect("mark task failed");
+    let protocol::Command::TaskAssign(assign) =
+        protocol::decode::<protocol::Command>(&text).expect("decode retry frame")
+    else {
+        panic!("expected TaskAssign frame");
+    };
+    assert_eq!(assign.execution_id, execution_id);
+    assert_eq!(assign.task_id, task_id);
+    assert_eq!(assign.node_id, node_id);
+
+    // Drive the failure through the real node→Hub report path instead of
+    // editing storage directly: the retry refusal below is only meaningful
+    // if handle_task_state actually landed the failed state.
+    let report = protocol::TaskStateReportPacket {
+        execution_id: execution_id.to_owned(),
+        task_id: task_id.to_owned(),
+        node_id: node_id.clone(),
+        state: protocol::vocabulary::TaskState::Failed,
+        reason: Some("e2e simulated failure".to_owned()),
+        output_json: None,
+        finished_at: Some(now()),
+    };
+    socket
+        .send(Message::Text(
+            protocol::encode(&protocol::Command::TaskStateReport(report))
+                .expect("encode failure report")
+                .into(),
+        ))
+        .await
+        .expect("send failure report");
+
+    // The report is applied asynchronously by the storage actor; poll the
+    // public API until the task observation reflects the failed state and
+    // the failure reason, then retry must refuse the unchanged conditions.
+    let mut failed_task: Option<Value> = None;
+    for _ in 0..50 {
+        let tasks = fixture
+            .request("GET", &format!("/api/projects/{project_id}/tasks"), None)
+            .await;
+        if let Some(task) = tasks["tasks"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["task_id"] == task_id))
+            .filter(|item| item["state"] == protocol::vocabulary::TASK_STATE_FAILED)
+        {
+            failed_task = Some(task.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let failed_task = failed_task.expect("task never became failed via TaskStateReport");
+    assert_eq!(
+        failed_task["failure_reason"].as_str(),
+        Some("e2e simulated failure")
+    );
     let (status, response) = fixture
         .response("POST", &format!("/api/tasks/{task_id}/retry"), None)
         .await;
     assert_eq!(status, axum::http::StatusCode::CONFLICT);
-    assert_eq!(response["error"], "重试必须更换设备、agent 或工作区根目录");
+    assert_eq!(response["error"], RETRY_UNCHANGED);
 }
