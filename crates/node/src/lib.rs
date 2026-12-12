@@ -1,5 +1,6 @@
 //! `fdnode` node process: device identity, hub connection and heartbeat loop.
 
+pub mod materialize;
 pub mod session;
 pub mod task;
 pub mod update;
@@ -7,6 +8,7 @@ pub mod update;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -540,7 +542,7 @@ where
             let trusted_node_id = identity::node_id(&key_pair.public_key());
             let report = match task::run_assigned(tasks, sessions, &request, &trusted_node_id) {
                 Ok(report) => report,
-                Err(error) => task::failure_report(&request, &trusted_node_id, &error.to_string()),
+                Err(error) => task::failure_report(&request, &trusted_node_id, &error.to_string())?,
             };
             let frame = protocol::encode(&Command::TaskStateReport(report))?;
             stream
@@ -631,28 +633,120 @@ fn now_millis() -> Result<i64, NodeError> {
 // ACP agent scan (subtask 2)
 // ---------------------------------------------------------------------------
 
-/// ACP-capable binaries compiled into the binary. This list ships with a
+/// Per-agent workspace configuration declaration compiled into the binary.
+///
+/// The declaration tells the node which directories and files to place in the
+/// session worktree, how to point the agent at them, and which environment
+/// variables need node-side injection. No value here is fetched from the
+/// network and no agent-specific branch exists in the materializer.
+///
+/// `launch_args` lives on the same entry so launch arguments and the
+/// workspace declaration can never drift apart.
+pub struct AgentSupport {
+    pub bin: &'static str,
+    pub launch_args: &'static [&'static str],
+    pub workspace_config: Option<materialize::WorkspaceConfig>,
+}
+
+/// The compiled-in agent manifest. This is the single source of truth for
+/// the supported bins, their launch arguments and their workspace
+/// configurations; [`agent_support_manifest`] builds it once into a static
+/// table, so lookups never rebuild the heap-owned declarations.
+///
+/// Keeping the declaration here (rather than in the materializer) preserves
+/// the "compiled-in support list" rule.
+fn build_agent_support_manifest() -> Vec<AgentSupport> {
+    vec![
+        AgentSupport {
+            bin: "dsh",
+            launch_args: &["--profile", "acp"],
+            workspace_config: Some(materialize::WorkspaceConfig {
+                dirs: vec![".dsh".to_owned()],
+                files: Vec::new(),
+                entry: materialize::WorkspaceEntry::Auto,
+                env: Vec::new(),
+            }),
+        },
+        AgentSupport {
+            bin: "opencode",
+            launch_args: &["acp"],
+            workspace_config: Some(materialize::WorkspaceConfig {
+                dirs: vec![".opencode".to_owned()],
+                files: Vec::new(),
+                entry: materialize::WorkspaceEntry::Auto,
+                env: Vec::new(),
+            }),
+        },
+        AgentSupport {
+            bin: "claude-agent-acp",
+            launch_args: &[],
+            workspace_config: Some(materialize::WorkspaceConfig {
+                dirs: vec![".claude".to_owned()],
+                files: Vec::new(),
+                entry: materialize::WorkspaceEntry::Auto,
+                env: Vec::new(),
+            }),
+        },
+    ]
+}
+
+static AGENT_SUPPORT_MANIFEST: OnceLock<Vec<AgentSupport>> = OnceLock::new();
+
+/// The compiled-in agent manifest, constructed exactly once on first use.
+pub fn agent_support_manifest() -> &'static [AgentSupport] {
+    AGENT_SUPPORT_MANIFEST
+        .get_or_init(build_agent_support_manifest)
+        .as_slice()
+}
+
+static ACP_SUPPORT_LIST_DERIVED: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+/// ACP-capable binaries compiled into the binary, derived from
+/// [`agent_support_manifest`] so the scanned bins can never drift from the
+/// launch arguments and workspace declarations. This list ships with a
 /// release; scanning never fetches it from the network and never updates it.
 ///
 /// `claude` is intentionally absent: the Claude Code CLI has no native ACP
 /// mode (verified with `claude --help`). Its ACP adapter binary
 /// `claude-agent-acp` is listed instead; users install it themselves — the
 /// node never downloads or installs anything (stage-0 decision 4).
-pub const ACP_SUPPORT_LIST: &[&str] = &["dsh", "opencode", "claude-agent-acp"];
+pub fn acp_support_list() -> &'static [&'static str] {
+    ACP_SUPPORT_LIST_DERIVED
+        .get_or_init(|| {
+            agent_support_manifest()
+                .iter()
+                .map(|support| support.bin)
+                .collect()
+        })
+        .as_slice()
+}
+
+/// Look up the declared workspace configuration for a compiled-in agent.
+/// Only the matching entry is cloned; the manifest itself is never rebuilt.
+pub fn workspace_config_for_bin(bin: &str) -> Option<materialize::WorkspaceConfig> {
+    agent_support_manifest()
+        .iter()
+        .find(|support| support.bin == bin)
+        .and_then(|support| support.workspace_config.clone())
+}
 
 /// Arguments required to launch a known agent directly in ACP mode.
 ///
 /// ACP-capable CLIs disagree on how to enter ACP mode: dsh needs a profile,
-/// opencode needs a subcommand. A *custom* bin is assumed to already speak
-/// ACP when launched with no arguments. Deriving from the resolved file stem
-/// (not the raw user string) keeps manual absolute paths working on both
-/// POSIX and Windows (`dsh.cmd` → `dsh`).
+/// opencode needs a subcommand. The values come from the same static
+/// manifest table as the workspace configurations, so the supported bins,
+/// launch arguments and workspace declarations cannot drift apart. A
+/// *custom* bin is assumed to already speak ACP when launched with no
+/// arguments. Deriving from the resolved file stem (not the raw user
+/// string) keeps manual absolute paths working on both POSIX and Windows
+/// (`dsh.cmd` → `dsh`).
 pub fn launch_args_for_bin(bin: &std::path::Path) -> &'static [&'static str] {
-    match bin.file_stem().and_then(|name| name.to_str()) {
-        Some("dsh") => &["--profile", "acp"],
-        Some("opencode") => &["acp"],
-        _ => &[],
-    }
+    let stem = bin.file_stem().and_then(|name| name.to_str());
+    agent_support_manifest()
+        .iter()
+        .find(|support| Some(support.bin) == stem)
+        .map(|support| support.launch_args)
+        .unwrap_or(&[])
 }
 
 /// Timeout applied to every ACP initialize handshake.
@@ -982,7 +1076,7 @@ pub fn scan_agents(
     let path = path_env();
     let bins: Vec<(String, bool)> = match packet.bin {
         Some(bin) => vec![(bin, true)],
-        None => ACP_SUPPORT_LIST
+        None => acp_support_list()
             .iter()
             .map(|bin| ((*bin).to_owned(), false))
             .collect(),
@@ -2176,11 +2270,8 @@ mod tests {
 
     #[test]
     fn support_list_is_compiled_in_and_non_empty() {
-        assert_eq!(ACP_SUPPORT_LIST.len(), 3);
-        assert!(ACP_SUPPORT_LIST.contains(&"dsh"));
-        assert!(ACP_SUPPORT_LIST.contains(&"opencode"));
-        assert!(ACP_SUPPORT_LIST.contains(&"claude-agent-acp"));
-        assert!(!ACP_SUPPORT_LIST.contains(&"claude"));
+        assert_eq!(acp_support_list(), &["dsh", "opencode", "claude-agent-acp"]);
+        assert!(!acp_support_list().contains(&"claude"));
         assert_eq!(INITIALIZE_TIMEOUT, Duration::from_secs(2));
     }
 
@@ -2196,6 +2287,31 @@ mod tests {
         );
         assert!(launch_args_for_bin(std::path::Path::new("claude-agent-acp")).is_empty());
         assert!(launch_args_for_bin(std::path::Path::new("/opt/bin/my-agent")).is_empty());
+    }
+
+    #[test]
+    fn manifest_agrees_with_support_list_and_lookups() {
+        let manifest = agent_support_manifest();
+        let bins: Vec<&str> = manifest.iter().map(|support| support.bin).collect();
+        assert_eq!(bins.as_slice(), acp_support_list());
+        // Repeated lookups share the same static table instead of
+        // rebuilding the manifest on every call.
+        assert!(std::ptr::eq(
+            agent_support_manifest().as_ptr(),
+            manifest.as_ptr()
+        ));
+        for support in manifest {
+            assert_eq!(
+                launch_args_for_bin(std::path::Path::new(support.bin)),
+                support.launch_args
+            );
+            assert_eq!(
+                workspace_config_for_bin(support.bin),
+                support.workspace_config
+            );
+        }
+        assert_eq!(workspace_config_for_bin("claude"), None);
+        assert!(launch_args_for_bin(std::path::Path::new("claude")).is_empty());
     }
 
     #[test]
@@ -2565,8 +2681,8 @@ mod tests {
             &key_pair,
         )
         .expect("scan reports");
-        assert_eq!(reports.len(), ACP_SUPPORT_LIST.len());
-        for (report, bin) in reports.iter().zip(ACP_SUPPORT_LIST.iter()) {
+        assert_eq!(reports.len(), acp_support_list().len());
+        for (report, bin) in reports.iter().zip(acp_support_list().iter()) {
             assert!(!report.is_custom);
             assert_eq!(report.agent_id.as_str(), *bin);
             assert_eq!(report.detected_bin.as_deref(), Some(*bin));
@@ -3173,19 +3289,24 @@ done
         }
     }
 
-    fn task_assign_frame(tmp: &ScanTmp, node_id: &str, worktree_path: &str) -> Message {
+    fn task_assign_frame(tmp: &ScanTmp, node_id: &str, session_id: &str) -> Message {
         let request = protocol::TaskAssignRequest {
             execution_id: "exec-directed".to_owned(),
-            task_id: "task-directed".to_owned(),
+            task_id: session_id.to_owned(),
             project_id: "proj-directed".to_owned(),
             node_id: node_id.to_owned(),
             agent_id: "fake-agent".to_owned(),
             cwd: tmp.path(),
-            worktree_path: worktree_path.to_owned(),
+            worktree_path: "stale-worktree-ignored".to_owned(),
             prompt: "do the work".to_owned(),
             done_when_criteria: None,
             done_when_description: String::new(),
             needs_human_acceptance: false,
+            fd_profile_id: None,
+            fd_credentials: Vec::new(),
+            fd_skills: Vec::new(),
+            fd_mcps: Vec::new(),
+            fd_pre_actions_json: None,
         };
         Message::Text(
             protocol::encode(&Command::TaskAssign(request))
@@ -3218,10 +3339,7 @@ done
         let key_pair = KeyPair::generate();
         let trusted_node_id = identity::node_id(&key_pair.public_key());
         let tmp = ScanTmp::new();
-        let worktree = std::path::Path::new(&tmp.path())
-            .join(".worktrees")
-            .join("exec-skipped-frames");
-        let frame = task_assign_frame(&tmp, &trusted_node_id, &worktree.to_string_lossy());
+        let frame = task_assign_frame(&tmp, &trusted_node_id, "task-directed");
         let mut sessions = session::SessionManager::new();
         let mut tasks = task::TaskRunner::new(FakeTaskExecutor);
         handle_inbound_command(
@@ -3257,10 +3375,7 @@ done
         let key_pair = KeyPair::generate();
         let trusted_node_id = identity::node_id(&key_pair.public_key());
         let tmp = ScanTmp::new();
-        let worktree = std::path::Path::new(&tmp.path())
-            .join(".worktrees")
-            .join("exec-directed");
-        let frame = task_assign_frame(&tmp, &trusted_node_id, &worktree.to_string_lossy());
+        let frame = task_assign_frame(&tmp, &trusted_node_id, "task-directed");
         let mut sessions = session::SessionManager::new();
         let mut tasks = task::TaskRunner::new(FakeTaskExecutor);
         handle_inbound_command(
@@ -3324,13 +3439,10 @@ done
         let key_pair = KeyPair::generate();
         let trusted_node_id = identity::node_id(&key_pair.public_key());
         let tmp = ScanTmp::new();
-        let worktree = std::path::Path::new(&tmp.path())
-            .join(".worktrees")
-            .join("exec-error");
         static DIRECT_FAILURES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         DIRECT_FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
-        let frame = task_assign_frame(&tmp, &trusted_node_id, &worktree.to_string_lossy());
+        let frame = task_assign_frame(&tmp, &trusted_node_id, "task-directed");
         let mut sessions = session::SessionManager::new();
         let mut tasks = task::TaskRunner::new(FailingTaskExecutor).with_failure(|| {
             if DIRECT_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -3367,10 +3479,7 @@ done
         let key_pair = KeyPair::generate();
         let trusted_node_id = identity::node_id(&key_pair.public_key());
         let tmp = ScanTmp::new();
-        let worktree = std::path::Path::new(&tmp.path())
-            .join(".worktrees")
-            .join("exec-send-failure");
-        let frame = task_assign_frame(&tmp, &trusted_node_id, &worktree.to_string_lossy());
+        let frame = task_assign_frame(&tmp, &trusted_node_id, "task-directed");
         let mut sessions = session::SessionManager::new();
         let mut tasks = task::TaskRunner::new(FakeTaskExecutor);
         let error = handle_inbound_command(
