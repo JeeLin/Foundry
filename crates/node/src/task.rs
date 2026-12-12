@@ -1057,6 +1057,7 @@ done
         assert_eq!(calls.counts(), (0, 0, 0));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_worktree_rejects_symlink_escape() {
         let tmp = TaskTmp::new();
