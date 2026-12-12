@@ -1599,6 +1599,7 @@ done
         assert_eq!(text, "kept");
     }
 
+    #[cfg(unix)]
     #[test]
     fn session_executor_runs_real_session_manager_end_to_end() {
         let tmp = TaskTmp::new();
