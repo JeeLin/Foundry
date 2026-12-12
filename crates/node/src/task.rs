@@ -758,6 +758,7 @@ mod tests {
 
     const TASK_AGENT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
 
+    #[cfg(unix)]
     fn make_task_agent(tmp: &TaskTmp) -> String {
         let path = tmp.dir.join("task-agent");
         let body = format!(
