@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-12
+
+### Added
+
+- 项目与任务底座：项目布尔 `has_code` 代码开关与归档/还原，旧三形态（center/mirror/isolated）仅在一次性迁移时映射（`center→1`、`mirror`/`isolated→0`，未知值回滚），运行期不再保留 shape 投影。
+- 任务 1:N 执行与六态：任务承载于 `session` 属性，支持固定目录绑定、能力硬过滤 + 负载排序调度、失败后换条件重试与 `done_when` 判据双轨（机器判据 + 人话，must 标「需人工验收」）。
+- 资源库：provider / MCP / skill / agent_config CRUD 与凭证指纹（SHA-256 前 12 位），凭证只存指纹不落明文，目录 0700、文件 0600。
+- 环境档与物化：项目级环境档、`workspace_config` 三态、启动前动作白名单，node 侧 `.foundry/profile.json` 物化与清理在失败时保留原始 reason/output。
+- Web 项目页 / 任务看板最小闭环：导航三项、首页三栏与输入框、设置分区（设备/agent 迁入）、资源库与环境档页、`has_code` 开关与项目切换/归档/还原入口；三主题逐页截图验收（11 张）。
+
+### Changed
+
+- 协议与存储解耦：删除 `ProjectShape` 枚举与 shape 端点，新增会话状态常量；wire 废弃值直接拒绝。
+- 首页单轨：旧首页双轨移除，仅保留 `use-app-home.ts` 单轨实现。
+- 版本升到 0.10.0；Rust 工作区与 Web 包版本一致，`Cargo.lock` 同步。
+
+### Fixed
+
+- 修复 179 个里程碑 bug（4 轮审查、2 次打回后全绿）：删除 TOCTOU、凭据目录先建后 chmod 权限窗口、成功路径警告解析失败静默丢失、迁移只删列不搬值、CSS 未定义 token 静默失效等。
+- 修复调度过滤为空时降级凑数问题：调度为空即停下说明，不自动回退。
+- Rust 与前端行覆盖率均为 100%（Rust 719/719，前端全量 100%）。
+
 ## [0.9.0] - 2026-12-05
 
 ### Added
