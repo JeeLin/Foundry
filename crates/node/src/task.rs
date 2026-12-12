@@ -654,7 +654,13 @@ fn resolve_worktree(cwd: &str, worktree_path: &str) -> Result<PathBuf, NodeError
     } else {
         root.join(candidate_input)
     };
-    reject_outside(&root, &candidate, "worktree_path 越出绑定 cwd")?;
+    // The root is canonicalized but an absolute candidate may not be (macOS
+    // `/var` temp dirs, Windows verbatim prefixes): resolve the candidate's
+    // existing prefix first so the boundary comparison is apples-to-apples.
+    // Nothing is created yet, so an outside candidate is still rejected
+    // before any directory creation.
+    let normalized = materialize::canonicalize_existing_prefix(&candidate);
+    reject_outside(&root, &normalized, "worktree_path 越出绑定 cwd")?;
     fs::create_dir_all(&candidate)
         .map_err(|error| NodeError::Task(format!("worktree 目录创建失败：{error}")))?;
     let resolved = fs::canonicalize(&candidate)
@@ -1070,7 +1076,7 @@ done
         std::os::unix::fs::symlink(&outside, &link).expect("create escape symlink");
         let error = resolve_worktree(&root, "escape").expect_err("symlink escape rejected");
         assert!(
-            error.to_string().contains("解析后越出绑定 cwd"),
+            error.to_string().contains("越出绑定 cwd"),
             "unexpected reason: {error}"
         );
         fs::remove_dir_all(&outside).expect("remove symlink target");
@@ -1088,6 +1094,30 @@ done
         assert_eq!(first, second);
         assert!(second.join("keep.txt").is_file());
         assert!(tmp.dir.join("keep-sentinel").metadata().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_worktree_accepts_absolute_child_through_symlinked_root() {
+        let tmp = TaskTmp::new();
+        let alias_name = format!(
+            "{}-alias",
+            tmp.dir.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let alias = tmp
+            .dir
+            .parent()
+            .expect("temp root has a parent")
+            .join(alias_name);
+        std::os::unix::fs::symlink(&tmp.dir, &alias).expect("create root alias symlink");
+        let candidate = alias.join("via-alias");
+        let resolved = resolve_worktree(&alias.to_string_lossy(), &candidate.to_string_lossy())
+            .expect("absolute child through symlinked root");
+        assert_eq!(
+            resolved,
+            fs::canonicalize(&candidate).expect("canonical absolute worktree")
+        );
+        fs::remove_file(&alias).expect("remove root alias symlink");
     }
 
     #[test]

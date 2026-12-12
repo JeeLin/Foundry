@@ -187,6 +187,24 @@ impl fmt::Display for MaterializeError {
 
 impl std::error::Error for MaterializeError {}
 
+/// Canonicalize the longest existing prefix of `path` and append the
+/// remaining (not yet created) suffix unchanged. `fs::canonicalize` needs
+/// the whole path to exist, so an absolute candidate built from an
+/// uncanonicalized root (macOS `/var` temp dirs, Windows verbatim prefixes)
+/// cannot be compared with `starts_with` against a canonical root until
+/// its existing prefix is resolved the same way. A path with no existing
+/// ancestor is returned unchanged and simply fails the boundary check.
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if ancestor.exists() {
+            let resolved = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+            let suffix = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            return resolved.join(suffix);
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Compute the only permitted materialization target for a session.
 pub fn session_worktree(root_path: &Path, session_id: &str) -> Result<PathBuf, MaterializeError> {
     if session_id.is_empty()
@@ -397,7 +415,7 @@ fn ensure_target_within_root(root_path: &Path, target: &Path) -> Result<PathBuf,
     let root = root_path
         .canonicalize()
         .map_err(|_| MaterializeError::RootPath)?;
-    if !target.starts_with(&root) {
+    if !canonicalize_existing_prefix(target).starts_with(&root) {
         return Err(MaterializeError::OutsideWorktree);
     }
     if target.exists() {
