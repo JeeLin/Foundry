@@ -13,11 +13,11 @@ Foundry v0.10.0 子任务1 把对话与任务收敛进 `session`，项目以 `ha
 
 ## 迁移
 
-`PRAGMA user_version` 从 0 单向升到 1，单事务执行，失败回滚并给出可读 `StorageError`：
+`PRAGMA user_version` 按 0→2→3→4 单向递进（当前 `SCHEMA_VERSION = 4`，见 `crates/storage/src/lib.rs` 的 `SCHEMA_VERSION` 与 `Storage::migrate` 的迁移链），单事务执行，失败回滚并给出可读 `StorageError`：
 
-1. 新库直接建全部表并写 `user_version=1`，不写迁移审计事件（避免占用全局事件序号）。
-2. 老库若存在 `task` 表：把每行任务写入 `session`，生成不冲突的 `session_id`，`execution.task_id` 改为对应 `session_id`；旧形态值不参与迁移，当前开发阶段只读取 `has_code`。
-3. 老库迁移成功后写一条 `schema_migrated` 审计事件，`session_id='hub-schema-migration'`、`node_id='hub'`。
+1. 新库直接建全部表并写 `user_version=4`，不写迁移审计事件（避免占用全局事件序号）。
+2. `user_version < 2` 时：老库若存在 `task` 表，把每行任务写入 `session`，生成不冲突的 `session_id`，`execution.task_id` 改为对应 `session_id`，旧 `task` 表随后删除；同一步把旧形态列映射为 `has_code`（`center→1`、`mirror|isolated→0`，空值或未知值报错停迁）并删除 `shape` 列。迁移审计事件仅在 `user_version == 0` 且存在旧 `task` 表时写入（`insert_migration_audit`，`session_id='hub-schema-migration'`、`node_id='hub'`），其余路径不写。
+3. `user_version < 3` 时：`migrate_session_state_nullable` 把会话表旧运行时态 `Idle`（大小写不敏感）重写为 `NULL`——旧 `idle` 迁移为对话（`NULL`），不保留任务身份，属设计口径（对话即 `state IS NULL`）。`legacy_task_state` 对旧 `task.state` 同口径处理：`idle`/空值→`NULL`、`todo→pending`、其余合法六态原样搬入、未知值报错。
 
 ## 约束
 

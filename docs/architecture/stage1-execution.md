@@ -1,82 +1,43 @@
-# Stage 1 执行架构（session 驱动）
+# Stage 1 任务执行
 
-> 状态：本文按 v0.10.0 子任务 4 的已拍板设计更新。涉及尚未落地的代码行为统一写作「按 v0.10.0 设计，待实现确认」，不表示已经实现。
-> 协议字段与帧名以 [stage1-protocol.md](stage1-protocol.md) 为准；本文只说明 node 侧本地执行边界，不另造协议。Hub 继续负责调度，API 与 Web 不参与这一条链路。
+Hub 只发送 ACP 帧，不 spawn agent 进程。node 维护 agent 子进程生命周期，所有指令经同一条已建立的 WebSocket 连接逐条写入。一次执行对应一个 `execution_id` 与一个 `session_id`（即 `task_id`）；node 侧的工作目录与 profile 骨架都由 `session_id` 驱动，而不是由 Hub 帧里的 `worktree_path` 命名。
 
-## 执行身份与边界
+## 帧类型与字段
 
-- 按 v0.10.0 设计，待实现确认：执行上下文由 `session_id` 驱动，不再由旧的 `execution_id` 或 `task_id` 生成目录。会话创建与任务执行合并为同一启动流程。
-- node 从连接建立时的签名 hello 推导可信 `node_id`，不信任执行命令帧里的身份声明；Hub 不 spawn agent 进程，agent 生命周期仍由 node 管理。
-- 项目绑定的 `root_path`（内部字段 `binding.cwd`）是唯一允许的目录根；执行命令携带的 `session_id`、`agent_id` 与 prompt 以协议定义为准。
-- `execution_id` 只标识一次执行记录与状态上报；按 v0.10.0 设计，待实现确认：它不参与 worktree 命名。
+| 方向 | 类型 | 关键字段 | 说明 |
+| --- | --- | --- | --- |
+| Hub → node | `TaskAssign` | `session_id`, `task_id`, `execution_id`, `agent_id`, `cwd`, `worktree_path`, `prompt`, `done_when_criteria`, `done_when_description` | `task_id` 与 `session_id` 相同。`done_when_criteria`、`done_when_description` 是机器可判定/人读的完成条件；`needs_human_acceptance` 不在此帧中。协议值均为 `TaskState` 六态之一。 |
+| Hub → node | `Prompt` | `session_id`, `text` | 继续同一执行；日志不能把 `text` 写到 stdout。 |
+| Hub → node | `Cancel` | `session_id`, `reason` | 请求中断当前执行。 |
+| node → Hub | `TaskStateReport` | `session_id`, `execution_id`, `task_id`, `state`, `reason`, `output_json` | `state` 取 `vocabulary::TaskState` 六态；`reason` 是可读错误原因。 |
+| node → Hub | `SessionState` | `session_id`, `state` | `state` 是 ACP 运行时态（`Idle`、`Running`、`Released`、`Failed`），只用于页面展示，**不是任务状态**，不写进任务或执行行。 |
 
-## 启动链路
+## 调度与下发
 
-按 v0.10.0 设计，待实现确认，node 收到执行命令后的顺序是：
+Hub handler 先从 `session WHERE state IS NOT NULL` 找出待分配任务，按任务级 `allowed_node_ids` / `allowed_agent_ids` → 项目隔离（绑定存在）→ agent 能力/节点负载的顺序过滤（`crates/hub/src/scheduling.rs` 的 `filter_candidates` 不读 `has_code`，调度不设 `has_code` 闸门），选出候选 `(node_id, agent_id, cwd)`。候选的 `cwd` 是绑定 `root_path`；node 按 `session_id` 在其下创建 `<root_path>/.worktrees/fd-<session_id>`，Hub 帧中的 `worktree_path` 只是同一路径的副本，不作为目录命名依据。随后 Hub 写一条 queued execution，再向该节点的 live sender 发送 `TaskAssign`，发送成功后才把 `session` 状态改为 `queued`（`crates/hub/src/http.rs` 的 `assign_task` 顺序为 insert → send → update queued）；发送失败删除刚写入的 execution 并返回 `409`，不得留下已下发状态。旧 `task` 表不参与运行期状态。
 
-1. 取可信 `node_id` 与项目绑定得到的 `root_path`，解析本次会话的 `session_id`。
-2. 生成并校验 worktree 路径 `<root_path>/.worktrees/fd-<session_id>`；目录不存在时创建。
-3. 在该目录写入 `.foundry/profile.json` 骨架（见下文）。
-4. 若会话已绑定环境档，由物化器在同一目录生成 `.foundry/skills/` 与 agent 声明的文件（见 [environment-profile.md](environment-profile.md)）；未绑定时只保留骨架。
-5. 在该目录启动 ACP session 并发送 prompt。
-6. 执行结束、关闭 ACP session 并完成上报后清理该 worktree，包括其中的物化产物。
+`POST /api/tasks/{task_id}/retry` 只接受 failed 任务，且要求新候选的 `(node_id, agent_id, worktree_start)` 与上次 execution 至少一项不同；否则返回 `409`。重试沿用同一个 `session_id`，新 `execution_id` 不改变 worktree 目录名。
 
-会话是执行上下文的唯一归属：同一个 `session_id` 对应同一个隔离目录；重试产生新的 `session_id` 时，目录随之变化。不得再按 `task-1`、`execution-<id>` 等旧命名创建目录。
+## node 侧执行上下文
 
-## worktree 生命周期
+1. 校验 `session_id`：非空、无父目录段、无反斜杠、非绝对路径、非 Windows 盘符；非法值直接失败，不触碰文件系统。
+2. 以 `session_id` 解析 worktree：`cwd/.worktrees/fd-<session_id>`。`resolve_worktree` 用 `create_dir_all` 幂等创建：目录已存在（上次执行残留）时直接复用，不报错；仅越出绑定 `cwd`（含软链接逃逸）才拒绝，创建失败返回可读原因。
+3. 在该 worktree 下写 `.foundry/profile.json` 骨架（`crates/node/src/task.rs` 的 `profile_skeleton`）：`{"session_id": "...", "agent_id": "...", "profile_id": null}`，三键不带 `fd_` 前缀，`profile_id` 固定为 `null`。物化终态由 `crates/node/src/materialize.rs` 的 `write_profile_json` 纯覆盖重写（旧骨架整体丢弃）：终态键为 `fd_profile_id` / `fd_session_id` / `fd_agent_id`，选档来自 `TaskAssignRequest.fd_profile_id`。
+4. 启动 agent 子进程、发送 prompt，从 ACP 会话通知中累计文本；全程只把协议帧交给 agent，不提供 fs/terminal host capability，不读 agent 私有数据库，不回放历史消息。
+5. 成功结束时上报 `TaskStateReport(state=review, output_json={"text": <agent 文本>, "source": "agent_message_chunk"})`；失败或中断时上报 `state=failed` 并附可读 `reason`（例如设备离线、agent 退出、协议超时、没有 worktree 权限、profile 写入失败），`output_json` 为空。无论成功失败，结束前都清理本次 worktree：`remove_dir_all(<cwd>/.worktrees/fd-<session_id>)`；清理失败会把待上报状态改为 failed。
+6. `TaskRunner` 按 `execution_id` 缓存最近一次报告；报告发送失败或进程掉线时，Hub 保留已缓存的报告，不会凭空编造完成状态。
 
-### 路径与隔离
+## Hub 状态落库
 
-- 按 v0.10.0 设计，待实现确认：目录名固定为 `fd-<session_id>`，完整路径为 `<root_path>/.worktrees/fd-<session_id>`。
-- node 对 `root_path` 与 worktree 路径都做真实路径解析；解析后必须仍在 `root_path` 内，且 worktree 不能等于 `root_path` 本身。
-- 以下输入在执行 agent 前被拒绝：任一路径含 `..` 段；绝对路径不在绑定 `root_path` 下；Windows 风格 `C:\outside`、`..\escape`；软链接解析后逃出 `root_path`。
-- 本阶段的“worktree”只是目录隔离，不执行 git 命令、不改原仓库、不删除其他 worktree。
+`TaskStateReport` 到达 Hub 后，ingress 校验 `session` 属于该连接的签名身份节点、`execution` 属于同一 `session_id` 且节点一致，然后依次调用 `update_execution_state`、`update_session_state`，两处都写入六态协议值。旧 `task` 表不参与运行期状态，不再写入。Hub 不会把 ACP 运行时态写成任务状态；`done` 只能来自报告，`failed` 任务在当前实现中是终态。
 
-### 清理时机
+## 取消与重试
 
-按 v0.10.0 设计，待实现确认：
+`Cancel` 帧的 `reason` 必须是可读文本，node 清理 worktree 并以 `failed` 回报。重试只创建新的 `execution_id`，目录名仍为 `fd-<session_id>`；若上一次目录因崩溃残留，`resolve_worktree` 的 `create_dir_all` 幂等复用该目录，`profile.json` 由物化纯覆盖，执行结束仍由 `cleanup` 清理残留目录，无需人工处理路径冲突。
 
-- 清理发生在 ACP session 关闭、执行结果已上报之后；成功与失败路径都要清理。
-- 清理范围是本次会话的 `<root_path>/.worktrees/fd-<session_id>`，包括 `.foundry/`、`.foundry/skills/` 和按 `workspace_config` 放置的文件。
-- 不删除 `root_path` 本身，也不删除其他会话的 worktree；WebSocket 连接不因目录清理而关闭。
-- 会话结束后该 worktree 不应再存在；物化产物不得残留到下一次会话。
+## 安全与边界
 
-## `.foundry/profile.json` 骨架
-
-按 v0.10.0 设计，待实现确认：node 在创建 worktree 后、启动 ACP 前写入最小骨架：
-
-```json
-{ "session_id": "<session_id>", "agent_id": "<agent_id>", "profile_id": null }
-```
-
-- 字段为 `session_id`、`agent_id` 与可选的 `profile_id`；未绑定环境档时 `profile_id` 为 `null`。
-- 骨架只描述本次会话的执行归属，不写 credential、密钥或 token。
-- 子任务 6 的物化流程会在同一文件中填入所选 `profile_id`；字段是否扩展以物化实现为准，但不得写入 secret。
-
-## 权限与能力边界
-
-- 权限确认仍由本机现有 session policy 处理，绝不经 Hub 中转；Hub 只接收最终状态与文本结果。
-- 不给 agent 暴露 fs 或 terminal host capability；node 只提供被绑定的工作目录与 ACP prompt。
-- 启动前动作白名单由 node 在启动 ACP 之前执行，不能交给 agent 自己跑；细节见 [environment-profile.md](environment-profile.md)。
-- `done_when_criteria`、`done_when_description` 与 `needs_human_acceptance` 作为会话任务属性附加到 prompt。`needs_human_acceptance` 会标注“需人工验收”，node 不伪造机器判据。
-
-## 产出与失败
-
-- 成功报告只带文本摘要 JSON，例如 `{"text":"...","source":"agent_message_chunk"}`；不回放 ACP 私有历史、工具调用或用户消息。
-- 路径越界、session start/prompt/finish 失败、JSON 序列化失败都会得到可读中文原因，state 为 `FAILED`，`output_json` 为空。
-- prompt 失败后仍尝试关闭 session；关闭错误会合并进原因。
-- 状态用 `Review` 表示 node 已产出文本但尚未机器判定完成；人工验收标志只作为提示。
-
-## 幂等
-
-按既有阶段 1 行为沿用：重复到达同一执行命令时，node 进程内回放上次报告，不重复启动 agent。按 v0.10.0 设计，待实现确认：缓存键、命令名与报告帧名以 [stage1-protocol.md](stage1-protocol.md) 为准；进程重启不保留该表，Hub 的持久化状态仍是最终真相。
-
-## 实现后复核点
-
-按 v0.10.0 设计，待实现确认，以下是实现完成后需要核对的事实：
-
-- worktree 路径含 `session_id` 且使用 `fd-<session_id>` 命名；`crates/node/src/task.rs` 中旧的 `.worktrees` + `task-1` 夹具必须同步改名，改名后变红是预期变更。
-- `.foundry/profile.json` 骨架字段为 `session_id`、`agent_id`、`profile_id`，空档时为 `null`。
-- 会话结束时 worktree 与物化产物都不存在。
-- 权限确认没有 Hub 中转路径；agent 没有获得 fs / terminal host capability。
-- 100% 行覆盖。
+- 所有 `session_id` 都先校验再用于路径拼接，避免目录穿越。
+- `output_json` 只包含 ACP 文本摘要与其来源标识，不携带 agent 私有历史、工具调用或用户消息。
+- prompt 与错误原因不写入 stdout 日志。
+- 设备离线时不能伪造心跳或执行结果；旧任务不会被 Hub 自动置回 `pending`。

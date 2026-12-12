@@ -1,10 +1,10 @@
 # 阶段 1：设备绑定与项目代码开关
 
-本文补足 [stage1-api.md](stage1-api.md) 中没有覆盖的项目级设备绑定规则。项目是否启用代码区由 `project.has_code` 布尔值表示；旧三形态迁移端点已删除，当前开发阶段只拒绝旧值，不做自动映射。所有端点仍遵循统一前提：登录 cookie、未知项目返回 `404`、归档或非法状态项目返回 `409`、内部锁失败返回 `500 {"error":"state lock poisoned"}`。
+本文补足 [stage1-api.md](stage1-api.md) 中没有覆盖的项目级设备绑定规则。项目是否启用代码区由 `project.has_code` 布尔值表示；一次性升级先按旧库 `project.shape` 映射（`center → has_code = 1`、`mirror`/`isolated → has_code = 0`、未知值回滚），再删除旧 `shape` 列，运行期没有 shape 字段。所有端点仍遵循统一前提：登录 cookie、未知项目返回 `404`、归档或非法状态项目返回 `409`、内部锁失败返回 `500 {"error":"state lock poisoned"}`。
 
 ## 绑定键与固定目录
 
-绑定的唯一键是 `(project_id, node_id)`。每个项目与设备只允许一个固定根目录 `root_path`；调度器读取该目录作为任务 `cwd`，node 在其下按 `execution_id` 建立隔离 worktree（目录名 `.worktrees/<execution_id>`）。同一执行不会覆盖根目录，重试产生新的 execution 与新的 worktree。
+绑定的唯一键是 `(project_id, node_id)`。每个项目与设备只允许一个固定根目录 `root_path`；调度器读取该目录作为任务 `cwd`，node 在其下按 `session_id`（即 `task_id`）建立隔离 worktree（完整路径 `<root_path>/.worktrees/fd-<session_id>`）。Hub 帧里的 `worktree_path` 不作为目录命名来源，重试产生新的 execution 但目录名跟随会话 id 而不是 execution id。同一执行不会覆盖根目录。
 
 - `node_id` 不取自请求信任链以外的地方：请求中的节点必须在设备表里存在，且心跳在在线阈值内；离线设备返回 `409`，未知设备返回 `404`。
 - `root_path` 与 `node_id` 会先 `trim`；空白值分别返回 `400`。
@@ -56,14 +56,14 @@
 
 ### `POST /api/projects` 中的 `has_code`
 
-项目创建请求体只接受 `name` 与可选 `has_code` 布尔值：
+项目创建请求体只接受 `name` 与可选 `has_code` 布尔值；`GET /api/projects` 返回的每个 `ProjectPayload` 都带 `has_code`：
 
 ```json
 { "name": "Atlas", "has_code": true }
 ```
 
-`ProjectPayload` 始终返回 `has_code`。创建时若带旧 `shape` 字段，Hub 返回 `400`，错误来自 `protocol::vocabulary` 的单一来源拒绝文案；`center` / `mirror` / `isolated` 只作为被拒绝的旧 wire 值存在，不映射到 `has_code`。不再有项目级迁移端点，也不写入形态迁移审计事件。
+`ProjectPayload` 始终返回 `has_code`。HTTP 创建接口只接受布尔 `has_code`，没有 shape 字段、拒绝文案或迁移端点；旧库形态值仅在一次性迁移时参与映射（`center → 1`、`mirror`/`isolated → 0`、未知值回滚），运行期不读取、不投影、不拒绝。
 
 ## 边界
 
-本层只负责绑定记录与目录冲突。任务调度、执行状态机、node 侧 worktree 创建与页面交互由后续层实现；它们必须复用这里的项目可见性口径和 `(project_id, node_id, cwd)` 三元组，不得在请求里另造一个根目录。
+本层只负责绑定记录与目录冲突。任务调度、执行状态机、node 侧 worktree 创建与页面交互必须复用这里的项目可见性口径和 `(project_id, node_id, cwd)` 三元组，不得在请求里另造一个根目录。会话可通过 `POST /api/sessions` 可选携带 `project_id` 归入项目；promote 要求会话已有项目否则 `409`，demote 仅在 `pending`/`review` 时清除任务属性并把 `state` 置回 SQL `NULL`。

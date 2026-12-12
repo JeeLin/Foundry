@@ -1,13 +1,18 @@
 # 阶段 1 调度
 
-调度器只决定“这条任务现在该发给哪个设备上的哪个 agent”，不 spawn 进程、不改任务状态、不发送任何帧。Hub handler 拿到调度结果后才写 execution、建立 WebSocket 发送并更新任务状态。
+调度器只决定“这条任务现在该发给哪个设备上的哪个 agent”，不 spawn 进程、不改任务状态、不发送任何帧。Hub handler 拿到调度结果后才写 execution、建立 WebSocket 发送，并写入 `session` 的任务态；node 上报的 `TaskStateReport` 则由 ingress 同时写入 `execution` 与 `session` 两处。旧 `task` 表不参与运行期状态。
 
 ## 输入与输出
 
 - `filter_candidates(task, devices, bindings, now)` 的四个参数分别是任务行、设备及其 agent 扫描快照、该项目当前绑定、Hub 当前时间。函数不访问存储、不读时钟、不碰网络。
 - `devices` 参数是 `DeviceSnapshot`，把 `storage::Device` 和“来自该设备的 agent scan”绑在一起，避免一个设备的 ACP 能力被错误地算到另一个设备头上。
 - 成功时返回排序后的 `Vec<Candidate>`；失败时只有 `ScheduleError::NoCandidate { reasons }`，HTTP 层映射为 409 并把中文原因直接放进 `error` 字段。
-- `Candidate` 携带 `node_id`、`agent_id`、`worktree_start`（即绑定 `cwd`）、`load_avg` 和绑定行本身；`worktree_start` 是重试比较的第三个维度，节点仍按 `execution_id` 在该根目录下创建独立 worktree。
+- `Candidate` 携带 `node_id`、`agent_id`、`worktree_start`（即绑定 `cwd`）、`load_avg` 和绑定行本身；`worktree_start` 是重试比较的第三个维度，节点按 `session_id` 在该根目录下创建 `<root_path>/.worktrees/fd-<session_id>`，帧里的 `worktree_path` 不作为目录命名来源。
+
+## 候选来源与状态口径
+
+- 候选行来自 `storage.list_sessions_by_state`：SQL 为 `SELECT ... FROM session WHERE state IS NOT NULL AND state IN (...)`。普通对话的 `state` 是 SQL `NULL`，永远不会成为调度候选；只有带任务六态之一的 `session` 行参与调度。
+- `Session.state` 是可空字段，旧运行时态 `Idle` 已在迁移中改写为 `NULL`；任务态是 `protocol::vocabulary::TaskState` 的小写协议值（`pending`/`queued`/`running`/`review`/`done`/`failed`），不是 ACP 运行时态。`task_assign` 参数与 `task_state_report` 都使用这套协议值。
 
 ## 固定过滤顺序
 
@@ -48,6 +53,11 @@
 - `POST /api/tasks/{task_id}/assign` 只接受 pending 任务，调度取第一名；无候选返回 409。执行行先写入，帧发送失败则删除执行行，避免幽灵任务。
 - `POST /api/tasks/{task_id}/retry` 只接受 failed 任务。用 `retry_is_distinct(previous, next)` 比较三元组 `(node_id, agent_id, worktree_start)`；三者完全相同则拒绝，不允许“原地重试”。三个字段任一不同才创建新 execution 并下发。
 - 两个接口都不新增路由，也不绕过同一套调度过滤；live sender 不存在时仍返回“目标设备不在线，任务未下发”。
+- 重试沿用同一个 `task_id`（即会话 id）；新的 `execution_id` 不改变 worktree 目录名，node 仍按 `session_id` 解析 `fd-<session_id>` 目录。
+
+## 状态上报的两处写入
+
+`TaskStateReport` 先校验 `session` 属于该连接的签名身份节点、`execution` 属于同一 `session_id` 且节点一致，随后依次调用 `update_execution_state`、`update_session_state`。状态取自 `TaskStateReportPacket.state`（`vocabulary::TaskState`），不再是 ACP 运行时态；Hub 会同时更新 execution 与 session，旧 `task` 表不参与运行期状态，不再写入。
 
 ## 心跳负载的来源
 

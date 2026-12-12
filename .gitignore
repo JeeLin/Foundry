@@ -5,3 +5,6 @@ packages/web/dist/
 
 packages/web/coverage/
 tsconfig.tsbuildinfo
+
+# 本地浏览器手工调试产物（含会话 cookie），不得入库；同 .mdflow/ 先例
+.tmp-click/

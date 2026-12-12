@@ -317,12 +317,12 @@ git_outbox                                 -- 唯一的对外写出口
 | 旧 | 新 |
 |---|---|
 | `shape = 'center'` | `has_code = 1` |
-| `shape = 'mirror'` | `has_code = 1`（远端需人工补配） |
+| `shape = 'mirror'` | `has_code = 0` |
 | `shape = 'isolated'` | `has_code = 0` |
 | `task` 表 | `session` 表（任务属性原样搬入） |
-| `task.state` 为 6 态之一 | `session.state` 同值 |
+| `task.state` 为六态之一 | `session.state` 同值（旧 `idle`/空值→对话 `NULL`、`todo→pending`，见 stage1-data 迁移段） |
 
-**旧 wire 值 `center` / `mirror` / `isolated` 一律拒绝并提示重建**，不做静默映射——静默映射会让「Hub 到底管不管代码」这件事变得不可判。
+**旧 `shape` 端点已删（请求返回 `404`）、建项目请求体的 `shape` 字段不被消费**（`ProjectRequest` 只读 `name` 与 `has_code`，未知字段被反序列化忽略）；历史库里旧 `shape` 列的值由一次性迁移映射（见上表），未知或空值报错停迁并给可读原因，不静默猜测。
 
 ---
 
@@ -356,22 +356,22 @@ git_outbox                                 -- 唯一的对外写出口
 | `docs/architecture/stage3-asset.md` | **新增** | 内容区 |
 | `AGENTS.md` | **改表述，不动编号** | 约束 2 / 3 / 10 / 18-A 中涉及三形态、connector、资源授予的表述对齐本文；编号是稳定契约，**一律不改号** |
 
-### 11.2 代码（当前不实施，仅列影响）
+### 11.2 代码（当前实装指向）
 
 | 位置 | 现状 | 影响 |
 |---|---|---|
-| `crates/protocol/src/vocabulary.rs:11-82` | `LEGACY_PROJECT_SHAPES` + `reject_legacy_project_shape` / `reject_project_shape_field` / `has_code_wire_value` | `ProjectShape` 已删除：旧值只由 `reject_legacy_project_shape`（第 64 行）负样本拒绝，`shape` 字段由 `reject_project_shape_field`（第 73 行）拒绝；`has_code_wire_value`（第 82 行）提供布尔投影 |
-| `crates/storage/src/lib.rs:449` | `CREATE TABLE project(..., shape, ...)` | 迁移为 `has_code` |
-| `crates/storage/src/lib.rs:465` | `CREATE TABLE task(...)` | 演化为 `session` 表（加任务属性可空） |
-| `crates/storage/src/lib.rs:480` | `CREATE TABLE execution(task_id, ...)` | 改 `session_id` |
-| `crates/hub/src/http.rs:316` | `POST /api/projects/{id}/shape` | 删除 |
-| `crates/hub/src/http.rs:308` | `POST /api/projects/{id}/tasks` | 改为建会话；建任务 = 带 `done_when` 建会话 |
-| `crates/hub/src/http.rs:306` | `POST /api/projects` | 请求体加 `has_code` |
-| `packages/web/src/App.vue` | 项目 → 看板入口 | 首页改为「输入框 + 三栏 + 最近对话」 |
-| `crates/hub/src/scheduling.rs` | 任务调度 | 改为按 `session.state` 调度，逻辑不变 |
-| `crates/node/src/task.rs` | 任务执行 | 改为会话执行，逻辑不变 |
+| `crates/protocol/src/vocabulary.rs`（符号：`TaskState` 词表） | 当前已无 `ProjectShape`、`LEGACY_PROJECT_SHAPES`、`reject_legacy_project_shape`、`reject_project_shape_field`、`has_code_wire_value` 等旧值识别/拒绝逻辑 | `ProjectShape` 已删除，运行期不再识别或拒绝旧 `shape` 值；历史数据的 `shape` 仅由一次性 DB 迁移映射为 `has_code`。 |
+| `crates/storage/src/lib.rs`（`migrate_project_shapes`，`Storage::migrate` 迁移链） | 旧 `project.shape` 列 | 映射为 `has_code`（`center→1`、`mirror|isolated→0`、空/未知报错）后删除 `shape` 列；`SCHEMA_VERSION = 4` |
+| `crates/storage/src/lib.rs`（`migrate_task_rows` / `legacy_task_state`） | 旧 `task` 表 | 任务行搬入 `session` 表（任务属性可空；旧 `idle`/空值→对话 `NULL`、`todo→pending`） |
+| `crates/storage/src/lib.rs`（`execution` 表与 `insert_execution`） | `execution(task_id, ...)` | `task_id` 改存 `session_id` |
+| `crates/hub/src/http.rs`（路由表） | `POST /api/projects/{id}/shape` 等旧 shape 端点 | 已删除，请求返回 `404` |
+| `crates/hub/src/http.rs`（`create_task` / `promote_session`） | `POST /api/projects/{id}/tasks` | 建任务 = 带 `done_when` 建会话；对话经 `promote` 进 `pending` |
+| `crates/hub/src/http.rs`（`ProjectRequest`） | `POST /api/projects` | 请求体只读 `name` + `has_code`；旧 `shape` 字段不被消费 |
+| `packages/web/src/App.vue`（`HomePage` 渲染分支，`activePage === 'home'`） | 项目 → 看板入口 | 首页 = `HomePage.vue`「composer 输入框 + pending/running/review 三栏 + 最近对话」（`GET /api/home`） |
+| `crates/hub/src/scheduling.rs`（`filter_candidates`） | 任务调度 | 按 `session.state IS NOT NULL` 取候选；过滤不读 `has_code` |
+| `crates/node/src/task.rs`（`TaskRunner` / `profile_skeleton`） | 任务执行 | 会话执行，逻辑不变；骨架三键不带 `fd_`，物化终态键带 `fd_` |
 
-**最后一列是估算，不是承诺。** 实际改动量要在方案审核通过后单独排。
+本表按当前实装回填，一律用符号定位、不写行号（行号随无关编辑漂移）。
 
 ### 11.3 已完成的 v0.10.0 工作怎么算
 
@@ -385,7 +385,7 @@ git_outbox                                 -- 唯一的对外写出口
 
 | 期 | 内容 | 验收 |
 |---|---|---|
-| **D1** | 会话单表 + 项目 `has_code` + 迁移 | 老库能升级；旧 wire 值被拒且提示可读 |
+| **D1** | 会话单表 + 项目 `has_code` + 迁移 | 老库能升级（`user_version 0→2→3→4`，旧 `shape` 值映射 `center→1`、`mirror|isolated→0`，空/未知值报错）；旧 shape 端点 `404`，建项目请求体 `shape` 字段不被消费 |
 | **D2** | 首页（输入框 + 三栏 + 最近对话）+ 无项目会话 | 不建项目也能对话；写 `done_when` 即进待办 |
 | **D2.5** | 资源库 + 环境档 + 物化（含 `workspace_config` 三态） | 会话能声明环境；物化产物里 grep 不到 secret |
 | **D3** | 代码区：建仓 / 绑远端 / push / pull | 任务分支推到 Hub 仓库，页面出 diff |
@@ -426,7 +426,7 @@ D1–D2 是这次重设计的**最小可验证单位**：能证明「概念收�
 
 ## 13. 待用户拍板的开放项
 
-1. **迁移策略**：直接拒绝旧 `shape` 值（本文建议），还是提供一次性工具做映射后立即退场？
+1. **迁移策略**：已按一次性 DB 映射落地（`center→has_code=1`、`mirror|isolated→0`，空/未知值报错停迁，旧 shape 端点 `404`）；是否另需面向旧库的独立修复工具，待拍板。
 2. **v0.10.0 的处置**：作为「已被取代」保留历史（本文建议），还是要回滚重做？
 3. **D5 是否提前**：`draft_done_when` 是「agent 主导」的核心体验，是否提到 D3 之前？
 4. **能力授予的凭证形态**：会话级短期令牌（本文建议）是否足够，还是希望在设置里看到「已授予能力」的全局视图？

@@ -264,7 +264,7 @@ poll: GET /repos/{owner}/{repo}/commits/{sha}/check-runs
 | `create_pr` | 允许 | 拒绝 |
 | `sync_remote` | 允许 | 拒绝 |
 | `comment_issue` | 允许 | 允许（结论回写不依赖代码托管） |
-| `poll_checks` | 允许 | 仅当存在 `verified_by='manual'` 且凭证可用 |
+| `poll_checks` | 允许 | 拒绝（不轮询、不参与自动判定）；`verified_by='manual'` 链接只作人工证据展示，永不参与 `done_when` 自动判定 |
 | 回填 `external_pr` | 允许 | 允许 |
 
 闸门在**动作入队前**判定一次；出队时不再重判——避免同一个动作在入队后因状态变化出现两种口径。
@@ -328,7 +328,7 @@ G1–G3 构成代码区的最小闭环；G4 才叫「融合」；G5 不是必须
 
 - **不用 libgit2**。理由与「不自研推理内核」同源：`git` 二进制已经在所有目标机器上，libgit2 只会在 submodule / hook / 大 pack 上产生第二套行为。
 - **不做网页端 merge / rebase / force 按钮**（force 只能走显式 API + 审计）。
-- **不做多形态**：代码区是布尔能力，`center/mirror/isolated` 旧值一律拒绝。
+- **不做多形态**：代码区是布尔能力 `has_code`；一次性升级丢弃旧列，运行期没有形态字段。
 - **不做双向 issue 同步**。
 - **不接 webhook**（Hub 无入站端口）。
 - **不做 `mirror` 角色**：第一版远端只分「默认推送目标 / 默认拉取目标」，不引入第三类镜像语义。

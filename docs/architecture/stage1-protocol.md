@@ -37,7 +37,7 @@ claim made by the node.
 | `done_when_description`  | string            | Human-readable description of the completion condition.                 |
 | `needs_human_acceptance` | boolean           | Whether a human must accept the result before the execution is `done`.  |
 
-Wire shape (all fields always present, `done_when_criteria` may be `null`):
+Wire layout (all fields always present, `done_when_criteria` may be `null`):
 
 ```json
 {
@@ -129,20 +129,14 @@ Any other string is invalid on the wire and must be rejected at decode time.
 No state literals are written outside `crates/protocol/src/vocabulary.rs`; code
 that needs a value uses a constant or a `TaskState` variant.
 
-## Project code flag and removed shape wire values
+## Project code flag
 
-Projects no longer have the old shape field or type. The only project form
-signal is `has_code: boolean`, stored as a SQLite integer and projected on the
-wire as a real JSON boolean. `ProjectRequest.has_code` is an optional boolean
-on create; the stored payload and API responses always carry `has_code`.
-
-The legacy wire values `center`, `mirror`, and `isolated` are rejected with a
-single-source message from `reject_legacy_project_shape` /
-`reject_project_shape_field` in `crates/protocol/src/vocabulary.rs`; no legacy
-value is mapped to `has_code`, and there is no shape migration endpoint. Any
-request carrying a `shape` field is rejected with HTTP 400, including unknown
-values. This is a deliberate product decision for the current development
-stage: old content is not migrated, only refused.
+Projects carry only `name` and the boolean `has_code`. The one-time database
+upgrade maps legacy `shape` values (`center` → `has_code = 1`, `mirror` /
+`isolated` → `0`, unknown value rolls back), then drops the obsolete column.
+The HTTP API has no shape field in requests or responses and no shape
+migration endpoint; runtime code does not read, project, or reject legacy
+shape values after the column is gone.
 
 ## Heartbeat load signals
 
@@ -199,6 +193,6 @@ example `cpu`) are ignored by `load_metrics` and keep working as before.
 - Tests in `crates/protocol/src/lib.rs` cover exact wire strings, round-trips,
   unknown-state rejection, all three load cases (missing/present/abnormal),
   and the vocabulary constant mapping.
-- `crates/protocol/src/vocabulary.rs` tests cover all three legacy shape
-  values, unknown shape rejection, and `has_code` boolean projection; Hub tests
-  verify that the same rejections are surfaced on POST `/api/projects`.
+- `crates/protocol/src/vocabulary.rs` tests cover the canonical task-state
+  and environment vocabularies; Hub tests verify project creation with the
+  boolean `has_code` flag.

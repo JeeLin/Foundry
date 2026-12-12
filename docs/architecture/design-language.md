@@ -5,7 +5,7 @@
 > `packages/web/src/styles/components.css` 是本文定义的基础组件的唯一样式真相源。
 > 页面不得写死颜色、字号或间距数值。
 >
-> 适用范围：登录与首次设置、设备概览、agent 详情、接入设备、对话工作区。
+> 适用范围：登录与首次设置、首页（输入框 + 三栏 + 最近对话）、项目页任务板、设置（设备 / agent / 资源库 / 环境档）、对话工作区、接入设备。
 > 三套主题（黑暗 / 护眼 / 明亮）都必须满足本文的全部要求。
 >
 > **引用约定**：本文一律用「文件 + 符号 / 选择器 / 文案」定位源码，不写 `文件:行号`。
@@ -37,19 +37,37 @@
 | 页面底色 | `--fd-bg` | `#08090a` | 全局背景；主工作台底色 |
 | 下沉底色 | `--fd-bg-sunken` | `#050506` | 侧栏、引导区等「凹进去」的区域 |
 | 卡片 / 表格底色 | `--fd-surface` | `#101112` | 面板、表格容器 |
-| 悬浮底色 | `--fd-surface-raised` | `#16181a` | 输入 hover、表格行 hover、当前导航项、弹出层 |
+| 悬浮底色 | `--fd-surface-raised` | `#16181a` | 输入 hover、表格行 hover、弹出层 |
 | 边框 | `--fd-border` | `#23262a` | 面板、输入框、表格分隔线 |
 | 强边框 | `--fd-border-strong` | `#34383d` | 引导区虚线框 |
 | 主文本 | `--fd-text` | `#f7f8f8` | 标题、正文、输入值 |
-| 正文 | `--fd-text-body` | `#e2e4e7` | 段落正文 |
+| 正文 | `--fd-text-body` | `#d0d6e0` | 段落正文 |
 | 次文本 | `--fd-text-muted` | `#8a8f98` | 表头、标签、辅助说明 |
 | 弱文本 | `--fd-text-faint` | `#62666d` | 侧栏分组标题、空态提示 |
-| 强调 | `--fd-accent` | `#6ee7d0` | 主按钮、focus、当前项、品牌标记 |
-| 强调底色 | `--fd-accent-soft` | `rgba(110, 231, 208, 0.12)` | 输入聚焦底色、按钮 hover 底色 |
+| 强调 | `--fd-accent` | `#5e6ad2` | 主按钮、focus、当前项、品牌标记 |
+| 强调底色 | `--fd-accent-soft` | `rgba(113, 112, 255, 0.14)` | 输入聚焦底色、当前导航项 |
 | 危险 / 错误 | `--fd-danger` | `#ff7b72` | 错误文字、失败状态 |
 | 成功 / 在线 | `--fd-success` | `#56d364` | 在线状态点、成功文案 |
-| 焦点环 | `--fd-focus-ring` | `rgba(110, 231, 208, 0.6)` | `outline` 颜色，统一焦点可见性 |
+| 警告 | `--fd-warning` | `#f5a623` | 需要留意但不属于错误的提示色 |
+| 焦点环 | `--fd-focus-ring` | `rgba(113, 112, 255, 0.6)` | `outline` 颜色，统一焦点可见性 |
 | 浮起阴影 | `--fd-shadow-raised` | `0 1px 0 rgba(255,255,255,0.03), 0 12px 32px rgba(0,0,0,0.48)` | 弹出层、悬浮卡片 |
+
+除上表外，`tokens.css` 还通过以下 token 承载交互与布局语义；新增任何
+`--fd-*` token 时，必须同时在本文列明用途：
+
+| 语义 | token | 用途 |
+|---|---|---|
+| 强调悬停色 | `--fd-accent-hover` | 主按钮等强调控件的悬停底色 |
+| 强调按压色 | `--fd-accent-press` | 主按钮等强调控件的按压缩放色 |
+| 强调色上的文字 | `--fd-accent-on` | 强调底色之上可读的文字颜色 |
+| 强调边框宽度 | `--fd-accent-border-width` | 焦点环、强调选中态的边框宽度 |
+| 遮罩底色 | `--fd-backdrop` | 模态与浮层背景的半透明遮罩色 |
+| 抽屉阴影 | `--fd-shadow-drawer` | 任务详情右侧抽屉的横向投影 |
+| 任务板列最小宽 | `--fd-board-column-min` | 项目页任务板列的最小宽度 |
+| 内容最大宽度 | `--fd-content-max` | 页面正文区的最大宽度 |
+| 中等字重 | `--fd-font-weight-medium` | 次级强调文字的字重 |
+| 图标尺寸 | `--fd-icon-size` | 导航与操作图标的统一尺寸 |
+| 行高（布局） | `--fd-row-height` | 左栏与表格行的统一行高 |
 
 色值取自 Linear 实测（页面 `#08090a`、面板 `#101112`），刻意做成「近黑、几乎中性」：
 bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边框区分卡片。
@@ -63,13 +81,13 @@ bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边�
 - 三主题的验收要求：每个页面在黑暗 / 护眼 / 明亮下都必须可读，不能只验默认主题。
 - **默认固定深色，不跟随系统**：`resolveTheme(stored)` 只认 `localStorage` 的
   `fd-theme`（`dark` / `light` / `eye`），未存或非法值一律回落到 `dark`；
-  用户在顶栏的三个 `aria-pressed` 分段按钮切换并写回。`initTheme` 在挂载前
+  用户在左栏的三个 `aria-pressed` 分段按钮切换并写回。`initTheme` 在挂载前
   写 `document.documentElement.dataset.theme`，避免首帧闪色。深色是产品基调，
   系统浅色偏好不能决定首屏（用户裁定，2026-12-02）。
 
 ## 3. 字体与字号
 
-- 字体族：`--fd-font-mono`：系统 monospace 栈（ui-monospace, SFMono-Regular,
+- 字体族：正文 `--fd-font-sans`（系统 sans 栈），ID/路径/指纹与快捷键用 `--fd-font-mono`：系统 monospace 栈（ui-monospace, SFMono-Regular,
   Menlo, Consolas, 'Liberation Mono', monospace）。中文回退到系统中文字体，不引入外部字体。
 - 字号与行高在 token 中**成对**给出：
 
@@ -92,36 +110,46 @@ bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边�
   `--fd-space-1` 只用于图标与文字、状态点与文字这类「同一行内的紧贴间距」；
   块与块之间仍从 `--fd-space-3` 起，保持信息密度的层次。
 - 圆角：`--fd-radius-sm`=3px（标签、状态点外框）、`--fd-radius`=6px（默认）、
-  `--fd-radius-lg`=10px（弹层、大卡片）。边框宽度 `--fd-border-width`=1px。
-- 布局宽度：`--fd-sidebar-width`=240px、`--fd-sidebar-width-collapsed`=52px。
-- 动效：`--fd-duration-fast`=120ms、`--fd-duration-base`=180ms、`--fd-ease`；
-  `prefers-reduced-motion: reduce` 下两个时长归零，不依赖动效也能完整理解界面。
+  `--fd-radius-lg`=8px（弹层、大卡片）。边框宽度 `--fd-border-width`=1px。
+- 布局宽度：`--fd-sidebar-width`=240px、`--fd-content-max`=1080px、
+  `--fd-board-column-min`=240px。
+- 动效：`--fd-duration-fast`=120ms、`--fd-ease`；
+  `prefers-reduced-motion: reduce` 下时长归零，不依赖动效也能完整理解界面。
 - 页面外壳 `.fd-shell`：登录后是**满宽 app frame**——`grid`、无内边距、无最大宽，
-  把视口高度整块交给 `.fd-workspace`（`grid-template-rows: auto minmax(0, 1fr)`、
-  `height: 100vh`），顶栏贴顶、主区自己滚动。**不要**给已登录态重新加 `max-width`
-  或 `place-content: center`：那会把工作台压成一条居中的窄栏，顶部留出死白带。
+  把视口高度整块交给 `PageShell.vue` 的 `.fd-app`（`display: flex`（左栏 240px + 主区 flex-1）、
+  `min-height: 100vh`），48px 左栏贴顶、主区自己滚动。**不要**给已登录态重新加
+  `max-width` 或 `place-content: center`：那会把工作台压成一条居中的窄栏，顶部留出死白带。
   登录态追加 `.fd-shell--login`：`justify-self: center`、最大宽 `120ch`、
   `padding-top: --fd-space-6`，**只水平居中、不垂直居中**。
-- 登录后的工作区 `.fd-workspace` 由顶栏、左侧 `nav.fd-sidenav` 与主区
-  `section.fd-workspace__main` 组成：顶栏放品牌、阶段文案与全局动作；
-  左侧导航按场景分三段：项目（阶段 1 接入前的占位）、对话与 agent、设备与接入；主区一次只显示一个场景页。
-  顶栏品牌标记 `BrandMark.vue` 是「agent 代工厂」的图解：一个派工口 → 分派节点 →
-  三个并行生产单元，对应「一个 Hub 派活给多台设备」。它是纯几何 SVG（`aria-hidden`），
-  同时用于登录卡片与 `public/favicon.svg`；不在组件里写色值，统一取 `--fd-accent`。
-  窄屏下导航转为横向，仍保持同样顺序。
+- 登录后的全局框架由左栏 `aside.fd-siderail` 与页面主区组成：左栏顶部是
+  `span.fd-siderail__brand` 纯文字字标「FOUNDRY」，其下是 ⌘K 搜索输入
+  （`#fd-rail-search`，Enter 跳首页派活框），再下是 `nav.fd-siderail__nav` 三个链接
+  （首页 / 项目 / 设置，`a.fd-siderail__nav-link`，当前页 `.is-active`，各带 `g h/p/s` 键提示），
+  左栏底部是 `a.fd-siderail__chat`「直接对话」、`button#fd-open-help`「快捷键 ?」
+  与 `details.fd-siderail__menu`「更多」（刷新 / 修改密码 / 退出登录 / 黑暗 / 明亮 / 护眼）。
+  会话列表只出现在对话态的 `.fd-chat-shell__sessions` 三栏左栏里；设备 / agent /
+  资源库 / 环境档归到设置页分区。窄屏下左栏收为顶部横条并隐藏搜索框与键提示，
+  导航顺序不变；项目任务板横向滚动、已完成列折叠。
 - 登录面板 `.fd-card--login`：单列、宽 `min(380px, 100%)`；
   标签在输入上方（`.fd-label`），提交按钮紧随输入下方（`.fd-field` 下外边距
   `--fd-space-4`）。
-- 设备页：页面标题之下是设备表；操作区 `.fd-topbar .fd-actions` 在顶栏内（不在页面内），
-  表格容器 `.fd-table-wrap` 横向溢出时滚动，单元格 `white-space: nowrap`
-  不压缩状态列。设备页左侧强调色用 `--fd-success`，表达「现场清单」。
-- agent 页：`.fd-page--agents` 左侧强调色用 `--fd-danger`，先呈现三态诊断
-  （没找到 / 起不来 / 能用），再展示能力与原因。这一页列的是 **Hub 全量 agent**，
-  故表格首列固定为「归属设备」（`agent.node_id`）：没有这一列，跨设备列表分不清
-  某个 agent 装在哪台机器上。设备页里同名的 `agent` 列给出 `<N> 个 · 可用 <R>`
-  摘要，用户不必展开面板就能判断该设备有没有可用 agent；无 agent 时渲染 `—`。
-- 对话 / 接入页：`.fd-page--conversation` 承载会话事件流，
-  `.fd-page--join` 呈现编号接入步骤，不伪造会话数据或事件流。
+- 首页 `.fd-home`（`HomePage.vue`，数据来自 `GET /api/home`）：页面标题之下先是派活
+  输入框 `.fd-home__composer`（项目下拉含「未归入项目 / 草稿」+ 一句话输入），
+  其下是 pending / running / review 三栏（`.fd-home__columns`：待办 / 在跑 / 待验收），
+  再下是「最近对话」折叠区 `.fd-home__recent`。首页只回答「现在在做什么」，不堆设备 / agent 信息。
+- 项目页 `.fd-project`：顶部是项目切换 `#fd-project-switch` 与「新建任务」等动作，
+  主体是 `.fd-project-board` 五列任务板（待办 / 在跑 / 待验收 / 失败 / 已完成折叠），
+  窄屏下 `.fd-board` 横向滚动 + `scroll-snap-type: x proximity`，列保持最小宽度。
+  不编进度百分比，只显示等待秒数 + 最后动作 + 失败原因。
+- 设置页 `.fd-settings`：以 `nav.fd-settings__nav` 切换设备 / agent / 资源库三个分区；
+  设备分区含设备表与权限确认；agent 分区列 **Hub 全量 agent**，首列固定为「归属设备」
+  （`agent.node_id`），先呈现三态诊断（没找到 / 起不来 / 能用）再展示能力与原因；
+  资源库分区含「资源库」表与「环境档」表（`.fd-settings__profile-card`）。
+  「环境档」不是独立左栏页签，而是资源库分区内的一张卡片。
+- 对话态 `.fd-chat-shell`：三栏为会话列表 `.fd-chat-shell__sessions`、
+  会话主区 `.fd-chat-shell__main`、权限确认 `.fd-chat-shell__permissions`；
+  会话列表只在对话态出现。接入页 `.fd-page--join` 呈现编号接入步骤，
+  不伪造会话数据或事件流。
 - 信息密度优先：单元格上下内边距 `--fd-space-2`，无卡片阴影、无渐变。
 
 ## 5. 状态与层级
@@ -135,7 +163,8 @@ bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边�
 
 状态点由 `.fd-status` 容器（`inline-flex` + `gap`）包住
 `.fd-status-dot`（8px 圆点，`aria-hidden`）与相邻文字；状态类名是组合词
-`.fd-status--online` / `.fd-status--offline`，不是 `is-*` 类。
+`.fd-status--online` / `.fd-status--offline`。唯一的 `is-*` 类是左栏当前页链接
+`.fd-siderail__nav-link.is-active`，不用于状态点。
 
 agent 面板与后续会话五态沿用同一规则：每个状态有固定中文文案 + 固定形状，
 颜色仅作冗余提示。加载、空态、错误态也使用明确文案，不只用图标：
@@ -174,17 +203,18 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
   各自带 `role="tab"` 与 `id`）→ 首次设置 token 输入与新密码输入，或登录密码输入 →
   提交按钮。认证方式 tab 由 `role="tablist"` 容器组织，按钮带显式 `id` 与 `aria-selected`；
   原生 `<button>` 本身可键盘聚焦，不依赖 `tabindex`。
-- 登录后的页面导航在 `PageShell` 的 `nav.fd-sidenav` 内，按
-  **对话**（`#fd-nav-conversation`）→ **agent**（`#fd-nav-agent`）→
-  **设备**（`#fd-nav-device`）→ **接入设备**（`#fd-nav-join`）顺序排列；
-  当前页带 `aria-current="page"`。顶栏全局动作位于 `.fd-topbar .fd-actions`：
-  **刷新**（`#fd-refresh`）→ **改密**（`#fd-change-password`）→
-  **登出**（`#fd-logout`）。Tab 顺序始终以 DOM 为准。
+- 登录后的页面导航在 `PageShell` 的 `nav.fd-siderail__nav` 内，按
+  **首页**（`#fd-nav-home`）→ **项目**（`#fd-nav-project`）→
+  **设置**（`#fd-nav-settings`）顺序排列；随后是 `a.fd-siderail__chat`
+  「直接对话」（`#fd-nav-conversation`）与快捷键按钮 `#fd-open-help`，再进入 `details.fd-siderail__menu`
+  「更多」里的 **刷新**（`#fd-refresh`）→ **修改密码**（`#fd-change-password`）→
+  **退出登录**（`#fd-logout`）→ 三套主题按钮。当前页同时带 `.is-active` 与
+  `aria-current="page"`。Tab 顺序始终以 DOM 为准。
 - 改密表单 `PasswordForm` 展开后（`App.vue` 的 `v-if="openPasswordForm"`）追加在
-  `.fd-workspace__main` 内当前页面之后：**当前密码** `#fd-current-password` →
+  已登录页面主区之后、快捷键面板之前：**当前密码** `#fd-current-password` →
   **新密码** `#fd-new-password` → **保存新密码**（`type="submit"`）→
   **取消**（不发请求，直接收起表单）→ **错误提示**（失败时 `role="alert"`）。
-  收起后焦点序列回到上面的三段。
+  收起后焦点序列回到左栏。
 - 焦点不自动跳转：改密按钮被点击后表单展开在新位置，焦点停在原按钮上，用户继续 Tab 前进。
   组件没有 `autofocus` 或运行时 `.focus()`；测试只断言字段可编辑、按钮可达，不自证焦点。
 - 焦点样式只用 `:focus-visible` 伪类：2px 实线 `--fd-accent` outline + 2px offset。
@@ -193,7 +223,7 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 - 按钮与输入使用原生 `<button type="submit">` / `<input>`，键盘 Enter / Space 走浏览器默认行为；
   组件不劫持快捷键。
 - hover 用 `:hover` 伪类表达，不用类：输入 `:hover:not(:disabled)` 换边框色与底色，
-  按钮 `:hover` 换 `--fd-accent-soft` 底色，表格行 `tbody tr:hover` 换 `--fd-surface-raised` 底色。
+  主按钮 `:hover` 换 `--fd-accent-press` 底色，表格行 `tbody tr:hover` 换 `--fd-surface-raised` 底色。
 - active 用 `:active` 伪类：输入 `:active:not(:disabled)` 把边框改成
   accent，按钮 `:active` 反色并 `translateY(1px)`。
 - **隐藏 vs 禁用（唯一规则，第 1 节与本节同一条）**：
@@ -211,21 +241,23 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 
 ## 7. 组件最小集
 
-所有组件类名以 `fd-` 前缀，样式定义在 `components.css`。**状态完全由原生伪类表达**：
-`components.css` 里**没有任何** `is-focus` / `is-active` / `is-disabled` / `is-hover`
-选择器，`.vue` 组件也不使用这些类；焦点 / hover / active / disabled 一律用
-`:focus-visible` / `:hover` / `:active` / `:disabled`。状态点用 `.fd-status--online`
-/ `.fd-status--offline` 这类语义组合词，见第 5 节。
+所有组件类名以 `fd-` 前缀，样式定义在 `components.css`。焦点 / hover / active /
+disabled 一律用原生伪类 `:focus-visible` / `:hover` / `:active` / `:disabled`；
+状态点用 `.fd-status--online` / `.fd-status--offline` 这类语义组合词（见第 5 节）。
+唯一的 `is-*` 类是左栏当前页链接 `.fd-siderail__nav-link.is-active`
+（`PageShell.vue` + `components.css`），属于导航选中态，不是通用状态机。
 
 组件结构（按选择器定位，不写行号）：
 
 | 组件 | 选择器 | 结构 | 交互状态 |
 |---|---|---|---|
 | 页面外壳 | `.fd-shell`，`.fd-shell--login` | `<main>` | 不交互 |
-| 工作区 | `.fd-workspace`，`.fd-workspace__body`，`.fd-workspace__main` | 顶栏 + 左导航 + 主区 | 不交互，只负责布局 |
-| 页面导航 | `.fd-sidenav`，`.fd-navitem`，`.fd-navitem--active` | 四个 `<button>`，当前页 `aria-current="page"` | hover / focus-visible / 当前页强调 |
-| 页面容器 | `.fd-page`，`.fd-page--devices`，`.fd-page--agents`，`.fd-page--conversation`，`.fd-page--join` | 页面标题、说明与内容 | 不交互；按页面用途取布局变体 |
-| 阶段标签 | `.fd-stage` | 顶栏品牌旁文字 | 不交互 |
+| 全局框架 | `.fd-app` | `div.fd-app`（`PageShell.vue`）包住 240px 左栏与页面主区 | 不交互，只负责布局 |
+| 左侧栏 | `.fd-siderail`，`.fd-siderail__brand`，`.fd-siderail__nav`，`.fd-siderail__nav-link`，`.fd-siderail__footer`，`.fd-siderail__chat`，`.fd-siderail__menu` | `aside.fd-siderail`：品牌 FOUNDRY + ⌘K 搜索 + 首页 / 项目 / 设置 + 直接对话 / 快捷键 + 更多菜单 | 当前页 `.is-active` + `aria-current="page"`；hover / focus-visible |
+| 页面容器 | `.fd-page`，`.fd-home`，`.fd-project`，`.fd-settings`，`.fd-page--join` | 页面标题、说明与内容；首页 composer + 三栏 + 最近对话、项目页项目切换 + 五列任务板、设置页设备 / agent / 资源库分区 | 不交互；按页面用途取布局变体 |
+| 对话三栏 | `.fd-chat-shell`，`.fd-chat-shell__sessions`，`.fd-chat-shell__main`，`.fd-chat-shell__permissions` | 仅对话态：会话列表（左）/ 会话主区（中）/ 权限确认（右）；会话列表只在这里出现 | 会话项 hover / `aria-current='page'`；窄屏下右栏先收起 |
+| 设置分区导航 | `.fd-settings__nav`，`.fd-settings__tab` | `nav.fd-settings__nav` 内三个按钮（设备 / agent / 资源库）；环境档是资源库分区内的卡片 | 当前分区 `aria-current`；hover / focus-visible |
+| 任务板 | `.fd-board`，`.fd-board__column`，`.fd-project-board__card` | 五列（待办 / 在跑 / 待验收 / 失败 / 已完成折叠），窄屏横向滚动 + 列可折叠 | 卡片 hover / focus-visible；折叠列用 `<details>` |
 | 卡片 | `.fd-card`，`.fd-card--login` | 单边框容器 | 不参与 Tab |
 | 卡片标题 | `.fd-card__title` | `<h2>` | 不交互 |
 | 页面标题 | `.fd-page-title` | `<h1>` | 不交互 |
@@ -249,29 +281,39 @@ agent 面板与后续会话五态沿用同一规则：每个状态有固定中�
 | 数字列 | `.fd-table__id` / `.fd-table__time` / `.fd-table__agents` | `font-variant-numeric: tabular-nums`；只有这三个类，`fingerprint` **没有**自己的选择器；`.fd-table__agents` 额外 `white-space: nowrap`，计数行不折行 | 不交互 |
 | 空态 | `.fd-empty` | 居中次文本 | 仅文字 |
 | 状态 | `.fd-status`，`.fd-status-dot`，`.fd-status--online`，`.fd-status--offline` | `aria-hidden` 圆点 + 相邻状态文字 | 随 `fd-status--online/offline` 变化；不改变 Tab 顺序 |
-| 操作区 | `.fd-topbar .fd-actions` | `display: flex` + `flex-wrap: wrap` + `justify-content: flex-end` + `gap: var(--fd-space-3)`，包住刷新 / 改密 / 登出 | 不交互，只是布局容器 |
+| 左栏操作区 | `.fd-siderail__footer`，`details.fd-siderail__menu` | 左栏底部「直接对话」与「快捷键」常驻，页脚上方留空；「更多」折叠菜单包住刷新 / 修改密码 / 退出登录 / 主题，向上弹出 | 按钮 hover / focus-visible；刷新进行中文案「刷新中…」 |
 
-`LoginPanel`、`DeviceTable`、`PasswordForm`、`PageShell`、`ConversationWorkspace`、`DeviceOverview`、`AgentDetail`、`JoinDevicePage` 与 `.fd-topbar .fd-actions` 是上述最小集的组合，不引入额外视觉语言。
+`LoginPanel`、`HomePage`、`ProjectPage`、`TaskBoard`、`SettingsPage`、`DeviceTable`、`AgentTable`、`PasswordForm`、`PageShell`、`ConversationWorkspace`、`PermissionPanel`、`JoinDevicePage` 与 `.fd-siderail__footer` / `details.fd-siderail__menu` 是上述最小集的组合，不引入额外视觉语言。
 `.fd-table__fingerprint` **不存在**：设备表只有「设备」列（显示名优先，缺省为 node_id）。
 
 ## 8. 原型（结构示意）
 
 ```text
-Foundry · 阶段 0 · 接入与对话                    ← .fd-topbar
-                             [刷新] [改密] [登出]    ← .fd-topbar .fd-actions
-┌──────────┬───────────────────────────────────────────────┐
-│ 设备     │ 设备                                          │
-│         │ 接入一台设备                                   │
-│         │ 1) 在这台设备上执行（令牌只显示一次）：         │
-│         │ fdnode join --hub ws://host --token <token> [复制]│
-│         │ 2) 之后直接运行：fdnode                    [复制]│
-│         │ 令牌：<未使用 2 个>                 [生成令牌] │
-│         │ 01234567  创建 2026-11-28T01:02:03Z   [撤销]    │
-│ agent    │ 设备              状态    agent    最近心跳  │
-│ 对话     │ 3f2a…9c01（32 位） ● 在线  2 个 · 可用 1  2026…│
-│ 接入     │ 8b7d…41ae（32 位） ○ 离线  —        2026-…Z   │
-└──────────┴───────────────────────────────────────────────┘
-  ↑ .fd-sidenav       ↑ .fd-workspace__main / .fd-page--devices
+FOUNDRY / [搜索 ⌘K] / [首页 g h] [项目 g p] [设置 g s] / [直接对话] [快捷键 ?] [更多 ▾]  ← aside.fd-siderail (240px)
+┌──────────────────────────────────────────────────────────┐
+│ 首页                                                     │
+│ 今天要做什么 [项目▾] [一句话输入____] [开始]          │
+│ 待办             在跑             待验收               │
+│ 最近对话 ▸                                           │
+└──────────────────────────────────────────────────────────┘
+  ↑ .fd-page.fd-home / .fd-home__composer / .fd-home__columns / .fd-home__recent
+
+项目页 = 项目切换 + 五列任务板（窄屏横向滚动，已完成列折叠）：
+┌──────────────────────────────────────────────────────────┐
+│ 项目  [Foundry ▾] [归档项目] [新建项目] [+ 新建任务]      │
+│ ┌──────┬──────┬──────┬──────┬──────────┐                 │
+│ │ 待办 │ 在跑 │待验收│ 失败 │已完成(折)│  ← .fd-board    │
+│ └──────┴──────┴──────┴──────┴──────────┘                 │
+└──────────────────────────────────────────────────────────┘
+
+对话态三栏（会话列表只在对话态出现）：
+┌────────────┬──────────────────────────┬──────────────┐
+│ 会话       │ 对话主区                 │ 权限请求     │
+│ • 会话 A   │ (ConversationWorkspace)  │ 本机应答，   │
+│ • 会话 B   │                          │ 不经 Hub     │
+│ [导入]     │                          │ 暂无记录     │
+└────────────┴──────────────────────────┴──────────────┘
+  ↑ .fd-chat-shell__sessions / __main / __permissions
 
 接入页是独立场景页（`data-page="join-device"`），不再位于 `.fd-page--devices` 内；生成成功时命令块上方追加
 `role="status"` 的「令牌已生成，只显示这一次」，读取失败时改为 `.fd-error-block`
@@ -283,7 +325,7 @@ Foundry · 阶段 0 · 接入与对话                    ← .fd-topbar
 │ 读取设备失败：{原因}                        [重试]       │
 └──────────────────────────────────────────────────────────┘
 
-点「改密」后，改密卡片追加在设备卡片之下：
+点「修改密码」后，改密表单追加在页面主区之后：
 ┌──────────────────────────────────────────────────────────┐
 │ 修改密码                                                 │
 │ 当前密码 [••••••••]                                      │
@@ -325,27 +367,28 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
   首次设置分支的 token 字段标签是英文 `Setup token`，密码标签为 `新密码`；
   登录分支的标签为 `密码`。两个提交按钮都在各自表单末尾。
 - 时间列原样显示服务端毫秒时间戳转成的 ISO 字符串，空心跳显示 `—`（`packages/web/src/api.ts`）。
-- 设备页从 `App.vue` 的已登录模板渲染，DOM 顺序为：
-  `PageShell` 顶栏与左侧导航 → `.fd-page--devices`（内含 `DeviceOverview`，它再包 `DeviceTable`；
-  选中 agent 时该位置换成 `AgentDetail`）
-  → `role="alert"` 的顶部错误段落 → 改密表单 `PasswordForm` → 快捷键面板 `data-testid="shortcut-help"`。
+- 首页从 `App.vue` 的已登录模板渲染，DOM 顺序为：
+  `PageShell` 全宽左栏 → `.fd-page.fd-home`（`HomePage.vue`：composer 输入框 → pending / running / review 三栏 → 最近对话）→ 改密表单 `PasswordForm`
+  → 快捷键面板 `data-testid="shortcut-help"`。点左栏「项目」切到 `.fd-project` 任务板，
+  点「设置」切到 `.fd-settings` 分区页。
 - 接入页是独立场景页 `data-page="join-device"`（`JoinDevicePage.vue`），**不再嵌在设备页里**；
   令牌明文、命令块与撤销确认都在这一页。
-- **侧栏分两组，管理项钉在底部**（`PageShell.vue`）：上组 `data-group="scenes"`
-  依次是 `#fd-nav-conversation` / `#fd-nav-agent`；下组
-  `data-group="devices"` 带 `fd-sidenav__group--bottom`（靠 `margin-top: auto` 贴底），
-  依次是 `#fd-nav-device` / `#fd-nav-join`，其后是主题分段按钮
-  `#fd-theme-dark` / `#fd-theme-light` / `#fd-theme-eye`（`role="group"` +
-  `aria-pressed`，选中态反色）。
-- **登录后落在设备页**：`App.vue` 的 `activePage` 初值为 `'device'`，
-  `onMounted` 探到已认证会话、登录成功、登出、回登录四处都复位为 `'device'`。
-  对话 / agent / 接入设备三个页面均由侧栏导航或快捷键进入。
+- **左侧主导航**（`PageShell.vue`）：左栏 `nav.fd-siderail__nav` 有
+  `#fd-nav-home` / `#fd-nav-project` / `#fd-nav-settings` 三个链接，
+  后接「直接对话」`#fd-nav-conversation`、「快捷键」`#fd-open-help` 与「更多」`details.fd-siderail__menu`；
+  主题按钮 `#fd-theme-dark` / `#fd-theme-light` / `#fd-theme-eye` 位于「更多」菜单里，
+  当前主题 `:disabled`（选中态用 `--fd-accent` 文字 + 默认光标表示）。
+- **登录后落在首页**：`App.vue` 的 `activePage` 初值为 `'home'`，
+  `onMounted` 探到已认证会话、登录成功、登出、回登录四处都复位为 `'home'`。
+  项目 / 设置页由左栏导航或快捷键进入；对话由「直接对话」或会话列表进入，
+  会话列表只在对话态三栏左栏出现。
 - 快捷键面板是 `App.vue` 内的 `position: fixed` 卡片（右下角），
   由 `?` 打开、`Esc` 或 `#fd-help-close` 关闭；表格为 `dt`（按键，等宽、`--fd-accent`）
   + `dd`（说明，`--fd-text-muted`）两列。
-- **刷新 / 改密 / 登出三个按钮同处 `PageShell` 的 `.fd-topbar .fd-actions` 内**
-  （`#fd-refresh` / `#fd-change-password` / `#fd-logout`），视觉上是一行右对齐的全局操作区；
-  页面切换不会改变这三个按钮的位置。三者统一 `class="fd-button fd-button--quiet"`。
+- **刷新 / 修改密码 / 退出登录三个按钮同处 `PageShell` 的
+  `details.fd-siderail__menu`「更多」菜单里**（`#fd-refresh` / `#fd-change-password` /
+  `#fd-logout`），位于左栏底部的菜单区；页面切换不改变入口位置。
+  刷新进行中按钮文案切为「刷新中…」并置 `disabled`。
  - 设备读取失败时，错误块显示 `读取设备失败：{{ error }}` 并在同一行给出
    「重试」按钮，点击 `emit('retry')`，由 `App.vue` 的 `@retry="loadDevices"` 重新拉取——
    组件自身不发请求。
@@ -360,21 +403,22 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
 1. **没有独立的「指纹」列**：`node_id` 与 `fingerprint` 恒等（`crates/identity/src/lib.rs`），
    前端合并为单列「设备 ID」，`fingerprint` 字段保留在类型里但不渲染。接口
    `DevicePayload` 仍同时返回两个字段。`components.css` 里**没有** `.fd-table__fingerprint` 选择器。
-2. **没有「警告 / 等待」色**：`tokens.css` 不定义警告色 token，`components.css` 也不写
-   任何裸色值（判据：`packages/web/src/styles/tokens.test.ts` 扫 `components.css` 的十六进制与
-   `rgb()` 字面量，必须为空）。对外告警使用 `--fd-danger` / `--fd-surface-raised`
-   / `--fd-border-width` 等既有 token；告警容器是 `App.vue` scoped `.external-access-warning`，
-   未新增 `.fd-banner--warn`。需要警告语义时先在第 2 节加 token 再实现。
+2. **警告色已有 token**：`tokens.css` 定义 `--fd-warning`（深色主题 `#f5a623`），
+   第 2 节表格列明三主题取值；`components.css` 不写任何裸色值
+   （判据：`packages/web/src/styles/tokens.test.ts` 扫 `components.css` 的十六进制与
+   `rgb()` 字面量，必须为空）。对外访问告警仍只有文字与角色语义承担风险表达，
+   容器是 `App.vue` scoped `.external-access-warning`，未新增 `.fd-banner--warn` 类；
+   若后续启用该类，必须先让实现与本文一致，不凭文档虚构类名。
 3. **`--fd-space-1`（4px）已存在**（v0.6.0 起）：间距 token 从 `--fd-space-1` 到
    `--fd-space-7` 连续定义，用法见第 4 节。旧版本本文曾写「没有 `--fd-space-1`」，**已作废**。
-4. **没有任何 `is-*` 状态类**：`is-hover` / `is-focus` / `is-active` / `is-disabled`
-   均已在 `components.css` 中删除，`.vue` / `.ts` 零消费；hover/focus/active/disabled
-   一律用原生伪类，见第 6、7 节。
+4. **几乎没有 `is-*` 状态类**：`is-hover` / `is-focus` / `is-disabled` 均已删除；
+   唯一保留的 `.fd-siderail__nav-link.is-active` 表示左栏当前页链接，
+   属于导航选中态而非通用状态机，见第 6、7 节。
 5. **没有灰按钮**：能力缺失的控件直接不渲染。次要动作用 `.fd-button--quiet`（与 `.fd-button`
    叠加），`components.css` 定义 `background: transparent`、`border-color: var(--fd-border)`、
    `color: var(--fd-text-muted)`；hover / focus-visible / active 用原生伪类，
    active 只提亮文字并下压 1px，不反色。共五处使用：刷新、改密、登出、取消、错误态「重试」。
-6. **登出 / 改密入口已实现，不再是差异项**：顶栏 `.fd-topbar .fd-actions` 渲染 `#fd-change-password`
+6. **登出 / 改密入口已实现，不再是差异项**：左栏「更多」菜单 `details.fd-siderail__menu` 渲染 `#fd-change-password`
    与 `#fd-logout`，分别调用 `packages/web/src/api.ts` 的 `changePassword()` 与 `logout()`；
    改密由 `PasswordForm.vue` 就地展开，成功后收起，失败时在表单内 `role="alert"` 显示原因。
    后端端点为 `POST /api/logout`、`POST /api/password`。
@@ -391,8 +435,20 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
     / `--fd-bg` 等既有 token，一次性成功用 `role="status"` 文字表达，错误仍用
     `--fd-danger`。对外明文访问告警同样只用既有 token，由 `App.vue` scoped
     `.external-access-warning` 承担，不新增 `.fd-banner--warn`，也不引入警告色 token。
+11. **左侧主导航 `.fd-siderail`**：v0.11.0 起全局导航是 240px 左栏
+    `aside.fd-siderail`（品牌 + ⌘K 搜索 + 首页 / 项目 / 设置 + 直接对话 / 快捷键 + 更多），
+    `nav.fd-sidenav` / `.fd-navitem` / `.fd-workspace` 均已不存在。
+12. **会话列表只在对话态出现**：`App.vue` 的 `.fd-chat-shell__sessions` 是
+    三栏对话的左栏，首页 / 项目 / 设置页不再渲染任何会话列表。
+13. **设置页不是第四个左栏页签**：设备 / agent / 资源库是 `nav.fd-settings__nav`
+    的分区，环境档是资源库分区内的 `.fd-settings__profile-card`。
+14. **首页是输入框 + 三栏 + 最近对话、项目页是五列任务板**：首页
+    `.fd-home__composer` / `.fd-home__columns` / `.fd-home__recent`
+    （`HomePage.vue`，数据来自 `GET /api/home`）取代旧的设备工作台与项目表；项目页 `.fd-project-board` 五列（待办 / 在跑 / 待验收 / 失败 /
+    已完成折叠），窄屏横向滚动、列保持最小宽度。
 
 ## 10. 状态
 
-本文替代原占位文档，作为 v0.3.0 子任务 1 的交付物；所有定位均为符号 / 选择器 / 文案，
-不依赖行号。后端接口或组件增删时，必须重新核对第 2、4、5、6、7、8、9 节的清单。
+本文替代原占位文档，最近一次按 v0.10.0 左栏导航 / 首页输入框 + 三栏 / 项目任务板 /
+设置分区 / 对话三栏收口；所有定位均为符号 / 选择器 / 文案，不依赖行号。
+后端接口或组件增删时，必须重新核对第 2、4、5、6、7、8、9 节的清单。
