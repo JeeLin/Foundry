@@ -35,6 +35,7 @@ const emit = defineEmits<{
   (event: 'send', text: string): void
   (event: 'cancel'): void
   (event: 'update:draft', text: string): void
+  (event: 'promote'): void
 }>()
 
 const composing = ref(false)
@@ -118,6 +119,15 @@ function onKeydown(event: KeyboardEvent): void {
           轨迹
         </button>
       </div>
+      <button
+        v-if="props.sessionId"
+        class="fd-button fd-button--quiet"
+        type="button"
+        data-action="promote-session"
+        @click="emit('promote')"
+      >
+        转为任务
+      </button>
     </header>
 
     <template v-if="props.sessionId">

@@ -7,11 +7,11 @@ export const DRAFT_PROJECT_ID = ''
 export interface HomeDraftPayload {
   prompt: string
   projectId: string
+  /** Optional environment profile forwarded to createSession; empty = none. */
+  profileId?: string
 }
 
-export type HomeDraftResult =
-  | { ok: true; payload: HomeDraftPayload }
-  | { ok: false; message: string }
+export type HomeDraftResult = { ok: true, payload: HomeDraftPayload } | { ok: false, message: string }
 
 /**
  * The composer reads `/项目名 做点什么` as an override and otherwise keeps the
@@ -22,6 +22,7 @@ export function parseHomeDraft(
   raw: string,
   projects: ProjectView[],
   selectedProjectId: string,
+  profileId?: string,
 ): HomeDraftResult {
   const prompt = raw.trim()
   if (prompt === '') {
@@ -30,19 +31,21 @@ export function parseHomeDraft(
 
   const slash = /^\/(\S+)\s*([\s\S]*)$/.exec(prompt)
   if (slash !== null) {
-    const projectName = slash[1] ?? ''
+    // The regex always captures both groups when it matches, so the
+    // non-null assertions are the honest encoding of that guarantee.
+    const projectName = slash[1]!
     const project = projects.find((item) => item.name === projectName)
     if (project === undefined) {
       return { ok: false, message: `没有找到项目「${projectName}」` }
     }
-    const task = (slash[2] ?? '').trim()
+    const task = slash[2]!.trim()
     if (task === '') {
       return { ok: false, message: '项目后面还要写要做的事' }
     }
-    return { ok: true, payload: { prompt: task, projectId: project.project_id } }
+    return { ok: true, payload: { prompt: task, projectId: project.project_id, profileId } }
   }
 
-  return { ok: true, payload: { prompt, projectId: selectedProjectId } }
+  return { ok: true, payload: { prompt, projectId: selectedProjectId, profileId } }
 }
 
 export function useAppHome() {

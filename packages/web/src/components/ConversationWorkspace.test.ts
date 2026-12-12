@@ -208,6 +208,18 @@ describe('ConversationWorkspace', () => {
     expect(wrapper.get('[data-field="draft"]').element).toHaveProperty('value', '重试这段')
   })
 
+  it('emits promote from the session header action', async () => {
+    const wrapper = mountWorkspace(openSessionProps)
+    expect(wrapper.get('[data-action="promote-session"]').text()).toBe('转为任务')
+    await wrapper.get('[data-action="promote-session"]').trigger('click')
+    expect(wrapper.emitted('promote')).toHaveLength(1)
+  })
+
+  it('hides the promote action without a session', () => {
+    const wrapper = mountWorkspace()
+    expect(wrapper.find('[data-action="promote-session"]').exists()).toBe(false)
+  })
+
   it('renders a failed tool call as failed, not as a plain message', () => {
     const wrapper = mountWorkspace({
       sessionId: 'sess-1',

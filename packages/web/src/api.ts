@@ -10,6 +10,7 @@ import {
   DEVICE_STATUS_ONLINE,
   type DeviceView,
 } from './device-status'
+import { PROJECT_STATUS_ARCHIVED } from './stage1-state'
 
 interface DevicePayload {
   node_id: string
@@ -38,23 +39,28 @@ interface AgentPayload {
 export interface ProjectView {
   project_id: string
   name: string
-  shape: string
+  has_code: boolean
   status: string
   created_at: number
   archived_at: number | null
 }
 
-/** Stage 1 task row; both `done_when` tracks are present on the wire. */
+/**
+ * Single archive judgement: `status` is the one truth. Backend flips
+ * `status` and `archived_at` together on archive/restore, but only `status`
+ * decides archived-ness, so every caller goes through this helper.
+ */
+export function isProjectArchived(project: Pick<ProjectView, 'status'>): boolean {
+  return project.status === PROJECT_STATUS_ARCHIVED
+}
+
+/** Stage 1 task row; acceptance is one human-readable description. */
 export interface TaskView {
   task_id: string
   project_id: string
   title: string
   prompt: string
-  done_when_criteria: string | null
   done_when_description: string
-  allowed_node_ids_json: string
-  allowed_agent_ids_json: string
-  needs_human_acceptance: boolean
   state: string
   failure_reason: string | null
   created_at: number
@@ -84,20 +90,17 @@ export interface BindingView {
   created_at: number
 }
 
-/** Request body for `POST /api/projects`; shape is one of the protocol shapes. */
+/** Request body for `POST /api/projects`; only the code-area switch is user-owned. */
 export interface CreateProjectRequest {
   name: string
-  shape: string
+  has_code: boolean
 }
 
 /** Request body for `POST /api/projects/{id}/tasks`. */
 export interface CreateTaskRequest {
   title: string
   prompt: string
-  done_when_criteria?: string
   done_when_description: string
-  allowed_node_ids?: string[]
-  allowed_agent_ids?: string[]
 }
 
 /** Agent row projection shared by the transport layer and the panel view. */
@@ -282,17 +285,20 @@ function normalizeAgentState(value: string): AgentState {
   }
 }
 
-function parseCapabilities(capabilitiesJson: string): string[] {
+function parseCapabilities(capabilitiesJson: string, context = 'agent capabilities'): string[] {
   let parsed: unknown
   try {
     parsed = JSON.parse(capabilitiesJson)
   } catch {
-    return []
+    throw new Error(`解析 ${context} 失败：capabilities 不是合法 JSON`)
   }
   if (!Array.isArray(parsed)) {
-    return []
+    throw new Error(`解析 ${context} 失败：capabilities 不是数组`)
   }
-  return parsed.filter((item): item is string => typeof item === 'string')
+  if (!parsed.every((item) => typeof item === 'string')) {
+    throw new Error(`解析 ${context} 失败：capabilities 含非字符串条目`)
+  }
+  return parsed as string[]
 }
 
 function normalizeAgent(agent: AgentPayload): AgentView {
@@ -603,13 +609,21 @@ export async function importSession(request: ImportSessionRequest): Promise<Sess
   return (await response.json()) as SessionView
 }
 
-/** Create a Hub-owned session and let the node start the ACP session. */
-export async function createSession(agentId: string, nodeId: string, cwd: string): Promise<{ session_id: string, accepted: boolean }> {
+/**
+ * Create a Hub-owned session and let the node start the ACP session.
+ * `profileId` maps to `NewSessionRequest.profile_id` (crates/hub http.rs);
+ * omit it (or pass '') for a session without an environment profile.
+ */
+export async function createSession(agentId: string, nodeId: string, cwd: string, profileId?: string): Promise<{ session_id: string, accepted: boolean }> {
+  const body: Record<string, string> = { agent_id: agentId, node_id: nodeId, cwd }
+  if (profileId !== undefined && profileId !== '') {
+    body.profile_id = profileId
+  }
   const response = await fetch('/api/sessions', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ agent_id: agentId, node_id: nodeId, cwd }),
+    body: JSON.stringify(body),
   })
   ensureAuthedResponse(response, { notFoundMessage: '未找到该 agent' })
   const payload: { session_id: string, accepted: boolean } = await response.json()
@@ -660,20 +674,20 @@ async function writeStage1Response<T>(response: Response): Promise<T> {
   return (await response.json()) as T
 }
 
+/**
+ * One home row, exactly as the Hub aggregates it (`GET /api/home`):
+ * `project_id` is the stored project id (never null on the wire) and there is
+ * no last-action/wait/failure derivation server-side yet — the home page
+ * renders only fields the Hub actually sends.
+ */
 export interface HomeCardView {
   session_id: string
+  project_id: string
   title: string
-  project_id: string | null
-  project_name: string | null
-  last_action: string
-  wait_seconds: number | null
-  failure_reason: string | null
-}
-
-export interface HomeRecentView {
-  session_id: string
-  label: string
-  last_action: string
+  prompt: string
+  done_when_description: string
+  needs_human_acceptance: boolean
+  state: string
   updated_at: number
 }
 
@@ -682,7 +696,7 @@ export interface HomeView {
   pending: HomeCardView[]
   running: HomeCardView[]
   review: HomeCardView[]
-  recent: HomeRecentView[]
+  recent: HomeCardView[]
 }
 
 export async function fetchProjects(): Promise<ProjectView[]> {
@@ -756,4 +770,479 @@ export async function fetchExecutions(taskId: string): Promise<ExecutionView[]> 
   })
   const payload = await readStage1Response<{ executions: ExecutionView[] }>(response, '未找到该任务')
   return payload.executions
+}
+
+/** Archive without deleting; the Hub returns the archived project projection. */
+export async function archiveProject(projectId: string): Promise<ProjectView> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/archive`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  return writeStage1Response<ProjectView>(response)
+}
+
+/** Restore an archived project; the Hub returns the active project projection. */
+export async function restoreProject(projectId: string): Promise<ProjectView> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/restore`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  return writeStage1Response<ProjectView>(response)
+}
+
+/** Closed set of resource collections; every kind owns its own Hub table. */
+export const RESOURCE_KINDS = ['provider', 'mcp', 'skill', 'config'] as const
+export type ResourceKind = (typeof RESOURCE_KINDS)[number]
+
+/** Only a fingerprint is ever returned; plaintext secrets stay on the Hub. */
+export interface CredentialView {
+  fingerprint: string
+}
+
+export interface ProviderResourceView {
+  provider_id: string
+  name: string
+  kind: string
+  base_url: string
+  default_model: string | null
+  credential: CredentialView | null
+}
+
+export interface McpResourceView {
+  mcp_id: string
+  name: string
+  transport: string
+  command: string | null
+  args_json: string | null
+  url: string | null
+  env_json: string | null
+  credential: CredentialView | null
+}
+
+export interface SkillResourceView {
+  skill_id: string
+  name: string
+  description: string
+  files_json: string
+  builtin: boolean
+  credential: CredentialView | null
+}
+
+export interface ConfigResourceView {
+  config_id: string
+  agent_kind: string
+  format: string
+  body: string
+  credential: CredentialView | null
+}
+
+/** The Hub's untagged resource projection; no client-side `shape` tag exists. */
+export type ResourceView
+  = | { kind: 'provider', view: ProviderResourceView }
+    | { kind: 'mcp', view: McpResourceView }
+    | { kind: 'skill', view: SkillResourceView }
+    | { kind: 'config', view: ConfigResourceView }
+
+/** Input carrying either an existing credential id or a one-time secret. */
+export interface CredentialInput {
+  credential_id?: string
+  secret?: string
+  credential_name?: string
+  credential_kind?: string
+  credential_username?: string
+}
+
+export interface ProviderResourceCreate extends CredentialInput {
+  name: string
+  kind: string
+  base_url: string
+  default_model?: string
+}
+
+export interface McpResourceCreate extends CredentialInput {
+  name: string
+  transport: string
+  command?: string
+  args_json?: unknown
+  url?: string
+  env_json?: unknown
+}
+
+export interface SkillResourceCreate extends CredentialInput {
+  name: string
+  description: string
+  files_json: unknown
+  builtin: boolean
+}
+
+export interface ConfigResourceCreate extends CredentialInput {
+  agent_kind: string
+  format: string
+  body: string
+}
+
+export type ResourceCreate
+  = | { kind: 'provider', request: ProviderResourceCreate }
+    | { kind: 'mcp', request: McpResourceCreate }
+    | { kind: 'skill', request: SkillResourceCreate }
+    | { kind: 'config', request: ConfigResourceCreate }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+function nullableString(value: unknown): string | null {
+  return optionalString(value) ?? null
+}
+
+function stringList(value: unknown, context = '环境档字段'): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`解析${context}失败：不是数组`)
+  }
+  if (!value.every((item) => typeof item === 'string')) {
+    throw new Error(`解析${context}失败：含非字符串条目`)
+  }
+  return value as string[]
+}
+
+/** Fail-loud list parse: a malformed row aborts the whole list instead of vanishing. */
+function parseList<T>(rows: unknown[], parse: (row: unknown) => T | null, label: string): T[] {
+  const out: T[] = []
+  for (const row of rows) {
+    const parsed = parse(row)
+    if (parsed === null) {
+      throw new Error(`读取${label}失败：响应含无法识别的条目`)
+    }
+    out.push(parsed)
+  }
+  return out
+}
+
+function credentialFrom(value: unknown): CredentialView | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  const fingerprint = optionalString(value.fingerprint)
+  return fingerprint === undefined ? null : { fingerprint }
+}
+
+/** The untagged wire row is tagged here so no UI code guesses by field names. */
+function parseResource(kind: ResourceKind, value: unknown): ResourceView | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  if (kind === 'provider' && typeof value.provider_id === 'string') {
+    return {
+      kind,
+      view: {
+        provider_id: value.provider_id,
+        name: optionalString(value.name) ?? '',
+        kind: optionalString(value.kind) ?? '',
+        base_url: optionalString(value.base_url) ?? '',
+        default_model: nullableString(value.default_model),
+        credential: credentialFrom(value.credential),
+      },
+    }
+  }
+  if (kind === 'mcp' && typeof value.mcp_id === 'string') {
+    return {
+      kind,
+      view: {
+        mcp_id: value.mcp_id,
+        name: optionalString(value.name) ?? '',
+        transport: optionalString(value.transport) ?? '',
+        command: nullableString(value.command),
+        args_json: nullableString(value.args_json),
+        url: nullableString(value.url),
+        env_json: nullableString(value.env_json),
+        credential: credentialFrom(value.credential),
+      },
+    }
+  }
+  if (kind === 'skill' && typeof value.skill_id === 'string') {
+    return {
+      kind,
+      view: {
+        skill_id: value.skill_id,
+        name: optionalString(value.name) ?? '',
+        description: optionalString(value.description) ?? '',
+        files_json: optionalString(value.files_json) ?? '',
+        builtin: value.builtin === true,
+        credential: credentialFrom(value.credential),
+      },
+    }
+  }
+  if (kind === 'config' && typeof value.config_id === 'string') {
+    return {
+      kind,
+      view: {
+        config_id: value.config_id,
+        agent_kind: optionalString(value.agent_kind) ?? '',
+        format: optionalString(value.format) ?? '',
+        body: optionalString(value.body) ?? '',
+        credential: credentialFrom(value.credential),
+      },
+    }
+  }
+  return null
+}
+
+const RESOURCE_NOT_FOUND: Readonly<Record<ResourceKind, string>> = {
+  provider: '未找到 provider 资源',
+  mcp: '未找到 MCP 资源',
+  skill: '未找到 skill 资源',
+  config: '未找到配置资源',
+}
+
+function requireList<T>(value: unknown, message: string): T[] {
+  if (!Array.isArray(value)) {
+    throw new Error(message)
+  }
+  return value as T[]
+}
+
+export async function fetchResources(kind: ResourceKind): Promise<ResourceView[]> {
+  const response = await fetch(`/api/resources/${kind}`, { credentials: 'same-origin' })
+  const payload = await readStage1Response<{ resources: unknown }>(response, RESOURCE_NOT_FOUND[kind])
+  const rows = requireList<unknown>(payload.resources, `读取${kind}资源失败：响应缺少资源列表`)
+  return parseList(rows, (row) => parseResource(kind, row), `${kind}资源`)
+}
+
+export async function createResource(request: ResourceCreate): Promise<ResourceView> {
+  const response = await fetch(`/api/resources/${request.kind}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request.request),
+  })
+  const payload = await writeStage1Response<unknown>(response)
+  const view = parseResource(request.kind, payload)
+  if (view === null) {
+    throw new Error(`创建${request.kind}资源后未返回可识别的资源数据`)
+  }
+  return view
+}
+
+/**
+ * Update an existing resource (credential re-fill lives here: `secret` is
+ * optional — blank keeps the stored credential). PUT contract assumed:
+ * `PUT /api/resources/{kind}/{resource_id}` with the same body shape as POST
+ * create, returning the updated resource projection; 401 → session expired,
+ * 404 → the kind's not-found message. Backend route is owned by the Rust line.
+ */
+export async function updateResource(kind: ResourceKind, resourceId: string, request: CredentialInput & Record<string, unknown>): Promise<ResourceView> {
+  const response = await fetch(`/api/resources/${kind}/${encodeURIComponent(resourceId)}`, {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (!response.ok) {
+    throw new Error(await readableHubError(response, RESOURCE_NOT_FOUND[kind]))
+  }
+  const payload = (await response.json()) as unknown
+  const view = parseResource(kind, payload)
+  if (view === null) {
+    throw new Error(`更新${kind}资源后未返回可识别的资源数据`)
+  }
+  return view
+}
+
+export async function deleteResource(kind: ResourceKind, resourceId: string): Promise<void> {
+  const response = await fetch(`/api/resources/${kind}/${encodeURIComponent(resourceId)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  })
+  await requireDeleteSuccess(response, RESOURCE_NOT_FOUND[kind])
+}
+
+/** One environment profile row; only fingerprint-bearing ids are stored. */
+export interface ProfileView {
+  profile_id: string
+  project_id: string
+  name: string
+  agent_id: string
+  provider_id: string | null
+  config_id: string | null
+  pre_actions_json: string | null
+  mcp_ids: string[]
+  skill_ids: string[]
+  created_at: number
+  updated_at: number
+}
+
+export interface ProfileRequest {
+  name: string
+  agent_id: string
+  provider_id?: string
+  config_id?: string
+  pre_actions_json?: string
+  mcp_ids?: string[]
+  skill_ids?: string[]
+}
+
+function parseProfile(value: unknown): ProfileView | null {
+  if (!isRecord(value) || typeof value.profile_id !== 'string') {
+    return null
+  }
+  return {
+    profile_id: value.profile_id,
+    project_id: optionalString(value.project_id) ?? '',
+    name: optionalString(value.name) ?? '',
+    agent_id: optionalString(value.agent_id) ?? '',
+    provider_id: nullableString(value.provider_id),
+    config_id: nullableString(value.config_id),
+    pre_actions_json: nullableString(value.pre_actions_json),
+    mcp_ids: stringList(value.mcp_ids, '环境档 mcp_ids'),
+    skill_ids: stringList(value.skill_ids, '环境档 skill_ids'),
+    created_at: typeof value.created_at === 'number' ? value.created_at : 0,
+    updated_at: typeof value.updated_at === 'number' ? value.updated_at : 0,
+  }
+}
+
+function profilesPath(projectId: string, profileId?: string): string {
+  const base = `/api/projects/${encodeURIComponent(projectId)}/profiles`
+  return profileId === undefined ? base : `${base}/${encodeURIComponent(profileId)}`
+}
+
+export async function fetchProfiles(projectId: string): Promise<ProfileView[]> {
+  const response = await fetch(profilesPath(projectId), { credentials: 'same-origin' })
+  const payload = await readStage1Response<{ profiles: unknown[] }>(response, '未找到该项目')
+  return parseList(payload.profiles, parseProfile, '环境档')
+}
+
+export async function createProfile(projectId: string, request: ProfileRequest): Promise<ProfileView> {
+  const response = await fetch(profilesPath(projectId), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  const payload = await writeStage1Response<unknown>(response)
+  const view = parseProfile(payload)
+  if (view === null) {
+    throw new Error('创建环境档后未返回可识别的环境档数据')
+  }
+  return view
+}
+
+export async function updateProfile(projectId: string, profileId: string, request: ProfileRequest): Promise<ProfileView> {
+  const response = await fetch(profilesPath(projectId, profileId), {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  const payload = await writeStage1Response<unknown>(response)
+  const view = parseProfile(payload)
+  if (view === null) {
+    throw new Error('更新环境档后未返回可识别的环境档数据')
+  }
+  return view
+}
+
+/** Body of `POST /api/sessions/{id}/promote`: file a conversation as a task. */
+export interface PromoteSessionRequest {
+  done_when_criteria?: string[]
+  done_when_description: string
+  needs_human_acceptance?: boolean
+  prompt?: string
+}
+
+/**
+ * Turn a conversation into a pending task in its stored project. The Hub
+ * guards on session/project state; 400 carries `TASK_DONE_WHEN_REQUIRED`,
+ * 404 the session-not-found message, 409 when no project is filed yet.
+ */
+export async function promoteSession(sessionId: string, request: PromoteSessionRequest): Promise<void> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/promote`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  await writeStage1Response<unknown>(response).catch((cause: unknown) => {
+    if (cause instanceof Error && cause.message === SESSION_EXPIRED_MESSAGE) {
+      throw cause
+    }
+    throw cause
+  })
+}
+
+/**
+ * Return a pending/review task to the conversation area. Only pending/review
+ * sessions may demote (409 otherwise); missing sessions surface 404 wording.
+ */
+export async function demoteSession(sessionId: string): Promise<void> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/demote`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  await writeStage1Response<unknown>(response)
+}
+
+/** Node-persisted materialization facts carried inside an execution summary. */
+export interface MaterializationInfo {
+  state: string | null
+  message: string | null
+}
+
+const MATERIALIZATION_STATES: ReadonlySet<string> = new Set(['已生效', '已放置（未验证）', '不支持'])
+
+/**
+ * Parse `fd_materialization_state`/`fd_materialization_message` out of an
+ * execution `output_json` summary. Unknown states are surfaced verbatim so
+ * the UI can flag them instead of silently pretending nothing happened.
+ */
+export function parseMaterialization(outputJson: string | null): MaterializationInfo {
+  if (outputJson === null || outputJson === '') {
+    return { state: null, message: null }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(outputJson) as unknown
+  } catch {
+    return { state: null, message: null }
+  }
+  if (!isRecord(parsed)) {
+    return { state: null, message: null }
+  }
+  const state = optionalString(parsed.fd_materialization_state) ?? null
+  const message = optionalString(parsed.fd_materialization_message) ?? null
+  return { state, message }
+}
+
+/** True when the node reported one of the three known materialization states. */
+export function isKnownMaterializationState(state: string | null): boolean {
+  return state !== null && MATERIALIZATION_STATES.has(state)
+}
+
+export async function deleteProfile(projectId: string, profileId: string): Promise<void> {
+  const response = await fetch(profilesPath(projectId, profileId), {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  })
+  await requireDeleteSuccess(response, '删除环境档失败')
+}
+
+/**
+ * Shared tail for DELETE calls: 401 means the signed-in session expired;
+ * anything else non-2xx goes through the readable Hub error with the
+ * caller's not-found wording. The two call sites differ only in that
+ * fallback text, so it stays a parameter.
+ */
+async function requireDeleteSuccess(response: Response, notFoundMessage: string): Promise<void> {
+  if (response.status === HTTP_UNAUTHORIZED) {
+    throw new Error(SESSION_EXPIRED_MESSAGE)
+  }
+  if (!response.ok) {
+    throw new Error(await readableHubError(response, notFoundMessage))
+  }
 }

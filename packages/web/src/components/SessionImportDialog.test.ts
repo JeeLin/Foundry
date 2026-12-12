@@ -23,6 +23,7 @@ vi.mock('../api', async () => {
     fetchSessionEvents: vi.fn(),
     fetchSessions: vi.fn(),
     fetchTokens: vi.fn(),
+    fetchProjects: vi.fn(),
     importSession: vi.fn(),
     login: vi.fn(),
     probeInitialized: vi.fn(),
@@ -47,6 +48,7 @@ const mockedFetchDevices = vi.mocked(api.fetchDevices)
 const mockedFetchSessionEvents = vi.mocked(api.fetchSessionEvents)
 const mockedFetchSessions = vi.mocked(api.fetchSessions)
 const mockedFetchTokens = vi.mocked(api.fetchTokens)
+const mockedFetchProjects = vi.mocked(api.fetchProjects)
 const mockedImportSession = vi.mocked(api.importSession)
 const mockedLogin = vi.mocked(api.login)
 const mockedProbeInitialized = vi.mocked(api.probeInitialized)
@@ -292,12 +294,15 @@ describe('SessionImportDialog', () => {
 describe('App session import integration', () => {
   beforeEach(() => {
     vi.useFakeTimers()
+    // Any API not explicitly mocked must not surface a 401 and bounce us to login.
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ projects: [] })))
     mockedFetchAgentSessions.mockReset()
     mockedFetchAgents.mockReset()
     mockedFetchDevices.mockReset()
     mockedFetchSessionEvents.mockReset()
     mockedFetchSessions.mockReset()
     mockedFetchTokens.mockReset()
+    mockedFetchProjects.mockReset()
     mockedImportSession.mockReset()
     mockedLogin.mockReset()
     mockedProbeInitialized.mockReset()
@@ -307,6 +312,7 @@ describe('App session import integration', () => {
     mockedFetchSessionEvents.mockResolvedValue([])
     mockedFetchSessions.mockResolvedValue([])
     mockedFetchTokens.mockResolvedValue([])
+    mockedFetchProjects.mockResolvedValue([])
     mockedImportSession.mockResolvedValue(sessionView('imported-1'))
     mockedLogin.mockResolvedValue(undefined)
     mockedProbeInitialized.mockResolvedValue({ initialized: true, external_access: false } as never)
@@ -314,6 +320,7 @@ describe('App session import integration', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    vi.unstubAllGlobals()
   })
 
   async function login(): Promise<VueWrapper> {
@@ -327,10 +334,9 @@ describe('App session import integration', () => {
 
   async function selectAgent(wrapper: VueWrapper, capabilities: string[]): Promise<void> {
     mockedFetchSessions.mockResolvedValue([])
+    mockedFetchAgents.mockResolvedValue([readyAgent(capabilities)])
     await (wrapper.vm as unknown as AppVm).loadAgents()
-    ;(wrapper.vm as unknown as AppVm).agents = [readyAgent(capabilities)]
-    await flushPromises()
-    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await (wrapper.vm as unknown as { openNewConversation(): Promise<void> }).openNewConversation()
     await flushPromises()
     await wrapper.get('#fd-new-session-agent').setValue(
       JSON.stringify({ node_id: 'node-a', agent_id: 'dsh' }),
@@ -364,7 +370,7 @@ describe('App session import integration', () => {
     expect(wrapper.get('[data-session-id="acp-1"]').text()).toContain('/work')
   })
 
-  it('imports a chosen session, refreshes the sidebar, and opens it through the single polling path', async () => {
+  it('imports a chosen session, refreshes the conversation list, and opens it through the single polling path', async () => {
     const wrapper = await login()
     await selectAgent(wrapper, ['session/list', 'session/resume'])
     mockedFetchAgentSessions.mockResolvedValueOnce([{ session_id: 'acp-1', cwd: '/work' }])

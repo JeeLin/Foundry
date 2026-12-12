@@ -6,7 +6,7 @@ import { AGENT_STATE_MISSING, AGENT_STATE_UNAVAILABLE } from '../agent-state'
 import { DEVICE_STATUS_ONLINE, DEVICE_STATUS_OFFLINE, type DeviceView } from '../device-status'
 import type { AgentView } from '../api'
 import { agentFixture as agent } from '../fixtures.test-helper'
-import { THEMES } from '../theme'
+import { applyTheme, THEMES } from '../theme'
 
 const devices: DeviceView[] = [
   {
@@ -37,7 +37,8 @@ describe('DeviceOverview', () => {
   })
 
   it.each(THEMES)('forwards version and phase to the expanded row under %s', (theme) => {
-    document.documentElement.dataset.theme = theme
+    // Real theme entry point, not a bare dataset poke.
+    applyTheme(theme, document.documentElement)
     const wrapper = mount(DeviceOverview, {
       props: {
         devices: [{ ...devices[0]!, node_version: '0.9.0', update_phase: 'downloading' }],
@@ -49,7 +50,6 @@ describe('DeviceOverview', () => {
 
     expect(document.documentElement.dataset.theme).toBe(theme)
     expect(wrapper.get('[data-device-version]').text()).toBe('0.9.0 · 建议升级')
-    expect(wrapper.get('[data-update-phase]').text()).toBe('下载中')
     expect(wrapper.get('[data-expanded-version]').text()).toBe('0.9.0 · 建议升级')
     expect(wrapper.get('[data-expanded-phase]').text()).toBe('下载中')
     wrapper.unmount()

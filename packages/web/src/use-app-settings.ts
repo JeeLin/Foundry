@@ -25,8 +25,7 @@ export function useAppSettings() {
   }
 
   function backToDevices(): void {
-    section.value = 'device'
-    view.value = 'panel'
+    openSection('device')
   }
 
   return { section, view, openSection, openJoin, backToDevices }

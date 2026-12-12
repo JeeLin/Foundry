@@ -141,11 +141,8 @@ function agentsWithFacts(agents: AgentView[]) {
         </svg>
       </div>
       <h3 class="fd-blank__title">
-        还没有发现 agent
+        还没有 agent
       </h3>
-      <p class="fd-blank__body">
-        agent 由设备扫描得出。接入设备后用上方的「重新扫描」，或在「指定 bin」里填一个可执行文件的路径手动扫。
-      </p>
     </div>
     <div
       v-else

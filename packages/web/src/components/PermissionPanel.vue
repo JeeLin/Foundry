@@ -4,10 +4,10 @@ import type { ConversationEvent } from '../api'
 import { MISSING_VALUE } from '../tool-call'
 
 interface Props {
-  events: ConversationEvent[]
+  events?: ConversationEvent[]
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), { events: () => [] })
 
 const PERMISSION_KIND = 'permission'
 
@@ -22,7 +22,7 @@ const permissionEvents = computed(() =>
     class="fd-permissions"
     data-field="permission-panel"
   >
-    <p class="fd-sidenav__title">
+    <p class="fd-permission__title">
       权限请求
     </p>
     <p class="fd-permissions__note">
@@ -30,7 +30,7 @@ const permissionEvents = computed(() =>
     </p>
     <p
       v-if="permissionEvents.length === 0"
-      class="fd-sidenav__empty"
+      class="fd-permission__empty"
       data-state="permissions-empty"
     >
       暂无权限请求记录

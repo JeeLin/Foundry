@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import type { ConversationEvent } from '../api'
-import PageShell from './PageShell.vue'
 import PermissionPanel from './PermissionPanel.vue'
 
 function event(seq: number, kind: string, overrides: Partial<ConversationEvent> = {}): ConversationEvent {
@@ -22,6 +21,12 @@ describe('PermissionPanel', () => {
     expect(wrapper.get('[data-field="permission-panel"]').text()).toContain('本机应答，不经 Hub')
     expect(wrapper.get('[data-state="permissions-empty"]').text()).toBe('暂无权限请求记录')
     expect(wrapper.find('[data-field="permission-events"]').exists()).toBe(false)
+  })
+
+  it('defaults to an empty read-only trace when no events are passed', () => {
+    const wrapper = mount(PermissionPanel)
+    expect(wrapper.get('[data-state="permissions-empty"]').text()).toBe('暂无权限请求记录')
+    expect(wrapper.findAll('button')).toHaveLength(0)
   })
 
   it('filters only permission-kind events case-insensitively', () => {
@@ -76,21 +81,15 @@ describe('PermissionPanel', () => {
   })
 })
 
-describe('PageShell sidebar permissions', () => {
+describe('PermissionPanel mounted directly from session events', () => {
   it('mounts the permission panel from the selected session events', () => {
-    const wrapper = mount(PageShell, {
+    const wrapper = mount(PermissionPanel, {
       props: {
-        active: 'conversation',
-        authenticated: true,
-        theme: 'dark',
-        conversations: [],
-        permissionEvents: [event(2, 'permission_request')],
+        events: [event(2, 'permission_request')],
       },
-      slots: { default: '<p>页面内容</p>' },
     })
-    const group = wrapper.get('[data-group="permissions"]')
-    expect(group.get('[data-field="permission-panel"]').text()).toContain('本机应答，不经 Hub')
-    expect(group.find('[data-seq="2"]').exists()).toBe(true)
-    expect(group.find('[data-seq="1"]').exists()).toBe(false)
+    expect(wrapper.get('[data-field="permission-panel"]').text()).toContain('本机应答，不经 Hub')
+    expect(wrapper.find('[data-seq="2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-seq="1"]').exists()).toBe(false)
   })
 })

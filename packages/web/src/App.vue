@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 import {
+  archiveProject,
   assignTask,
   cancelSession,
   changePassword,
@@ -8,12 +9,14 @@ import {
   createSession,
   createTask,
   createToken,
+  demoteSession,
   EXTERNAL_ACCESS_WARNING,
   fetchAgentSessions,
   fetchAgents,
   fetchBindings,
   fetchDevices,
   fetchExecutions,
+  fetchProfiles,
   fetchProjects,
   fetchSessionEvents,
   fetchSessions,
@@ -22,8 +25,10 @@ import {
   login,
   logout,
   probeInitialized,
+  promoteSession,
   renameDevice,
   rescanAgents,
+  restoreProject,
   retryTask,
   revokeToken,
   SESSION_EXPIRED_MESSAGE,
@@ -35,6 +40,7 @@ import {
   type BindingView,
   type ConversationEvent,
   type ExecutionView,
+  type ProfileView,
   type ProjectView,
   type SessionView,
   type TaskView,
@@ -44,19 +50,18 @@ import JoinDevicePage from './components/JoinDevicePage.vue'
 import DeviceOverview from './components/DeviceOverview.vue'
 import AgentDetail from './components/AgentDetail.vue'
 import AgentTable from './components/AgentTable.vue'
+import BrandMark from './components/BrandMark.vue'
 import PageShell from './components/PageShell.vue'
 import ConversationWorkspace from './components/ConversationWorkspace.vue'
+import PermissionPanel from './components/PermissionPanel.vue'
 import ProjectPage from './components/ProjectPage.vue'
 import SessionImportDialog from './components/SessionImportDialog.vue'
-import TaskBoard from './components/TaskBoard.vue'
 import TaskDetail from './components/TaskDetail.vue'
 import { RESCAN_ERROR_PREFIX, RESCAN_LOADING_TEXT, RESCAN_SUBMITTED_TEXT } from './text'
 import type { DeviceView } from './device-status'
-import { PAGE_LABELS, PAGE_SHORTCUTS, type PageKey } from './page-key'
+import { PAGE_LABELS, PAGE_SHORTCUTS, pageFromHash, pageHash, type PageKey } from './page-key'
 import type { Theme } from './theme'
 import { applyTheme, loadTheme, resolveTheme, saveTheme } from './theme'
-import { initCollapsed, saveCollapsed } from './sidebar-state'
-import type { SidebarConversation } from './components/PageShell.vue'
 import {
   SHORTCUT_SEQUENCE_TIMEOUT_MS,
   initialShortcutState,
@@ -65,8 +70,8 @@ import {
 } from './shortcuts'
 import LoginPanel, { type AuthMode } from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
-import HomePage from './components/HomePage.vue'
 import SettingsPage from './components/SettingsPage.vue'
+import HomePage from './components/HomePage.vue'
 import { useAppHome } from './use-app-home'
 import { useAppSettings } from './use-app-settings'
 
@@ -99,9 +104,9 @@ const tasksLoading = ref(false)
 const taskError = ref<string | undefined>(undefined)
 const selectedProjectId = ref<string | null>(null)
 const selectedTaskId = ref<string | null>(null)
-const activePage = ref<PageKey>('home')
-/** Task board is an internal project view, not a fourth top-level page. */
-const projectView = ref<'list' | 'tasks'>('list')
+const activePage = ref<PageKey>(pageFromHash(window.location.hash))
+/** Independent conversation view; not a PageKey and not reflected in the URL. */
+const conversationOpen = ref(false)
 const {
   view: homeView,
   loading: homeLoading,
@@ -127,14 +132,15 @@ const rescanningNodeId = ref<string | null>(null)
 const rescanFeedback = ref<string | undefined>(undefined)
 const renamingNodeId = ref<string | null>(null)
 const renameFeedback = ref<string | undefined>(undefined)
-/** Sidebar collapsed state; a browser preference, so it outlives login like theme. */
-const sidebarCollapsed = ref(initCollapsed(window.localStorage))
 /** null = the device overview; the detail page needs a concrete agent. */
 const selectedAgent = ref<AgentView | null>(null)
 const agentDetailBin = ref<string | undefined>(undefined)
 const agentDetailFeedback = ref<string | undefined>(undefined)
 /** Structured rescan result; the feedback copy is display-only, never a state signal. */
 const agentDetailOutcome = ref<'success' | 'error' | undefined>(undefined)
+/** No agent-note API exists yet: this reuses the device rename entry with the agent's node id. */
+const agentNoteEditingNodeId = ref<string | null>(null)
+const agentNoteDraft = ref('')
 
 /** Sessions and their events come from the Hub's HTTP session endpoints. */
 const sessions = ref<SessionView[]>([])
@@ -151,6 +157,8 @@ const sessionSendError = ref<string | undefined>(undefined)
 const newSessionAgentId = ref('')
 const newSessionNodeId = ref('')
 const newSessionCwd = ref('')
+const newSessionProfileId = ref('')
+const profileOptions = ref<ProfileView[]>([])
 const newSessionError = ref<string | undefined>(undefined)
 const newSessionBusy = ref(false)
 /** Import dialog state is session-scoped and resets with the signed-in state. */
@@ -181,20 +189,13 @@ const hubUrl = computed(() => {
   return `${scheme}://${window.location.host}`
 })
 
-const selectedProject = computed(() =>
-  projects.value.find((project) => project.project_id === selectedProjectId.value),
-)
+const projectPageSelectedId = computed(() => selectedProjectId.value ?? undefined)
 const selectedTask = computed(() =>
   tasks.value.find((task) => task.task_id === selectedTaskId.value),
 )
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-function toggleSidebar(): void {
-  sidebarCollapsed.value = !sidebarCollapsed.value
-  saveCollapsed(sidebarCollapsed.value, window.localStorage)
 }
 
 /** Token state is session-scoped and must never survive a login-surface reset. */
@@ -230,6 +231,8 @@ function clearSessionState(): void {
   agentDetailBin.value = undefined
   agentDetailFeedback.value = undefined
   agentDetailOutcome.value = undefined
+  agentNoteEditingNodeId.value = null
+  agentNoteDraft.value = ''
   sessions.value = []
   sessionsLoading.value = false
   sessionError.value = undefined
@@ -261,13 +264,8 @@ function clearSessionState(): void {
   selectedProjectId.value = null
   selectedTaskId.value = null
   activePage.value = 'home'
-  projectView.value = 'list'
-  openSection('device')
+  conversationOpen.value = false
   backToDevices()
-  homeView.value = { pending: [], running: [], review: [], recent: [] }
-  homeLoading.value = false
-  homeError.value = undefined
-  homeFeedback.value = undefined
   resetTokenState()
 }
 
@@ -391,14 +389,34 @@ function loadDevices(): Promise<void> {
   })
 }
 
-/** One Hub-wide request; each expanded device filters locally by node_id. */
-function loadAgents(): Promise<void> {
+/**
+ * One Hub-wide request; each expanded device filters locally by node_id.
+ * Cached reads skip the fetch while a list is held; explicit refresh paths
+ * (rescan success, retry after a failed read) pass `force` to bypass it.
+ */
+function loadAgents(force = false): Promise<void> {
+  if (!force && agents.value.length > 0) {
+    return Promise.resolve()
+  }
   return withInFlight(agentLoad, agentsLoading, agentsError, fetchAgents, (value) => {
     agents.value = value
   })
 }
 
-/** Stage 1 project list, then bindings for the selected (or first) project. */
+/** Bindings belong to the selected project's board/list. */
+async function loadBindings(projectId: string): Promise<void> {
+  await withLoader(
+    projectsLoading,
+    projectError,
+    '',
+    () => fetchBindings(projectId),
+    (value) => {
+      bindings.value = value
+    },
+  )
+}
+
+/** Stage 1 project list for the project page; bindings remain project-page only. */
 async function loadProjects(): Promise<void> {
   await withLoader(
     projectsLoading,
@@ -407,26 +425,6 @@ async function loadProjects(): Promise<void> {
     fetchProjects,
     (value) => {
       projects.value = value
-      if (selectedProjectId.value === null) {
-        const first = value.at(0)
-        if (first !== undefined) {
-          selectedProjectId.value = first.project_id
-        }
-      }
-    },
-  )
-  const projectId = selectedProjectId.value
-  if (projectId === null) {
-    bindings.value = []
-    return
-  }
-  await withLoader(
-    projectsLoading,
-    projectError,
-    '',
-    () => fetchBindings(projectId),
-    (value) => {
-      bindings.value = value
     },
   )
 }
@@ -446,10 +444,8 @@ async function loadTasks(): Promise<void> {
     '',
     () => fetchTasks(projectId),
     (value) => {
+      // Opening a board shows every task; details stay closed until clicked.
       tasks.value = value
-      if (selectedTaskId.value === null) {
-        selectedTaskId.value = value[0]?.task_id ?? null
-      }
     },
   )
   const taskId = selectedTaskId.value
@@ -468,15 +464,16 @@ async function loadTasks(): Promise<void> {
   )
 }
 
-async function createNewProject(value: { name: string, shape: string }): Promise<void> {
+async function createNewProject(value: { name: string, has_code: boolean }): Promise<void> {
   await runAuthed(
     () => createProject(value),
     (caught) => {
       projectError.value = message(caught)
     },
-    (created) => {
+    async (created) => {
       projects.value = [created, ...projects.value]
       selectedProjectId.value = created.project_id
+      await loadBindings(created.project_id)
     },
   )
 }
@@ -485,7 +482,6 @@ async function createNewTask(value: {
   title: string
   prompt: string
   done_when_description: string
-  done_when_criteria: string
 }): Promise<void> {
   const projectId = selectedProjectId.value
   if (projectId === null) {
@@ -496,17 +492,57 @@ async function createNewTask(value: {
       title: value.title,
       prompt: value.prompt,
       done_when_description: value.done_when_description,
-      done_when_criteria: value.done_when_criteria === '' ? undefined : value.done_when_criteria,
-      allowed_node_ids: [],
-      allowed_agent_ids: [],
     }),
     (caught) => {
       taskError.value = message(caught)
     },
     (created) => {
       tasks.value = [created, ...tasks.value]
+      selectedTaskId.value = created.task_id
+      void loadTasks()
     },
   )
+}
+
+async function archiveSelectedProject(projectId: string): Promise<void> {
+  await runAuthed(
+    () => archiveProject(projectId),
+    (caught) => {
+      projectError.value = `归档项目失败：${message(caught)}`
+    },
+    async () => {
+      selectedProjectId.value = null
+      selectedTaskId.value = null
+      await refreshWorkspace()
+    },
+  )
+}
+
+async function restoreSelectedProject(projectId: string): Promise<void> {
+  await runAuthed(
+    () => restoreProject(projectId),
+    (caught) => {
+      projectError.value = `还原项目失败：${message(caught)}`
+    },
+    async (restored) => {
+      selectedProjectId.value = restored.project_id
+      selectedTaskId.value = null
+      tasks.value = []
+      executions.value = []
+      await loadProjects()
+      await loadBindings(restored.project_id)
+      await loadTasks()
+    },
+  )
+}
+
+async function openTaskDetail(taskId: string): Promise<void> {
+  selectedTaskId.value = taskId
+  await loadTasks()
+}
+
+function closeTaskDetail(): void {
+  selectedTaskId.value = null
 }
 
 async function assign(taskId: string): Promise<void> {
@@ -609,8 +645,8 @@ async function loadSessionEvents(sessionId: string): Promise<void> {
   )
 }
 
-/** `agent @ device` per session; the sidebar and the conversation header share it. */
-const sidebarConversations = computed<SidebarConversation[]>(() =>
+/** `agent @ device` per session; the conversation list and header share it. */
+const sessionRows = computed(() =>
   sessions.value.map((session) => ({
     session_id: session.session_id,
     label: `${session.agent_id} @ ${session.node_id}`,
@@ -618,7 +654,7 @@ const sidebarConversations = computed<SidebarConversation[]>(() =>
 )
 
 const selectedSessionLabel = computed<string | undefined>(() =>
-  sidebarConversations.value.find((row) => row.session_id === selectedSessionId.value)?.label,
+  sessionRows.value.find((row) => row.session_id === selectedSessionId.value)?.label,
 )
 
 async function retrySelectedSession(sessionId: string): Promise<void> {
@@ -634,8 +670,7 @@ async function openSession(sessionId: string): Promise<void> {
   stopEventPolling()
   sessionEpoch += 1
   selectedSessionId.value = sessionId
-  activePage.value = 'home'
-  projectView.value = 'list'
+  conversationOpen.value = true
   selectedSessionEvents.value = []
   sessionEventsError.value = undefined
   sessionDraft.value = ''
@@ -727,12 +762,12 @@ async function confirmSessionImport(sessionId: string): Promise<void> {
   )
 }
 
-/** Creates a session, refreshes the sidebar, and opens the new conversation. */
+/** Creates a session, refreshes the session list, and opens the conversation. */
 async function createNewSession(): Promise<void> {
   newSessionBusy.value = true
   newSessionError.value = undefined
   await runAuthed(
-    () => createSession(newSessionAgentId.value, newSessionNodeId.value, newSessionCwd.value),
+    () => createSession(newSessionAgentId.value, newSessionNodeId.value, newSessionCwd.value, ...(newSessionProfileId.value === '' ? [] : [newSessionProfileId.value] as const)),
     (error) => {
       newSessionError.value = `新建会话失败：${message(error)}`
     },
@@ -745,6 +780,30 @@ async function createNewSession(): Promise<void> {
     },
   )
   newSessionBusy.value = false
+}
+
+/** Detail-page entry: preselect the current agent, then open the existing import dialog. */
+async function importSessionsFromAgent(): Promise<void> {
+  const agent = selectedAgent.value
+  if (agent === null) {
+    return
+  }
+  newSessionNodeId.value = agent.node_id
+  newSessionAgentId.value = agent.agent_id
+  await openNewConversation()
+  await openImportDialog()
+}
+
+/** Detail-page entry: preselect the current agent and land on the new-session form. */
+async function newSessionFromAgent(): Promise<void> {
+  const agent = selectedAgent.value
+  if (agent === null) {
+    return
+  }
+  newSessionNodeId.value = agent.node_id
+  newSessionAgentId.value = agent.agent_id
+  newSessionError.value = undefined
+  await openNewConversation()
 }
 
 /** Successful sends keep the draft empty; failures keep it for one-click retry. */
@@ -859,6 +918,31 @@ async function rename(nodeId: string, displayName: string): Promise<void> {
   renamingNodeId.value = null
 }
 
+/** The detail page has no note field/API; expose the closest existing rename entry. */
+function editAgentNote(): void {
+  const agent = selectedAgent.value
+  if (agent === null) {
+    return
+  }
+  agentNoteEditingNodeId.value = agent.node_id
+  agentNoteDraft.value = devices.value.find((device) => device.node_id === agent.node_id)?.display_name ?? ''
+  renameFeedback.value = undefined
+}
+
+function closeAgentNoteEditor(): void {
+  agentNoteEditingNodeId.value = null
+  agentNoteDraft.value = ''
+  renameFeedback.value = undefined
+}
+
+async function submitAgentNote(): Promise<void> {
+  const nodeId = agentNoteEditingNodeId.value
+  if (nodeId === null) {
+    return
+  }
+  await rename(nodeId, agentNoteDraft.value)
+}
+
 async function toggleAgents(nodeId: string): Promise<void> {
   rescanFeedback.value = undefined
   if (expandedNodeId.value === nodeId) {
@@ -871,49 +955,98 @@ async function toggleAgents(nodeId: string): Promise<void> {
 
 async function refreshWorkspace(): Promise<void> {
   await loadDevices()
-  if (activePage.value === 'home' && selectedSessionId.value === undefined) {
+  if (activePage.value === 'home' && !conversationOpen.value) {
+    await loadProjects()
     await loadHome()
   }
   if (activePage.value === 'project') {
     await loadProjects()
-    if (projectView.value === 'tasks') {
+    if (selectedProjectId.value !== null) {
       await loadTasks()
     }
   }
 }
 
-async function navigate(page: PageKey): Promise<void> {
+/** Keeps the URL in step with the visible page without a router dependency. */
+function setPageHash(page: PageKey): void {
+  const next = pageHash(page)
+  if (window.location.hash !== next) {
+    window.location.hash = next
+  }
+}
+
+/** Sets both the reactive page and its URL; hashchange then sees the same page. */
+function activatePage(page: PageKey): void {
   activePage.value = page
+  setPageHash(page)
+}
+
+/** Leaves the independent conversation view and clears any selected session. */
+function closeConversation(): void {
+  conversationOpen.value = false
+  selectedSessionId.value = undefined
+  stopEventPolling()
+  selectedSessionEvents.value = []
+  sessionEventsError.value = undefined
+  sessionDraft.value = ''
+  sessionSendError.value = undefined
+}
+
+/** Page-specific reads shared by explicit navigation and URL/history changes. */
+async function loadPageData(page: PageKey): Promise<void> {
+  closeConversation()
   if (page === 'home') {
-    selectedSessionId.value = undefined
-    projectView.value = 'list'
+    await loadProjects()
     await loadHome()
     return
   }
   if (page === 'project') {
-    projectView.value = 'list'
+    selectedProjectId.value = null
+    selectedTaskId.value = null
     await loadProjects()
     return
   }
   // Settings owns device, agent, join and library; read what its panels show.
-  openSection('device')
-  backToDevices()
+  const section = settingsSection.value
+  const keepJoin = section === 'device' && settingsView.value === 'join'
+  if (keepJoin) {
+    openJoin()
+  } else {
+    openSection(section)
+  }
   await loadDevices()
   await loadAgents()
   await loadTokens()
 }
 
-async function openProjectTasks(projectId: string): Promise<void> {
-  selectedProjectId.value = projectId
-  projectView.value = 'tasks'
-  activePage.value = 'project'
-  await loadTasks()
+async function navigate(page: PageKey): Promise<void> {
+  activatePage(page)
+  await loadPageData(page)
 }
 
-async function openSettingsDevice(): Promise<void> {
-  openSection('device')
-  backToDevices()
-  await navigate('settings')
+/** Applies the current hash after login or an authenticated cold start. */
+async function syncPageFromHash(): Promise<void> {
+  const page = pageFromHash(window.location.hash)
+  activePage.value = page
+  await loadPageData(page)
+}
+
+function onHashChange(): void {
+  const page = pageFromHash(window.location.hash)
+  if (page === activePage.value) {
+    return
+  }
+  activePage.value = page
+  void loadPageData(page)
+}
+
+async function openProjectTasks(projectId: string): Promise<void> {
+  closeConversation()
+  selectedProjectId.value = projectId
+  selectedTaskId.value = null
+  activatePage('project')
+  await loadBindings(projectId)
+  await loadTasks()
 }
 
 async function openSettingsAgent(): Promise<void> {
@@ -926,20 +1059,86 @@ async function openSettingsJoin(): Promise<void> {
   await navigate('settings')
 }
 
-async function openNewConversation(): Promise<void> {
-  selectedSessionId.value = ''
-  activePage.value = 'home'
-  await loadSessions()
-  await loadAgents()
+/**
+ * Rail search / Cmd+K target (DESIGN.md §2): always lands on the home
+ * prompt box, which is the single "start here" surface. The prompt only
+ * exists on the home page, so navigate first, then focus after re-render.
+ */
+async function focusHomePrompt(): Promise<void> {
+  closeConversation()
+  await navigate('home')
+  await nextTick()
+  document.getElementById('fd-home-prompt')?.focus()
 }
 
-async function openHomeDraft(payload: { prompt: string, projectId: string }): Promise<void> {
+async function openNewConversation(): Promise<void> {
+  selectedSessionId.value = ''
+  conversationOpen.value = true
+  await loadSessions()
+  await loadAgents()
+  await nextTick()
+}
+
+/** Home draft: record the filing feedback, then open a fresh conversation. */
+async function openHomeDraft(payload: { prompt: string, projectId: string, profileId?: string }): Promise<void> {
   submitDraft(payload)
   selectedSessionId.value = ''
   newSessionCwd.value = payload.prompt
-  activePage.value = 'home'
+  newSessionProfileId.value = payload.profileId ?? ''
+  conversationOpen.value = true
   await loadSessions()
   await loadAgents()
+  profileOptions.value = payload.projectId === ''
+    ? []
+    : await fetchProfiles(payload.projectId).catch(() => [])
+}
+
+const promoteOpen = ref(false)
+const promotePrompt = ref('')
+const promoteDoneWhen = ref('')
+const promoteNeedsHuman = ref(true)
+const promoteError = ref<string | undefined>(undefined)
+const promoteFeedback = ref<string | undefined>(undefined)
+
+async function submitPromote(): Promise<void> {
+  const sessionId = selectedSessionId.value
+  if (sessionId === undefined || sessionId === '') {
+    return
+  }
+  promoteError.value = undefined
+  const doneWhen = promoteDoneWhen.value.trim()
+  if (doneWhen === '') {
+    promoteError.value = '请填写验收说明'
+    return
+  }
+  await runAuthed(
+    () => promoteSession(sessionId, { done_when_description: doneWhen, needs_human_acceptance: promoteNeedsHuman.value, ...(promotePrompt.value.trim() === '' ? {} : { prompt: promotePrompt.value.trim() }) }),
+    (error) => {
+      promoteError.value = `转为任务失败：${message(error)}`
+    },
+    async () => {
+      promoteOpen.value = false
+      promoteFeedback.value = '已转为任务'
+      await loadHome()
+      await loadProjects()
+    },
+  )
+}
+
+async function demoteTask(taskId: string): Promise<void> {
+  taskError.value = undefined
+  await runAuthed(
+    () => demoteSession(taskId),
+    (error) => {
+      taskError.value = `退回对话失败：${message(error)}`
+    },
+    async () => {
+      if (selectedProjectId.value !== null) {
+        await loadTasks()
+      }
+      await loadHome()
+    },
+  )
 }
 
 /** Persists the pick, applies it and keeps the ref in sync (storage may fail). */
@@ -978,7 +1177,9 @@ async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' =
     },
     async () => {
       setRescanFeedback(RESCAN_SUBMITTED_TEXT, 'success')
-      await loadAgents()
+      // The cache guard would swallow this read: a rescan replaces rows,
+      // so force a fresh list before re-reading the selected row.
+      await loadAgents(true)
       if (selectedAgent.value !== null) {
         refreshSelectedAgent(selectedAgent.value)
       }
@@ -1006,6 +1207,8 @@ function openAgent(agent: AgentView): void {
   agentDetailBin.value = agent.detected_bin ?? undefined
   agentDetailFeedback.value = undefined
   agentDetailOutcome.value = undefined
+  agentNoteEditingNodeId.value = null
+  agentNoteDraft.value = ''
 }
 
 function backToOverview(): void {
@@ -1013,6 +1216,8 @@ function backToOverview(): void {
   agentDetailBin.value = undefined
   agentDetailFeedback.value = undefined
   agentDetailOutcome.value = undefined
+  agentNoteEditingNodeId.value = null
+  agentNoteDraft.value = ''
 }
 
 /** Shared auth flow: clear previous error, submit, adopt the session, load devices. */
@@ -1022,12 +1227,11 @@ async function authenticate(submit: () => Promise<void>) {
   try {
     await submit()
     authenticated.value = true
-    activePage.value = 'home'
     await loadDevices()
     await loadTokens()
-    // The sidebar session list follows the authenticated Hub state.
+    // The conversation session list follows the authenticated Hub state.
     await loadSessions()
-    await loadHome()
+    await syncPageFromHash()
   } catch (error) {
     loginError.value = message(error)
   }
@@ -1147,6 +1351,18 @@ function onKeydown(event: KeyboardEvent): void {
     closeHelp()
     return
   }
+  if (event.key === 'Escape' && selectedTaskId.value !== null) {
+    closeTaskDetail()
+    return
+  }
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+    if (!authenticated.value) {
+      return
+    }
+    event.preventDefault()
+    void focusHomePrompt()
+    return
+  }
   // Typing must always reach the field: the shortcuts never steal keystrokes
   // from an input, a textarea or a contenteditable surface.
   if (event.ctrlKey || event.metaKey || event.altKey || isTypingTarget(event.target)) {
@@ -1170,6 +1386,7 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 onMounted(async () => {
+  window.addEventListener('hashchange', onHashChange)
   window.addEventListener('keydown', onKeydown)
   try {
     const state = await probeInitialized()
@@ -1178,6 +1395,7 @@ onMounted(async () => {
       authenticated.value = true
       await loadDevices()
       await loadTokens()
+      await syncPageFromHash()
       return
     }
     initialMode.value = state.kind === 'uninitialized' ? 'setup' : 'login'
@@ -1187,6 +1405,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('hashchange', onHashChange)
   window.removeEventListener('keydown', onKeydown)
   clearShortcutTimer()
   stopEventPolling()
@@ -1196,303 +1415,462 @@ onBeforeUnmount(() => {
 <template>
   <main
     id="app-shell"
+    data-testid="app-shell"
     class="fd-shell"
     :class="authenticated ? '' : 'fd-shell--login'"
   >
-    <div
-      v-if="externalAccess"
-      role="alert"
-      data-testid="external-access-warning"
-      class="external-access-warning"
-    >
-      {{ EXTERNAL_ACCESS_WARNING }}
-    </div>
-    <PageShell
-      :inert="helpOpen ? '' : undefined"
-      :aria-hidden="helpOpen ? 'true' : undefined"
-      :authenticated="authenticated"
-      :active="activePage"
-      :theme="theme"
-      :refresh-disabled="loading"
-      :refresh-busy="loading"
-      :collapsed="sidebarCollapsed"
-      :conversations="sidebarConversations"
-      :permission-events="selectedSessionEvents"
-      @toggle-sidebar="toggleSidebar"
-      @open-session="openSession($event)"
-      @navigate="navigate($event)"
-      @refresh="refreshWorkspace"
-      @change-password="openPasswordForm = true"
-      @logout="onLogout"
-      @set-theme="setTheme"
-    >
+    <template v-if="!authenticated">
+      <div
+        v-if="externalAccess"
+        role="alert"
+        data-testid="external-access-warning"
+        class="external-access-warning"
+      >
+        {{ EXTERNAL_ACCESS_WARNING }}
+      </div>
+      <div
+        class="fd-auth-brand"
+        data-testid="login-brand"
+      >
+        <BrandMark :size="36" />FOUNDRY
+      </div>
       <LoginPanel
-        v-if="!authenticated"
-        :error="loginError ?? authError"
         :initial-mode="initialMode"
+        :error="loginError ?? authError"
         @submit="onLogin"
         @setup="onSetup"
       />
-      <template v-else>
-        <HomePage
-          v-if="activePage === 'home' && selectedSessionId === undefined"
-          :projects="projects"
-          :view="homeView"
-          :loading="homeLoading"
-          :error="homeError"
-          :feedback="homeFeedback"
-          @submit="openHomeDraft"
-          @open-session="openSession($event)"
-          @open-new-session="openNewConversation"
-        />
-        <ProjectPage
-          v-else-if="activePage === 'project' && projectView === 'list'"
-          :projects="projects"
-          :bindings="bindings"
-          :loading="projectsLoading"
-          :error="projectError"
-          @create-project="createNewProject"
-          @open-task="(projectId) => void openProjectTasks(projectId)"
-        />
-        <div
-          v-else-if="activePage === 'project' && projectView === 'tasks'"
-          class="fd-page fd-page--tasks-layout"
-        >
-          <div class="fd-task__toolbar">
-            <label
-              class="fd-field"
-              for="fd-task-project"
-            >
-              <span class="fd-label">项目</span>
-              <select
-                id="fd-task-project"
-                v-model="selectedProjectId"
-                class="fd-input"
-                @change="void loadTasks()"
-              >
-                <option
-                  v-for="project in projects"
-                  :key="project.project_id"
-                  :value="project.project_id"
-                >
-                  {{ project.name }}
-                </option>
-              </select>
-            </label>
-            <button
-              class="fd-button fd-button--quiet"
-              type="button"
-              @click="projectView = 'list'"
-            >
-              项目列表
-            </button>
-          </div>
-          <TaskBoard
+    </template>
+    <template v-else>
+      <PageShell
+        :inert="helpOpen ? '' : undefined"
+        :aria-hidden="helpOpen ? 'true' : undefined"
+        :authenticated="authenticated"
+        :active="activePage"
+        :theme="theme"
+        :refresh-disabled="loading"
+        :refresh-busy="loading"
+        @open-new-session="openNewConversation"
+        @focus-search="focusHomePrompt"
+        @open-help="openHelp"
+        @navigate="navigate($event)"
+        @refresh="refreshWorkspace"
+        @change-password="openPasswordForm = true"
+        @logout="onLogout"
+        @set-theme="setTheme"
+      >
+        <template v-if="!conversationOpen">
+          <HomePage
+            v-if="activePage === 'home'"
+            :projects="projects"
+            :view="homeView"
+            :loading="homeLoading"
+            :error="homeError"
+            :feedback="homeFeedback"
+            @submit="openHomeDraft"
+            @open-session="openSession($event)"
+            @open-new-session="openNewConversation"
+          />
+          <ProjectPage
+            v-else-if="activePage === 'project'"
+            :projects="projects"
+            :bindings="bindings"
+            :selected-project-id="projectPageSelectedId"
             :tasks="tasks"
             :executions="executions"
-            :project-name="selectedProject?.name ?? ''"
-            :loading="tasksLoading"
-            :error="taskError"
+            :selected-task-id="selectedTaskId ?? undefined"
+            :loading="selectedProjectId === null ? projectsLoading : tasksLoading || projectsLoading"
+            :error="projectError ?? taskError"
+            @create-project="createNewProject"
+            @open-task="(projectId) => void openProjectTasks(projectId)"
+            @select-project="(projectId) => void openProjectTasks(projectId)"
+            @archive-project="(projectId) => void archiveSelectedProject(projectId)"
+            @restore-project="(projectId) => void restoreSelectedProject(projectId)"
+            @new-task="() => undefined"
             @create-task="createNewTask"
             @assign="assign"
             @retry="retry"
-            @open-task="(taskId) => { selectedTaskId = taskId; void loadTasks() }"
-          />
-          <TaskDetail
-            v-if="selectedTask !== undefined"
-            :task="selectedTask"
-            :executions="executions"
-            :loading="tasksLoading"
-            :error="taskError"
-          />
-        </div>
-        <SettingsPage
-          v-else-if="activePage === 'settings'"
-          :section="settingsSection"
-          @change-section="(section) => { openSection(section); if (section === 'device') void loadDevices(); if (section === 'agent') void loadAgents(); if (section === 'library') void loadTokens() }"
-        >
-          <template #device>
-            <button
-              v-if="settingsView === 'join'"
-              class="fd-button fd-button--quiet"
-              type="button"
-              @click="backToDevices"
-            >
-              返回设备列表
-            </button>
-            <JoinDevicePage
-              v-if="settingsView === 'join'"
-              :tokens="tokens"
-              :loading="tokensLoading"
-              :error="tokenError"
-              :retryable="tokenErrorRetryable"
-              :feedback="generatedToken"
-              :hub-url="hubUrl"
-              :external-access="externalAccess"
-              @create="createAccessToken"
-              @revoke="revokeAccessToken"
-              @retry="loadTokens"
-              @dismiss="dismissTokenError"
-            />
-            <AgentDetail
-              v-else-if="selectedAgent !== null"
-              :agent="selectedAgent"
-              :bin-input="agentDetailBin"
-              :rescan-loading="rescanningNodeId === selectedAgent.node_id"
-              :rescan-feedback="agentDetailOutcome === 'success' ? agentDetailFeedback : undefined"
-              :rescan-error="agentDetailOutcome === 'error' ? agentDetailFeedback : undefined"
-              @rescan="rescan(selectedAgent.node_id, $event, 'agent')"
-              @rescan-input="agentDetailBin = $event"
-              @back="backToOverview"
-            />
-            <DeviceOverview
-              v-else
-              id="fd-devices-panel"
-              :devices="devices"
-              :loading="loading"
-              :error="deviceError"
-              :agents="agents"
-              :agents-loading="agentsLoading"
-              :agents-error="agentsError"
-              :expanded-node-id="expandedNodeId ?? undefined"
-              :rescanning-node-id="rescanningNodeId"
-              :rescan-feedback="rescanFeedback"
-              :renaming-node-id="renamingNodeId"
-              :rename-feedback="renameFeedback"
-              @retry="loadDevices"
-              @toggle-agents="toggleAgents"
-              @refresh-agents="loadAgents"
-              @rescan="rescan($event.nodeId, $event.bin)"
-              @rename="rename($event.nodeId, $event.displayName)"
-              @open-agent="openAgent"
-              @open-join="openSettingsJoin"
-            />
-          </template>
-          <template #agent>
-            <AgentTable
-              id="fd-all-agents-panel"
-              :agents="agents"
-              :loading="agentsLoading"
-              :error="agentsError"
-              node-id="所有设备"
-              @retry="loadAgents"
-              @rescan="rescan($event.nodeId, $event.bin)"
-            />
-          </template>
-        </SettingsPage>
-        <div
-          v-else-if="activePage === 'home' && selectedSessionId !== undefined"
-          class="fd-conversation-page"
-        >
-          <form
-            v-if="agents.length > 0"
-            class="fd-card fd-conversation__new"
-            data-field="new-session"
-            @submit.prevent="createNewSession"
+            @open-task-detail="openTaskDetail"
+            @close-task-detail="closeTaskDetail"
+            @demote-task="demoteTask"
           >
-            <label
-              class="fd-label"
-              for="fd-new-session-agent"
+            <template
+              v-if="selectedTask !== undefined"
+              #detail
             >
-              新建会话
-            </label>
-            <select
-              id="fd-new-session-agent"
-              :value="newSessionSelection"
-              class="fd-input"
-              :disabled="newSessionBusy"
-              required
-              @change="onNewSessionAgentChange"
-            >
-              <option
-                value=""
-                disabled
+              <TaskDetail
+                :task="selectedTask"
+                :executions="executions"
+                :loading="tasksLoading"
+                :error="taskError"
+              />
+            </template>
+          </ProjectPage>
+          <SettingsPage
+            v-else-if="activePage === 'settings'"
+            :section="settingsSection"
+            @change-section="(section) => { openSection(section); if (section === 'device') void loadDevices(); if (section === 'agent') void loadAgents(); if (section === 'library') void loadTokens() }"
+          >
+            <template #device>
+              <button
+                v-if="settingsView === 'join'"
+                class="fd-button fd-button--quiet"
+                type="button"
+                @click="backToDevices"
               >
-                选择 agent
-              </option>
-              <option
-                v-for="agent in agents"
-                :key="`${agent.node_id}:${agent.agent_id}`"
-                :value="JSON.stringify({ node_id: agent.node_id, agent_id: agent.agent_id })"
+                返回设备列表
+              </button>
+              <JoinDevicePage
+                v-if="settingsView === 'join'"
+                :tokens="tokens"
+                :loading="tokensLoading"
+                :error="tokenError"
+                :retryable="tokenErrorRetryable"
+                :feedback="generatedToken"
+                :hub-url="hubUrl"
+                @create="createAccessToken"
+                @revoke="revokeAccessToken"
+                @retry="loadTokens"
+                @dismiss="dismissTokenError"
+              />
+              <AgentDetail
+                v-else-if="selectedAgent !== null"
+                :agent="selectedAgent"
+                :bin-input="agentDetailBin"
+                :rescan-loading="rescanningNodeId === selectedAgent.node_id"
+                :rescan-feedback="agentDetailOutcome === 'success' ? agentDetailFeedback : undefined"
+                :rescan-error="agentDetailOutcome === 'error' ? agentDetailFeedback : undefined"
+                @rescan="rescan(selectedAgent.node_id, $event, 'agent')"
+                @rescan-input="agentDetailBin = $event"
+                @back="backToOverview"
+                @import-session="importSessionsFromAgent"
+                @new-session="newSessionFromAgent"
+                @edit-note="editAgentNote"
+              />
+              <DeviceOverview
+                v-else
+                id="fd-devices-panel"
+                :devices="devices"
+                :loading="loading"
+                :error="deviceError"
+                :agents="agents"
+                :agents-loading="agentsLoading"
+                :agents-error="agentsError"
+                :expanded-node-id="expandedNodeId ?? undefined"
+                :rescanning-node-id="rescanningNodeId"
+                :rescan-feedback="rescanFeedback"
+                :renaming-node-id="renamingNodeId"
+                :rename-feedback="renameFeedback"
+                @retry="loadDevices"
+                @toggle-agents="toggleAgents"
+                @refresh-agents="() => loadAgents(true)"
+                @rescan="rescan($event.nodeId, $event.bin)"
+                @rename="rename($event.nodeId, $event.displayName)"
+                @open-agent="openAgent"
+                @open-join="openSettingsJoin"
+              />
+              <section
+                v-if="agentNoteEditingNodeId !== null"
+                class="fd-card fd-agent-note-editor"
+                data-field="agent-note-editor"
               >
-                {{ agent.agent_id }} @ {{ agent.node_id }}
-              </option>
-            </select>
-            <label
-              class="fd-visually-hidden"
-              for="fd-new-session-cwd"
-            >
-              工作目录
-            </label>
-            <input
-              id="fd-new-session-cwd"
-              v-model="newSessionCwd"
-              class="fd-input"
-              type="text"
-              placeholder="工作目录，例如 /work"
-              :disabled="newSessionBusy"
-              required
-            >
-            <button
-              class="fd-button fd-button--primary"
-              type="submit"
-              :disabled="
-                newSessionBusy || newSessionAgentId === '' || newSessionNodeId === '' || newSessionCwd === ''
-              "
-            >
-              新建
-            </button>
-            <button
-              v-if="canImportSessions"
-              class="fd-button fd-button--quiet"
-              type="button"
-              data-action="import-session"
-              :disabled="newSessionBusy"
-              @click="openImportDialog"
-            >
-              导入会话
-            </button>
+                <h2>备注 / 设备显示名</h2>
+                <form @submit.prevent="submitAgentNote">
+                  <label
+                    class="fd-label"
+                    for="fd-agent-note-draft"
+                  >
+                    设备显示名
+                  </label>
+                  <input
+                    id="fd-agent-note-draft"
+                    v-model="agentNoteDraft"
+                    class="fd-input"
+                    type="text"
+                    required
+                    :disabled="renamingNodeId !== null"
+                  >
+                  <button
+                    class="fd-button fd-button--primary"
+                    type="submit"
+                    :disabled="renamingNodeId !== null"
+                  >
+                    保存
+                  </button>
+                  <button
+                    class="fd-button fd-button--quiet"
+                    type="button"
+                    data-action="close-agent-note"
+                    @click="closeAgentNoteEditor"
+                  >
+                    取消
+                  </button>
+                  <p
+                    v-if="renameFeedback"
+                    class="fd-hint"
+                    role="status"
+                  >
+                    {{ renameFeedback }}
+                  </p>
+                </form>
+              </section>
+            </template>
+            <template #agent>
+              <AgentTable
+                id="fd-all-agents-panel"
+                :agents="agents"
+                :loading="agentsLoading"
+                :error="agentsError"
+                node-id="所有设备"
+                @retry="() => loadAgents(true)"
+                @rescan="rescan($event.nodeId, $event.bin)"
+              />
+            </template>
+          </SettingsPage>
+        </template>
+        <div
+          v-else
+          class="fd-conversation-page fd-chat-shell"
+        >
+          <aside
+            class="fd-chat-shell__sessions"
+            data-field="session-list"
+          >
+            <div class="fd-chat-shell__sessions-head">
+              <span>会话</span>
+              <button
+                v-if="canImportSessions"
+                class="fd-button fd-button--quiet"
+                type="button"
+                data-action="import-session"
+                :disabled="newSessionBusy"
+                @click="openImportDialog"
+              >
+                导入
+              </button>
+            </div>
             <p
-              v-if="newSessionError"
+              v-if="sessionsLoading"
+              class="fd-state-line"
+              data-state="session-list-loading"
+            >
+              读取会话中…
+            </p>
+            <p
+              v-else-if="sessionError"
               class="fd-error"
               role="alert"
-              data-field="new-session-error"
+              data-state="session-list-error"
             >
-              {{ newSessionError }}
+              {{ sessionError }}
             </p>
-          </form>
-          <div
-            v-else
-            class="fd-card fd-conversation__new"
-            data-field="new-session-empty"
-          >
-            <p class="fd-state-line">
-              设备上还没有 agent，请先到设备概览确认接入
-            </p>
-            <button
-              class="fd-button fd-button--primary"
-              type="button"
-              data-action="browse-devices"
-              @click="openSettingsDevice"
+            <p
+              v-else-if="sessionRows.length === 0"
+              class="fd-state-line"
+              data-state="session-list-empty"
             >
-              去设备概览
-            </button>
-          </div>
-          <ConversationWorkspace
-            :session-id="selectedSessionId"
-            :session-label="selectedSessionLabel"
-            :events="selectedSessionEvents"
-            :loading="sessionEventsLoading"
-            :error="sessionEventsError"
-            :sendable="selectedSessionId !== undefined"
-            :draft="sessionDraft"
-            :send-error="sessionSendError"
-            @retry="retrySelectedSession($event)"
-            @browse-agents="openSettingsAgent"
-            @send="sendSessionPrompt"
-            @cancel="cancelSessionPrompt"
-            @update:draft="sessionDraft = $event"
-          />
+              还没有会话
+            </p>
+            <ul
+              v-else
+              class="fd-chat-shell__session-list"
+            >
+              <li
+                v-for="row in sessionRows"
+                :key="row.session_id"
+              >
+                <a
+                  href="#"
+                  :data-session-id="row.session_id"
+                  :aria-current="row.session_id === selectedSessionId ? 'page' : undefined"
+                  @click.prevent="openSession(row.session_id)"
+                >{{ row.label }}</a>
+              </li>
+            </ul>
+          </aside>
+          <section class="fd-chat-shell__main">
+            <form
+              v-if="agents.length > 0"
+              class="fd-card fd-conversation__new"
+              data-field="new-session"
+              @submit.prevent="createNewSession"
+            >
+              <label
+                class="fd-label"
+                for="fd-new-session-agent"
+              >
+                新建会话
+              </label>
+              <select
+                id="fd-new-session-agent"
+                :value="newSessionSelection"
+                class="fd-input"
+                :disabled="newSessionBusy"
+                required
+                @change="onNewSessionAgentChange"
+              >
+                <option
+                  value=""
+                  disabled
+                >
+                  选择 agent
+                </option>
+                <option
+                  v-for="agent in agents"
+                  :key="`${agent.node_id}:${agent.agent_id}`"
+                  :value="JSON.stringify({ node_id: agent.node_id, agent_id: agent.agent_id })"
+                >
+                  {{ agent.agent_id }} @ {{ agent.node_id }}
+                </option>
+              </select>
+              <label
+                v-if="profileOptions.length > 0"
+                class="fd-label"
+                for="fd-new-session-profile"
+              >
+                环境档（可选）
+              </label>
+              <select
+                v-if="profileOptions.length > 0"
+                id="fd-new-session-profile"
+                v-model="newSessionProfileId"
+                class="fd-input"
+                data-field="new-session-profile"
+                :disabled="newSessionBusy"
+              >
+                <option value="">
+                  不使用环境档
+                </option>
+                <option
+                  v-for="profile in profileOptions"
+                  :key="profile.profile_id"
+                  :value="profile.profile_id"
+                >
+                  {{ profile.name }}
+                </option>
+              </select>
+              <label
+                class="fd-visually-hidden"
+                for="fd-new-session-cwd"
+              >
+                工作目录
+              </label>
+              <input
+                id="fd-new-session-cwd"
+                v-model="newSessionCwd"
+                class="fd-input"
+                type="text"
+                placeholder="工作目录，例如 /work"
+                :disabled="newSessionBusy"
+                required
+              >
+              <button
+                class="fd-button fd-button--primary"
+                type="submit"
+                :disabled="
+                  newSessionBusy || newSessionAgentId === '' || newSessionNodeId === '' || newSessionCwd === ''
+                "
+              >
+                新建
+              </button>
+              <p
+                v-if="newSessionError"
+                class="fd-error"
+                role="alert"
+                data-field="new-session-error"
+              >
+                {{ newSessionError }}
+              </p>
+            </form>
+            <ConversationWorkspace
+              :session-id="selectedSessionId"
+              :session-label="selectedSessionLabel"
+              :events="selectedSessionEvents"
+              :loading="sessionEventsLoading"
+              :error="sessionEventsError"
+              :sendable="selectedSessionId !== undefined"
+              :draft="sessionDraft"
+              :send-error="sessionSendError"
+              @retry="retrySelectedSession($event)"
+              @browse-agents="openSettingsAgent"
+              @send="sendSessionPrompt"
+              @cancel="cancelSessionPrompt"
+              @update:draft="sessionDraft = $event"
+              @promote="promoteOpen = true"
+            />
+            <div
+              v-if="promoteOpen"
+              class="fd-promote-form"
+              data-field="promote-form"
+            >
+              <label
+                class="fd-label"
+                for="fd-promote-prompt"
+              >任务提示词（留空则用对话标题）</label>
+              <input
+                id="fd-promote-prompt"
+                v-model="promotePrompt"
+                class="fd-input"
+                type="text"
+                data-field="promote-prompt"
+                placeholder="留空则用对话标题"
+              >
+              <label
+                class="fd-label"
+                for="fd-promote-done-when"
+              >验收说明</label>
+              <input
+                id="fd-promote-done-when"
+                v-model="promoteDoneWhen"
+                class="fd-input"
+                type="text"
+                data-field="promote-done-when"
+                placeholder="例如：交付物齐备且可验收"
+              >
+              <label class="fd-label">
+                <input
+                  v-model="promoteNeedsHuman"
+                  type="checkbox"
+                  data-field="promote-needs-human"
+                >
+                需要人工验收
+              </label>
+              <button
+                class="fd-button fd-button--primary"
+                type="button"
+                data-action="submit-promote"
+                @click="submitPromote"
+              >
+                确认转为任务
+              </button>
+              <button
+                class="fd-button fd-button--quiet"
+                type="button"
+                data-action="cancel-promote"
+                @click="promoteOpen = false"
+              >
+                取消
+              </button>
+              <p
+                v-if="promoteError !== undefined"
+                class="fd-error"
+                role="alert"
+                data-field="promote-error"
+              >
+                {{ promoteError }}
+              </p>
+            </div>
+            <p
+              v-if="promoteFeedback !== undefined"
+              class="fd-state-line"
+              data-state="promote-feedback"
+            >
+              {{ promoteFeedback }}
+            </p>
+          </section>
+          <aside class="fd-chat-shell__permissions">
+            <PermissionPanel :events="selectedSessionEvents" />
+          </aside>
         </div>
         <p
           v-if="authError"
@@ -1507,8 +1885,8 @@ onBeforeUnmount(() => {
           @submit="onChangePassword"
           @cancel="openPasswordForm = false"
         />
-      </template>
-    </PageShell>
+      </PageShell>
+    </template>
     <SessionImportDialog
       :open="importDialogOpen"
       :sessions="importSessions"
@@ -1548,6 +1926,8 @@ onBeforeUnmount(() => {
           <dt>{{ shortcut.keys }}</dt>
           <dd>{{ shortcut.label }}</dd>
         </template>
+        <dt>⌘K</dt>
+        <dd>跳到首页派活框</dd>
         <dt>?</dt>
         <dd>打开本面板</dd>
         <dt>Esc</dt>
@@ -1608,7 +1988,17 @@ onBeforeUnmount(() => {
   background: var(--fd-surface-raised);
   color: var(--fd-danger);
   padding: var(--fd-space-3) var(--fd-space-4);
-  font-weight: 600;
+  font-weight: var(--fd-font-weight-strong);
   text-align: center;
+}
+
+.fd-auth-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--fd-space-3, 12px);
+  text-align: center;
+  font-weight: var(--fd-font-weight-strong);
+  letter-spacing: .12em;
 }
 </style>

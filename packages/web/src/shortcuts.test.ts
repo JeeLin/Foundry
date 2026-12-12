@@ -42,52 +42,41 @@ describe('isTypingTarget', () => {
 })
 
 describe('nextShortcut', () => {
-  it('navigates for each g-prefixed page key', () => {
+  it('navigates for each remaining g-prefixed page key', () => {
+    // The home page is gone; only project and settings still have shortcuts.
     const { actions, state } = feed([
-      ['g', 0],
-      ['p', 50],
       ['g', 100],
-      ['t', 150],
+      ['p', 150],
       ['g', 200],
-      ['c', 250],
-      ['g', 300],
-      ['d', 350],
-      ['g', 400],
-      ['a', 450],
-      ['g', 500],
-      ['j', 550],
+      ['s', 250],
     ])
     expect(actions).toEqual([
       'none',
       'navigate:project',
       'none',
-      'navigate:task',
-      'none',
-      'navigate:conversation',
-      'none',
-      'navigate:device',
-      'none',
-      'navigate:agent',
-      'none',
-      'navigate:join',
+      'navigate:settings',
     ])
     // Every completed sequence forgets the prefix, so `g` never sticks.
     expect(state).toEqual(initialShortcutState())
   })
 
   it('forgets the prefix after the timeout instead of firing late', () => {
-    const inside = feed([['g', 0], ['d', SHORTCUT_SEQUENCE_TIMEOUT_MS - 1]])
-    expect(inside.actions).toEqual(['none', 'navigate:device'])
+    const inside = feed([['g', 0], ['s', SHORTCUT_SEQUENCE_TIMEOUT_MS - 1]])
+    expect(inside.actions).toEqual(['none', 'navigate:settings'])
 
-    const stale = feed([['g', 0], ['d', SHORTCUT_SEQUENCE_TIMEOUT_MS]])
+    const stale = feed([['g', 0], ['s', SHORTCUT_SEQUENCE_TIMEOUT_MS]])
     expect(stale.actions).toEqual(['none', 'none'])
     expect(stale.state).toEqual(initialShortcutState())
   })
 
-  it('drops unknown second keys and keeps the state idle', () => {
+  it('drops obsolete and unknown second keys and keeps the state idle', () => {
     const { actions, state } = feed([['g', 0], ['z', 10]])
     expect(actions).toEqual(['none', 'none'])
     expect(state).toEqual(initialShortcutState())
+    // Removed top-level pages must not regain shortcuts by accident.
+    for (const key of ['t', 'c', 'd', 'a', 'j']) {
+      expect(feed([['g', 0], [key, 10]]).actions).toEqual(['none', 'none'])
+    }
     // A stray `d` with no prefix must not navigate, otherwise typing anywhere
     // outside an input would jump pages.
     expect(feed([['d', 0]]).actions).toEqual(['none'])
@@ -96,7 +85,7 @@ describe('nextShortcut', () => {
   it('opens help on ? and ignores it before authentication', () => {
     expect(feed([['?', 0]]).actions).toEqual(['help'])
     expect(feed([['?', 0]], false).actions).toEqual(['none'])
-    // `g` is inert before authentication too: there is no sidebar to move in.
-    expect(feed([['g', 0], ['d', 10]], false).actions).toEqual(['none', 'none'])
+    // `g` is inert before authentication too: there are no pages to navigate.
+    expect(feed([['g', 0], ['s', 10]], false).actions).toEqual(['none', 'none'])
   })
 })

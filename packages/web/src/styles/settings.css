@@ -38,17 +38,162 @@
   gap: var(--fd-space-3);
 }
 
-.fd-settings__placeholder {
-  min-height: var(--fd-row-height);
-  padding: var(--fd-space-4);
-  border: var(--fd-border-width) dashed var(--fd-border);
-  border-radius: var(--fd-radius-md);
+.fd-settings__metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--fd-space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fd-settings__metric {
+  display: grid;
+  gap: var(--fd-space-1);
+  min-width: 0;
+  padding: var(--fd-space-3);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius-sm);
+  background: var(--fd-surface-raised);
+}
+
+.fd-settings__metric-label {
   color: var(--fd-text-muted);
   font-size: var(--fd-font-sm);
+}
+
+.fd-settings__metric-value {
+  color: var(--fd-text);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-xl);
+}
+
+.fd-settings__table {
+  min-width: 44rem;
+}
+
+.fd-settings__resource-card,
+.fd-settings__profile-card {
+  min-width: 0;
+}
+
+.fd-settings__card-head {
+  flex-wrap: wrap;
+}
+
+.fd-settings__head-action {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.fd-settings__row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--fd-space-1);
+}
+
+.fd-settings__row-actions .fd-button {
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  padding: 4px var(--fd-space-2);
+}
+
+.fd-resource-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: var(--fd-backdrop);
+}
+
+.fd-resource-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 51;
+  width: min(480px, 100vw);
+  height: 100dvh;
+  overflow-y: auto;
+  box-sizing: border-box;
+  border-left: var(--fd-border-width) solid var(--fd-border);
+  background: var(--fd-surface);
+  padding: var(--fd-space-5);
+  color: var(--fd-text);
+  font-family: var(--fd-font-mono);
+}
+
+.fd-settings__checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: var(--fd-space-2);
+}
+
+.fd-settings__checkbox-field .fd-label {
+  margin-bottom: 0;
+}
+
+.fd-settings__drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--fd-space-2);
+  padding-top: var(--fd-space-3);
+  border-top: var(--fd-border-width) solid var(--fd-border);
+}
+
+.fd-settings .fd-agent-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--fd-space-1);
+  margin-top: var(--fd-space-1);
+}
+
+.fd-settings .fd-agent-tag {
+  padding: 0 var(--fd-space-1);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius-sm);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  white-space: nowrap;
+}
+
+.fd-settings .fd-agent-tag--empty {
+  border-color: transparent;
+}
+
+/* The standalone agent table has a diagnostics-only note column; the settings
+   view keeps the columns named by the settings prototype. */
+.fd-settings .fd-agent-table th:nth-child(5),
+.fd-settings .fd-agent-table td:nth-child(5) {
+  display: none;
 }
 
 @media (max-width: 72ch) {
   .fd-settings__layout {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fd-settings__nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--fd-space-1);
+    overflow-x: auto;
+  }
+
+  .fd-settings__panel .fd-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .fd-settings__panel .fd-table {
+    min-width: 48rem;
+  }
+
+  .fd-settings__metrics {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .fd-resource-drawer {
+    width: 100vw;
   }
 }

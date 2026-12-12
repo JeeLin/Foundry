@@ -1,0 +1,621 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foundry · 界面原型 v3（项目主轴）</title>
+<style>
+:root{
+  --bg:#08090a;--bg-sunken:#050506;--surface:#101112;--raised:#16181a;
+  --border:#23262a;--border-strong:#34383d;
+  --text:#f7f8f8;--body:#d0d6e0;--muted:#8a8f98;--faint:#62666d;
+  --accent:#5e6ad2;--accent-hover:#828fff;--accent-press:#7170ff;--accent-soft:rgba(113,112,255,.14);
+  --danger:#ff7b72;--success:#56d364;--warn:#f5a623;
+  --shadow:0 1px 0 rgba(255,255,255,.03),0 12px 32px rgba(0,0,0,.48);
+  --radius:6px;--radius-lg:8px;--sidebar:240px;--topbar:48px;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+}
+:root[data-theme=eye]{--bg:#14150f;--bg-sunken:#0d0e09;--surface:#1c1d16;--raised:#24251c;
+  --border:#33352a;--border-strong:#4a4c3d;--text:#efecdd;--body:#dedbca;--muted:#9a9784;--faint:#6e6c5c;
+  --accent:#8fa876;--accent-hover:#a8c08a;--accent-press:#a8c08a;--accent-soft:rgba(168,192,138,.14);
+  --danger:#e59a86;--success:#9ec98a}
+:root[data-theme=light]{--bg:#fbfbfc;--bg-sunken:#f2f3f5;--surface:#ffffff;--raised:#f6f7f9;
+  --border:#e3e6ea;--border-strong:#c4c9d0;--text:#0d1014;--body:#24282e;--muted:#6b7280;--faint:#98a0aa;
+  --accent:#4f46e5;--accent-hover:#4338ca;--accent-press:#4338ca;--accent-soft:rgba(79,70,229,.10);
+  --danger:#b3261e;--success:#1f7a44;--shadow:0 1px 2px rgba(22,32,43,.08),0 8px 24px rgba(22,32,43,.10)}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--body);font:13px/20px var(--font);-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent-press);outline-offset:2px}
+.fd-app{display:flex;min-height:100dvh}
+/* ---------- 左栏 ---------- */
+.fd-siderail{position:sticky;top:0;height:100dvh;width:var(--sidebar);flex:0 0 var(--sidebar);display:flex;flex-direction:column;background:var(--surface);border-right:1px solid var(--border);padding:12px 8px}
+.fd-brand{font:600 13px var(--font);letter-spacing:.14em;color:var(--text);padding:6px 10px 10px}
+.fd-siderail__search{margin:0 4px 12px}
+.fd-siderail__search input{width:100%;height:30px;padding:0 10px;background:var(--bg-sunken);border:1px solid var(--border);border-radius:var(--radius);color:var(--muted)}
+.fd-nav{display:flex;flex-direction:column;gap:2px}
+.fd-nav__link{display:flex;align-items:center;gap:10px;padding:6px 10px;border-radius:var(--radius);color:var(--muted);text-decoration:none}
+.fd-nav__link:hover{background:var(--raised);color:var(--text)}
+.fd-nav__link.is-active{background:var(--accent-soft);color:var(--text)}
+.fd-nav__link .kbd{margin-left:auto}
+.kbd{font:11px var(--mono);color:var(--faint);border:1px solid var(--border);border-radius:4px;padding:0 5px;background:var(--bg-sunken)}
+.fd-siderail__spacer{flex:1}
+.fd-siderail__foot{border-top:1px solid var(--border);padding-top:8px;display:flex;flex-direction:column;gap:2px}
+.fd-main{flex:1;min-width:0}
+.fd-page{max-width:1080px;margin:0 auto;padding:24px 24px 48px}
+.fd-page__header{margin-bottom:16px}
+.fd-page__title{margin:0;font-size:20px;line-height:28px;font-weight:600;letter-spacing:-.01em;color:var(--text)}
+.fd-page__subtitle{margin:4px 0 0;color:var(--muted)}
+/* ---------- 通用 ---------- */
+.fd-button{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px;border-radius:var(--radius);border:1px solid var(--border-strong);background:rgba(255,255,255,.02);color:var(--body);cursor:pointer;white-space:nowrap}
+.fd-button:hover{background:var(--raised);color:var(--text)}
+.fd-button:active{transform:translateY(1px)}
+.fd-button--primary{background:var(--accent);border-color:transparent;color:#fff;font-weight:500}
+.fd-button--primary:hover{background:var(--accent-press)}
+.fd-button--quiet{border-color:transparent;background:transparent}
+.fd-button--danger{color:var(--danger)} .fd-button--danger:hover{background:rgba(255,123,114,.10)}
+.fd-input{height:30px;padding:0 10px;background:var(--bg-sunken);border:1px solid var(--border-strong);border-radius:var(--radius);color:var(--text);width:100%}
+.fd-textarea{height:auto;padding:8px 10px;resize:vertical}
+.fd-label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.fd-field{margin-bottom:12px}
+.fd-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:16px}
+.fd-error{color:var(--danger);background:rgba(255,123,114,.08);border:1px solid rgba(255,123,114,.35);border-radius:var(--radius);padding:8px 12px}
+.fd-state-line{color:var(--muted)}
+.fd-empty{color:var(--muted);border:1px dashed var(--border-strong);border-radius:var(--radius-lg);padding:16px;text-align:center}
+.fd-badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;line-height:16px;padding:0 8px;border-radius:999px;border:1px solid var(--border-strong);color:var(--muted)}
+.fd-badge i{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block}
+.b-pending{color:#d0d6e0}.b-running{color:var(--accent-hover)}.b-review{color:var(--warn)}.b-failed{color:var(--danger);border-color:rgba(255,123,114,.5)}.b-done{color:var(--success)}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+th{font-size:12px;color:var(--muted);font-weight:500}
+code,.mono{font-family:var(--mono);font-size:12px}
+.num{font-variant-numeric:tabular-nums}
+/* ---------- 首页 ---------- */
+.fd-home__composer{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:16px;margin-bottom:24px}
+.fd-home__composer-title{margin:0 0 12px;font-size:15px;font-weight:600;color:var(--text)}
+.fd-home__fields{display:flex;gap:12px;flex-wrap:wrap;align-items:end}
+.fd-home__field--prompt{flex:1;min-width:240px}
+.fd-home__hint{margin:8px 0 0;color:var(--faint);font-size:12px}
+.fd-home__columns{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.fd-home__column h2{margin:0 0 10px;font-size:13px;font-weight:600;color:var(--text);display:flex;justify-content:space-between}
+.fd-home__column h2 .count{color:var(--faint);font-weight:400}
+.fd-home__card{display:block;width:100%;text-align:left;background:var(--raised);border:1px solid var(--border);border-radius:var(--radius-lg);padding:12px;margin-bottom:8px;cursor:pointer}
+.fd-home__card:hover{border-color:var(--border-strong)}
+.fd-home__card-title{display:block;color:var(--text);font-weight:500;margin-bottom:2px}
+.fd-home__card-project{display:block;color:var(--accent-hover);font-size:12px}
+.fd-home__card-meta{display:block;color:var(--muted);margin-top:4px}
+.fd-home__card-failure{display:block;color:var(--danger);margin-top:6px;font-size:12px}
+.fd-home__recent{margin-top:24px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--surface);padding:12px 16px}
+.fd-home__recent summary{cursor:pointer;color:var(--text);font-weight:500}
+.fd-home__recent-row{display:flex;gap:12px;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid var(--border);padding:8px 0;cursor:pointer}
+.fd-home__recent-row:hover{color:var(--text)}
+.fd-home__recent-row time{margin-left:auto;color:var(--faint)}
+/* ---------- 项目 ---------- */
+.fd-project__layout{display:grid;grid-template-columns:300px 1fr;gap:16px;align-items:start}
+.fd-project__rail h3{margin:14px 0 8px;font-size:12px;color:var(--muted);font-weight:500}
+.fd-proj-row{display:block;width:100%;text-align:left;background:var(--raised);border:1px solid var(--border);border-radius:var(--radius-lg);padding:10px 12px;margin-bottom:8px;cursor:pointer}
+.fd-proj-row:hover{border-color:var(--border-strong)}
+.fd-proj-row.is-active{border-color:var(--accent)}
+.fd-proj-row strong{color:var(--text);display:block}
+.fd-proj-row .meta{color:var(--muted);font-size:12px;display:block;margin-top:2px}
+.fd-board{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
+.fd-board__col h3{margin:0 0 10px;font-size:13px;color:var(--text);display:flex;justify-content:space-between}
+.fd-task__card{background:var(--raised);border:1px solid var(--border);border-radius:var(--radius-lg);padding:12px;margin-bottom:8px}
+.fd-task__card--failed{border-color:rgba(255,123,114,.55)}
+.fd-task__card-head{display:flex;justify-content:space-between;gap:8px;align-items:start}
+.fd-task__title{color:var(--text);font-weight:500}
+.fd-task__acceptance{margin:6px 0;color:var(--muted)}
+.fd-project-board__card-meta{display:flex;flex-wrap:wrap;gap:6px 12px;color:var(--faint);font-size:12px}
+.fd-task__failure{color:var(--danger)}
+details.fd-board__collapsed summary{cursor:pointer;color:var(--text);font-weight:600;margin-bottom:10px}
+/* ---------- 设置 ---------- */
+.fd-settings__layout{display:grid;grid-template-columns:180px 1fr;gap:16px;align-items:start}
+.fd-settings__nav{display:flex;flex-direction:column;gap:2px}
+.fd-settings__tab{text-align:left;padding:6px 10px;border-radius:var(--radius);border:0;background:none;color:var(--muted);cursor:pointer}
+.fd-settings__tab:hover{background:var(--raised);color:var(--text)}
+.fd-settings__tab[aria-current="true"]{background:var(--accent-soft);color:var(--text)}
+.fd-settings__metrics{display:flex;gap:8px;margin:12px 0;padding:0;list-style:none}
+.fd-settings__metric{flex:1;border:1px solid var(--border);border-radius:var(--radius-lg);padding:10px 12px;background:var(--raised)}
+.fd-settings__metric-label{display:block;color:var(--muted);font-size:12px}
+.fd-settings__metric-value{color:var(--text);font-size:18px}
+.fd-status{display:inline-flex;align-items:center;gap:6px}
+.fd-status-dot{width:8px;height:8px;border-radius:50%;background:var(--faint)}
+.on .fd-status-dot{background:var(--success)} .warn .fd-status-dot{background:var(--warn)} .bad .fd-status-dot{background:var(--danger)}
+.fd-agent-tag{display:inline-block;border:1px solid var(--border-strong);border-radius:999px;padding:0 8px;font-size:11px;color:var(--muted);margin-right:4px}
+/* ---------- 抽屉 ---------- */
+.fd-backdrop{position:fixed;inset:0;background:rgba(5,5,6,.55);z-index:40}
+.fd-drawer{position:fixed;top:0;right:0;height:100dvh;width:min(520px,100vw);background:var(--bg);border-left:1px solid var(--border-strong);box-shadow:var(--shadow);z-index:41;overflow-y:auto;padding:24px}
+.fd-drawer__head{display:flex;justify-content:space-between;align-items:start;margin-bottom:16px}
+.fd-drawer__head h2{margin:0;font-size:16px;color:var(--text)}
+.fd-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin-bottom:16px}
+.fd-tab{border:0;background:none;padding:6px 10px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent}
+.fd-tab[aria-selected="true"]{color:var(--text);border-bottom-color:var(--accent)}
+.fd-task-detail__facts{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:12px 0}
+.fd-task-detail__facts dt{color:var(--muted)} .fd-task-detail__facts dd{margin:0;color:var(--body)}
+.fd-visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.view[hidden]{display:none}
+@media (max-width:900px){
+  .fd-app{flex-direction:column}
+  .fd-siderail{position:static;width:auto;height:auto;flex:none;border-right:0;border-bottom:1px solid var(--border)}
+  .fd-nav{flex-direction:row;flex-wrap:wrap}.fd-siderail__foot{flex-direction:row}
+  .fd-home__columns,.fd-board,.fd-project__layout,.fd-settings__layout{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<div class="fd-app">
+  <!-- 左栏：推翻顶栏，项目常驻 -->
+  <aside class="fd-siderail">
+    <div class="fd-brand">FOUNDRY</div>
+    <label class="fd-siderail__search"><span class="fd-visually-hidden">搜索项目或任务</span>
+      <input id="fd-search" type="search" placeholder="搜索项目、任务…  (⌘K)" autocomplete="off">
+    </label>
+    <nav class="fd-nav" aria-label="主导航">
+      <a class="fd-nav__link is-active" href="#/home" data-nav="home"><span aria-hidden="true">⌂</span>首页<span class="kbd">g h</span></a>
+      <a class="fd-nav__link" href="#/project" data-nav="project"><span aria-hidden="true">▦</span>项目<span class="kbd">g p</span></a>
+      <a class="fd-nav__link" href="#/settings" data-nav="settings"><span aria-hidden="true">⚙</span>设置<span class="kbd">g s</span></a>
+    </nav>
+    <div class="fd-siderail__spacer"></div>
+    <div class="fd-siderail__foot">
+      <a class="fd-nav__link" href="#" id="fd-direct-chat"><span aria-hidden="true">💬</span>直接对话</a>
+      <button class="fd-nav__link" type="button" id="fd-theme-toggle" style="background:none;border:0;cursor:pointer;text-align:left">◐ 切换主题</button>
+      <button class="fd-nav__link" type="button" id="fd-shortcuts-open" style="background:none;border:0;cursor:pointer;text-align:left">? 快捷键</button>
+    </div>
+  </aside>
+
+  <main class="fd-main">
+    <!-- ============ 首页 ============ -->
+    <section class="fd-page fd-home view" data-view="home" data-testid="home-page">
+      <header class="fd-page__header">
+        <h1 class="fd-page__title">首页</h1>
+        <p class="fd-page__subtitle">先看现在要做什么，再决定打开哪个项目。</p>
+      </header>
+      <form class="fd-home__composer" data-testid="home-composer" id="home-composer">
+        <h2 class="fd-home__composer-title">今天要做什么</h2>
+        <div class="fd-home__fields">
+          <div class="fd-field" style="margin:0">
+            <label class="fd-label" for="fd-home-project">项目</label>
+            <select id="fd-home-project" class="fd-input" style="width:200px">
+              <option value="draft">未归入项目 / 草稿</option>
+              <option value="foundry-core">Foundry Core</option>
+              <option value="website">官网改版</option>
+            </select>
+          </div>
+          <div class="fd-field fd-home__field--prompt" style="margin:0">
+            <label class="fd-label" for="fd-home-prompt">任务或对话</label>
+            <input id="fd-home-prompt" class="fd-input" type="text" placeholder="写一句话，或输入 /项目名 再写要做的事">
+          </div>
+          <button class="fd-button fd-button--primary" type="submit">开始</button>
+          <button class="fd-button" type="button" id="home-direct">直接进对话</button>
+        </div>
+        <p class="fd-home__hint">输入 /项目名 可指定项目；不填就进未归入项目 / 草稿。</p>
+        <p class="fd-error" role="alert" id="home-draft-error" hidden></p>
+      </form>
+
+      <div class="fd-home__columns" id="home-columns">
+        <section class="fd-card fd-home__column" data-column="pending">
+          <h2>待办 <span class="count num" data-count>2</span></h2>
+          <button class="fd-home__card" type="button" data-open-session="s1">
+            <span class="fd-home__card-title">修 session/resume 导入</span>
+            <span class="fd-home__card-project">Foundry Core</span>
+            <span class="fd-home__card-meta">resume 后会话应出现在列表里，不回放历史消息</span>
+          </button>
+          <button class="fd-home__card" type="button" data-open-session="s2">
+            <span class="fd-home__card-title">补 PUT 路由测试</span>
+            <span class="fd-home__card-project">未归入项目 / 草稿</span>
+            <span class="fd-home__card-meta">编辑资源后指纹不变，留空 secret 不改凭证</span>
+          </button>
+        </section>
+        <section class="fd-card fd-home__column" data-column="running">
+          <h2>在跑 <span class="count num" data-count>1</span></h2>
+          <button class="fd-home__card" type="button" data-open-session="s3">
+            <span class="fd-home__card-title">跑全量覆盖率门禁</span>
+            <span class="fd-home__card-project">Foundry Core</span>
+            <span class="fd-home__card-meta">最后动作：写入覆盖率报告 · 等待 <span class="num">42</span> 秒</span>
+          </button>
+        </section>
+        <section class="fd-card fd-home__column" data-column="review">
+          <h2>待验收 <span class="count num" data-count>1</span></h2>
+          <button class="fd-home__card" type="button" data-open-session="s4">
+            <span class="fd-home__card-title">检查三主题顶栏满宽</span>
+            <span class="fd-home__card-project">官网改版</span>
+            <span class="fd-home__card-meta">dark / eye / light 三主题逐页留痕截图</span>
+            <span class="fd-home__card-failure">验收说明：頂欄 width = 视口宽，无横向溢出</span>
+          </button>
+        </section>
+      </div>
+
+      <details class="fd-home__recent" open>
+        <summary>最近对话</summary>
+        <div id="home-recent">
+          <button class="fd-home__recent-row" type="button" data-open-session="r1"><span>讨论看板列序</span><span class="fd-home__card-meta">失败列常显，已完成折叠</span><time datetime="2026-12-11T09:12:00+08:00">2026-12-11 09:12</time></button>
+          <button class="fd-home__recent-row" type="button" data-open-session="r2"><span>查 node 更新退出码</span><span class="fd-home__card-meta">以 worker/supervisor 共享常量为准</span><time datetime="2026-12-10T21:40:00+08:00">2026-12-10 21:40</time></button>
+        </div>
+      </details>
+      <p class="fd-state-line" id="home-opened" role="status" style="margin-top:12px" hidden></p>
+    </section>
+
+    <!-- ============ 项目 ============ -->
+    <section class="fd-page fd-project view" data-view="project" data-page="project-page" hidden>
+      <header class="fd-page__header">
+        <h1 class="fd-page__title">项目</h1>
+        <p class="fd-page__subtitle">项目是主轴：每个项目固定目录、六态看板、失败留原因。</p>
+      </header>
+      <div class="fd-project__layout">
+        <div class="fd-project__rail">
+          <button class="fd-button fd-button--primary" type="button" id="btn-new-project" data-field="new-project" style="width:100%;justify-content:center">新建项目</button>
+          <h3>在用</h3>
+          <div id="project-list">
+            <button class="fd-proj-row is-active" type="button" data-project="foundry-core"><strong>Foundry Core</strong><span class="meta">代码区已启用 · mac-mini → /srv/foundry</span></button>
+            <button class="fd-proj-row" type="button" data-project="website"><strong>官网改版</strong><span class="meta">代码区未启用 · 尚未绑定设备</span></button>
+            <button class="fd-proj-row" type="button" data-project="draft"><strong>未归入项目 / 草稿</strong><span class="meta">首页一句话先落在这里</span></button>
+          </div>
+          <h3>已归档</h3>
+          <button class="fd-proj-row" type="button" data-project="old"><strong>旧站迁移</strong><span class="meta">已归档 · 可还原</span></button>
+          <div style="display:flex;gap:8px;margin-top:12px">
+            <button class="fd-button fd-button--danger" type="button" id="btn-archive" data-field="archive-project">归档项目</button>
+            <button class="fd-button" type="button" id="btn-restore" data-field="restore-project" hidden>还原</button>
+          </div>
+          <p class="fd-state-line" id="archive-hint" style="margin-top:8px">归档要连点两次确认，不会误删。</p>
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
+            <h2 style="margin:0;font-size:16px;color:var(--text)" id="board-title">Foundry Core · 任务看板</h2>
+            <button class="fd-button fd-button--primary" type="button" id="btn-new-task" data-field="new-task">+ 新建任务</button>
+          </div>
+          <form class="fd-card" id="new-project-form" data-field="create-project" hidden>
+            <div class="fd-field"><label class="fd-label" for="fd-project-name">项目名称</label>
+              <input id="fd-project-name" class="fd-input" maxlength="120" placeholder="例如：Foundry Core"></div>
+            <div class="fd-field"><label style="display:flex;gap:8px;align-items:center"><input id="fd-project-has-code" type="checkbox"> 启用代码区 <span style="color:var(--muted)">创建后在项目列表中可见</span></label></div>
+            <div style="display:flex;gap:8px;justify-content:flex-end"><button class="fd-button" type="button" data-close-form>返回</button><button class="fd-button fd-button--primary" type="submit">创建项目</button></div>
+          </form>
+          <form class="fd-card" id="new-task-form" data-field="create-task" hidden>
+            <div class="fd-field"><label class="fd-label" for="fd-task-title">标题</label>
+              <input id="fd-task-title" class="fd-input" maxlength="200" placeholder="例如：修 session/resume 导入"></div>
+            <div class="fd-field"><label class="fd-label" for="fd-task-prompt">任务内容</label>
+              <textarea id="fd-task-prompt" class="fd-input fd-textarea" rows="4" placeholder="写给 agent 的具体指令" required></textarea></div>
+            <div class="fd-field"><label class="fd-label" for="fd-task-acceptance">验收说明</label>
+              <input id="fd-task-acceptance" class="fd-input" placeholder="一句话说明什么结果算完成" required></div>
+            <div style="display:flex;gap:8px;justify-content:flex-end"><button class="fd-button" type="button" data-close-form>返回</button><button class="fd-button fd-button--primary" type="submit">创建任务</button></div>
+          </form>
+
+          <div class="fd-board" data-group="task-columns" id="board">
+            <section class="fd-board__col" data-state-column="pending">
+              <h3>待办 <span class="count num">2</span></h3>
+              <article class="fd-task__card"><div class="fd-task__card-head"><strong class="fd-task__title">修 session/resume 导入</strong><span class="fd-badge b-pending"><i></i>待办</span></div>
+                <p class="fd-task__acceptance">resume 后会话出现在列表，不回放历史</p>
+                <button class="fd-button fd-button--quiet" type="button" data-open-task="t1">详情（0）</button></article>
+              <article class="fd-task__card"><div class="fd-task__card-head"><strong class="fd-task__title">补 PUT 路由测试</strong><span class="fd-badge b-pending"><i></i>待办</span></div>
+                <p class="fd-task__acceptance">编辑资源后指纹不变</p>
+                <button class="fd-button fd-button--quiet" type="button" data-open-task="t2">详情（0）</button></article>
+            </section>
+            <section class="fd-board__col" data-state-column="running">
+              <h3>在跑 <span class="count num">1</span></h3>
+              <article class="fd-task__card"><div class="fd-task__card-head"><strong class="fd-task__title">跑全量覆盖率门禁</strong><span class="fd-badge b-running"><i></i>在跑</span></div>
+                <p class="fd-task__acceptance">Rust 与前端行覆盖率 100%</p>
+                <div class="fd-project-board__card-meta"><span>等待 <span class="num">42</span> 秒</span><span>最后动作：写入覆盖率报告</span></div>
+                <button class="fd-button fd-button--quiet" type="button" data-open-task="t3">详情（1）</button></article>
+            </section>
+            <section class="fd-board__col" data-state-column="review">
+              <h3>待验收 <span class="count num">1</span></h3>
+              <article class="fd-task__card"><div class="fd-task__card-head"><strong class="fd-task__title">检查三主题顶栏满宽</strong><span class="fd-badge b-review"><i></i>待验收</span></div>
+                <p class="fd-task__acceptance">三主题逐页截图留痕</p>
+                <button class="fd-button fd-button--quiet" type="button" data-open-task="t4">详情（2）</button></article>
+            </section>
+            <section class="fd-board__col" data-state-column="failed">
+              <h3>失败 <span class="count num">1</span></h3>
+              <article class="fd-task__card fd-task__card--failed"><div class="fd-task__card-head"><strong class="fd-task__title">官网构建失败</strong><span class="fd-badge b-failed"><i></i>失败</span></div>
+                <p class="fd-task__acceptance">构建产物可打开首页</p>
+                <div class="fd-project-board__card-meta"><span class="fd-task__failure">vite: 未找到 FD_WEB_DIST 嵌入目录</span></div>
+                <button class="fd-button fd-button--quiet" type="button" data-open-task="t5">详情（1）</button> <button class="fd-button" type="button">重试（换条件）</button></article>
+            </section>
+          </div>
+          <details class="fd-board__collapsed" style="margin-top:16px">
+            <summary>已完成（折叠） <span class="num">3</span></summary>
+            <article class="fd-task__card"><div class="fd-task__card-head"><strong class="fd-task__title">三主题逐页验收留痕</strong><span class="fd-badge b-done"><i></i>已完成</span></div>
+              <button class="fd-button fd-button--quiet" type="button" data-open-task="t6">详情（1）</button></article>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 设置 ============ -->
+    <section class="fd-page fd-settings view" data-view="settings" data-testid="settings-page" hidden>
+      <header class="fd-page__header">
+        <h1 class="fd-page__title">设置</h1>
+        <p class="fd-page__subtitle">设备装一次接入；凭证只显示指纹，原文只保存在 Hub 本地。</p>
+      </header>
+      <div class="fd-settings__layout">
+        <nav class="fd-settings__nav" aria-label="设置分区">
+          <button class="fd-settings__tab" type="button" data-settings-tab="device" aria-current="true">设备</button>
+          <button class="fd-settings__tab" type="button" data-settings-tab="agent">Agent</button>
+          <button class="fd-settings__tab" type="button" data-settings-tab="library">资源库</button>
+        </nav>
+        <div>
+          <section data-settings-panel="device">
+            <div class="fd-card" style="margin-bottom:12px">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+                <h2 style="margin:0;color:var(--text);font-size:15px">设备</h2>
+                <span style="display:flex;gap:8px"><button class="fd-button" type="button">重新扫描</button><button class="fd-button fd-button--primary" type="button" id="btn-join">接入新设备</button></span>
+              </div>
+              <div class="fd-table-wrap" style="overflow-x:auto;margin-top:12px"><table>
+                <thead><tr><th scope="col">设备</th><th scope="col">状态</th><th scope="col">Agent</th><th scope="col">node 版本</th><th scope="col">最后心跳</th></tr></thead>
+                <tbody>
+                  <tr><td><strong style="color:var(--text)">mac-mini</strong><br><code class="mono" style="color:var(--faint)">node_7f3a</code></td>
+                    <td><span class="fd-status on"><i class="fd-status-dot"></i>在线</span></td>
+                    <td><span class="fd-agent-tag">dsh · 可用</span><span class="fd-agent-tag">codex · 未连接</span></td>
+                    <td class="num">v0.9.0</td><td class="num">30 秒前</td></tr>
+                  <tr><td><strong style="color:var(--text)">thinkpad</strong><br><code class="mono" style="color:var(--faint)">node_91bc</code></td>
+                    <td><span class="fd-status warn"><i class="fd-status-dot"></i>待接入</span></td>
+                    <td><span class="fd-agent-tag">（未扫描）</span></td>
+                    <td class="num">—</td><td class="num">—</td></tr>
+                </tbody></table></div>
+              <p class="fd-state-line" style="margin-top:12px">权限确认只在运行 agent 的设备上应答，不经 Hub 中转。</p>
+            </div>
+            <details class="fd-home__recent"><summary>权限确认</summary>
+              <p class="fd-state-line" style="margin-top:8px">有新的权限请求时，在对应设备上处理；这里只显示待确认的数量。</p></details>
+          </section>
+
+          <section data-settings-panel="agent" hidden>
+            <div class="fd-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+                <h2 style="margin:0;color:var(--text);font-size:15px">Agent 扫描</h2>
+                <button class="fd-button" type="button">重新扫描</button>
+              </div>
+              <p class="fd-state-line" style="margin-top:8px">扫描已配置的 bin 路径，2 秒握手判三态：没找到 / 起不来 / 能用。不代装、不查安装环境。</p>
+              <div style="overflow-x:auto;margin-top:12px"><table>
+                <thead><tr><th scope="col">Agent</th><th scope="col">状态</th><th scope="col">路径 / 说明</th></tr></thead>
+                <tbody>
+                  <tr><td>dsh</td><td><span class="fd-status on"><i class="fd-status-dot"></i>能用</span></td><td><code>/usr/local/bin/dsh</code></td></tr>
+                  <tr><td>codex</td><td><span class="fd-status bad"><i class="fd-status-dot"></i>起不来</span></td><td><code>/opt/codex/bin</code> 2 秒握手超时</td></tr>
+                  <tr><td>claude</td><td><span class="fd-status"><i class="fd-status-dot"></i>没找到</span></td><td>可手填 bin 路径后重新扫描</td></tr>
+                </tbody></table></div>
+            </div>
+          </section>
+
+          <section data-settings-panel="library" hidden>
+            <div class="fd-card" style="margin-bottom:12px">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+                <h2 style="margin:0;color:var(--text);font-size:15px">资源库</h2>
+                <button class="fd-button fd-button--primary" type="button" id="btn-new-resource" data-field="new-resource">+ 新增资源</button>
+              </div>
+              <p style="color:var(--muted);margin:6px 0 0">凭证只显示指纹，原文保存在 Hub 本地。</p>
+              <ul class="fd-settings__metrics">
+                <li class="fd-settings__metric"><span class="fd-settings__metric-label">provider</span><strong class="fd-settings__metric-value num">2</strong></li>
+                <li class="fd-settings__metric"><span class="fd-settings__metric-label">MCP</span><strong class="fd-settings__metric-value num">1</strong></li>
+                <li class="fd-settings__metric"><span class="fd-settings__metric-label">skill</span><strong class="fd-settings__metric-value num">3</strong></li>
+                <li class="fd-settings__metric"><span class="fd-settings__metric-label">config</span><strong class="fd-settings__metric-value num">1</strong></li>
+              </ul>
+              <div style="overflow-x:auto"><table>
+                <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">详情</th><th scope="col">凭证指纹</th><th scope="col">操作</th></tr></thead>
+                <tbody id="resource-rows">
+                  <tr data-resource-id="prov_openai"><td>OpenAI 主</td><td>provider</td><td>openai · api.openai.com</td><td><code>sha256:9f2c…a41d</code></td>
+                    <td><button class="fd-button fd-button--quiet" type="button" data-edit-resource>编辑 / 重填凭证</button> <button class="fd-button fd-button--quiet fd-button--danger" type="button" data-del-resource>删除</button></td></tr>
+                  <tr data-resource-id="mcp_fs"><td>文件系统 MCP</td><td>MCP</td><td>stdio · npx fs-mcp</td><td><code>—</code></td>
+                    <td><button class="fd-button fd-button--quiet" type="button" data-edit-resource>编辑 / 重填凭证</button> <button class="fd-button fd-button--quiet fd-button--danger" type="button" data-del-resource>删除</button></td></tr>
+                </tbody></table></div>
+            </div>
+            <div class="fd-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+                <h2 style="margin:0;color:var(--text);font-size:15px">环境档</h2>
+                <button class="fd-button" type="button" id="btn-new-profile" data-field="new-profile">+ 新增环境档</button>
+              </div>
+              <div style="overflow-x:auto;margin-top:12px"><table>
+                <thead><tr><th scope="col">项目</th><th scope="col">环境档</th><th scope="col">MCP 数</th><th scope="col">skill 数</th><th scope="col">绑定状态</th><th scope="col">操作</th></tr></thead>
+                <tbody><tr><td>Foundry Core</td><td>默认档</td><td class="num">1</td><td class="num">2</td><td>已绑定</td>
+                  <td><button class="fd-button fd-button--quiet" type="button">编辑</button></td></tr></tbody></table></div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 任务详情抽屉 -->
+<div class="fd-backdrop" id="drawer-backdrop" hidden></div>
+<aside class="fd-drawer" id="task-drawer" role="dialog" aria-modal="true" aria-label="任务详情" hidden>
+  <div class="fd-drawer__head"><h2 id="drawer-title">任务详情</h2>
+    <button class="fd-button fd-button--quiet" type="button" id="drawer-close" aria-label="关闭任务详情">×</button></div>
+  <div data-page="task-detail">
+    <p id="drawer-prompt" style="color:var(--body)"></p>
+    <dl class="fd-task-detail__facts">
+      <dt>验收说明</dt><dd id="drawer-acceptance"></dd>
+      <dt>状态</dt><dd id="drawer-state"></dd>
+      <dt>固定目录</dt><dd><code>mac-mini → /srv/foundry</code></dd>
+      <dt>物化路径</dt><dd><code>.fd/tasks/t-run-01/</code></dd>
+    </dl>
+    <p class="fd-task__failure" id="drawer-failure" hidden></p>
+    <h3 style="color:var(--text);margin:16px 0 8px">执行记录</h3>
+    <div id="drawer-executions"><p class="fd-empty">暂无执行记录 — 派发后这里会出现每次执行。</p></div>
+    <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
+      <button class="fd-button fd-button--primary" type="button" id="drawer-assign">派发到设备</button>
+      <button class="fd-button" type="button" id="drawer-retry">重试（换条件）</button>
+      <button class="fd-button" type="button" id="drawer-demote">退回待办</button>
+    </div>
+  </div>
+</aside>
+
+<!-- 资源抽屉（原型：provider 表单） -->
+<aside class="fd-drawer" id="resource-drawer" role="dialog" aria-modal="true" aria-label="资源" hidden style="z-index:42">
+  <div class="fd-drawer__head"><h2 id="resource-title">新增资源</h2>
+    <button class="fd-button fd-button--quiet" type="button" id="resource-close">关闭</button></div>
+  <div class="fd-tabs" role="tablist" aria-label="资源类型">
+    <button class="fd-tab" role="tab" data-kind="provider" aria-selected="true">provider</button>
+    <button class="fd-tab" role="tab" data-kind="mcp" aria-selected="false">MCP</button>
+    <button class="fd-tab" role="tab" data-kind="skill" aria-selected="false">skill</button>
+    <button class="fd-tab" role="tab" data-kind="config" aria-selected="false">config</button>
+  </div>
+  <form id="resource-form">
+    <div class="fd-field"><label class="fd-label" for="res-name">名称</label><input id="res-name" class="fd-input" data-field="resource-name"></div>
+    <div id="res-provider-fields">
+      <div class="fd-field"><label class="fd-label" for="res-kind">类型（如 openai）</label><input id="res-kind" class="fd-input" data-field="resource-provider-kind"></div>
+      <div class="fd-field"><label class="fd-label" for="res-base">base_url</label><input id="res-base" class="fd-input" data-field="resource-base-url"></div>
+      <div class="fd-field"><label class="fd-label" for="res-model">default_model（可选）</label><input id="res-model" class="fd-input" data-field="resource-default-model"></div>
+      <div class="fd-field"><label class="fd-label" for="res-secret" id="res-secret-label">secret（可选，仅输入一次）</label><input id="res-secret" class="fd-input" type="password" autocomplete="off" data-field="resource-secret"></div>
+      <p class="fd-state-line">编辑时留空 secret = 不改已保存的凭证。</p>
+    </div>
+    <p class="fd-error" role="alert" id="resource-error" hidden></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+      <button class="fd-button" type="button" id="resource-cancel">取消</button>
+      <button class="fd-button fd-button--primary" type="submit" data-field="submit-resource">保存资源</button>
+    </div>
+  </form>
+</aside>
+
+<!-- 快捷键帮助 -->
+<div class="fd-backdrop" id="help-backdrop" hidden></div>
+<aside class="fd-drawer" id="help-drawer" role="dialog" aria-label="快捷键" hidden style="z-index:43">
+  <div class="fd-drawer__head"><h2>快捷键</h2><button class="fd-button fd-button--quiet" type="button" id="help-close">关闭</button></div>
+  <dl class="fd-task-detail__facts">
+    <dt><span class="kbd">g</span> <span class="kbd">h</span></dt><dd>首页</dd>
+    <dt><span class="kbd">g</span> <span class="kbd">p</span></dt><dd>项目</dd>
+    <dt><span class="kbd">g</span> <span class="kbd">s</span></dt><dd>设置</dd>
+    <dt><span class="kbd">⌘K</span></dt><dd>聚焦搜索</dd>
+    <dt><span class="kbd">Esc</span></dt><dd>关闭抽屉</dd>
+    <dt><span class="kbd">?</span></dt><dd>本帮助</dd>
+  </dl>
+</aside>
+
+<div class="fd-visually-hidden" role="status" id="live"></div>
+
+<script>
+const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
+const live=$('#live');
+function say(t){live.textContent=t}
+function showView(key){
+  $$('.view').forEach(v=>v.hidden=v.dataset.view!==key);
+  $$('[data-nav]').forEach(a=>a.classList.toggle('is-active',a.dataset.nav===key));
+  location.hash='#/'+key;
+}
+/* 路由：hash + g 序列 */
+$$('[data-nav]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();showView(a.dataset.nav)}));
+window.addEventListener('hashchange',()=>{const k=(location.hash.replace('#/','')||'home');if(['home','project','settings'].includes(k))showView(k)});
+let gPending=false,gTimer=0;
+document.addEventListener('keydown',e=>{
+  const tag=(e.target.tagName||'').toUpperCase(); const typing=['INPUT','TEXTAREA','SELECT'].includes(tag)||e.target.isContentEditable;
+  if(e.key==='Escape'){closeAllDrawers();return}
+  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();$('#fd-search').focus();return}
+  if(typing) return;
+  if(e.key==='?'){$('#help-backdrop').hidden=false;$('#help-drawer').hidden=false;return}
+  if(!gPending&&e.key==='g'){gPending=true;clearTimeout(gTimer);gTimer=setTimeout(()=>gPending=false,1000);return}
+  if(gPending){gPending=false;const map={h:'home',p:'project',s:'settings'};if(map[e.key])showView(map[e.key])}
+});
+$('#fd-search').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('#fd-home-prompt').focus();showView('home')}});
+/* 主题循环 dark->eye->light */
+$('#fd-theme-toggle').addEventListener('click',()=>{
+  const order=['dark','eye','light'],cur=document.documentElement.dataset.theme||'dark';
+  const next=order[(order.indexOf(cur)+1)%order.length];document.documentElement.dataset.theme=next;say('主题：'+next);
+});
+$('#fd-direct-chat').addEventListener('click',e=>{e.preventDefault();showView('home');$('#fd-home-prompt').focus()});
+$('#home-direct').addEventListener('click',()=>{$('#fd-home-prompt').focus();say('直接进对话：输入后回车')});
+$('#fd-shortcuts-open').addEventListener('click',()=>{$('#help-backdrop').hidden=false;$('#help-drawer').hidden=false});
+$('#help-close').addEventListener('click',closeAllDrawers);
+$('#help-backdrop').addEventListener('click',closeAllDrawers);
+/* 首页派活：/项目名 解析与错误直给 */
+$('#home-composer').addEventListener('submit',e=>{
+  e.preventDefault();
+  const raw=$('#fd-home-prompt').value.trim(), err=$('#home-draft-error');
+  if(raw===''){err.hidden=false;err.textContent='还没写要做的事 — 在任务框里写一句话，或输入 /项目名 指定项目。';$('#fd-home-prompt').focus();return}
+  let project='未归入项目 / 草稿', text=raw;
+  const m=raw.match(/^\/(\S+)\s+(.+)$/s);
+  if(m){const known=['Foundry Core','官网改版'];
+    const hit=known.find(k=>k.toLowerCase()===m[1].toLowerCase())||known.find(k=>k.replace(/\s+/g,'-').toLowerCase()===m[1].toLowerCase());
+    if(!hit){err.hidden=false;err.textContent='项目「'+m[1]+'」不存在 — 先到项目页新建，或从下拉里选。';return}
+    project=hit;text=m[2];
+  }
+  err.hidden=true; say('已创建到「'+project+'」：'+text); $('#fd-home-prompt').value='';
+  $('#home-opened').hidden=false; $('#home-opened').textContent='已创建任务到「'+project+'」：'+text+'（原型不落库）';
+});
+$$('[data-open-session]').forEach(b=>b.addEventListener('click',()=>{
+  const el=$('#home-opened');el.hidden=false;el.textContent='打开对话：'+b.querySelector('.fd-home__card-title,span')?.textContent+'（原型）';
+}));
+/* 项目：表单切换 / 归档两段 / 项目行 */
+function toggleForm(id){['#new-project-form','#new-task-form'].forEach(f=>$(f).hidden=f!==id)}
+$('#btn-new-project').addEventListener('click',()=>toggleForm('#new-project-form'));
+$('#btn-new-task').addEventListener('click',()=>toggleForm('#new-task-form'));
+$$('[data-close-form]').forEach(b=>b.addEventListener('click',()=>toggleForm(null)));
+$('#new-project-form').addEventListener('submit',e=>{e.preventDefault();const n=$('#fd-project-name').value.trim();if(!n){say('请填写项目名称');return}
+  const row=document.createElement('button');row.className='fd-proj-row';row.type='button';row.dataset.project=n;
+  row.innerHTML='<strong></strong><span class="meta">刚刚创建</span>';row.querySelector('strong').textContent=n;
+  $('#project-list').appendChild(row);bindProjectRows();toggleForm(null);say('项目已创建：'+n)});
+$('#new-task-form').addEventListener('submit',e=>{e.preventDefault();const t=$('#fd-task-title').value.trim();if(!t){say('请填写标题');return}
+  toggleForm(null);say('任务已创建：'+t)});
+let archiveArmed=false;
+$('#btn-archive').addEventListener('click',()=>{
+  if(!archiveArmed){archiveArmed=true;const b=$('#btn-archive');b.textContent='确认归档？';b.classList.add('fd-button--danger');
+    $('#archive-hint').textContent='再点一次确认归档；点别处不归档。';return}
+  archiveArmed=false;$('#btn-archive').textContent='归档项目';$('#btn-restore').hidden=false;say('项目已归档（原型）');
+});
+function bindProjectRows(){$$('.fd-proj-row').forEach(r=>r.onclick=()=>{
+  $$('.fd-proj-row').forEach(x=>x.classList.toggle('is-active',x===r));
+  $('#board-title').textContent=r.querySelector('strong').textContent+' · 任务看板'; say('已切换项目')})}
+bindProjectRows();
+/* 任务详情抽屉 */
+const TASKS={
+  t1:{title:'修 session/resume 导入',prompt:'用 session/list + session/resume 导入已有会话，不读私有数据库、不回放历史。',acc:'resume 后会话出现在列表，不回放历史',state:'待办',fail:'',exec:[]},
+  t2:{title:'补 PUT 路由测试',prompt:'扩展资源编辑链路测试。',acc:'编辑资源后指纹不变',state:'待办',fail:'',exec:[]},
+  t3:{title:'跑全量覆盖率门禁',prompt:'mise exec -- cargo llvm-cov + 前端 100% 行覆盖。',acc:'Rust 与前端行覆盖率 100%',state:'在跑',fail:'',exec:[['exec-run-01','在跑','mac-mini · /srv/foundry/.fd/tasks/t-run-01']]},
+  t4:{title:'检查三主题顶栏满宽',prompt:'三主题逐页截图留痕。',acc:'顶栏 width = 视口宽，无横向溢出',state:'待验收',fail:'',exec:[['exec-rev-01','待验收','—']]},
+  t5:{title:'官网构建失败',prompt:'构建后打开首页应见品牌区。',acc:'构建产物可打开首页',state:'失败',fail:'vite: 未找到 FD_WEB_DIST 嵌入目录 — 检查构建配置后重试。',exec:[['exec-fail-01','失败','构建日志已附在执行记录']]},
+  t6:{title:'三主题逐页验收留痕',prompt:'已完成并截图留存。',acc:'11 张截图 + 每页三行结论',state:'已完成',fail:'',exec:[['exec-done-01','已完成','browser/ 目录']]}
+};
+function openTask(id){
+  const t=TASKS[id]; if(!t) return;
+  $('#drawer-title').textContent=t.title; $('#drawer-prompt').textContent=t.prompt;
+  $('#drawer-acceptance').textContent=t.acc; $('#drawer-state').textContent=t.state;
+  const f=$('#drawer-failure'); f.hidden=!t.fail; f.textContent=t.fail;
+  $('#drawer-executions').innerHTML=t.exec.length? t.exec.map(x=>'<p><code>'+x[0]+'</code> · '+x[1]+'<br><span style="color:var(--muted)">'+x[2]+'</span></p>').join('') : '<p class="fd-empty">暂无执行记录 — 派发后这里会出现每次执行。</p>';
+  $('#drawer-backdrop').hidden=false; $('#task-drawer').hidden=false; $('#drawer-close').focus();
+}
+function closeAllDrawers(){
+  ['#task-drawer','#resource-drawer','#help-drawer'].forEach(s=>$(s).hidden=true);
+  ['#drawer-backdrop','#help-backdrop'].forEach(s=>$(s).hidden=true);
+}
+$$('[data-open-task]').forEach(b=>b.addEventListener('click',()=>openTask(b.dataset.openTask)));
+$('#drawer-close').addEventListener('click',closeAllDrawers);
+$('#drawer-backdrop').addEventListener('click',closeAllDrawers);
+$('#drawer-assign').addEventListener('click',()=>say('派发请求已记录（原型不落库）：按能力硬过滤选设备，过滤为空会停下说明'));
+$('#drawer-retry').addEventListener('click',()=>say('重试必须换条件：失败原因已在上方，改条件后再试'));
+$('#drawer-demote').addEventListener('click',()=>say('已退回待办（原型）'));
+/* 设置分区 */
+$$('[data-settings-tab]').forEach(b=>b.addEventListener('click',()=>{
+  $$('[data-settings-tab]').forEach(x=>x.setAttribute('aria-current',x===b?'true':'false'));
+  $$('[data-settings-panel]').forEach(p=>p.hidden=p.dataset.settingsPanel!==b.dataset.settingsTab);
+}));
+$('#btn-join').addEventListener('click',()=>say('接入新设备：Hub 会给出一次性 join 命令，在设备上粘贴执行即可'));
+/* 资源抽屉 */
+function openResource(edit){
+  $('#resource-title').textContent=edit?'编辑资源（留空 secret = 不改凭证）':'新增资源';
+  $('#res-secret-label').textContent=edit?'新 secret（可选，留空不改）':'secret（可选，仅输入一次）';
+  $('#resource-drawer').hidden=false; $('#drawer-backdrop').hidden=false;
+}
+$('#btn-new-resource').addEventListener('click',()=>openResource(false));
+$$('[data-edit-resource]').forEach(b=>b.addEventListener('click',()=>openResource(true)));
+$('#resource-close').addEventListener('click',closeAllDrawers);
+$('#resource-cancel').addEventListener('click',closeAllDrawers);
+$$('[data-kind]').forEach(b=>b.addEventListener('click',()=>{
+  $$('[data-kind]').forEach(x=>x.setAttribute('aria-selected',x===b?'true':'false'));
+  say('资源类型：'+b.dataset.kind+'（原型仅完整演示 provider 表单）');
+}));
+$('#resource-form').addEventListener('submit',e=>{
+  e.preventDefault();const err=$('#resource-error');
+  if(!$('#res-name').value.trim()||!$('#res-base').value.trim()){err.hidden=false;err.textContent='请填写名称与 base_url。';return}
+  err.hidden=true;closeAllDrawers();say('资源已保存（原型不落库）');
+});
+let pendingDel=null;
+$$('[data-del-resource]').forEach(b=>b.addEventListener('click',()=>{
+  const tr=b.closest('tr');
+  if(pendingDel!==tr){pendingDel=tr;b.textContent='确认删除';return}
+  pendingDel=null;tr.remove();say('资源已删除（原型）');
+}));
+$('#btn-new-profile').addEventListener('click',()=>say('新增环境档：先选项目，再选 agent / provider / MCP / skill'));
+/* 入口 */
+const start=(location.hash.replace('#/','')||'home'); showView(['home','project','settings'].includes(start)?start:'home');
+</script>
+</body>
+</html>

@@ -11,17 +11,58 @@ body,
   margin: 0;
 }
 
+/* Native controls (select popup, scrollbars) follow the live theme instead
+   of the OS light chrome in dark/eye themes. */
+:root {
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='eye'] {
+  color-scheme: dark;
+}
+
+/* Thin themed scrollbars everywhere a region scrolls (board columns, the
+   task drawer, selects). WebKit's native <select> popup list still cannot be
+   styled; see the select rules below for what can be themed. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--fd-border-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  border-radius: var(--fd-radius);
+  background: var(--fd-border-strong);
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--fd-text-muted);
+}
+
 body {
   background: var(--fd-bg);
   color: var(--fd-text-body);
-  font-family: var(--fd-font-mono);
+  font-family: var(--fd-font-sans);
+  font-variant-numeric: tabular-nums;
   font-size: var(--fd-font-md);
   line-height: var(--fd-line-md);
 }
 
-/* The signed-in workspace is a full-height app frame: the topbar sits at the
-   very top and the page area below it scrolls. Centring it (as the login
-   card is) leaves a dead band above the topbar on tall screens. */
+/* The signed-in workspace is a full-height app frame: the siderail
+   sits at the left edge and the main column scrolls beside it. Centring it
+   (as the login card is) leaves a dead band at the top on tall screens. */
 .fd-shell {
   display: grid;
   gap: 0;
@@ -33,9 +74,9 @@ body {
 /* 登录页面不再垂直居中：卡片在顶部区域有一定留白，避免顶部过大空白；
    只保留水平居中，与大屏下的登录卡片比例一致。 */
 .fd-shell--login {
-  justify-self: center;
-  max-width: 120ch;
-  margin: 0 auto;
+  /* Full viewport width: never constrain the shell inside the login layout to
+     a card-sized column. The card itself stays centred via .fd-card--login. */
+  width: 100%;
   padding-top: var(--fd-space-6);
 }
 
@@ -57,7 +98,7 @@ body {
   width: min(380px, 100%);
 }
 
-/* 顶栏已有品牌标记，登录卡只留标题，避免同一屏重复 Foundry 标识。 */
+/* 品牌字标只在登录面出现一次，登录卡只留标题，避免同一屏重复标识。 */
 .fd-card__brand {
   display: flex;
   align-items: center;
@@ -173,6 +214,28 @@ body {
   cursor: not-allowed;
 }
 
+/* Native <select>: the closed control follows the theme tokens, and the
+   popup options inherit surface/text colours under color-scheme. Chromium
+   still renders the popup list with OS chrome and its scrollbar cannot be
+   themed, so the widget stays native rather than a custom dropdown. */
+select.fd-input {
+  color-scheme: inherit;
+}
+
+select.fd-input option {
+  background: var(--fd-surface-raised);
+  color: var(--fd-text);
+}
+
+select.fd-input option:checked {
+  background: var(--fd-accent-soft);
+  color: var(--fd-text);
+}
+
+select.fd-input option:disabled {
+  color: var(--fd-text-faint);
+}
+
 /* Password fields reserve space for the inline eye toggle so revealing the
    value never shifts the submit row or the card width. */
 .fd-password-field {
@@ -253,13 +316,12 @@ body {
 .fd-button--primary {
   border-color: var(--fd-accent);
   background: var(--fd-accent);
-  color: var(--fd-bg);
+  color: var(--fd-accent-on);
   font-weight: var(--fd-font-weight-strong);
 }
 
 .fd-button--primary:hover {
-  background: var(--fd-accent);
-  filter: brightness(1.08);
+  background: var(--fd-accent-press);
 }
 
 .fd-button:focus-visible {
@@ -268,8 +330,8 @@ body {
 }
 
 .fd-button:active {
-  background: var(--fd-accent);
-  color: var(--fd-bg);
+  background: var(--fd-accent-press);
+  color: var(--fd-accent-on);
   transform: translateY(1px);
 }
 
@@ -369,20 +431,6 @@ body {
   font-family: var(--fd-font-mono);
 }
 
-/* Status/error banners own their title and body; colour is never the only cue. */
-.fd-banner {
-  display: grid;
-  gap: var(--fd-space-3);
-  border: var(--fd-border-width) solid var(--fd-border);
-  border-radius: var(--fd-radius);
-  background: var(--fd-surface);
-  padding: var(--fd-space-4);
-}
-
-.fd-banner--danger {
-  border-color: var(--fd-danger);
-}
-
 .fd-button--danger {
   border-color: var(--fd-danger);
   color: var(--fd-danger);
@@ -397,25 +445,6 @@ body {
 .fd-button--danger:focus-visible {
   outline: var(--fd-accent-border-width) solid var(--fd-focus-ring);
   outline-offset: var(--fd-accent-border-width);
-}
-
-.fd-banner__title {
-  margin: 0;
-  font-size: var(--fd-font-lg);
-  line-height: var(--fd-line-lg);
-  font-weight: var(--fd-font-weight-strong);
-}
-
-.fd-banner__body {
-  display: grid;
-  gap: var(--fd-space-3);
-}
-
-.fd-banner__line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--fd-space-2) var(--fd-space-3);
 }
 
 .fd-command {
@@ -700,7 +729,7 @@ body {
   }
 }
 
-/* Page actions for the signed-in view: 刷新 / 改密 / 登出 share one topbar
+/* Page actions for the signed-in view: 刷新 / 改密 / 登出 share one siderail
    action group across all authenticated pages. */
 .fd-actions {
   display: flex;
@@ -773,184 +802,171 @@ body {
   background: var(--fd-bg);
 }
 
-/* Page-level shell: top bar owns global actions, side nav owns navigation,
-   and the main panel owns the current page. This is structural, not decoration. */
-/* App frame: topbar pinned to the top edge, nav column and page area filling
-   the rest of the viewport and scrolling on their own. */
-.fd-workspace {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  height: 100vh;
-  overflow: hidden;
+/* Shell: a fixed left rail owns brand, jump-to-page search, the three
+   product destinations and account actions (DESIGN.md §2). Page content
+   fills the remaining column and keeps its own 1080px reading width. */
+.fd-app {
+  display: flex;
+  align-items: stretch;
+  min-height: 100vh;
+  min-width: 0;
 }
 
-.fd-topbar {
+.fd-app__main {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.fd-siderail {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex: none;
+  flex-direction: column;
   gap: var(--fd-space-4);
-  padding: var(--fd-space-3) var(--fd-space-4);
-  border-bottom: var(--fd-border-width) solid var(--fd-border);
+  width: var(--fd-sidebar-width);
+  height: 100vh;
+  overflow-y: auto;
+  padding: var(--fd-space-4);
+  border-right: var(--fd-border-width) solid var(--fd-border);
+  background: var(--fd-bg-sunken);
 }
 
-.fd-brand {
-  display: flex;
+.fd-siderail__brand {
+  display: inline-flex;
+  flex: none;
   align-items: center;
   gap: var(--fd-space-2);
   color: var(--fd-text);
-}
-
-.fd-brand__mark {
-  flex: none;
-  color: var(--fd-accent);
-}
-
-.fd-brand__name {
-  font-size: var(--fd-font-lg);
-  line-height: var(--fd-line-lg);
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
   font-weight: var(--fd-font-weight-strong);
-  letter-spacing: -0.01em;
+  letter-spacing: 0.08em;
 }
 
-/* The stage label is a subtitle, not a peer of the product name. */
-.fd-brand .fd-stage {
-  margin-left: var(--fd-space-1);
-  padding-left: var(--fd-space-3);
-  border-left: var(--fd-border-width) solid var(--fd-border);
+.fd-siderail__search {
+  position: relative;
+  display: block;
+  flex: none;
 }
 
-.fd-stage {
-  color: var(--fd-text-muted);
+/* Visually hidden but still announced: the placeholder alone is not a label. */
+.fd-siderail__search-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.fd-siderail__search input {
+  width: 100%;
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface);
+  color: var(--fd-text-body);
+  font: inherit;
   font-size: var(--fd-font-sm);
   line-height: var(--fd-line-sm);
 }
 
-.fd-workspace__body {
-  display: grid;
-  grid-template-columns: var(--fd-sidebar-width) minmax(0, 1fr);
-  gap: var(--fd-space-4);
-  min-height: 0;
-  padding: 0;
-  overflow: hidden;
+.fd-siderail__search input::placeholder {
+  color: var(--fd-text-faint);
 }
 
-/* Sidebar: three stacked regions — projects, work scenes with their conversation
-   list, then device management and settings pinned to the bottom via
-   margin-top:auto. The bar owns its own scroll so a long conversation list never
-   pushes the theme switcher off-screen. */
-.fd-sidenav {
+.fd-siderail__nav {
   display: flex;
   flex-direction: column;
-  gap: var(--fd-space-4);
-  min-height: 0;
-  padding: var(--fd-space-3) 0;
-  border-right: var(--fd-border-width) solid var(--fd-border);
-  background: var(--fd-bg-sunken);
-  overflow-y: auto;
+  gap: var(--fd-space-1);
 }
 
-.fd-sidenav__toggle {
-  align-self: flex-end;
-  margin: 0 var(--fd-space-2);
-  padding: 0 var(--fd-space-1);
-  border: var(--fd-border-width) solid var(--fd-border);
-  border-radius: var(--fd-radius-sm);
-  background: transparent;
+.fd-siderail__nav-link {
+  display: flex;
+  align-items: center;
+  gap: var(--fd-space-3);
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border-left: 2px solid transparent;
+  border-radius: var(--fd-radius);
   color: var(--fd-text-muted);
   font: inherit;
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
+  text-decoration: none;
+}
+
+.fd-siderail__nav-link svg,
+.fd-siderail__chat svg {
+  width: var(--fd-icon-size);
+  height: var(--fd-icon-size);
+  flex: none;
+}
+
+.fd-siderail__nav-link:hover {
+  background: var(--fd-surface);
+  color: var(--fd-text);
+}
+
+.fd-siderail__nav-link.is-active {
+  background: var(--fd-accent-soft);
+  color: var(--fd-text);
+}
+
+.fd-siderail__nav-label {
+  flex: 1;
+}
+
+.fd-siderail__keyhint {
+  font-family: var(--fd-font-mono);
   font-size: var(--fd-font-xs);
   line-height: var(--fd-line-xs);
-  cursor: pointer;
+  color: var(--fd-text-faint);
 }
 
-.fd-sidenav__toggle:hover {
-  color: var(--fd-text);
-  background: var(--fd-surface-raised);
-}
-
-.fd-sidenav__toggle:focus-visible {
+.fd-siderail__nav-link:focus-visible,
+.fd-siderail__chat:focus-visible,
+.fd-siderail__theme-toggle:focus-visible,
+.fd-siderail__help:focus-visible,
+.fd-siderail__search input:focus-visible,
+.fd-siderail__menu-trigger:focus-visible,
+.fd-siderail__menu-list button:focus-visible {
   outline: 2px solid var(--fd-focus-ring);
   outline-offset: 2px;
 }
 
-.fd-sidenav__empty {
-  margin: 0;
-  padding: 0 var(--fd-space-2);
-  color: var(--fd-text-faint);
-  font-size: var(--fd-font-xs);
-  line-height: var(--fd-line-xs);
-}
-
-.fd-sidenav__conversations {
+.fd-siderail__footer {
   display: grid;
-  gap: var(--fd-space-1);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-/* `agent @ device` rows are dense one-liners; the ellipsis keeps a long node
-   name from widening the whole column. */
-.fd-sidenav__conversation {
-  display: block;
-  width: 100%;
-  padding: var(--fd-space-1) var(--fd-space-3);
-  border: 0;
-  border-left: var(--fd-accent-border-width) solid transparent;
-  background: transparent;
-  color: var(--fd-text-muted);
-  font: inherit;
-  font-size: var(--fd-font-xs);
-  line-height: var(--fd-line-xs);
-  text-align: left;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  cursor: pointer;
-}
-
-.fd-sidenav__conversation:hover {
-  color: var(--fd-text);
-  background: var(--fd-surface-raised);
-}
-
-.fd-sidenav__conversation:focus-visible {
-  outline: 2px solid var(--fd-focus-ring);
-  outline-offset: -2px;
-}
-
-.fd-sidenav__group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--fd-space-1);
-}
-
-.fd-sidenav__group--bottom {
+  gap: var(--fd-space-2);
   margin-top: auto;
-  padding-top: var(--fd-space-3);
-  border-top: var(--fd-border-width) solid var(--fd-border);
 }
 
-.fd-sidenav__title {
-  margin: 0;
-  padding: 0 var(--fd-space-3);
-  color: var(--fd-text-muted);
-  font-size: var(--fd-font-xs);
-  line-height: var(--fd-line-xs);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-/* 32px rows with a 16px glyph: the rail reads as a list of destinations, not as
-   a column of letters. Radius + colour carry the active state, so the accent
-   rule on the left edge is gone (it stacked with the card border as two lines). */
-.fd-navitem {
+.fd-siderail__chat {
   display: flex;
   align-items: center;
-  gap: var(--fd-space-2);
-  width: 100%;
-  min-height: var(--fd-row-height);
+  gap: var(--fd-space-3);
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border-radius: var(--fd-radius);
+  color: var(--fd-accent);
+  font: inherit;
+  font-size: var(--fd-font-md);
+  line-height: var(--fd-line-md);
+  text-decoration: none;
+}
+
+.fd-siderail__chat:hover {
+  background: var(--fd-surface-raised);
+  color: var(--fd-accent-hover);
+}
+
+.fd-siderail__theme-toggle,
+.fd-siderail__help {
+  display: flex;
+  align-items: center;
+  gap: var(--fd-space-3);
+  padding: var(--fd-space-2) var(--fd-space-3);
   border: 0;
   border-radius: var(--fd-radius);
   background: transparent;
@@ -959,115 +975,85 @@ body {
   font-size: var(--fd-font-md);
   line-height: var(--fd-line-md);
   text-align: left;
-  padding: 0 var(--fd-space-2);
   cursor: pointer;
-  transition: background var(--fd-duration-base) var(--fd-ease), color var(--fd-duration-base) var(--fd-ease);
 }
 
-/* Collapsed rail: the icon stays, every label and title goes. Text is removed
-   from layout rather than made transparent so the rail keeps its width. */
-.fd-navitem__icon {
+.fd-siderail__theme-toggle:hover,
+.fd-siderail__help:hover {
+  background: var(--fd-surface);
+  color: var(--fd-text);
+}
+
+.fd-siderail__help kbd {
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  color: var(--fd-text-faint);
+}
+
+.fd-siderail__menu {
+  position: relative;
   flex: none;
-  width: var(--fd-icon-size);
-  height: var(--fd-icon-size);
-  color: inherit;
 }
 
-.fd-workspace[data-collapsed='true'] .fd-workspace__body {
-  grid-template-columns: var(--fd-sidebar-width-collapsed) minmax(0, 1fr);
-  gap: 0;
-}
-
-.fd-workspace[data-collapsed='true'] .fd-sidenav__title,
-.fd-workspace[data-collapsed='true'] .fd-sidenav__empty,
-.fd-workspace[data-collapsed='true'] .fd-sidenav__conversations,
-.fd-workspace[data-collapsed='true'] .fd-navitem__label,
-.fd-workspace[data-collapsed='true'] .fd-themes {
-  display: none;
-}
-
-.fd-workspace[data-collapsed='true'] .fd-navitem {
-  justify-content: center;
-  padding-inline: 0;
-}
-
-.fd-workspace[data-collapsed='true'] .fd-sidenav__toggle {
-  align-self: center;
-  margin-inline: 0;
-}
-
-.fd-navitem:hover {
-  color: var(--fd-text);
-  background: var(--fd-surface-raised);
-}
-
-.fd-navitem:focus-visible {
-  outline: 2px solid var(--fd-accent);
-  outline-offset: 2px;
-}
-
-.fd-navitem--active {
-  color: var(--fd-text);
-  background: var(--fd-surface-raised);
-  font-weight: var(--fd-font-weight-medium);
-}
-
-/* Segmented theme switch. Each option is a real button with aria-pressed, so the
-   active theme is exposed to assistive tech, not only by colour. */
-.fd-themes {
-  display: grid;
-  grid-auto-flow: column;
-  gap: var(--fd-border-width);
-  margin: var(--fd-space-2) var(--fd-space-3) 0;
+.fd-siderail__menu-trigger {
+  display: block;
+  padding: var(--fd-space-1) var(--fd-space-2);
   border: var(--fd-border-width) solid var(--fd-border);
-  border-radius: var(--fd-radius);
-  background: var(--fd-border);
-  overflow: hidden;
-}
-
-.fd-themes__option {
-  border: 0;
+  border-radius: var(--fd-radius-sm);
   background: var(--fd-surface);
   color: var(--fd-text-muted);
   font: inherit;
   font-size: var(--fd-font-xs);
   line-height: var(--fd-line-xs);
-  padding: var(--fd-space-1) 0;
   cursor: pointer;
-  transition: background var(--fd-duration-fast) var(--fd-ease);
+  list-style: none;
 }
 
-.fd-themes__option:hover {
-  color: var(--fd-text);
+.fd-siderail__menu-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.fd-siderail__menu-list {
+  position: absolute;
+  bottom: calc(100% + var(--fd-space-1));
+  left: 0;
+  z-index: 20;
+  display: grid;
+  gap: 0;
+  min-width: 11rem;
+  padding: var(--fd-space-1);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
   background: var(--fd-surface-raised);
+  box-shadow: var(--fd-shadow-raised);
 }
 
-.fd-themes__option:focus-visible {
-  outline: 2px solid var(--fd-focus-ring);
-  outline-offset: -2px;
+.fd-siderail__menu-list button {
+  padding: var(--fd-space-1) var(--fd-space-2);
+  border: 0;
+  border-radius: var(--fd-radius-sm);
+  background: transparent;
+  color: var(--fd-text-muted);
+  font: inherit;
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  text-align: left;
+  cursor: pointer;
 }
 
-.fd-themes__option[aria-pressed='true'] {
-  color: var(--fd-bg);
-  background: var(--fd-accent);
-  font-weight: var(--fd-font-weight-strong);
+.fd-siderail__menu-list button:hover:not(:disabled) {
+  background: var(--fd-surface);
+  color: var(--fd-text);
 }
 
-/* Login has no nav column, so it keeps the shared slot with its own padding. */
-.fd-workspace__main {
-  min-width: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  /* 主区比侧栏亮一档：读内容的地方是"工作台"，导航是"墙"。 */
-  background: var(--fd-bg);
+.fd-siderail__menu-list button:disabled {
+  color: var(--fd-accent);
+  cursor: default;
 }
 
-.fd-workspace > .fd-workspace__main {
-  padding: var(--fd-space-5) var(--fd-space-5) var(--fd-space-6);
-}
-
-/* 版心：内容在一列里读，不随显示器横向拉伸到 4K 宽。
-   margin-inline:auto 让宽屏下左右留白对称，窄屏下自动退化成全宽。 */
+/* 版心：所有页面共用一条宽度与留白规则。
+   宽屏下内容居中并保留横向内边距，窄屏下自动退化成全宽。 */
 .fd-page {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -1075,6 +1061,15 @@ body {
   width: 100%;
   max-width: var(--fd-content-max);
   margin-inline: auto;
+  padding: var(--fd-space-5) var(--fd-space-6) var(--fd-space-7);
+  align-self: start;
+  align-content: start;
+}
+
+@media (max-width: 900px) {
+  .fd-page {
+    padding-inline: var(--fd-space-4);
+  }
 }
 
 /* Grid items must be allowed to shrink below their content's min-content size,
@@ -1131,65 +1126,182 @@ body {
 }
 
 @media (max-width: 720px) {
-  .fd-workspace__body {
-    grid-template-columns: minmax(0, 1fr);
+  .fd-app {
+    flex-direction: column;
   }
 
-  .fd-sidenav {
+  .fd-siderail {
+    position: static;
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--fd-space-3);
-    padding: 0 0 var(--fd-space-3);
+    gap: var(--fd-space-2) var(--fd-space-3);
+    width: 100%;
+    height: auto;
+    padding: var(--fd-space-3) var(--fd-space-4);
     border-right: 0;
     border-bottom: var(--fd-border-width) solid var(--fd-border);
-    background: transparent;
   }
 
-  .fd-sidenav__group {
+  .fd-siderail__brand {
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+
+  .fd-siderail__search,
+  .fd-siderail__keyhint {
+    display: none;
+  }
+
+  .fd-siderail__nav {
     flex-direction: row;
     flex-wrap: wrap;
+    gap: var(--fd-space-2);
+  }
+
+  .fd-siderail__nav-link {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .fd-siderail__nav-label {
+    flex: none;
+  }
+
+  .fd-siderail__footer {
+    display: flex;
     align-items: center;
-    gap: var(--fd-space-1);
-  }
-
-  /* Nothing is "pinned to the bottom" once the bar is horizontal. */
-  .fd-sidenav__group--bottom {
+    gap: var(--fd-space-2);
     margin-top: 0;
-    padding-top: 0;
-    border-top: 0;
+    margin-left: auto;
   }
 
-  .fd-sidenav__title {
-    padding: 0;
+  .fd-siderail__theme-toggle,
+  .fd-siderail__help {
+    flex: none;
+    white-space: nowrap;
   }
 
-  .fd-themes {
-    margin: 0;
+  .fd-siderail__chat {
+    flex: none;
+    white-space: nowrap;
   }
 
-  /* A 100vh frame with a wrapped nav leaves almost no room for the page. */
-  .fd-workspace {
-    height: auto;
-    overflow: visible;
+  .fd-siderail__chat span {
+    display: none;
   }
 
-  .fd-workspace__body {
-    overflow: visible;
-  }
-
-  .fd-workspace__main {
-    overflow: visible;
+  .fd-siderail__menu-list {
+    top: calc(100% + var(--fd-space-1));
+    right: 0;
+    bottom: auto;
+    left: auto;
   }
 }
 
-/* Conversation workspace: one event stream, tool calls as inline cards. */
+/* Conversation workspace: session list, event stream and local permission
+   panel are three columns; the right column collapses first on narrow screens. */
 .fd-conversation-page {
   display: grid;
   gap: var(--fd-space-5);
   width: 100%;
   max-width: var(--fd-content-max);
   margin-inline: auto;
+  padding-inline: var(--fd-space-6);
+  align-content: start;
+  align-self: stretch;
+}
+
+@media (max-width: 900px) {
+  .fd-conversation-page {
+    padding-inline: var(--fd-space-4);
+  }
+}
+
+.fd-chat-shell {
+  grid-template-columns: 260px minmax(0, 1fr) 240px;
+  gap: var(--fd-space-4);
+  align-items: stretch;
+  height: 100%;
+  min-height: 0;
+}
+
+.fd-chat-shell__sessions,
+.fd-chat-shell__permissions {
+  min-width: 0;
+  padding: var(--fd-space-3);
+  border: var(--fd-border-width) solid var(--fd-border);
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface);
+}
+
+.fd-chat-shell__sessions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fd-space-2);
+  margin-bottom: var(--fd-space-2);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  letter-spacing: 0.06em;
+}
+
+.fd-chat-shell__session-list {
+  display: grid;
+  gap: var(--fd-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fd-chat-shell__session-list a {
+  display: block;
+  padding: var(--fd-space-1) var(--fd-space-2);
+  border-left: var(--fd-accent-border-width) solid transparent;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fd-chat-shell__session-list a:hover,
+.fd-chat-shell__session-list a[aria-current='page'] {
+  border-left-color: var(--fd-accent);
+  color: var(--fd-text);
+  background: var(--fd-surface-raised);
+}
+
+.fd-chat-shell__main {
+  min-width: 0;
+}
+
+.fd-chat-shell__permissions .fd-permissions {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+@media (max-width: 1100px) {
+  .fd-chat-shell {
+    grid-template-columns: 220px minmax(0, 1fr);
+  }
+
+  .fd-chat-shell__permissions {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .fd-chat-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fd-chat-shell__sessions {
+    order: -1;
+  }
 }
 
 .fd-conversation__new {
@@ -1212,6 +1324,7 @@ body {
   flex-direction: column;
   gap: var(--fd-space-3);
   min-height: 0;
+  align-self: stretch;
 }
 
 .fd-conversation__session {
@@ -1398,7 +1511,7 @@ body {
 .fd-project__form-row,
 .fd-task__form-row {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1.4fr) auto;
   gap: var(--fd-space-3);
   align-items: end;
 }
@@ -1409,6 +1522,24 @@ body {
 
 .fd-project__submit {
   white-space: nowrap;
+}
+
+.fd-project__code-toggle {
+  display: grid;
+  gap: var(--fd-space-1);
+}
+
+.fd-project__code-toggle input {
+  width: auto;
+  min-height: var(--fd-row-height);
+}
+
+.fd-project__hint,
+.fd-task__hint {
+  margin: 0;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
 }
 
 .fd-textarea {
@@ -1494,13 +1625,15 @@ body {
 
 .fd-board {
   display: grid;
-  grid-template-columns: repeat(6, minmax(190px, 1fr));
+  grid-template-columns: repeat(5, minmax(var(--fd-board-column-min), 1fr));
   gap: var(--fd-space-2);
   overflow-x: auto;
   padding-bottom: var(--fd-space-2);
+  scroll-snap-type: x proximity;
 }
 
 .fd-board__column {
+  scroll-snap-align: start;
   min-height: var(--fd-space-7);
   padding: var(--fd-space-2);
   border: var(--fd-border-width) solid var(--fd-border);
@@ -1544,7 +1677,6 @@ body {
   flex-wrap: wrap;
 }
 
-.fd-task__criteria,
 .fd-task-detail__prompt {
   margin: 0;
   color: var(--fd-text-body);
@@ -1566,15 +1698,19 @@ body {
   line-height: var(--fd-line-xs);
 }
 
-.fd-badge--queued,
+.fd-badge--queued {
+  color: var(--fd-text-muted);
+  border-color: var(--fd-border-strong);
+}
+
 .fd-badge--running {
-  color: var(--fd-accent);
-  border-color: var(--fd-accent);
+  color: var(--fd-accent-hover);
+  border-color: var(--fd-accent-hover);
 }
 
 .fd-badge--review {
-  color: var(--fd-text-body);
-  border-color: var(--fd-border-strong);
+  color: var(--fd-warning);
+  border-color: var(--fd-warning);
 }
 
 .fd-badge--done {
@@ -1587,7 +1723,6 @@ body {
   border-color: var(--fd-danger);
 }
 
-.fd-task__failure,
 .fd-task-detail__failure {
   margin: 0;
   color: var(--fd-danger);

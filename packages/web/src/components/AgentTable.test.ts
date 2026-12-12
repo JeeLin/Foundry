@@ -158,7 +158,7 @@ describe('AgentTable', () => {
     const empty = mount(AgentTable, {
       props: { agents: [], loading: false, nodeId: 'node-a' },
     })
-    expect(empty.get('[data-state="agent-list-empty"]').text()).toContain('还没有发现 agent')
+    expect(empty.get('[data-state="agent-list-empty"]').text()).toBe('还没有 agent')
     expect(empty.find('table').exists()).toBe(false)
 
     const loading = mount(AgentTable, {
@@ -172,6 +172,10 @@ describe('AgentTable', () => {
     const wrapper = mount(AgentTable, {
       props: { agents: [], loading: false, error: 'HTTP 500', nodeId: 'node-a' },
     })
+    const block = wrapper.get('.fd-error-block')
+    expect(wrapper.find('.fd-error-block').exists()).toBe(true)
+    expect(block.get('[role="alert"]').attributes('role')).toBe('alert')
+    expect(block.get('[role="alert"]').text()).toBe('读取 agent 失败：HTTP 500')
     expect(wrapper.get('[role="alert"]').text()).toBe('读取 agent 失败：HTTP 500')
     const retry = wrapper.get('[data-agent-retry-button]')
     expect(retry.text()).toBe('重试')

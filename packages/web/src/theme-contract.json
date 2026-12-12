@@ -1,0 +1,18 @@
+{
+  "storageKey": "fd-theme",
+  "themes": [
+    "dark",
+    "light",
+    "eye"
+  ],
+  "cycle": [
+    "dark",
+    "eye",
+    "light"
+  ],
+  "colors": {
+    "dark": "#08090a",
+    "eye": "#14150f",
+    "light": "#fbfbfc"
+  }
+}

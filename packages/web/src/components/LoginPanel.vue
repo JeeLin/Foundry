@@ -3,13 +3,13 @@ export type AuthMode = 'login' | 'setup'
 </script>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { LOGIN_HINT, SETUP_TOKEN_FILE_HINT, SETUP_TOKEN_HINT } from '../api'
 import PasswordToggle from './PasswordToggle.vue'
 
 const props = withDefaults(
   defineProps<{
-    /** Mode the panel opens in; `setup` makes the first-run entry visible on mount. */
+    /** Server-probed init state: uninitialized shows setup only, initialized shows login only. */
     initialMode?: AuthMode
     error?: string
   }>(),
@@ -21,45 +21,21 @@ const emit = defineEmits<{
   setup: [token: string, password: string]
 }>()
 
-/** Form ids the tabs point at with `aria-controls`; one form exists at a time. */
 const LOGIN_FORM_ID = 'fd-login-form'
 const SETUP_FORM_ID = 'fd-setup-form'
 
-/** Tab the panel shows; `initialMode` supplies the `login` default. */
-const mode = ref<AuthMode>(props.initialMode)
-// The Hub answers `/api/me` asynchronously, so a probe that settles after mount
-// must still pick the right form instead of freezing the pre-probe default.
-watch(() => props.initialMode, (next) => {
-  mode.value = next
-})
-
+const activeMode = computed(() => props.initialMode)
 const password = ref('')
 const setupToken = ref('')
 const setupPassword = ref('')
 const showPassword = ref(false)
 const showSetupPassword = ref(false)
 
-const isSetup = computed(() => mode.value === 'setup')
-const title = computed(() => (isSetup.value ? '首次设置' : '登录'))
+const hasError = computed(() => props.error !== undefined && props.error.length > 0)
+const loginNotice = computed(() => (hasError.value ? undefined : LOGIN_HINT))
+const setupNotice = computed(() => (hasError.value ? undefined : SETUP_TOKEN_HINT))
 const passwordInputType = computed(() => (showPassword.value ? 'text' : 'password'))
 const setupPasswordInputType = computed(() => (showSetupPassword.value ? 'text' : 'password'))
-/** First-run hint for a fresh hub, login hint for a configured one. */
-const notice = computed(() => {
-  if (props.error) {
-    return undefined
-  }
-  return isSetup.value ? SETUP_TOKEN_HINT : LOGIN_HINT
-})
-
-function switchMode(next: AuthMode) {
-  if (next === mode.value) {
-    return
-  }
-  mode.value = next
-  password.value = ''
-  setupToken.value = ''
-  setupPassword.value = ''
-}
 
 function togglePassword() {
   showPassword.value = !showPassword.value
@@ -80,153 +56,222 @@ function onSetupSubmit() {
 
 <template>
   <section
-    class="fd-card fd-card--login"
-    aria-labelledby="fd-login-title"
+    class="fd-auth-grid"
+    data-auth-grid
+    :data-active-mode="activeMode"
+    :aria-label="activeMode === 'login' ? 'Foundry 登录' : 'Foundry 首次设置'"
   >
-    <div class="fd-card__brand">
-      <h2
-        id="fd-login-title"
-        class="fd-card__title"
-      >
-        {{ title }}
-      </h2>
-    </div>
-    <div
-      class="fd-tabs"
-      role="tablist"
-      aria-label="认证方式"
-    >
-      <button
-        id="fd-login-tab"
-        class="fd-tab"
-        type="button"
-        role="tab"
-        :aria-selected="!isSetup"
-        :aria-controls="LOGIN_FORM_ID"
-        @click="switchMode('login')"
-      >
-        登录
-      </button>
-      <button
-        id="fd-setup-tab"
-        class="fd-tab"
-        type="button"
-        role="tab"
-        :aria-selected="isSetup"
-        :aria-controls="SETUP_FORM_ID"
-        @click="switchMode('setup')"
-      >
-        首次设置
-      </button>
-    </div>
-
     <p
-      v-if="notice"
-      class="fd-hint"
-    >
-      {{ notice }}
-    </p>
-    <p
-      v-if="isSetup"
-      class="fd-hint"
-      data-testid="setup-token-file-hint"
-    >
-      {{ SETUP_TOKEN_FILE_HINT }}
-    </p>
-
-    <form
-      v-if="isSetup"
-      :id="SETUP_FORM_ID"
-      @submit.prevent="onSetupSubmit"
-    >
-      <div class="fd-field">
-        <label
-          class="fd-label"
-          for="fd-setup-token"
-        >Setup token</label>
-        <input
-          id="fd-setup-token"
-          v-model="setupToken"
-          class="fd-input"
-          type="text"
-          name="token"
-          autocomplete="off"
-          required
-        >
-      </div>
-      <div class="fd-field">
-        <label
-          class="fd-label"
-          for="fd-setup-password"
-        >新密码</label>
-        <div class="fd-password-field">
-          <input
-            id="fd-setup-password"
-            v-model="setupPassword"
-            class="fd-input fd-input--with-toggle"
-            :type="setupPasswordInputType"
-            name="new-password"
-            autocomplete="new-password"
-            required
-          >
-          <PasswordToggle
-            :visible="showSetupPassword"
-            @toggle="toggleSetupPassword"
-          />
-        </div>
-      </div>
-      <button
-        class="fd-button"
-        type="submit"
-      >
-        首次设置
-      </button>
-      <p class="fd-submit-hint">
-        按 Enter 提交
-      </p>
-    </form>
-    <form
-      v-else
-      :id="LOGIN_FORM_ID"
-      @submit.prevent="onSubmit"
-    >
-      <div class="fd-field">
-        <label
-          class="fd-label"
-          for="fd-password"
-        >密码</label>
-        <div class="fd-password-field">
-          <input
-            id="fd-password"
-            v-model="password"
-            class="fd-input fd-input--with-toggle"
-            :type="passwordInputType"
-            name="password"
-            autocomplete="current-password"
-            required
-          >
-          <PasswordToggle
-            :visible="showPassword"
-            @toggle="togglePassword"
-          />
-        </div>
-      </div>
-      <button
-        class="fd-button"
-        type="submit"
-      >
-        登录
-      </button>
-      <p class="fd-submit-hint">
-        按 Enter 提交
-      </p>
-    </form>
-    <p
-      v-if="error"
+      v-if="props.error"
       class="fd-error"
       role="alert"
+      data-auth-error
+      data-testid="login-error"
     >
-      {{ error }}
+      {{ props.error }}
+    </p>
+
+    <template v-if="activeMode === 'login'">
+      <article
+        class="fd-card fd-card--login fd-auth-card"
+        data-card="login"
+        :data-active="'true'"
+        aria-labelledby="fd-login-title"
+      >
+        <div class="fd-card__brand">
+          <h2
+            id="fd-login-title"
+            class="fd-card__title"
+          >
+            登录
+          </h2>
+        </div>
+        <p class="fd-auth-card__intro">
+          输入密码进入 Foundry。
+        </p>
+        <p
+          v-if="loginNotice"
+          class="fd-hint"
+        >
+          {{ loginNotice }}
+        </p>
+        <p class="fd-auth-card__footnote">
+          密码在首次设置时写入，忘记后只能从服务端重置。
+        </p>
+
+        <form
+          :id="LOGIN_FORM_ID"
+          @submit.prevent="onSubmit"
+        >
+          <div class="fd-field">
+            <label
+              class="fd-label"
+              for="fd-password"
+            >密码</label>
+            <div class="fd-password-field">
+              <input
+                id="fd-password"
+                v-model="password"
+                class="fd-input fd-input--with-toggle"
+                :type="passwordInputType"
+                name="password"
+                autocomplete="current-password"
+                required
+              >
+              <PasswordToggle
+                :visible="showPassword"
+                @toggle="togglePassword"
+              />
+            </div>
+          </div>
+          <button
+            class="fd-button"
+            type="submit"
+          >
+            登录
+          </button>
+        </form>
+      </article>
+    </template>
+
+    <template v-else>
+      <article
+        class="fd-card fd-card--login fd-auth-card"
+        data-card="setup"
+        :data-active="'true'"
+        aria-labelledby="fd-setup-title"
+      >
+        <div class="fd-card__brand">
+          <h2
+            id="fd-setup-title"
+            class="fd-card__title"
+          >
+            首次设置
+          </h2>
+        </div>
+        <p class="fd-auth-card__intro">
+          用服务端生成的 setup token 创建密码。
+        </p>
+        <p
+          v-if="setupNotice"
+          class="fd-hint"
+        >
+          {{ setupNotice }}
+        </p>
+        <p
+          v-if="setupNotice"
+          class="fd-hint"
+          data-testid="setup-token-file-hint"
+        >
+          {{ SETUP_TOKEN_FILE_HINT }}
+        </p>
+
+        <form
+          :id="SETUP_FORM_ID"
+          @submit.prevent="onSetupSubmit"
+        >
+          <div class="fd-field">
+            <label
+              class="fd-label"
+              for="fd-setup-token"
+            >Setup token</label>
+            <input
+              id="fd-setup-token"
+              v-model="setupToken"
+              class="fd-input"
+              type="text"
+              name="token"
+              autocomplete="off"
+              required
+            >
+          </div>
+          <div class="fd-field">
+            <label
+              class="fd-label"
+              for="fd-setup-password"
+            >新密码</label>
+            <div class="fd-password-field">
+              <input
+                id="fd-setup-password"
+                v-model="setupPassword"
+                class="fd-input fd-input--with-toggle"
+                :type="setupPasswordInputType"
+                name="new-password"
+                autocomplete="new-password"
+                required
+              >
+              <PasswordToggle
+                :visible="showSetupPassword"
+                @toggle="toggleSetupPassword"
+              />
+            </div>
+          </div>
+          <button
+            class="fd-button"
+            type="submit"
+          >
+            进入 Foundry
+          </button>
+        </form>
+      </article>
+    </template>
+
+    <p class="fd-auth-footnote">
+      Foundry · 个人自托管项目平台：设备接入后，在一个页面里对话、按项目派任务、看进度。
     </p>
   </section>
 </template>
+
+<style scoped>
+.fd-auth-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  gap: var(--fd-space-4);
+  align-items: start;
+}
+
+.fd-auth-grid > .fd-error,
+.fd-auth-grid > .fd-auth-footnote {
+  grid-column: 1 / -1;
+  text-align: center;
+}
+
+.fd-auth-grid .fd-card--login {
+  width: 100%;
+  max-width: 32rem;
+  margin-inline: 0;
+}
+
+.fd-auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fd-space-3);
+}
+
+.fd-auth-card .fd-card__brand {
+  margin-bottom: 0;
+  padding-bottom: var(--fd-space-3);
+  border-bottom: 1px solid var(--fd-border);
+}
+
+.fd-auth-card__intro,
+.fd-auth-card__footnote,
+.fd-auth-footnote {
+  margin: 0;
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+}
+
+.fd-auth-card form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fd-space-3);
+}
+
+.fd-auth-card .fd-submit-hint {
+  margin: calc(-1 * var(--fd-space-2)) 0 0;
+  text-align: center;
+}
+</style>

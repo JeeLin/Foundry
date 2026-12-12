@@ -10,16 +10,32 @@ import {
   createTask,
   createToken,
   EXTERNAL_ACCESS_WARNING,
+  archiveProject,
   fetchAgents,
   fetchBindings,
   fetchDevices,
+  fetchHome,
   fetchExecutions,
+  fetchProfiles,
   fetchProjects,
+  fetchResources,
   fetchSessionEvents,
   fetchSessions,
   fetchTasks,
   fetchTokens,
+  createProfile,
+  createResource,
+  deleteProfile,
+  deleteResource,
+  RESOURCE_KINDS,
+  updateProfile,
+  updateResource,
+  promoteSession,
+  demoteSession,
+  parseMaterialization,
+  isKnownMaterializationState,
   retryTask,
+  restoreProject,
   formatDeviceTime,
   HTTP_CONFLICT,
   INITIALIZATION_MESSAGE,
@@ -382,6 +398,55 @@ describe('fetchDevices', () => {
   })
 })
 
+describe('fetchHome', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('returns the home buckets from /api/home', async () => {
+    // Fields mirror http.rs HomeTaskView / api.ts HomeCardView exactly:
+    // session_id, project_id, title, prompt, done_when_description,
+    // needs_human_acceptance, state, updated_at — no invented fields.
+    const home = {
+      pending: [{
+        session_id: 'sess-1', project_id: 'proj-1', title: '整理账单',
+        prompt: '整理本月账单并归档', done_when_description: '账单已归档',
+        needs_human_acceptance: true, state: 'pending',
+        updated_at: 1_800_000_000_000,
+      }],
+      running: [],
+      review: [],
+      recent: [{
+        session_id: 'sess-2', project_id: 'proj-1', title: '旧会话',
+        prompt: '回顾上月账单', done_when_description: '已汇总',
+        needs_human_acceptance: false, state: 'done',
+        updated_at: 1_800_000_000_000,
+      }],
+    }
+    const fetchMock = vi.fn(async () => ({
+      ok: true, status: 200, json: async () => home,
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchHome()).resolves.toEqual(home)
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/home')
+    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
+      credentials: 'same-origin',
+    })
+  })
+
+  it('maps home read failures to readable errors', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 401 })))
+    await expect(fetchHome()).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404 })))
+    await expect(fetchHome()).rejects.toThrow('未找到首页数据')
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })))
+    await expect(fetchHome()).rejects.toThrow('HTTP 500')
+  })
+})
+
 describe('fetchAgents', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
@@ -405,7 +470,7 @@ describe('fetchAgents', () => {
         node_id: 'node-a',
         agent_id: 'agent-broken-json',
         state: 'future-state',
-        capabilities_json: '{not json',
+        capabilities_json: '[]',
         note: '手填备注',
         detected_bin: null,
         is_custom: true,
@@ -450,7 +515,7 @@ describe('fetchAgents', () => {
     ])
   })
 
-  it('maps unknown states and non-string capability entries without crashing', async () => {
+  it('rejects non-string capability entries instead of silently dropping them', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({
@@ -476,12 +541,76 @@ describe('fetchAgents', () => {
       })),
     )
 
-    const agents = await fetchAgents()
+    await expect(fetchAgents()).rejects.toThrow('解析 agent capabilities 失败：capabilities 含非字符串条目')
 
-    expect(agents[1]?.state).toBe(AGENT_STATE_MISSING)
-    expect(agents[1]?.capabilities).toEqual(['ok'])
-    expect(agents[2]?.state).toBe(AGENT_STATE_UNAVAILABLE)
-    expect(agents[2]?.capabilities).toEqual([])
+    const notArrayMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        agents: [
+          {
+            ...payload.agents[0]!,
+            scan_id: 'scan-5',
+            state: AGENT_STATE_MISSING,
+            capabilities_json: '"plain"',
+          },
+        ],
+      }),
+    }))
+    vi.stubGlobal('fetch', notArrayMock)
+    await expect(fetchAgents()).rejects.toThrow('解析 agent capabilities 失败：capabilities 不是数组')
+
+    const unavailableMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        agents: [
+          {
+            ...payload.agents[0]!,
+            scan_id: 'scan-6',
+            state: AGENT_STATE_UNAVAILABLE,
+            capabilities_json: '["session/list"]',
+          },
+        ],
+      }),
+    }))
+    vi.stubGlobal('fetch', unavailableMock)
+    const unavailable = await fetchAgents()
+    expect(unavailable[0]?.state).toBe(AGENT_STATE_UNAVAILABLE)
+
+    const malformedMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        agents: [
+          {
+            ...payload.agents[0]!,
+            scan_id: 'scan-7',
+            state: AGENT_STATE_MISSING,
+            capabilities_json: 'not-json{',
+          },
+        ],
+      }),
+    }))
+    vi.stubGlobal('fetch', malformedMock)
+    await expect(fetchAgents()).rejects.toThrow('解析 agent capabilities 失败：capabilities 不是合法 JSON')
+
+    const nonArrayMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        agents: [
+          {
+            ...payload.agents[0]!,
+            scan_id: 'scan-8',
+            state: AGENT_STATE_MISSING,
+            capabilities_json: '{"session/list":true}',
+          },
+        ],
+      }),
+    }))
+    vi.stubGlobal('fetch', nonArrayMock)
+    await expect(fetchAgents()).rejects.toThrow('解析 agent capabilities 失败：capabilities 不是数组')
   })
 
   it('throws the shared session-expired message on 401', async () => {
@@ -955,6 +1084,12 @@ describe('session transport', () => {
 
     await expect(createSession('agent-a', 'node-1', '/work')).resolves.toEqual({ session_id: 'sess-2', accepted: true })
     expectPostRequest(fetchMock, '/api/sessions', '{"agent_id":"agent-a","node_id":"node-1","cwd":"/work"}')
+
+    await expect(createSession('agent-a', 'node-1', '/work', 'env-1')).resolves.toEqual({ session_id: 'sess-2', accepted: true })
+    expect((fetchMock.mock.calls.at(1)?.at(1) as unknown as RequestInit).body).toBe('{"agent_id":"agent-a","node_id":"node-1","cwd":"/work","profile_id":"env-1"}')
+
+    await expect(createSession('agent-a', 'node-1', '/work', '')).resolves.toEqual({ session_id: 'sess-2', accepted: true })
+    expect((fetchMock.mock.calls.at(2)?.at(1) as unknown as RequestInit).body).toBe('{"agent_id":"agent-a","node_id":"node-1","cwd":"/work"}')
   })
 
   it('queues a prompt with the wire field name', async () => {
@@ -996,13 +1131,12 @@ describe('session transport', () => {
 })
 
 const stage1Project = {
-  project_id: 'proj-1', name: '资料整理', shape: 'center', status: 'active',
+  project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active',
   created_at: 1, archived_at: null,
 }
 const stage1Task = {
   task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
-  done_when_criteria: null, done_when_description: '账单归档', allowed_node_ids_json: '[]',
-  allowed_agent_ids_json: '[]', needs_human_acceptance: true, state: 'pending',
+  done_when_description: '账单归档', state: 'pending',
   failure_reason: null, created_at: 1, updated_at: 1,
 }
 const stage1Execution = {
@@ -1051,8 +1185,8 @@ describe('stage 1 transport', () => {
     }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(createProject({ name: '新项目', shape: 'mirror' })).resolves.toEqual({ execution_id: 'exec-new' })
-    expectPostRequest(fetchMock, '/api/projects', JSON.stringify({ name: '新项目', shape: 'mirror' }))
+    await expect(createProject({ name: '新项目', has_code: true })).resolves.toEqual({ execution_id: 'exec-new' })
+    expectPostRequest(fetchMock, '/api/projects', JSON.stringify({ name: '新项目', has_code: true }))
 
     fetchMock.mockClear()
     await expect(assignTask('task-1')).resolves.toBe('exec-new')
@@ -1065,11 +1199,9 @@ describe('stage 1 transport', () => {
     fetchMock.mockClear()
     await expect(createTask('proj-1', {
       title: '整理账单', prompt: '整理', done_when_description: '归档',
-      allowed_node_ids: [], allowed_agent_ids: [],
     })).resolves.toEqual({ execution_id: 'exec-new' })
     expectPostRequest(fetchMock, '/api/projects/proj-1/tasks', JSON.stringify({
       title: '整理账单', prompt: '整理', done_when_description: '归档',
-      allowed_node_ids: [], allowed_agent_ids: [],
     }))
   })
 
@@ -1094,9 +1226,337 @@ describe('stage 1 transport', () => {
   it('maps write 401 to session expiry and reports non-404 reads with their status', async () => {
     const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
     vi.stubGlobal('fetch', fetchMock)
-    await expect(createProject({ name: '新项目', shape: 'center' })).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    await expect(createProject({ name: '新项目', has_code: false })).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
 
     fetchMock.mockImplementation(async () => ({ ok: false, status: 500 }))
     await expect(fetchProjects()).rejects.toThrow('HTTP 500')
+  })
+
+  it('posts archive without a body and returns the archived projection', async () => {
+    const archived = { ...stage1Project, status: 'archived', archived_at: 9 }
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => archived }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(archiveProject('proj/1')).resolves.toEqual(archived)
+    expectNoBodyPostRequest(fetchMock, '/api/projects/proj%2F1/archive')
+  })
+
+  it('posts restore without a body and returns the active projection', async () => {
+    const restored = { ...stage1Project, status: 'active', archived_at: null }
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => restored }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(restoreProject('proj/1')).resolves.toEqual(restored)
+    expectNoBodyPostRequest(fetchMock, '/api/projects/proj%2F1/restore')
+  })
+})
+
+describe('resource transport', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const provider = {
+    provider_id: 'prov-1', name: '主模型', kind: 'openai', base_url: 'https://api.example.com',
+    default_model: 'gpt-5', credential: { fingerprint: 'sha256:abcdefabcdef' },
+  }
+  const mcp = {
+    mcp_id: 'mcp-1', name: '文件系统', transport: 'stdio', command: 'mcp-fs',
+    args_json: null, url: null, env_json: null, credential: null,
+  }
+  const skill = {
+    skill_id: 'skill-1', name: '写作', description: '改写文档', files_json: '["SKILL.md"]',
+    builtin: true, credential: null,
+  }
+  const config = {
+    config_id: 'cfg-1', agent_kind: 'dsh', format: 'json', body: '{}', credential: null,
+  }
+
+  it('exposes the four closed resource kinds', () => {
+    expect(RESOURCE_KINDS).toEqual(['provider', 'mcp', 'skill', 'config'])
+  })
+
+  it('tags each untagged wire row with its requested kind', async () => {
+    const byKind: Record<string, typeof provider | typeof mcp | typeof skill | typeof config> = {
+      provider, mcp, skill, config,
+    }
+    // Each endpoint returns only its own kind's rows; returning all four to
+    // every kind is malformed input under the fail-loud parse.
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const kind = url.slice(url.lastIndexOf('/') + 1)
+      return { ok: true, status: 200, json: async () => ({ resources: [byKind[kind]] }) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchResources('provider')).resolves.toEqual([
+      { kind: 'provider', view: provider },
+    ])
+    await expect(fetchResources('mcp')).resolves.toEqual([{ kind: 'mcp', view: mcp }])
+    await expect(fetchResources('skill')).resolves.toEqual([{ kind: 'skill', view: skill }])
+    await expect(fetchResources('config')).resolves.toEqual([{ kind: 'config', view: config }])
+    expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
+      '/api/resources/provider',
+      '/api/resources/mcp',
+      '/api/resources/skill',
+      '/api/resources/config',
+    ])
+  })
+
+  it('fails loud on malformed rows and maps 401/404 to readable errors', async () => {
+    const fetchMock = vi.fn(async (): Promise<Response> => ({
+      ok: true, status: 200, json: async () => ({ resources: [provider, {}, 42] }),
+    }) as unknown as Response)
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(fetchResources('provider')).rejects.toThrow('读取provider资源失败：响应含无法识别的条目')
+
+    // A non-object row takes the parseResource null path and fails loud.
+    fetchMock.mockImplementation(async () => ({
+      ok: true, status: 200, json: async () => ({ resources: [null, provider] }),
+    }) as unknown as Response)
+    await expect(fetchResources('provider')).rejects.toThrow('读取provider资源失败：响应含无法识别的条目')
+
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 401, json: async () => ({}) }) as unknown as Response)
+    await expect(fetchResources('provider')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 404, json: async () => ({}) }) as unknown as Response)
+    await expect(fetchResources('mcp')).rejects.toThrow('未找到 MCP 资源')
+  })
+
+  it('fills readable defaults for recognisable rows with incomplete optional fields', async () => {
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = String(input)
+      const rows = url.endsWith('/provider')
+        ? [{ provider_id: 'prov-min', credential: {} }]
+        : url.endsWith('/mcp')
+          ? [{ mcp_id: 'mcp-min', command: 7, args_json: '{"a":1}', env_json: false }]
+          : url.endsWith('/skill')
+            ? [{ skill_id: 'skill-min', builtin: 1 }]
+            : [{ config_id: 'cfg-min', body: 0 }]
+      return { ok: true, status: 200, json: async () => ({ resources: rows }) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchResources('provider')).resolves.toEqual([{ kind: 'provider', view: {
+      provider_id: 'prov-min', name: '', kind: '', base_url: '', default_model: null, credential: null,
+    } }])
+    await expect(fetchResources('mcp')).resolves.toEqual([{ kind: 'mcp', view: {
+      mcp_id: 'mcp-min', name: '', transport: '', command: null, args_json: '{"a":1}',
+      url: null, env_json: null, credential: null,
+    } }])
+    await expect(fetchResources('skill')).resolves.toEqual([{ kind: 'skill', view: {
+      skill_id: 'skill-min', name: '', description: '', files_json: '', builtin: false, credential: null,
+    } }])
+    await expect(fetchResources('config')).resolves.toEqual([{ kind: 'config', view: {
+      config_id: 'cfg-min', agent_kind: '', format: '', body: '', credential: null,
+    } }])
+  })
+
+  it('posts creation bodies under the requested kind and tags the response', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 201, json: async () => provider }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(createResource({ kind: 'provider', request: {
+      name: '主模型', kind: 'openai', base_url: 'https://api.example.com', default_model: 'gpt-5',
+    } })).resolves.toEqual({ kind: 'provider', view: provider })
+    expectPostRequest(fetchMock, '/api/resources/provider', JSON.stringify({
+      name: '主模型', kind: 'openai', base_url: 'https://api.example.com', default_model: 'gpt-5',
+    }))
+
+    fetchMock.mockClear()
+    // An MCP row is recognized only by its mcp_id; without one the tagged
+    // response is unrecognizable and createResource must reject.
+    fetchMock.mockImplementation(async () => ({ ok: true, status: 201, json: async () => ({ name: 'x', transport: 'stdio' }) }) as unknown as Response)
+    await expect(createResource({ kind: 'mcp', request: { name: 'x', transport: 'stdio' } }))
+      .rejects.toThrow('创建mcp资源后未返回可识别的资源数据')
+  })
+
+  it('deletes an encoded resource id and surfaces Hub errors', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(deleteResource('skill', 'id/with slash')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/resources/skill/id%2Fwith%20slash')
+    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as unknown as RequestInit).toEqual({
+      method: 'DELETE', credentials: 'same-origin',
+    })
+
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 401, json: async () => ({}) }) as unknown as Response)
+    await expect(deleteResource('skill', 'id')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 409, json: async () => ({ error: '资源被引用' }) }) as unknown as Response)
+    await expect(deleteResource('mcp', 'id')).rejects.toThrow('资源被引用')
+  })
+})
+
+describe('profile transport', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const profile = {
+    profile_id: 'prof-1', project_id: 'proj-1', name: '默认', agent_id: 'dsh',
+    provider_id: 'prov-1', config_id: null, pre_actions_json: null,
+    mcp_ids: ['mcp-1'], skill_ids: ['skill-1'], created_at: 1, updated_at: 2,
+  }
+  const path = '/api/projects/proj%2F1/profiles'
+
+  it('lists profiles, fails loud on malformed rows, and maps errors', async () => {
+    const badFetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ profiles: [profile, {}] }) }))
+    vi.stubGlobal('fetch', badFetch)
+    await expect(fetchProfiles('proj/1')).rejects.toThrow('读取环境档失败：响应含无法识别的条目')
+
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ profiles: [profile] }) }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(fetchProfiles('proj/1')).resolves.toEqual([profile])
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe(path)
+
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 401, json: async () => ({}) }) as unknown as Response)
+    await expect(fetchProfiles('proj/1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 404, json: async () => ({}) }) as unknown as Response)
+    await expect(fetchProfiles('proj/1')).rejects.toThrow('未找到该项目')
+  })
+
+  it('rejects a profile row whose mcp_ids contain non-string entries', async () => {
+    const row = {
+      profile_id: 'prof-min', project_id: 9, name: null, agent_id: false,
+      provider_id: 7, config_id: [], pre_actions_json: {},
+      mcp_ids: ['mcp-keep', 3, null], skill_ids: 'not-an-array',
+      created_at: 'bad', updated_at: null,
+    }
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ profiles: [row] }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchProfiles('proj-min')).rejects.toThrow('解析环境档 mcp_ids失败：含非字符串条目')
+
+    const badList = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ profiles: [{ ...profile, mcp_ids: 'not-an-array' }] }) }))
+    vi.stubGlobal('fetch', badList)
+    await expect(fetchProfiles('proj-min')).rejects.toThrow('解析环境档 mcp_ids失败：不是数组')
+  })
+
+  it('falls back to zero timestamps when a profile row omits them', async () => {
+    const sparse = {
+      profile_id: 'prof-min', project_id: 'proj-min', name: '精简',
+      agent_id: 'dsh', provider_id: null, config_id: null,
+      pre_actions_json: null, mcp_ids: [], skill_ids: [],
+    }
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ profiles: [sparse] }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchProfiles('proj-min')).resolves.toEqual([
+      { ...sparse, created_at: 0, updated_at: 0 },
+    ])
+  })
+
+  it('posts, puts and deletes profiles with encoded ids', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 201, json: async () => profile }))
+    vi.stubGlobal('fetch', fetchMock)
+    const request = { name: '默认', agent_id: 'dsh', provider_id: 'prov-1', mcp_ids: ['mcp-1'], skill_ids: ['skill-1'] }
+
+    await expect(createProfile('proj/1', request)).resolves.toEqual(profile)
+    expectPostRequest(fetchMock, path, JSON.stringify(request))
+
+    fetchMock.mockClear()
+    fetchMock.mockImplementation(async () => ({ ok: true, status: 200, json: async () => profile }))
+    await expect(updateProfile('proj/1', 'prof/1', request)).resolves.toEqual(profile)
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe(`${path}/prof%2F1`)
+    expect(((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as unknown as RequestInit).method).toBe('PUT')
+
+    fetchMock.mockClear()
+    fetchMock.mockImplementation(async () => ({ ok: true, status: 200 }) as unknown as Response)
+    await expect(deleteProfile('proj/1', 'prof/1')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe(`${path}/prof%2F1`)
+    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as unknown as RequestInit).toEqual({
+      method: 'DELETE', credentials: 'same-origin',
+    })
+  })
+
+  it('reports unrecognisable create/update results and read failures', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 201, json: async () => ({}) }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(createProfile('proj-1', { name: 'x', agent_id: 'dsh' }))
+      .rejects.toThrow('创建环境档后未返回可识别的环境档数据')
+    await expect(updateProfile('proj-1', 'prof-1', { name: 'x', agent_id: 'dsh' }))
+      .rejects.toThrow('更新环境档后未返回可识别的环境档数据')
+
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 401, json: async () => ({}) }) as unknown as Response)
+    await expect(deleteProfile('proj-1', 'prof-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 409, json: async () => ({ error: '环境档已被会话引用，不能删除' }) }) as unknown as Response)
+    await expect(deleteProfile('proj-1', 'prof-1')).rejects.toThrow('环境档已被会话引用，不能删除')
+  })
+})
+
+describe('resource update, session promote/demote, materialization parse', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('PUTs updateResource with the edited body and parses the projection', async () => {
+    const row = { provider_id: 'prov-1', name: 'P', kind: 'openai', base_url: 'https://x', default_model: null, credential: { fingerprint: 'fp-new' } }
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => row }))
+    vi.stubGlobal('fetch', fetchMock)
+    const body = { name: 'P', kind: 'openai', base_url: 'https://x', secret: 'sk-new' }
+    await expect(updateResource('provider', 'prov/1', body)).resolves.toEqual({ kind: 'provider', view: row })
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/resources/provider/prov%2F1')
+    const init = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as unknown as RequestInit
+    expect(init.method).toBe('PUT')
+    expect(init.body).toBe(JSON.stringify(body))
+  })
+
+  it('maps updateResource 401 and unrecognisable payloads to explicit errors', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 401, json: async () => ({}) }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(updateResource('mcp', 'mcp-1', { name: 'x' })).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    fetchMock.mockImplementation(async () => ({ ok: true, status: 200, json: async () => ({}) }))
+    await expect(updateResource('mcp', 'mcp-1', { name: 'x' })).rejects.toThrow('更新mcp资源后未返回可识别的资源数据')
+  })
+
+  it('posts promote and demote with encoded session ids', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(promoteSession('sess/1', { done_when_description: '做完即止', needs_human_acceptance: true })).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions/sess%2F1/promote')
+    const init = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as unknown as RequestInit
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(JSON.stringify({ done_when_description: '做完即止', needs_human_acceptance: true }))
+    fetchMock.mockClear()
+    await expect(demoteSession('sess/1')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions/sess%2F1/demote')
+  })
+
+  it('surfaces promote/demote hub failures instead of swallowing them', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 400, json: async () => ({ error: '验收标准必填' }) }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(promoteSession('s-1', { done_when_description: '' })).rejects.toThrow('验收标准必填')
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 409, json: async () => ({ error: '仅待验收任务可退回' }) }))
+    await expect(demoteSession('s-1')).rejects.toThrow('仅待验收任务可退回')
+  })
+
+  it('rejects a null resource list instead of silently filtering it away', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ resources: null }) }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(fetchResources('provider')).rejects.toThrow('读取provider资源失败：响应缺少资源列表')
+  })
+
+  it('maps updateResource non-401 failures and promote 401 to explicit errors', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 500, json: async () => ({ error: '更新被拒' }) }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(updateResource('provider', 'prov-1', { name: 'x' })).rejects.toThrow('更新被拒')
+
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 401, json: async () => ({ error: '未登录' }) }))
+    await expect(promoteSession('s-1', { done_when_description: '做完' })).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+
+    // A non-record JSON body cannot carry materialization facts.
+    expect(parseMaterialization(JSON.stringify('just-a-string'))).toEqual({ state: null, message: null })
+    expect(parseMaterialization('')).toEqual({ state: null, message: null })
+  })
+
+  it('parses materialization facts and flags unknown states', () => {
+    expect(parseMaterialization(null)).toEqual({ state: null, message: null })
+    expect(parseMaterialization('not json')).toEqual({ state: null, message: null })
+    expect(parseMaterialization(JSON.stringify({ text: 'hi' }))).toEqual({ state: null, message: null })
+    const known = JSON.stringify({ fd_materialization_state: '不支持', fd_materialization_message: '该 agent 未声明配置约定，未物化' })
+    expect(parseMaterialization(known)).toEqual({ state: '不支持', message: '该 agent 未声明配置约定，未物化' })
+    expect(isKnownMaterializationState('不支持')).toBe(true)
+    expect(isKnownMaterializationState('怪状态')).toBe(false)
+    expect(isKnownMaterializationState(null)).toBe(false)
+    expect(parseMaterialization(JSON.stringify({ fd_materialization_state: '怪状态' }))).toEqual({ state: '怪状态', message: null })
   })
 })

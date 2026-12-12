@@ -15,3 +15,20 @@ export const PAGE_SHORTCUTS: Record<string, PageKey> = {
   p: 'project',
   s: 'settings',
 }
+
+/** Canonical location hash for a page; `home` is the default destination. */
+export function pageHash(page: PageKey): string {
+  return `#/${page}`
+}
+
+/**
+ * Resolves a location hash to a page. Missing or malformed hashes fall back
+ * to `home` so a bare origin always lands on the product's front page.
+ */
+export function pageFromHash(hash: string | null | undefined): PageKey {
+  if (hash === null || hash === undefined) {
+    return 'home'
+  }
+  const key = hash.replace(/^#\//, '').replace(/\/$/, '')
+  return (PAGE_KEYS as readonly string[]).includes(key) ? (key as PageKey) : 'home'
+}

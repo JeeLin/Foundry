@@ -1,27 +1,27 @@
 import { describe, expect, it } from 'vitest'
 import {
   executionStateLabel,
-  projectShapeLabel,
-  TASK_STATES,
   TASK_STATE_LABELS,
   taskStateLabel,
 } from './stage1-state'
 
 describe('stage 1 UI vocabulary', () => {
-  it('labels exactly the six wire states', () => {
-    expect(TASK_STATES).toHaveLength(6)
-    for (const state of TASK_STATES) {
-      expect(TASK_STATE_LABELS[state]).toBeTypeOf('string')
-      expect(taskStateLabel(state)).toBe(TASK_STATE_LABELS[state])
-      expect(executionStateLabel(state)).toBe(TASK_STATE_LABELS[state])
+  it('labels the six wire states with hand-written literals', () => {
+    // Independent literal expectations: a product label change must fail here,
+    // not silently re-derive the expectation from the code under test.
+    const expected: Array<[string, string]> = [
+      ['pending', '待派发'],
+      ['queued', '已排队'],
+      ['running', '执行中'],
+      ['review', '待验收'],
+      ['done', '已完成'],
+      ['failed', '失败'],
+    ]
+    for (const [state, label] of expected) {
+      expect(TASK_STATE_LABELS[state]).toBe(label)
+      expect(taskStateLabel(state)).toBe(label)
+      expect(executionStateLabel(state)).toBe(label)
     }
     expect(taskStateLabel('future-state')).toBe('future-state')
-  })
-
-  it('labels shapes and falls back to the wire value for unknown shapes', () => {
-    expect(projectShapeLabel('center')).toBe('中心式')
-    expect(projectShapeLabel('mirror')).toBe('镜像式')
-    expect(projectShapeLabel('isolated')).toBe('隔离式')
-    expect(projectShapeLabel('future-shape')).toBe('future-shape')
   })
 })

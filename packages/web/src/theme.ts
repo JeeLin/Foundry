@@ -6,11 +6,26 @@
  * it (persisted under `THEME_STORAGE_KEY`).
  */
 
+import contract from './theme-contract.json' with { type: 'json' }
+
+// Single source of truth for the theme contract (F41): the storage key, the
+// theme whitelist and the browser-chrome colours live in theme-contract.json;
+// the Vite plugin generates the first-frame boot script in index.html from
+// the same file, so the two can never drift apart. The JSON import has no
+// literal tuple type, so Theme is anchored to the three real names here and
+// the runtime arrays below carry the JSON values.
 export type Theme = 'dark' | 'light' | 'eye'
 
-export const THEMES: readonly Theme[] = ['dark', 'light', 'eye']
+export const THEMES: readonly Theme[] = contract.themes as Theme[]
 
-export const THEME_STORAGE_KEY = 'fd-theme'
+export const THEME_STORAGE_KEY: string = contract.storageKey
+
+/**
+ * Browser-chrome colour per theme — the `--fd-bg` value of each theme in
+ * tokens.css. Sourced from theme-contract.json (F41), the same file the
+ * Vite plugin uses to generate the index.html boot script.
+ */
+export const THEME_COLORS: Record<Theme, string> = contract.colors as Record<Theme, string>
 
 const THEME_LABELS: Record<Theme, string> = {
   dark: '黑暗',
@@ -20,6 +35,15 @@ const THEME_LABELS: Record<Theme, string> = {
 
 export function themeLabel(theme: Theme): string {
   return THEME_LABELS[theme]
+}
+
+/** Fixed rotation for the rail's single theme button: dark → eye → light. Sourced from theme-contract.json so the rotation and the whitelist can never drift apart. */
+export const THEME_CYCLE: readonly Theme[] = contract.cycle as Theme[]
+
+/** The theme a single-button cycle lands on next. */
+export function nextTheme(theme: Theme): Theme {
+  const index = THEME_CYCLE.indexOf(theme)
+  return THEME_CYCLE[index === -1 ? 0 : (index + 1) % THEME_CYCLE.length] as Theme
 }
 
 function isTheme(value: string): value is Theme {
@@ -40,9 +64,20 @@ export function resolveTheme(stored: string | null): Theme {
   return 'dark'
 }
 
-/** Writes only the `data-theme` attribute; layout stays in tokens.css. */
+/**
+ * Writes `data-theme`, `colorScheme` (native controls/scrollbars follow it)
+ * and the `theme-color` meta; layout stays in tokens.css. The meta write is
+ * best-effort — the tag may be absent in tests.
+ */
 export function applyTheme(theme: Theme, root: HTMLElement): void {
   root.dataset.theme = theme
+  // Native controls and scrollbars follow color-scheme; keep it in step with
+  // the theme so dark pages never show a bright white scrollbar.
+  root.style.colorScheme = theme === 'light' ? 'light' : 'dark'
+  const meta = root.ownerDocument?.querySelector?.('meta[name="theme-color"]')
+  if (meta instanceof HTMLMetaElement) {
+    meta.content = THEME_COLORS[theme]
+  }
 }
 
 /**

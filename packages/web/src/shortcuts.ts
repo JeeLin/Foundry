@@ -19,7 +19,7 @@ const editableTags = new Set(['INPUT', 'TEXTAREA', 'SELECT'])
 
 /**
  * A `g <key>` sequence only makes sense where the user is not typing: a bare
- * `d` typed into a password field must reach the field, not the sidebar.
+ * `d` typed into a password field must reach the field, not trigger navigation.
  */
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {

@@ -12,12 +12,14 @@ describe('BrandMark', () => {
     expect(svg.attributes('viewBox')).toBe('0 0 24 24')
     // 装饰图形：不能被读屏念成一段无意义的 path。
     expect(svg.attributes('aria-hidden')).toBe('true')
-    // 派工口 + 分派节点 + 三个生产单元 + 主干与支线，缺一件图形就塌成色块。
-    expect(svg.findAll('rect').length).toBeGreaterThanOrEqual(4)
-    expect(svg.findAll('path').length).toBeGreaterThanOrEqual(2)
+    // accent 圆角方底 + 切割 F 字形：底块一件、F 字形一条路径。
+    expect(svg.findAll('rect').length).toBe(1)
+    expect(svg.findAll('path').length).toBe(1)
+    // 字标与图形同框渲染时，图形自身不带文本（text() 契约仍只剩 FOUNDRY）。
+    expect(svg.text()).toBe('')
   })
 
-  it('defaults to the topbar size', () => {
+  it('defaults to the rail size', () => {
     const wrapper = mount(BrandMark)
     expect(wrapper.get('svg').attributes('width')).toBe('20')
   })

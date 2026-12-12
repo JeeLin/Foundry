@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import { ref } from 'vue'
 import type { ExecutionView, TaskView } from '../api'
 import {
-  TASK_STATES,
+  TASK_STATE_DONE,
+  TASK_STATE_FAILED,
+  TASK_STATE_PENDING,
+  TASK_STATE_QUEUED,
+  TASK_STATE_REVIEW,
+  TASK_STATE_RUNNING,
+  executionStateLabel,
   taskStateLabel,
 } from '../stage1-state'
 
@@ -12,6 +17,7 @@ interface Props {
   projectName?: string
   loading?: boolean
   error?: string
+  selectedTaskId?: string | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -20,138 +26,90 @@ const props = withDefaults(defineProps<Props>(), {
   projectName: '',
   loading: false,
   error: undefined,
+  selectedTaskId: null,
 })
 
 const emit = defineEmits<{
-  (event: 'create-task', value: {
-    title: string
-    prompt: string
-    done_when_description: string
-    done_when_criteria: string
-  }): void
+  (event: 'open-task', taskId: string): void
   (event: 'assign', taskId: string): void
   (event: 'retry', taskId: string): void
-  (event: 'open-task', taskId: string): void
+  (event: 'demote', taskId: string): void
 }>()
 
-const title = ref('')
-const prompt = ref('')
-const doneWhenDescription = ref('')
-const doneWhenCriteria = ref('')
+const BOARD_COLUMNS = [
+  {
+    key: 'pending',
+    label: '待办',
+    states: [TASK_STATE_PENDING, TASK_STATE_QUEUED],
+    collapsed: false,
+  },
+  { key: 'running', label: '在跑', states: [TASK_STATE_RUNNING], collapsed: false },
+  { key: 'review', label: '待验收', states: [TASK_STATE_REVIEW], collapsed: false },
+  { key: 'failed', label: '失败', states: [TASK_STATE_FAILED], collapsed: false },
+  { key: 'done', label: '已完成（折叠）', states: [TASK_STATE_DONE], collapsed: true },
+] as const
 
-function hasCriteria(task: TaskView): boolean {
-  return typeof task.done_when_criteria === 'string' && task.done_when_criteria.trim() !== ''
+function tasksFor(states: readonly string[]): TaskView[] {
+  return props.tasks.filter((task) => states.includes(task.state))
 }
 
-function executionsFor(taskId: string): ExecutionView[] {
-  return props.executions.filter((execution) => execution.task_id === taskId)
+function latestExecutionFor(taskId: string): ExecutionView | null {
+  return props.executions
+    .filter((execution) => execution.task_id === taskId)
+    .reduce<ExecutionView | null>((latest, execution) => {
+      if (latest === null) {
+        return execution
+      }
+      return execution.created_at > latest.created_at ? execution : latest
+    }, null)
 }
 
-function submit(): void {
-  if (title.value.trim() === '' || prompt.value.trim() === '' || doneWhenDescription.value.trim() === '') {
-    return
+/** Wait time is derived only from the real `started_at` of a running execution. */
+function waitSecondsFor(task: TaskView): number | null {
+  const execution = latestExecutionFor(task.task_id)
+  if (execution === null) {
+    return null
   }
-  emit('create-task', {
-    title: title.value.trim(),
-    prompt: prompt.value.trim(),
-    done_when_description: doneWhenDescription.value.trim(),
-    done_when_criteria: doneWhenCriteria.value.trim(),
-  })
-  title.value = ''
-  prompt.value = ''
-  doneWhenDescription.value = ''
-  doneWhenCriteria.value = ''
+  if (typeof execution.started_at === 'number' && Number.isFinite(execution.started_at) && execution.state === TASK_STATE_RUNNING) {
+    const startedAt = new Date(execution.started_at * 1000).getTime()
+    if (!Number.isNaN(startedAt)) {
+      return Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
+    }
+  }
+  return null
 }
+
+/** Last action reads only real ExecutionView fields: reason, then state label. */
+function lastActionFor(task: TaskView): string {
+  const execution = latestExecutionFor(task.task_id)
+  if (execution === null) {
+    return '等待中'
+  }
+  if (execution.reason !== null && execution.reason !== '') {
+    return execution.reason
+  }
+  return executionStateLabel(execution.state)
+}
+
+function executionCount(taskId: string): number {
+  return props.executions.filter((execution) => execution.task_id === taskId).length
+}
+
 </script>
 
 <template>
   <section
-    class="fd-page fd-page--tasks"
+    class="fd-project-board"
     data-page="task-board"
   >
-    <header class="fd-page__header">
-      <h2 class="fd-page__title">
-        {{ props.projectName !== '' ? `${props.projectName} · 任务看板` : '任务看板' }}
-      </h2>
-      <p class="fd-page__description">
-        任务按状态推进。失败原因和验收口径直接写在卡片上，不编造百分比。
-      </p>
-    </header>
-
-    <form
-      class="fd-card fd-task__form"
-      data-field="create-task"
-      @submit.prevent="submit"
+    <header
+      v-if="props.projectName !== ''"
+      class="fd-project-board__header"
     >
-      <div class="fd-task__form-row">
-        <label
-          class="fd-field"
-          for="fd-task-title"
-        >
-          <span class="fd-label">任务标题</span>
-          <input
-            id="fd-task-title"
-            v-model="title"
-            class="fd-input"
-            type="text"
-            required
-            maxlength="200"
-            placeholder="例如：整理本月账单"
-          >
-        </label>
-        <label
-          class="fd-field"
-          for="fd-task-done-description"
-        >
-          <span class="fd-label">完成口径</span>
-          <input
-            id="fd-task-done-description"
-            v-model="doneWhenDescription"
-            class="fd-input"
-            type="text"
-            required
-            maxlength="500"
-            placeholder="一句话说明什么算做完"
-          >
-        </label>
-      </div>
-      <label
-        class="fd-field"
-        for="fd-task-prompt"
-      >
-        <span class="fd-label">任务指令</span>
-        <textarea
-          id="fd-task-prompt"
-          v-model="prompt"
-          class="fd-input fd-textarea"
-          rows="3"
-          required
-          placeholder="交给 agent 的具体指令"
-        />
-      </label>
-      <label
-        class="fd-field"
-        for="fd-task-criteria"
-      >
-        <span class="fd-label">验收脚本（可选，填了就不需人工验收）</span>
-        <input
-          id="fd-task-criteria"
-          v-model="doneWhenCriteria"
-          class="fd-input"
-          type="text"
-          maxlength="500"
-          placeholder="例如：bun test"
-        >
-      </label>
-      <button
-        class="fd-button fd-button--primary"
-        type="submit"
-        :disabled="props.loading"
-      >
-        新建任务
-      </button>
-    </form>
-
+      <h3 class="fd-project-board__title">
+        {{ props.projectName }} · 任务看板
+      </h3>
+    </header>
     <p
       v-if="props.error !== undefined"
       class="fd-error"
@@ -169,23 +127,36 @@ function submit(): void {
     </p>
 
     <div
-      class="fd-board"
+      class="fd-board fd-project-board__columns"
       data-group="task-columns"
     >
-      <section
-        v-for="state in TASK_STATES"
-        :key="state"
-        class="fd-board__column"
-        :data-state-column="state"
+      <component
+        :is="column.collapsed ? 'details' : 'section'"
+        v-for="column in BOARD_COLUMNS"
+        :key="column.key"
+        class="fd-board__column fd-project-board__column"
+        :class="{ 'fd-project-board__column--collapsed': column.collapsed }"
+        :data-state-column="column.key"
       >
-        <h3 class="fd-board__title">
-          {{ taskStateLabel(state) }}
-          <span class="fd-board__count">{{ props.tasks.filter((task) => task.state === state).length }}</span>
+        <summary
+          v-if="column.collapsed"
+          class="fd-board__title"
+        >
+          {{ column.label }}
+          <span class="fd-board__count">{{ tasksFor(column.states).length }}</span>
+        </summary>
+        <h3
+          v-else
+          class="fd-board__title"
+        >
+          {{ column.label }}
+          <span class="fd-board__count">{{ tasksFor(column.states).length }}</span>
         </h3>
         <article
-          v-for="task in props.tasks.filter((item) => item.state === state)"
+          v-for="task in tasksFor(column.states)"
           :key="task.task_id"
-          class="fd-card fd-task__card"
+          class="fd-card fd-task__card fd-project-board__card"
+          :class="{ 'fd-project-board__card--selected': task.task_id === props.selectedTaskId }"
           :data-task-id="task.task_id"
         >
           <div class="fd-task__card-head">
@@ -196,24 +167,31 @@ function submit(): void {
               :data-task-state="task.state"
             >{{ taskStateLabel(task.state) }}</span>
           </div>
-          <p class="fd-task__criteria">
+          <p
+            class="fd-task__acceptance"
+            data-field="human-acceptance"
+          >
             {{ task.done_when_description }}
           </p>
-          <span
-            v-if="task.needs_human_acceptance && !hasCriteria(task)"
-            class="fd-badge fd-badge--review"
-            data-field="human-acceptance"
-          >需人工验收</span>
-          <p
-            v-if="task.failure_reason !== null && task.failure_reason !== ''"
-            class="fd-task__failure"
-            data-field="task-failure-reason"
-          >
-            {{ task.failure_reason }}
-          </p>
+          <div class="fd-project-board__card-meta">
+            <span
+              v-if="waitSecondsFor(task) !== null"
+              class="fd-project-board__meta"
+              data-field="task-wait-seconds"
+            >等待 {{ waitSecondsFor(task) }} 秒</span>
+            <span
+              class="fd-project-board__meta"
+              data-field="task-last-action"
+            >最后动作：{{ lastActionFor(task) }}</span>
+            <span
+              v-if="task.failure_reason !== null && task.failure_reason !== ''"
+              class="fd-project-board__failure"
+              data-field="task-failure-reason"
+            >{{ task.failure_reason }}</span>
+          </div>
           <div class="fd-task__card-actions">
             <button
-              v-if="task.state === 'pending'"
+              v-if="!column.collapsed && task.state === TASK_STATE_PENDING"
               class="fd-button fd-button--quiet"
               type="button"
               :data-assign="task.task_id"
@@ -222,7 +200,7 @@ function submit(): void {
               派发
             </button>
             <button
-              v-if="task.state === 'failed'"
+              v-if="!column.collapsed && task.state === TASK_STATE_FAILED"
               class="fd-button fd-button--quiet"
               type="button"
               :data-retry="task.task_id"
@@ -231,16 +209,105 @@ function submit(): void {
               重试
             </button>
             <button
+              v-if="!column.collapsed && (task.state === TASK_STATE_PENDING || task.state === TASK_STATE_REVIEW)"
+              class="fd-button fd-button--quiet"
+              type="button"
+              :data-demote="task.task_id"
+              @click="emit('demote', task.task_id)"
+            >
+              退回对话
+            </button>
+            <button
               class="fd-button fd-button--quiet"
               type="button"
               :data-open-task="task.task_id"
               @click="emit('open-task', task.task_id)"
             >
-              详情（{{ executionsFor(task.task_id).length }}）
+              详情（{{ executionCount(task.task_id) }}）
             </button>
           </div>
         </article>
-      </section>
+      </component>
     </div>
   </section>
 </template>
+
+<style scoped>
+.fd-project-board {
+  min-width: 0;
+  width: 100%;
+}
+
+.fd-project-board__header {
+  margin: 0 0 8px;
+}
+
+.fd-project-board__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: var(--fd-font-weight-strong);
+  color: var(--fd-text);
+}
+
+.fd-project-board__columns {
+  display: flex;
+  gap: 12px;
+  align-items: stretch;
+  overflow-x: auto;
+  padding-bottom: 8px;
+  scroll-snap-type: x proximity;
+}
+
+.fd-project-board__column {
+  flex: 1 1 0;
+  min-width: 180px;
+  min-height: 220px;
+  max-height: min(70vh, 720px);
+  overflow-y: auto;
+  scroll-snap-align: start;
+}
+
+.fd-project-board__column--collapsed > summary {
+  cursor: pointer;
+}
+
+.fd-project-board__card {
+  margin-bottom: 8px;
+  scroll-snap-align: start;
+}
+
+.fd-project-board__card--selected {
+  border-color: var(--fd-accent);
+}
+
+.fd-task__acceptance {
+  margin: 6px 0;
+  color: var(--fd-text-body);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.fd-project-board__card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 6px 0;
+  color: var(--fd-text-muted);
+  font-size: 11px;
+}
+
+.fd-project-board__meta {
+  white-space: nowrap;
+}
+
+.fd-project-board__failure {
+  flex-basis: 100%;
+  color: var(--fd-danger);
+}
+
+@media (max-width: 900px) {
+  .fd-project-board__column {
+    flex: 0 0 240px;
+  }
+}
+</style>

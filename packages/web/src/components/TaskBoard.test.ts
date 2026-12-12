@@ -1,12 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import TaskBoard from './TaskBoard.vue'
-import { TASK_STATES } from '../stage1-state'
 
 const task = {
   task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
-  done_when_criteria: null, done_when_description: '账单归档', allowed_node_ids_json: '[]',
-  allowed_agent_ids_json: '[]', needs_human_acceptance: true, state: 'pending',
+  done_when_description: '账单归档', state: 'pending',
   failure_reason: null, created_at: 1, updated_at: 1,
 }
 const execution = {
@@ -16,25 +14,101 @@ const execution = {
 }
 
 describe('TaskBoard', () => {
-  it('renders all six state columns and labels a task in its column', () => {
-    const wrapper = mount(TaskBoard, { props: { tasks: [task], projectName: '资料整理' } })
-    expect(wrapper.findAll('[data-state-column]').map((column) => column.attributes('data-state-column'))).toEqual([...TASK_STATES])
-    expect(wrapper.get('[data-state-column="pending"]').text()).toContain('整理账单')
-    expect(wrapper.get('[data-task-id="task-1"] [data-task-state]').text()).toBe('待派发')
-    expect(wrapper.get('.fd-page__title').text()).toBe('资料整理 · 任务看板')
-    expect(wrapper.get('.fd-page__title').text()).not.toContain('%')
+  afterEach(() => {
+    vi.useRealTimers()
   })
 
-  it('shows the human-acceptance badge only for description-only tasks', () => {
-    const scripted = mount(TaskBoard, {
-      props: { tasks: [{ ...task, done_when_criteria: 'bun test', needs_human_acceptance: false }] },
+  // Wait seconds derive only from a running execution's started_at; pin the
+  // clock so the rendered '等待 N 秒' can be asserted exactly.
+  function pinClock(epochSeconds: number): void {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(epochSeconds * 1000))
+  }
+  it('renders five columns, merges queued into todo and labels a task in its column', () => {
+    const wrapper = mount(TaskBoard, {
+      props: {
+        tasks: [task, { ...task, task_id: 'task-2', state: 'queued' }],
+        projectName: '资料整理',
+      },
     })
-    expect(scripted.find('[data-field="human-acceptance"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-state-column]').map((column) => column.attributes('data-state-column')))
+      .toEqual(['pending', 'running', 'review', 'failed', 'done'])
+    expect(wrapper.get('[data-state-column="pending"]').text()).toContain('整理账单')
+    expect(wrapper.findAll('[data-state-column="pending"] [data-task-id]')).toHaveLength(2)
+    expect(wrapper.get('[data-task-id="task-1"] [data-task-state]').text()).toBe('待派发')
+    expect(wrapper.get('[data-field="human-acceptance"]').text()).toBe('账单归档')
+    expect(wrapper.text()).not.toContain('%')
+  })
 
-    const blankCriteria = mount(TaskBoard, {
-      props: { tasks: [{ ...task, done_when_criteria: '   ', needs_human_acceptance: true }] },
+  it('keeps the done column collapsed and shows no machine-criteria field', () => {
+    const wrapper = mount(TaskBoard, {
+      props: { tasks: [{ ...task, task_id: 'task-3', state: 'done' }] },
     })
-    expect(blankCriteria.get('[data-field="human-acceptance"]').text()).toBe('需人工验收')
+    expect(wrapper.get('[data-state-column="done"]').element.tagName).toBe('DETAILS')
+    expect(wrapper.get('[data-state-column="done"]').text()).toContain('整理账单')
+    expect(wrapper.find('[data-state-column="done"] [data-field="human-acceptance"]').exists()).toBe(true)
+    expect(wrapper.find('#fd-task-criteria').exists()).toBe(false)
+  })
+
+  it('shows wait seconds, last action and failure reasons on cards', () => {
+    pinClock(1_700_000_100)
+    const wrapper = mount(TaskBoard, {
+      props: {
+        tasks: [
+          { ...task, state: 'running' },
+          { ...task, task_id: 'task-2', state: 'failed', failure_reason: 'agent 退出码 1' },
+        ],
+        executions: [
+          { ...execution, state: 'running', started_at: 1_700_000_088 },
+          { ...execution, execution_id: 'exec-2', task_id: 'task-2', state: 'failed', reason: 'agent 退出' },
+        ],
+      },
+    })
+    // 100 - 88 = 12s from the real started_at, not a fabricated task field.
+    expect(wrapper.get('[data-task-id="task-1"] [data-field="task-wait-seconds"]').text()).toBe('等待 12 秒')
+    expect(wrapper.get('[data-task-id="task-1"] [data-field="task-last-action"]').text()).toBe('最后动作：执行中')
+    expect(wrapper.get('[data-task-id="task-2"] [data-field="task-failure-reason"]').text()).toBe('agent 退出码 1')
+    expect(wrapper.get('[data-task-id="task-2"] [data-field="task-last-action"]').text()).toBe('最后动作：agent 退出')
+    expect(wrapper.find('[data-assign="task-1"]').exists()).toBe(false)
+  })
+
+  it('derives wait seconds from a running execution start time', () => {
+    pinClock(1_700_000_100)
+    const wrapper = mount(TaskBoard, {
+      props: {
+        tasks: [{ ...task, state: 'running' }],
+        executions: [{ ...execution, state: 'running', started_at: 1_700_000_096 }],
+      },
+    })
+    expect(wrapper.get('[data-field="task-wait-seconds"]').text()).toBe('等待 4 秒')
+  })
+
+  it('ignores an out-of-range execution start time', () => {
+    const wrapper = mount(TaskBoard, {
+      props: {
+        tasks: [{ ...task, task_id: 'task-invalid-date', state: 'running' }],
+        executions: [{ ...execution, task_id: 'task-invalid-date', state: 'running', started_at: Number.MAX_VALUE }],
+      },
+    })
+    expect(wrapper.find('[data-field="task-wait-seconds"]').exists()).toBe(false)
+    expect(wrapper.get('[data-field="task-last-action"]').text()).toBe('最后动作：执行中')
+  })
+
+  it('uses execution metadata and the newest execution when a task has none', () => {
+    pinClock(1_700_000_100)
+    const wrapper = mount(TaskBoard, {
+      props: {
+        tasks: [{ ...task, task_id: 'task-4', state: 'running' }],
+        executions: [
+          { ...execution, execution_id: 'old', task_id: 'task-4', created_at: 1, state: 'running', started_at: 1_700_000_093, reason: '旧动作' },
+          { ...execution, execution_id: 'new', task_id: 'task-4', created_at: 3, state: 'running', started_at: 1_700_000_089, reason: '新动作' },
+          { ...execution, execution_id: 'stale', task_id: 'task-4', created_at: 2, state: 'running', started_at: 1_700_000_001, reason: '过期动作' },
+        ],
+      },
+    })
+    pinClock(1_700_000_100)
+    expect(wrapper.get('[data-field="task-wait-seconds"]').text()).toBe('等待 11 秒')
+    expect(wrapper.get('[data-field="task-last-action"]').text()).toBe('最后动作：新动作')
   })
 
   it('shows failure reasons and retry affordances on failed tasks', () => {
@@ -44,27 +118,6 @@ describe('TaskBoard', () => {
     expect(wrapper.get('[data-field="task-failure-reason"]').text()).toBe('agent 退出码 1')
     expect(wrapper.get('[data-retry="task-1"]').text()).toBe('重试')
     expect(wrapper.find('[data-assign="task-1"]').exists()).toBe(false)
-  })
-
-  it('creates a task with both done_when tracks and resets the form', async () => {
-    const wrapper = mount(TaskBoard)
-    await wrapper.get('#fd-task-title').setValue('新任务')
-    await wrapper.get('#fd-task-done-description').setValue('完成归档')
-    await wrapper.get('#fd-task-prompt').setValue('归档本月账单')
-    await wrapper.get('#fd-task-criteria').setValue('bun test')
-    await wrapper.get('[data-field="create-task"]').trigger('submit')
-
-    expect(wrapper.emitted('create-task')).toEqual([[{
-      title: '新任务', prompt: '归档本月账单', done_when_description: '完成归档', done_when_criteria: 'bun test',
-    }]])
-    expect((wrapper.get('#fd-task-title').element as HTMLInputElement).value).toBe('')
-    expect((wrapper.get('#fd-task-criteria').element as HTMLInputElement).value).toBe('')
-  })
-
-  it('does not create a task with a blank required field', async () => {
-    const wrapper = mount(TaskBoard)
-    await wrapper.get('[data-field="create-task"]').trigger('submit')
-    expect(wrapper.emitted('create-task')).toBeUndefined()
   })
 
   it('emits assign, retry and detail actions with the task id', async () => {
@@ -78,6 +131,52 @@ describe('TaskBoard', () => {
     expect(wrapper.emitted('retry')).toEqual([['task-2']])
     expect(wrapper.emitted('open-task')).toEqual([['task-1']])
     expect(wrapper.get('[data-open-task="task-1"]').text()).toContain('1')
+  })
+
+  it('emits detail for a task in the collapsed done column', async () => {
+    const wrapper = mount(TaskBoard, {
+      props: {
+        tasks: [
+          { ...task, task_id: 'task-done', state: 'done' },
+          { ...task, task_id: 'task-done-meta', state: 'done', failure_reason: '曾失败' },
+          { ...task, task_id: 'task-done-empty-reason', state: 'done', failure_reason: '' },
+        ],
+        executions: [{ ...execution, task_id: 'task-done' }],
+      },
+    })
+    // A done task has no running execution, so no wait line renders.
+    expect(wrapper.find('[data-task-id="task-done-meta"] [data-field="task-wait-seconds"]').exists()).toBe(false)
+    expect(wrapper.get('[data-task-id="task-done-meta"] [data-field="task-failure-reason"]').text()).toBe('曾失败')
+    expect(wrapper.find('[data-task-id="task-done-empty-reason"] [data-field="task-failure-reason"]').exists()).toBe(false)
+    await wrapper.get('[data-state-column="done"] [data-open-task="task-done"]').trigger('click')
+    expect(wrapper.emitted('open-task')).toEqual([['task-done']])
+  })
+
+  it('marks the selected task without emitting any extra action', () => {
+    const wrapper = mount(TaskBoard, {
+      props: { tasks: [task], selectedTaskId: 'task-1' },
+    })
+    expect(wrapper.get('[data-task-id="task-1"]').classes()).toContain('fd-project-board__card--selected')
+    expect(wrapper.emitted()).toEqual({})
+  })
+
+  it('shows demote on pending/review cards and emits the task id', async () => {
+    const wrapper = mount(TaskBoard, {
+      props: {
+        tasks: [
+          task,
+          { ...task, task_id: 'task-2', state: 'review' },
+          { ...task, task_id: 'task-3', state: 'running' },
+          { ...task, task_id: 'task-4', state: 'failed' },
+        ],
+      },
+    })
+    expect(wrapper.get('[data-demote="task-1"]').text()).toBe('退回对话')
+    expect(wrapper.find('[data-demote="task-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-demote="task-3"]').exists()).toBe(false)
+    expect(wrapper.find('[data-demote="task-4"]').exists()).toBe(false)
+    await wrapper.get('[data-demote="task-2"]').trigger('click')
+    expect(wrapper.emitted('demote')).toEqual([['task-2']])
   })
 
   it('shows loading and error states mutually exclusively', () => {

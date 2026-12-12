@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import AgentTable from './AgentTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
 import type { AgentView } from '../api'
-import { AGENT_STATE_READY } from '../agent-state'
+import { AGENT_STATE_PRESENTATION } from '../agent-state'
+import { MISSING_VALUE } from '../tool-call'
 import { LOADING_TEXT } from '../text'
 
 const STATUS_PRESENTATION = {
@@ -38,7 +39,7 @@ function compareVersion(left: string, right: string): number {
 
 function versionPresentation(version?: string): { label: string, className: string, hint: string } {
   if (version === undefined || version === '') {
-    return { label: '—', className: '', hint: '' }
+    return { label: MISSING_VALUE, className: '', hint: '' }
   }
   if (compareVersion(version, '0.10.0') < 0) {
     return { label: `${version} · 建议升级`, className: 'fd-version-tag--outdated', hint: '旧版 fdnode：建议升级到当前 Hub 配套版本' }
@@ -54,7 +55,7 @@ function updatePhasePresentation(phase?: string): { label: string, className: st
     ?? { label: `未知阶段：${phase}`, className: 'fd-update-phase--unknown' }
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   devices: DeviceView[]
   loading: boolean
   error?: string
@@ -67,7 +68,17 @@ const props = defineProps<{
   expandedNodeId?: string | null
   rescanningNodeId?: string | null
   rescanFeedback?: string
-}>()
+}>(), {
+  error: undefined,
+  renamingNodeId: null,
+  renameFeedback: undefined,
+  agents: () => [],
+  agentsLoading: false,
+  agentsError: undefined,
+  expandedNodeId: null,
+  rescanningNodeId: null,
+  rescanFeedback: undefined,
+})
 
 /** The owner re-runs its fetches; this component never fetches on its own. */
 const emit = defineEmits<{
@@ -111,18 +122,36 @@ function agentsFor(nodeId: string): AgentView[] {
   return props.agents?.filter((agent) => agent.node_id === nodeId) ?? []
 }
 
-/**
- * Device rows must answer "does this device have a usable agent?" without
- * opening the panel; the panel stays the place for diagnostics.
- */
-function agentSummary(nodeId: string): string {
-  const found = agentsFor(nodeId)
-  if (found.length === 0) {
-    return '—'
-  }
-  const ready = found.filter((agent) => agent.state === AGENT_STATE_READY).length
-  return `${found.length} 个 · 可用 ${ready}`
+/** Agent tags live in the device cell: the row answers "usable agent?" at a glance. */
+interface AgentTag {
+  key: string
+  label: string
+  className: string
 }
+
+function buildAgentTags(nodeId: string): AgentTag[] {
+  return agentsFor(nodeId).map((agent) => ({
+    // Keyed by agent_id: two agents on one device can share detected_bin and
+    // state, so label alone is not a unique v-for key.
+    key: agent.agent_id,
+    label: `${agent.detected_bin ?? MISSING_VALUE} · ${AGENT_STATE_PRESENTATION[agent.state].label}`,
+    className: AGENT_STATE_PRESENTATION[agent.state].className,
+  }))
+}
+
+/**
+ * One cached pass per devices/agents change. The template consults each
+ * row's tags twice (v-if length check + v-for), so a plain function would
+ * rebuild the same list on every render.
+ */
+const tagsByNode = computed(() => {
+  const map = new Map<string, AgentTag[]>()
+  for (const device of props.devices) {
+    map.set(device.node_id, buildAgentTags(device.node_id))
+  }
+  return map
+})
+
 </script>
 
 <template>
@@ -144,6 +173,14 @@ function agentSummary(nodeId: string): string {
       >
         {{ devices.length }} 台
       </p>
+      <button
+        type="button"
+        class="fd-button fd-button--ghost"
+        data-header-join
+        @click="emit('open-join')"
+      >
+        + 接入设备
+      </button>
     </div>
 
     <div
@@ -160,6 +197,7 @@ function agentSummary(nodeId: string): string {
       <button
         class="fd-button fd-button--quiet"
         type="button"
+        data-retry
         :disabled="loading"
         :aria-busy="loading"
         @click="emit('retry')"
@@ -173,52 +211,30 @@ function agentSummary(nodeId: string): string {
     >
       {{ LOADING_TEXT }}
     </p>
-    <!-- 空态不是"卡片里的一句话"：没有内容时，这一屏就是引导页本身。 -->
+    <!-- 空态只给必要信息和动作，不写展示型引导文案。 -->
     <div
       v-else-if="devices.length === 0"
       class="fd-blank"
       data-state="devices-empty"
     >
-      <div
-        class="fd-blank__mark"
-        aria-hidden="true"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <rect
-            x="2.5"
-            y="4.5"
-            width="19"
-            height="12"
-            rx="2"
-          />
-          <path d="M8 20h8" />
-        </svg>
-      </div>
       <h3 class="fd-blank__title">
         还没有设备接入
       </h3>
-      <p class="fd-blank__body">
-        设备端装好 fdnode，用它换一枚一次性令牌连上来。连上之后这里会显示在线状态、agent 列表和最近心跳。
-      </p>
-      <ol class="fd-blank__steps">
-        <li>在「接入设备」生成一枚令牌</li>
-        <li>在设备上执行 <code>fdnode join --hub … --token …</code></li>
-        <li>回到这里确认设备已在线</li>
-      </ol>
       <button
         class="fd-button fd-button--primary"
         type="button"
         data-empty-join
         @click="emit('open-join')"
       >
-        去接入设备
+        + 接入设备
+      </button>
+      <button
+        class="fd-button fd-button--quiet"
+        type="button"
+        data-empty-rescan
+        @click="emit('retry')"
+      >
+        重新扫描
       </button>
     </div>
     <p
@@ -245,16 +261,7 @@ function agentSummary(nodeId: string): string {
               版本
             </th>
             <th scope="col">
-              更新阶段
-            </th>
-            <th scope="col">
-              agent
-            </th>
-            <th scope="col">
-              最近心跳
-            </th>
-            <th scope="col">
-              首次接入
+              上次心跳
             </th>
             <th scope="col">
               操作
@@ -301,6 +308,23 @@ function agentSummary(nodeId: string): string {
                       class="fd-device-name__id"
                     >{{ device.node_id }}</code>
                   </span>
+                  <span
+                    class="fd-agent-tags"
+                    data-device-agents
+                  >
+                    <template v-if="(tagsByNode.get(device.node_id) as AgentTag[]).length > 0">
+                      <span
+                        v-for="tag in tagsByNode.get(device.node_id) as AgentTag[]"
+                        :key="tag.key"
+                        class="fd-agent-tag"
+                        :class="tag.className"
+                      >{{ tag.label }}</span>
+                    </template>
+                    <span
+                      v-else
+                      class="fd-agent-tag fd-agent-tag--empty"
+                    >{{ MISSING_VALUE }}</span>
+                  </span>
                 </template>
               </td>
               <td>
@@ -322,25 +346,8 @@ function agentSummary(nodeId: string): string {
                   :title="versionPresentation(device.node_version).hint"
                 >{{ versionPresentation(device.node_version).label }}</code>
               </td>
-              <td class="fd-table__phase">
-                <span
-                  v-if="updatePhasePresentation(device.update_phase).label"
-                  class="fd-update-phase"
-                  :class="updatePhasePresentation(device.update_phase).className"
-                  data-update-phase
-                >{{ updatePhasePresentation(device.update_phase).label }}</span>
-              </td>
-              <td
-                class="fd-table__agents"
-                data-device-agents
-              >
-                {{ agentSummary(device.node_id) }}
-              </td>
               <td class="fd-table__time">
                 {{ device.last_heartbeat }}
-              </td>
-              <td class="fd-table__time">
-                {{ device.created_at }}
               </td>
               <td>
                 <button
@@ -352,7 +359,15 @@ function agentSummary(nodeId: string): string {
                   改名
                 </button>
                 <button
-                  v-if="device.status === DEVICE_STATUS_ONLINE"
+                  class="fd-button fd-button--quiet"
+                  type="button"
+                  :disabled="props.rescanningNodeId === device.node_id"
+                  @click="emit('rescan', { nodeId: device.node_id })"
+                >
+                  重新扫描
+                </button>
+                <button
+                  v-if="device.status === DEVICE_STATUS_ONLINE || isExpanded(device.node_id)"
                   class="fd-button fd-button--quiet"
                   type="button"
                   :aria-expanded="isExpanded(device.node_id)"
@@ -367,7 +382,7 @@ function agentSummary(nodeId: string): string {
               v-if="isExpanded(device.node_id)"
               class="fd-device-expand-row"
             >
-              <td colspan="8">
+              <td colspan="5">
                 <div class="fd-device-update-strip">
                   <span class="fd-device-update-strip__label">node 版本 / 更新阶段</span>
                   <code
@@ -385,7 +400,9 @@ function agentSummary(nodeId: string): string {
                     v-else
                     class="fd-device-update-strip__empty"
                     data-expanded-phase
-                  >—</span>
+                  >{{ MISSING_VALUE }}</span>
+                  <span class="fd-device-update-strip__label">首次接入</span>
+                  <span class="fd-device-update-strip__time">{{ device.created_at }}</span>
                 </div>
                 <AgentTable
                   :id="`fd-agents-${device.node_id}`"

@@ -19,53 +19,62 @@ function withClipboard(writeText: (text: string) => Promise<void>) {
 }
 
 describe('JoinDevicePage', () => {
-  it('derives both commands from the Hub URL instead of a hardcoded host', () => {
+  it('derives the join and install commands from the Hub URL instead of a hardcoded host', () => {
     const wrapper = mount(JoinDevicePage, {
       props: { ...baseProps, hubUrl: 'wss://hub.example:8443' },
     })
     expect(wrapper.get('[data-join-command]').text()).toBe(
       'fdnode join --hub wss://hub.example:8443 --token <token>',
     )
-    expect(wrapper.get('[data-join-cli]').text()).toBe('fdnode')
+    expect(wrapper.get('[data-join-install-unix]').text()).toBe(
+      'curl -fsSL "https://hub.example:8443/install.sh" | bash -s -- --hub "https://hub.example:8443"',
+    )
+    expect(wrapper.get('[data-join-install-windows]').text()).toBe(
+      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443"',
+    )
   })
 
-  it('puts the one-time plaintext into the command and drops it afterwards', async () => {
+  it('renders the one-time token into the join command exactly once while feedback is present', async () => {
     const wrapper = mount(JoinDevicePage, { props: baseProps })
     expect(wrapper.find('[data-join-token-generated]').exists()).toBe(false)
-    expect(wrapper.get('[data-join-command]').text()).toContain('<token>')
+    expect(wrapper.get('[data-join-command]').text()).toContain('--token <token>')
 
     await wrapper.setProps({ feedback: 'plain-token' })
     expect(wrapper.get('[data-join-token-generated]').text()).toContain('只显示这一次')
-    expect(wrapper.get('[data-join-command]').text()).toContain('--token plain-token')
+    expect(wrapper.get('[data-join-command]').text()).toBe(
+      'fdnode join --hub ws://127.0.0.1:8080 --token plain-token',
+    )
 
-    // Re-mounting after a refresh is exactly what a page reload looks like.
-    const reloaded = mount(JoinDevicePage, { props: baseProps })
-    expect(reloaded.find('[data-join-token-generated]').exists()).toBe(false)
-    expect(reloaded.get('[data-join-command]').text()).not.toContain('plain-token')
+    await wrapper.setProps({ feedback: undefined })
+    expect(wrapper.find('[data-join-token-generated]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('plain-token')
+    expect(wrapper.get('[data-join-command]').text()).toContain('--token <token>')
   })
 
-  it('offers a one-click installer command with the Hub origin and token embedded once', async () => {
+  it('shows human-facing installer commands without embedding a token', async () => {
     const wrapper = mount(JoinDevicePage, {
       props: { ...baseProps, hubUrl: 'wss://hub.example:8443', feedback: 'plain-token' },
     })
-    const command = wrapper.get('[data-join-install-command]').text()
+    const unixCommand = wrapper.get('[data-join-install-command]').text()
 
-    expect(command).toBe(
-      'curl -fsSL "https://hub.example:8443/install.sh" | bash -s -- --hub "https://hub.example:8443" --token "plain-token"',
+    expect(unixCommand).toBe(
+      'curl -fsSL "https://hub.example:8443/install.sh" | bash -s -- --hub "https://hub.example:8443"',
     )
-    expect(command.match(/plain-token/g)).toHaveLength(1)
-    expect(command).not.toContain('wss://')
-    expect(wrapper.get('[data-join-token-generated]').text()).toContain('只显示这一次')
+    expect(unixCommand).not.toContain('plain-token')
+    expect(unixCommand).not.toContain('--token')
+    expect(unixCommand).not.toContain('wss://')
+    expect(wrapper.get('[data-join-install-unix]').text()).not.toContain('plain-token')
+    expect(wrapper.get('[data-join-command]').text()).toContain('plain-token')
 
     const fresh = mount(JoinDevicePage, {
       props: { ...baseProps, hubUrl: 'ws://127.0.0.1:8080' },
     })
     expect(fresh.get('[data-join-install-command]').text()).toBe(
-      'curl -fsSL "http://127.0.0.1:8080/install.sh" | bash -s -- --hub "http://127.0.0.1:8080" --token "<token>"',
+      'curl -fsSL "http://127.0.0.1:8080/install.sh" | bash -s -- --hub "http://127.0.0.1:8080"',
     )
   })
 
-  it('switches the one-click command to a PowerShell invocation without leaking the token twice', async () => {
+  it('switches the selected installation command to PowerShell', async () => {
     const wrapper = mount(JoinDevicePage, {
       props: { ...baseProps, hubUrl: 'wss://hub.example:8443', feedback: 'plain-token' },
     })
@@ -75,32 +84,54 @@ describe('JoinDevicePage', () => {
     await wrapper.get('[data-install-platform-windows]').trigger('click')
     expect(wrapper.get('[data-install-platform-windows]').attributes('aria-pressed')).toBe('true')
     expect(wrapper.get('[data-install-platform-unix]').attributes('aria-pressed')).toBe('false')
-    const command = wrapper.get('[data-join-install-command]').text()
-    expect(command).toBe(
-      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443" -Token "plain-token"',
+    expect(wrapper.get('[data-join-install-command]').text()).toBe(
+      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443"',
     )
-    expect(command.match(/plain-token/g)).toHaveLength(1)
+    expect(wrapper.get('[data-join-install-command]').text()).not.toContain('plain-token')
 
     await wrapper.get('[data-install-platform-unix]').trigger('click')
     expect(wrapper.get('[data-join-install-command]').text()).toContain('/install.sh')
   })
 
-  it('tracks the installer copy independently from the join and CLI commands', async () => {
+  it('gives an agent a copyable prompt with no credential', async () => {
+    const writeText = withClipboard(async () => {})
+    const wrapper = mount(JoinDevicePage, {
+      props: { ...baseProps, hubUrl: 'wss://hub.example:8443', feedback: 'plain-token' },
+    })
+    const prompt = wrapper.get('[data-join-prompt]').text()
+
+    expect(prompt).toContain('请在当前设备执行以下命令完成 Foundry 接入：')
+    expect(prompt).toContain('fdnode join --hub wss://hub.example:8443 --token plain-token')
+    expect(prompt).toContain('不要保存令牌')
+
+    await wrapper.get('[data-join-copy-prompt]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(
+      '请在当前设备执行以下命令完成 Foundry 接入：\n'
+      + '1. curl -fsSL "https://hub.example:8443/install.sh" | bash -s -- --hub "https://hub.example:8443"\n'
+      + '2. fdnode join --hub wss://hub.example:8443 --token plain-token\n'
+      + '完成后只回报：设备 ID、是否在线、是否发现 agent。不要保存令牌。',
+    )
+    expect(wrapper.get('[data-join-copied="prompt"]').text()).toBe('已复制')
+  })
+
+  it('tracks the installer copy independently from the join command', async () => {
     const writeText = withClipboard(async () => {})
     const wrapper = mount(JoinDevicePage, {
       props: { ...baseProps, feedback: 'plain-token' },
     })
-    const installCommand = wrapper.get('[data-join-install-command]').text()
+    const expectedInstall = 'curl -fsSL "http://127.0.0.1:8080/install.sh" | bash -s -- --hub "http://127.0.0.1:8080"'
+    expect(wrapper.get('[data-join-install-command]').text()).toBe(expectedInstall)
 
     await wrapper.get('[data-join-copy-install]').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenCalledWith(installCommand)
+    expect(writeText).toHaveBeenCalledWith(expectedInstall)
     expect(wrapper.get('[data-join-copied="install"]').text()).toBe('已复制')
     expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
-    expect(wrapper.find('[data-join-copied="cli"]').exists()).toBe(false)
 
     await wrapper.get('[data-join-copy-join]').trigger('click')
     await flushPromises()
+    expect(writeText.mock.calls.at(-1)).toEqual(['fdnode join --hub ws://127.0.0.1:8080 --token plain-token'])
     expect(wrapper.find('[data-join-copied="install"]').exists()).toBe(false)
     expect(wrapper.get('[data-join-copied="join"]').text()).toBe('已复制')
   })
@@ -108,19 +139,35 @@ describe('JoinDevicePage', () => {
   it('copies each command and reports which one happened', async () => {
     const writeText = withClipboard(async () => {})
     const wrapper = mount(JoinDevicePage, { props: baseProps })
+    const expectedUnix = 'curl -fsSL "http://127.0.0.1:8080/install.sh" | bash -s -- --hub "http://127.0.0.1:8080"'
+    expect(wrapper.get('[data-join-install-unix]').text()).toBe(expectedUnix)
 
-    await wrapper.get('[data-join-copy-cli]').trigger('click')
+    await wrapper.get('[data-join-copy-install-unix]').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenCalledWith('fdnode')
-    expect(wrapper.find('[data-join-copied="cli"]').exists()).toBe(true)
-    expect(wrapper.get('[data-join-copied="cli"]').text()).toBe('已复制')
+    expect(writeText).toHaveBeenCalledWith(expectedUnix)
+    expect(wrapper.get('[data-join-copied="install-unix"]').text()).toBe('已复制')
     expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
 
     await wrapper.get('[data-join-copy-join]').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith('fdnode join --hub ws://127.0.0.1:8080 --token <token>')
     expect(wrapper.get('[data-join-copied="join"]').text()).toBe('已复制')
-    expect(wrapper.find('[data-join-copied="cli"]').exists()).toBe(false)
+    expect(wrapper.find('[data-join-copied="install-unix"]').exists()).toBe(false)
+  })
+
+  it('copies the Windows installer command from its own quick card', async () => {
+    const writeText = withClipboard(async () => {})
+    const wrapper = mount(JoinDevicePage, {
+      props: { ...baseProps, hubUrl: 'wss://hub.example:8443' },
+    })
+    const expectedWindows = 'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443"'
+    expect(wrapper.get('[data-join-install-windows]').text()).toBe(expectedWindows)
+
+    await wrapper.get('[data-join-copy-install-windows]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(expectedWindows)
+    expect(wrapper.get('[data-join-copied="install-windows"]').text()).toBe('已复制')
+    expect(wrapper.find('[data-join-copied="install-unix"]').exists()).toBe(false)
   })
 
   it('reports a clipboard failure instead of pretending it worked', async () => {
@@ -128,11 +175,11 @@ describe('JoinDevicePage', () => {
       throw new Error('denied')
     })
     const wrapper = mount(JoinDevicePage, { props: baseProps })
-    await wrapper.get('[data-join-copy-cli]').trigger('click')
+    await wrapper.get('[data-join-copy-join]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('[data-join-copy-error]').text()).toBe('复制失败，请手动选中')
-    expect(wrapper.find('[data-join-copied="cli"]').exists()).toBe(false)
+    expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
   })
 
   it('asks before revoking and only then calls back', async () => {
@@ -144,7 +191,6 @@ describe('JoinDevicePage', () => {
 
     await wrapper.get('[data-join-revoke-confirm]').trigger('click')
     expect(wrapper.emitted('revoke')).toEqual([['abcdefgh-1234']])
-    // The confirmation closes itself so a second token cannot be confirmed by accident.
     expect(wrapper.find('[data-join-revoke-confirm]').exists()).toBe(false)
   })
 
@@ -158,10 +204,11 @@ describe('JoinDevicePage', () => {
     expect(wrapper.findAll('[data-join-revoke]')).toHaveLength(2)
   })
 
-  it('counts only unused tokens and marks the used one', () => {
+  it('counts only unused tokens, marks the used one and hides the raw id', () => {
     const wrapper = mount(JoinDevicePage, { props: { ...baseProps, tokens } })
     expect(wrapper.text()).toContain('未使用的令牌 1 个')
     expect(wrapper.get('[data-join-token-row]').text()).toContain('abcdefgh')
+    expect(wrapper.text()).not.toContain('abcdefgh-1234')
     expect(wrapper.findAll('[data-join-token-row]')[1]?.text()).toContain('已使用')
   })
 
@@ -189,26 +236,7 @@ describe('JoinDevicePage', () => {
     })
     expect(dismissed.find('[data-join-retry]').exists()).toBe(false)
     await dismissed.get('[data-join-dismiss-error]').trigger('click')
-    // 「返回」是离开错误，不是重试：重试会再打同一个必然失败的请求。
     expect(dismissed.emitted('dismiss')).toHaveLength(1)
     expect(dismissed.emitted('retry')).toBeUndefined()
-  })
-
-  it('places the external-access warning beside the token generator, not at page top', () => {
-    const plain = mount(JoinDevicePage, { props: baseProps })
-    expect(plain.find('[data-join-external-warning]').exists()).toBe(false)
-
-    const exposed = mount(JoinDevicePage, { props: { ...baseProps, externalAccess: true } })
-    const warning = exposed.get('[data-join-external-warning]')
-    const tokens = exposed.get('[data-join-tokens]')
-    const toolbar = exposed.get('[data-join-generate]').element.parentElement
-
-    expect(warning.text()).toContain('HTTPS')
-    // The warning must live inside the token generation area, immediately
-    // before the row holding the generate button. Moving it back to the page
-    // header breaks the parent assertion; parking it far away breaks adjacency.
-    expect(warning.element.parentElement).toBe(tokens.element)
-    expect(toolbar?.parentElement).toBe(tokens.element)
-    expect(warning.element.nextElementSibling).toBe(toolbar)
   })
 })

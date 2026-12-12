@@ -1,5 +1,5 @@
 /*
- * Design tokens (design-language v2). This file is the single source of truth
+ * Design tokens (design-language v3 / DESIGN.md). This file is the single source of truth
  * for every `--fd-*` value: components must not hard-code colours, sizes or
  * durations. The `:root` block carries the dark theme so the page stays
  * readable when scripts are blocked; the two `[data-theme]` blocks override the
@@ -14,23 +14,32 @@
      raised are one to two points of luminance, which is what makes the cards
      separate without a heavy border. */
   --fd-bg: #08090a;
+  --fd-board-column-min: 240px;
   --fd-bg-sunken: #050506;
   --fd-surface: #101112;
   --fd-surface-raised: #16181a;
   --fd-border: #23262a;
   --fd-border-strong: #34383d;
   --fd-text: #f7f8f8;
-  --fd-text-body: #e2e4e7;
+  --fd-text-body: #d0d6e0;
   --fd-text-muted: #8a8f98;
   --fd-text-faint: #62666d;
-  --fd-accent: #6ee7d0;
-  --fd-accent-soft: rgba(110, 231, 208, 0.12);
+  --fd-accent: #5e6ad2;
+  --fd-accent-hover: #828fff;
+  --fd-accent-press: #7170ff;
+  --fd-accent-soft: rgba(113, 112, 255, 0.14);
+  --fd-accent-on: #ffffff;
+  --fd-warning: #f5a623;
   --fd-danger: #ff7b72;
   --fd-success: #56d364;
-  --fd-focus-ring: rgba(110, 231, 208, 0.6);
+  --fd-focus-ring: rgba(113, 112, 255, 0.6);
   --fd-shadow-raised: 0 1px 0 rgba(255, 255, 255, 0.03), 0 12px 32px rgba(0, 0, 0, 0.48);
+  --fd-backdrop: rgba(0, 0, 0, 0.55);
+  --fd-shadow-drawer: -12px 0 32px rgba(0, 0, 0, 0.45);
 
-  /* typography */
+  /* typography: system sans for prose, mono only for IDs/paths/fingerprints
+     and shortcut keys (DESIGN.md §3). No network fonts — self-hosted/offline. */
+  --fd-font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   --fd-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
   --fd-font-xs: 11px;
   --fd-line-xs: 16px;
@@ -63,25 +72,24 @@
   /* shape */
   --fd-radius-sm: 3px;
   --fd-radius: 6px;
-  --fd-radius-lg: 10px;
+  --fd-radius-lg: 8px;
   --fd-border-width: 1px;
   --fd-accent-border-width: 2px;
 
   /* layout */
   --fd-sidebar-width: 240px;
-  --fd-sidebar-width-collapsed: 52px;
   /* Content is read in a column, not stretched across a 4K monitor. */
   --fd-content-max: 1080px;
 
   /* motion — zeroed under prefers-reduced-motion below */
   --fd-duration-fast: 120ms;
-  --fd-duration-base: 180ms;
   --fd-ease: cubic-bezier(0.2, 0, 0.2, 1);
 }
 
 /* Eye-care theme: warm low-blue greys, lower contrast than pure dark. */
 :root[data-theme='eye'] {
   --fd-bg: #14150f;
+  --fd-board-column-min: 240px;
   --fd-bg-sunken: #0d0e09;
   --fd-surface: #1c1d16;
   --fd-surface-raised: #24251c;
@@ -91,17 +99,24 @@
   --fd-text-body: #dedbca;
   --fd-text-muted: #9a9784;
   --fd-text-faint: #6e6c5c;
-  --fd-accent: #a8c08a;
+  --fd-accent: #8fa876;
+  --fd-accent-hover: #a8c08a;
+  --fd-accent-press: #a8c08a;
   --fd-accent-soft: rgba(168, 192, 138, 0.14);
+  --fd-accent-on: #14150f;
+  --fd-warning: #e8b04b;
   --fd-danger: #e59a86;
   --fd-success: #9ec98a;
-  --fd-focus-ring: rgba(168, 192, 138, 0.55);
+  --fd-focus-ring: rgba(163, 188, 136, 0.55);
+  --fd-backdrop: rgba(20, 21, 15, 0.55);
   --fd-shadow-raised: 0 1px 0 rgba(255, 255, 255, 0.04), 0 8px 24px rgba(0, 0, 0, 0.32);
+  --fd-shadow-drawer: -12px 0 32px rgba(20, 21, 15, 0.4);
 }
 
 /* Light theme: paper-like, same semantics. */
 :root[data-theme='light'] {
   --fd-bg: #fbfbfc;
+  --fd-board-column-min: 240px;
   --fd-bg-sunken: #f2f3f5;
   --fd-surface: #ffffff;
   --fd-surface-raised: #f6f7f9;
@@ -111,17 +126,22 @@
   --fd-text-body: #24282e;
   --fd-text-muted: #6b7280;
   --fd-text-faint: #98a0aa;
-  --fd-accent: #16727a;
-  --fd-accent-soft: rgba(22, 114, 122, 0.10);
+  --fd-accent: #4f46e5;
+  --fd-accent-hover: #4338ca;
+  --fd-accent-press: #4338ca;
+  --fd-accent-soft: rgba(79, 70, 229, 0.10);
+  --fd-accent-on: #ffffff;
+  --fd-warning: #b45309;
   --fd-danger: #b3261e;
   --fd-success: #1f7a44;
-  --fd-focus-ring: rgba(22, 114, 122, 0.45);
+  --fd-focus-ring: rgba(79, 70, 229, 0.45);
+  --fd-backdrop: rgba(13, 16, 20, 0.45);
   --fd-shadow-raised: 0 1px 2px rgba(22, 32, 43, 0.08), 0 8px 24px rgba(22, 32, 43, 0.10);
+  --fd-shadow-drawer: -12px 0 32px rgba(22, 32, 43, 0.16);
 }
 
 @media (prefers-reduced-motion: reduce) {
   :root {
     --fd-duration-fast: 0ms;
-    --fd-duration-base: 0ms;
   }
 }

@@ -10,7 +10,7 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'json-summary'],
       include: ['src/**/*.{ts,vue}', 'dev-proxy.config.ts', 'dev-hub.config.ts'],
-      exclude: ['src/**/*.test.ts'],
+      exclude: ['src/**/*.test.ts', 'src/**/*.test-support.ts'],
       thresholds: {
         lines: 100,
         functions: 100,

@@ -50,9 +50,6 @@ const emit = defineEmits<{
           关闭
         </button>
       </header>
-      <p class="fd-state-line">
-        仅调用 session/list 与 session/resume；不会读取 agent 私有数据库。
-      </p>
       <p
         v-if="props.loading"
         class="fd-state-line"
@@ -129,7 +126,7 @@ const emit = defineEmits<{
   display: grid;
   place-items: center;
   padding: var(--fd-space-4);
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--fd-backdrop);
 }
 
 .fd-dialog {

@@ -1,14 +1,4 @@
 <script lang="ts">
-export function formatHomeWait(seconds: number | null): string {
-  if (seconds === null) {
-    return '—'
-  }
-  if (seconds < 60) {
-    return `${seconds} 秒`
-  }
-  return `${Math.floor(seconds / 60)} 分`
-}
-
 export function formatHomeTime(value: number): string {
   const date = new Date(value < 1_000_000_000_000 ? value * 1000 : value)
   return Number.isNaN(date.getTime()) ? '—' : date.toISOString()
@@ -16,8 +6,8 @@ export function formatHomeTime(value: number): string {
 </script>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import type { HomeCardView, HomeView, ProjectView } from '../api'
+import { computed, ref, watch } from 'vue'
+import { fetchProfiles, type HomeCardView, type HomeView, type ProfileView, type ProjectView } from '../api'
 import {
   DRAFT_PROJECT_ID,
   parseHomeDraft,
@@ -45,17 +35,36 @@ const emit = defineEmits<{
 }>()
 
 const projectId = ref<string>(DRAFT_PROJECT_ID)
+const profileId = ref('')
+const profileOptions = ref<ProfileView[]>([])
+const profileLoading = ref(false)
 const prompt = ref('')
 const draftError = ref<string | undefined>(undefined)
 
 const columns = computed(() => [
-  { key: 'pending', label: '待办', empty: '暂无待办', cards: props.view.pending },
-  { key: 'running', label: '在跑', empty: '暂无在跑', cards: props.view.running },
-  { key: 'review', label: '待验收', empty: '暂无待验收', cards: props.view.review },
+  { key: 'pending', label: '待办', empty: '暂无待办 — 在上面写一句话就能开始', cards: props.view.pending ?? [] },
+  { key: 'running', label: '在跑', empty: '暂无在跑', cards: props.view.running ?? [] },
+  { key: 'review', label: '待验收', empty: '暂无待验收', cards: props.view.review ?? [] },
 ])
 
+watch(projectId, async (id) => {
+  profileId.value = ''
+  profileOptions.value = []
+  if (id === DRAFT_PROJECT_ID) {
+    return
+  }
+  profileLoading.value = true
+  try {
+    profileOptions.value = await fetchProfiles(id)
+  } catch {
+    profileOptions.value = []
+  } finally {
+    profileLoading.value = false
+  }
+})
+
 function submit(): void {
-  const result = parseHomeDraft(prompt.value, props.projects, projectId.value)
+  const result = parseHomeDraft(prompt.value, props.projects, projectId.value, profileId.value === '' ? undefined : profileId.value)
   if (!result.ok) {
     draftError.value = result.message
     return
@@ -66,7 +75,7 @@ function submit(): void {
 }
 
 function projectLabel(card: HomeCardView): string {
-  return card.project_name ?? '未归入项目 / 草稿'
+  return props.projects.find((project) => project.project_id === card.project_id)?.name ?? '未归入项目 / 草稿'
 }
 </script>
 
@@ -75,15 +84,6 @@ function projectLabel(card: HomeCardView): string {
     class="fd-page fd-home"
     data-testid="home-page"
   >
-    <header class="fd-page__header">
-      <h1 class="fd-page__title">
-        首页
-      </h1>
-      <p class="fd-page__subtitle">
-        先看现在要做什么，再决定打开哪个项目。
-      </p>
-    </header>
-
     <form
       class="fd-home__composer"
       data-testid="home-composer"
@@ -114,6 +114,32 @@ function projectLabel(card: HomeCardView): string {
               :value="project.project_id"
             >
               {{ project.name }}
+            </option>
+          </select>
+        </div>
+        <div class="fd-field fd-home__field">
+          <label
+            class="fd-label"
+            for="fd-home-profile"
+          >
+            环境档（可选）
+          </label>
+          <select
+            id="fd-home-profile"
+            v-model="profileId"
+            class="fd-input"
+            data-field="home-profile"
+            :disabled="profileLoading || profileOptions.length === 0"
+          >
+            <option value="">
+              不使用环境档
+            </option>
+            <option
+              v-for="profile in profileOptions"
+              :key="profile.profile_id"
+              :value="profile.profile_id"
+            >
+              {{ profile.name }}
             </option>
           </select>
         </div>
@@ -218,13 +244,12 @@ function projectLabel(card: HomeCardView): string {
           >
             <span class="fd-home__card-title">{{ card.title }}</span>
             <span class="fd-home__card-project">{{ projectLabel(card) }}</span>
-            <span class="fd-home__card-meta">{{ card.last_action }}</span>
-            <span class="fd-home__card-meta">等待 {{ formatHomeWait(card.wait_seconds) }}</span>
+            <span class="fd-home__card-meta">{{ card.prompt }}</span>
             <span
-              v-if="card.failure_reason !== null"
+              v-if="card.done_when_description !== ''"
               class="fd-home__card-failure"
             >
-              {{ card.failure_reason }}
+              {{ card.done_when_description }}
             </span>
           </button>
         </div>
@@ -236,7 +261,7 @@ function projectLabel(card: HomeCardView): string {
         最近对话
       </summary>
       <p
-        v-if="props.view.recent.length === 0"
+        v-if="(props.view.recent ?? []).length === 0"
         class="fd-home__empty"
         data-state="home-recent-empty"
       >
@@ -257,8 +282,8 @@ function projectLabel(card: HomeCardView): string {
             :data-session-id="row.session_id"
             @click="emit('open-session', row.session_id)"
           >
-            <span>{{ row.label }}</span>
-            <span class="fd-home__card-meta">{{ row.last_action }}</span>
+            <span>{{ row.title }}</span>
+            <span class="fd-home__card-meta">{{ row.prompt }}</span>
             <time :datetime="formatHomeTime(row.updated_at)">
               {{ formatHomeTime(row.updated_at) }}
             </time>

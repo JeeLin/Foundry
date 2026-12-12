@@ -1,233 +1,171 @@
-<script lang="ts">
-export interface SidebarConversation {
-  session_id: string
-  label: string
-}
-</script>
-
 <script setup lang="ts">
-import type { PageKey } from '../page-key'
-import { PAGE_KEYS, PAGE_LABELS } from '../page-key'
-import type { NavIconName } from './NavIcon.vue'
-import NavIcon from './NavIcon.vue'
 import BrandMark from './BrandMark.vue'
-import type { Theme } from '../theme'
-import { THEMES, themeLabel } from '../theme'
-import type { ConversationEvent } from '../api'
-import PermissionPanel from './PermissionPanel.vue'
+import NavIcon from './NavIcon.vue'
+import { PAGE_KEYS, PAGE_LABELS, PAGE_SHORTCUTS, type PageKey } from '../page-key'
+import { nextTheme, type Theme } from '../theme'
 
-interface Props {
+const props = defineProps<{
   active: PageKey
   authenticated: boolean
   theme: Theme
   refreshDisabled?: boolean
   refreshBusy?: boolean
-  /** Collapsed sidebar keeps only the icon strip; owned by App so it survives navigation. */
-  collapsed?: boolean
-  /** Read-only conversation list; empty means the Hub has not reported any yet. */
-  conversations?: SidebarConversation[]
-  /** Read-only trace view of the selected session; no remote answers are sent. */
-  permissionEvents?: ConversationEvent[]
-}
-
-const props = withDefaults(defineProps<Props>(), {
-  refreshDisabled: false,
-  refreshBusy: false,
-  collapsed: false,
-  conversations: () => [],
-  permissionEvents: () => [],
-})
+}>()
 
 const emit = defineEmits<{
   (event: 'navigate', page: PageKey): void
+  (event: 'open-new-session'): void
   (event: 'refresh'): void
   (event: 'change-password'): void
   (event: 'logout'): void
   (event: 'set-theme', theme: Theme): void
-  (event: 'toggle-sidebar'): void
-  (event: 'open-session', sessionId: string): void
+  (event: 'open-help'): void
+  (event: 'focus-search'): void
 }>()
 
-interface NavConfig {
-  id: string
-  icon: NavIconName
+/** Reverse lookup so each rail row can show its own `g x` keyhint. */
+const SHORTCUT_BY_PAGE: Record<PageKey, string> = Object.fromEntries(
+  Object.entries(PAGE_SHORTCUTS).map(([key, page]) => [page, key]),
+) as Record<PageKey, string>
+
+const NAV = PAGE_KEYS.map((key) => ({
+  key,
+  label: PAGE_LABELS[key],
+  hint: `g ${SHORTCUT_BY_PAGE[key]}`,
+  icon: key === 'home' ? 'home' as const : key === 'project' ? 'conversation' as const : 'agent' as const,
+}))
+
+function isActive(page: PageKey): boolean {
+  return props.active === page
 }
 
 /**
- * The product has exactly three destinations. Conversation, device, agent and
- * join are reachable from home or settings, not from the top-level rail.
- * `Record<PageKey, NavConfig>` keeps adding a fourth page a type error until its
- * nav entry is configured, and `PAGE_KEYS` remains the ordering source.
+ * The rail search box is a placeholder jump target (DESIGN.md §2): Enter
+ * leaves the rail and lands on the home prompt. App owns the navigation;
+ * the shell only reports the intent, same as its other emits.
  */
-const NAV_CONFIG: Record<PageKey, NavConfig> = {
-  home: { id: 'fd-nav-home', icon: 'home' },
-  project: { id: 'fd-nav-project', icon: 'device' },
-  settings: { id: 'fd-nav-settings', icon: 'agent' },
+function onSearchKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    emit('focus-search')
+  }
 }
 
-const navItems = PAGE_KEYS.map((key) => ({ key, ...NAV_CONFIG[key] }))
+function onHelpClick(): void {
+  emit('open-help')
+}
 
-function navigate(page: PageKey): void {
-  emit('navigate', page)
+function onThemeToggleClick(): void {
+  emit('set-theme', nextTheme(props.theme))
 }
 </script>
 
 <template>
-  <div
-    class="fd-workspace"
-    :data-collapsed="props.collapsed ? 'true' : 'false'"
-  >
-    <header class="fd-topbar">
-      <div class="fd-brand">
-        <BrandMark :size="20" />
-        <strong class="fd-brand__name">Foundry</strong>
-      </div>
-      <div class="fd-actions">
-        <button
-          v-if="props.authenticated"
-          id="fd-refresh"
-          class="fd-button fd-button--quiet"
-          type="button"
-          :disabled="props.refreshDisabled"
-          :aria-busy="props.refreshBusy ? 'true' : 'false'"
-          @click="emit('refresh')"
-        >
-          刷新
-        </button>
-        <button
-          v-if="props.authenticated"
-          id="fd-change-password"
-          class="fd-button fd-button--quiet"
-          type="button"
-          @click="emit('change-password')"
-        >
-          改密
-        </button>
-        <button
-          v-if="props.authenticated"
-          id="fd-logout"
-          class="fd-button fd-button--quiet"
-          type="button"
-          @click="emit('logout')"
-        >
-          登出
-        </button>
-      </div>
-    </header>
-    <div
-      v-if="props.authenticated"
-      class="fd-workspace__body"
+  <div class="fd-app">
+    <aside
+      class="fd-siderail"
+      data-testid="siderail"
     >
+      <span class="fd-siderail__brand"><BrandMark />FOUNDRY</span>
+      <label class="fd-siderail__search">
+        <span class="fd-siderail__search-label">搜索（⌘K）</span>
+        <input
+          id="fd-rail-search"
+          data-testid="rail-search"
+          type="search"
+          placeholder="派活 / 跳转…  ⌘K"
+          @keydown="onSearchKeydown"
+        >
+      </label>
       <nav
-        class="fd-sidenav"
-        aria-label="页面导航"
+        class="fd-siderail__nav"
+        aria-label="主导航"
       >
+        <a
+          v-for="item in NAV"
+          :id="`fd-nav-${item.key}`"
+          :key="item.key"
+          href="#"
+          class="fd-siderail__nav-link"
+          :class="{ 'is-active': isActive(item.key) }"
+          :aria-current="isActive(item.key) ? 'page' : undefined"
+          :data-testid="`nav-${item.key}`"
+          @click.prevent="emit('navigate', item.key)"
+        >
+          <NavIcon :name="item.icon" />
+          <span class="fd-siderail__nav-label">{{ item.label }}</span>
+          <kbd class="fd-siderail__keyhint">{{ item.hint }}</kbd>
+        </a>
+      </nav>
+      <div class="fd-siderail__footer">
+        <a
+          id="fd-nav-conversation"
+          href="#"
+          class="fd-siderail__chat"
+          data-testid="direct-chat"
+          @click.prevent="emit('open-new-session')"
+        >
+          <NavIcon name="conversation" />
+          <span>直接对话</span>
+        </a>
         <button
-          id="fd-sidebar-toggle"
-          class="fd-sidenav__toggle"
+          id="fd-theme-toggle"
           type="button"
-          :aria-expanded="props.collapsed ? 'false' : 'true'"
-          :aria-label="props.collapsed ? '展开侧栏' : '收起侧栏'"
-          @click="emit('toggle-sidebar')"
+          class="fd-siderail__theme-toggle"
+          data-testid="theme-toggle"
+          @click="onThemeToggleClick"
         >
-          <span aria-hidden="true">{{ props.collapsed ? '»' : '«' }}</span>
+          ◐ 切换主题
         </button>
-        <div
-          class="fd-sidenav__group"
-          data-group="primary"
+        <button
+          id="fd-open-help"
+          type="button"
+          class="fd-siderail__help"
+          data-testid="shortcuts-help"
+          @click="onHelpClick"
         >
-          <p class="fd-sidenav__title">
-            导航
-          </p>
+          快捷键 <kbd>?</kbd>
+        </button>
+      </div>
+      <details
+        v-if="authenticated"
+        class="fd-siderail__menu"
+        data-testid="siderail-menu"
+      >
+        <summary
+          class="fd-siderail__menu-trigger"
+          aria-label="更多操作"
+        >
+          更多
+        </summary>
+        <div class="fd-siderail__menu-list">
           <button
-            v-for="item in navItems"
-            :id="item.id"
-            :key="item.key"
-            class="fd-navitem"
+            id="fd-refresh"
             type="button"
-            :class="{ 'fd-navitem--active': props.active === item.key }"
-            :aria-current="props.active === item.key ? 'page' : undefined"
-            :title="PAGE_LABELS[item.key]"
-            @click="navigate(item.key)"
+            :disabled="refreshDisabled"
+            :aria-busy="refreshBusy ? 'true' : undefined"
+            @click="emit('refresh')"
           >
-            <NavIcon
-              class="fd-navitem__icon"
-              :name="item.icon"
-            />
-            <span class="fd-navitem__label">{{ PAGE_LABELS[item.key] }}</span>
+            {{ refreshBusy ? '刷新中…' : '刷新数据' }}
+          </button>
+          <button
+            id="fd-change-password"
+            type="button"
+            @click="emit('change-password')"
+          >
+            修改密码
+          </button>
+          <button
+            id="fd-logout"
+            type="button"
+            @click="emit('logout')"
+          >
+            退出登录
           </button>
         </div>
-        <div
-          class="fd-sidenav__group"
-          data-group="conversations"
-        >
-          <p class="fd-sidenav__title">
-            最近对话
-          </p>
-          <p
-            v-if="props.conversations.length === 0"
-            class="fd-sidenav__empty"
-            data-state="conversations-empty"
-          >
-            还没有会话
-          </p>
-          <ul
-            v-else
-            class="fd-sidenav__conversations"
-          >
-            <li
-              v-for="row in props.conversations"
-              :key="row.session_id"
-            >
-              <button
-                class="fd-sidenav__conversation"
-                type="button"
-                :data-session-id="row.session_id"
-                @click="emit('open-session', row.session_id)"
-              >
-                {{ row.label }}
-              </button>
-            </li>
-          </ul>
-          <div data-group="permissions">
-            <PermissionPanel :events="props.permissionEvents" />
-          </div>
-        </div>
-        <div
-          class="fd-sidenav__group fd-sidenav__group--bottom"
-          data-group="theme"
-        >
-          <p class="fd-sidenav__title">
-            显示
-          </p>
-          <div
-            class="fd-themes"
-            role="group"
-            aria-label="主题"
-          >
-            <button
-              v-for="candidate in THEMES"
-              :id="`fd-theme-${candidate}`"
-              :key="candidate"
-              class="fd-themes__option"
-              type="button"
-              :aria-pressed="props.theme === candidate ? 'true' : 'false'"
-              :title="themeLabel(candidate)"
-              @click="emit('set-theme', candidate)"
-            >
-              {{ themeLabel(candidate) }}
-            </button>
-          </div>
-        </div>
-      </nav>
-      <section class="fd-workspace__main">
-        <slot />
-      </section>
-    </div>
-    <div
-      v-else
-      class="fd-workspace__main"
-    >
+      </details>
+    </aside>
+    <div class="fd-app__main">
       <slot />
     </div>
   </div>
