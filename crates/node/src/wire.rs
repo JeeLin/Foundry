@@ -1553,6 +1553,15 @@ mod tests {
             self.dir.to_string_lossy().into_owned()
         }
     }
+    impl Drop for ScanTmp {
+        fn drop(&mut self) {
+            // Cleanup failure only leaks a temp dir into $TMPDIR; report it
+            // descriptively instead of swallowing the error silently.
+            if let Err(error) = fs::remove_dir_all(&self.dir) {
+                eprintln!("node: removing scan temp dir {} failed: {error}", self.dir.display());
+            }
+        }
+    }
     const READY_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false},"sessionCapabilities":{"list":{},"resume":{}}}}}"#;
 
     const IMPORT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{"list":{},"resume":{}},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;

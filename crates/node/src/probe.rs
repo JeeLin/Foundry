@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(cmd_fixture_body("echo never-runs"), "echo never-runs");
     }
     #[test]
-    fn windows_script_body_drains_stdin_without_console_device() {
+    fn windows_script_body_leaves_stdin_unconsumed() {
         let body = windows_script_body("head -n 1 >/dev/null; echo '{\"ok\":true}'");
         // No stdin drain: the probe holds stdin open until the response, so
         // a drain-to-EOF wrapper would deadlock the fixture (fc0e4fd).
@@ -788,6 +788,15 @@ mod tests {
 
         fn path(&self) -> String {
             self.dir.to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for ScanTmp {
+        fn drop(&mut self) {
+            // Cleanup failure only leaks a temp dir into $TMPDIR; report it
+            // descriptively instead of swallowing the error silently.
+            if let Err(error) = fs::remove_dir_all(&self.dir) {
+                eprintln!("node: removing scan temp dir {} failed: {error}", self.dir.display());
+            }
         }
     }
     const READY_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false},"sessionCapabilities":{"list":{},"resume":{}}}}}"#;
@@ -1028,11 +1037,19 @@ mod tests {
         let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_millis(150));
         let elapsed = started.elapsed();
         assert_eq!(result.state, AgentState::Unavailable);
-        assert!(result
-            .note
-            .as_deref()
-            .unwrap_or("")
-            .contains("initialize deadline"));
+        // The 150ms budget is consumed by BOTH phases in sequence (line read,
+        // then a fresh wait budget computed from the same total timeout), so
+        // under heavy parallel load the line reader can still be awaiting
+        // scheduling when the budget expires: it then sees the stdin-closed
+        // child exit and reports the closed-stdout path instead of reaching
+        // `wait_with_timeout`'s deadline. Either way the probe bounded the
+        // hung child as Unavailable — what must stay deterministic is that
+        // it finished promptly, which the elapsed bound locks.
+        let note = result.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("initialize deadline") || note.contains("closed stdout"),
+            "unexpected note: {note}"
+        );
         assert!(elapsed < Duration::from_secs(3));
     }
     #[test]
