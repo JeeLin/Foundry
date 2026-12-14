@@ -62,9 +62,46 @@ c2_offenders() {
   local f
   [ -d "$repo_root/crates" ] || return 0
   while IFS= read -r f; do
-    # A file mounted solely under #[cfg(test)]: its whole body is test code.
+    # A file mounted solely under #[cfg(test)] is test code and skips the
+    # scan; the mount must be verified, not assumed from the path alone.
+    # Rust 2018+ resolves `mod tests;` in `foo.rs` to `foo/tests.rs`, in
+    # `foo/mod.rs` to `foo/tests.rs`, and in `lib.rs`/`main.rs` to `tests.rs`
+    # beside them. A mount counts only when `#[cfg(test)]` directly precedes
+    # `mod tests;` (adjacent lines, or the same line). Without a verified
+    # mount the file is production code and is scanned in full.
     case "$f" in
-      */src/*/tests.rs|*/src/tests.rs) continue ;;
+      */src/*/tests.rs|*/src/tests.rs)
+        local mount_dir mount_hit=""
+        mount_dir="$(dirname "$f")"
+        case "$f" in
+          */src/tests.rs)
+            mount_candidates=("$mount_dir/lib.rs" "$mount_dir/main.rs")
+            ;;
+          */src/*/tests.rs)
+            local stem parent_dir
+            stem="$(basename "$mount_dir")"
+            parent_dir="$(dirname "$mount_dir")"
+            mount_candidates=("$parent_dir/$stem.rs" "$mount_dir/mod.rs")
+            ;;
+        esac
+        for cand in "${mount_candidates[@]}"; do
+          [ -f "$cand" ] || continue
+          if awk '
+            /^[[:space:]]*#\[cfg\(test\)\][[:space:]]*mod[[:space:]]+tests[[:space:]]*;/ { found=1; exit }
+            /^[[:space:]]*#\[cfg\(test\)\][[:space:]]*$/ { prev=1; next }
+            prev && /^[[:space:]]*mod[[:space:]]+tests[[:space:]]*;/ { found=1; exit }
+            { prev=0 }
+            END { exit(found ? 0 : 1) }
+          ' "$cand"; then
+            mount_hit="$cand"
+            break
+          fi
+        done
+        if [ -n "$mount_hit" ]; then
+          continue
+        fi
+        printf 'C2 MOUNT: test-path file without verified #[cfg(test)] mount (scanned as production): %s\n' "$f" >&2
+        ;;
     esac
     awk '
       function emit(  probe) {
@@ -944,6 +981,21 @@ fn helper() {
 EOF
 }
 
+# Unmounted tests.rs: the path alone must not exempt production code. The
+# fixture's lib.rs stays clean; only the unmounted tests.rs carries the
+# violation, so a green here means the path skip leaked again.
+neg_c2_unmounted_tests_setup() {
+  mkdir -p "$1/crates/hub/src/foo"
+  cat > "$1/crates/hub/src/lib.rs" <<'EOF'
+pub fn ok() {}
+EOF
+  cat > "$1/crates/hub/src/foo/tests.rs" <<'EOF'
+pub fn sneaky() {
+    let _ = std::fs::read("x").unwrap();
+}
+EOF
+}
+
 # A minimal fixture that satisfies every C3 sub-check; each negative below
 # breaks exactly one property so the failure is isolated and falsifiable.
 c3_valid_fixture_setup() {
@@ -1518,6 +1570,7 @@ run_gate C8 'Hub-hosted node binaries with strict whitelist and SHA-256, no GitH
 printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
 run_negative C2 'production forbidden patterns incl cfg(not(test)) + cfg(feature="test-utils")' check_c2 neg_c2_setup
+run_negative C2 'unmounted tests.rs scanned as production (path alone must not exempt)' check_c2 neg_c2_unmounted_tests_setup
 run_negative C3 'root Dockerfile missing node binary COPY' check_c3 neg_c3_dockerfile_no_copy_setup
 run_negative C3 'root Dockerfile missing FD_NODE_BINARIES_DIR env' check_c3 neg_c3_dockerfile_no_env_setup
 run_negative C3 'root Dockerfile with non-loopback switch' check_c3 neg_c3_dockerfile_loopback_switch_setup
