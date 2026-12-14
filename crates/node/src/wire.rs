@@ -1598,7 +1598,10 @@ mod tests {
             // Cleanup failure only leaks a temp dir into $TMPDIR; report it
             // descriptively instead of swallowing the error silently.
             if let Err(error) = fs::remove_dir_all(&self.dir) {
-                eprintln!("node: removing scan temp dir {} failed: {error}", self.dir.display());
+                eprintln!(
+                    "node: removing scan temp dir {} failed: {error}",
+                    self.dir.display()
+                );
             }
         }
     }
