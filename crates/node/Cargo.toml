@@ -8,6 +8,7 @@ name = "fdnode"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 acp.workspace = true
 identity.workspace = true
 protocol.workspace = true

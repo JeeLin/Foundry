@@ -6,6 +6,7 @@
 
 pub mod vocabulary;
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
@@ -155,6 +156,12 @@ pub enum Command {
     /// `node_id` is an identity claim: the Hub compares it with the identity
     /// derived from the connection's signed hello and rejects a mismatch.
     TaskStateReport(TaskStateReportPacket),
+    /// node → Hub: read-only bundle of the finished task branch objects
+    /// (from this node's local worktree) handed back to the Hub before any
+    /// remote sync. The bundle is base64 text so it rides the existing JSON
+    /// frame; the Hub verifies `node_id` against the signed hello before
+    /// unpacking anything.
+    TaskBranchBundle(TaskBranchBundlePacket),
     /// Hub → node: acknowledgement after a project archive request is
     /// processed, so a node can release that project's local worktrees.
     ProjectArchiveAck {
@@ -500,6 +507,13 @@ pub struct TaskAssignRequest {
     pub fd_mcps: Vec<TaskMcp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fd_pre_actions_json: Option<String>,
+    /// Code-project branch baseline dispatched by the Hub. Absent for
+    /// non-code projects (and on frames written before code areas existed),
+    /// in which case the node runs exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_branch_name: Option<String>,
 }
 
 /// One credential expanded by the Hub for a task dispatch. The plaintext
@@ -557,6 +571,32 @@ impl TaskStateReportPacket {
     /// Compare the frame's identity claim with the trusted node id derived
     /// from the connection's signed hello. `true` means the claim is
     /// consistent; it never establishes identity on its own.
+    pub fn node_id_matches(&self, trusted_node_id: &str) -> bool {
+        self.node_id == trusted_node_id
+    }
+}
+
+/// One task branch bundle handed back by the node after a code-project
+/// execution. The bundle carries only the branch objects (read-only local
+/// packaging); it never carries a credential or any remote-sync write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskBranchBundlePacket {
+    pub execution_id: String,
+    pub task_id: String,
+    pub node_id: String,
+    pub branch_name: String,
+    pub head_sha: String,
+    pub base_sha: String,
+    /// Base64-encoded git bundle (`git bundle create --branches`) bytes.
+    /// Optional on the wire so a non-code execution (no branch to return)
+    /// can be told apart from a malformed one by the Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_bundle_b64: Option<String>,
+}
+
+impl TaskBranchBundlePacket {
+    /// Compare the frame's identity claim with the trusted node id derived
+    /// from the connection's signed hello.
     pub fn node_id_matches(&self, trusted_node_id: &str) -> bool {
         self.node_id == trusted_node_id
     }
@@ -690,6 +730,29 @@ pub fn decode<T: DeserializeOwned>(input: &str) -> Result<T, ProtocolError> {
     })
 }
 
+/// The one scrubbed environment every Hub- and node-spawned `git` runs
+/// with. Both sides clear the inherited environment first, so this map is
+/// the complete environment the child sees: a minimal `PATH`/`HOME`/`LANG`
+/// inherited from the parent (when present) plus the two switches that
+/// keep user git config and terminal prompts out of unattended runs.
+/// Credential variables (`GIT_SSH_COMMAND`, `GIT_ASKPASS`,
+/// `GIT_HTTP_EXTRA_HEADER`) are layered on top by the hub git engine when
+/// a remote needs them; nothing here inherits `GIT_*`/`SSH_*` from the
+/// parent process.
+pub fn scrubbed_git_env() -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    for key in ["PATH", "HOME", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                env.insert(key.to_owned(), value);
+            }
+        }
+    }
+    env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
+    env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +833,20 @@ mod tests {
             fd_skills: Vec::new(),
             fd_mcps: Vec::new(),
             fd_pre_actions_json: None,
+            fd_base_sha: None,
+            fd_branch_name: None,
+        }
+    }
+
+    fn sample_task_branch_bundle() -> TaskBranchBundlePacket {
+        TaskBranchBundlePacket {
+            execution_id: "exec-1".to_owned(),
+            task_id: "task-1".to_owned(),
+            node_id: "node-a".to_owned(),
+            branch_name: "fd/proj-1/task-1".to_owned(),
+            head_sha: "aaa111".to_owned(),
+            base_sha: "bbb222".to_owned(),
+            fd_bundle_b64: Some("QUJD".to_owned()),
         }
     }
 
@@ -864,6 +941,7 @@ mod tests {
             },
             Command::TaskAssign(sample_task_assign()),
             Command::TaskStateReport(sample_task_state_report()),
+            Command::TaskBranchBundle(sample_task_branch_bundle()),
             Command::ProjectArchiveAck {
                 project_id: "proj-1".to_owned(),
                 ok: true,

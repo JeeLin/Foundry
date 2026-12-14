@@ -700,6 +700,7 @@ name = "hub"
 version = "0.10.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "hex",
  "identity",
@@ -1171,6 +1172,7 @@ name = "node"
 version = "0.10.0"
 dependencies = [
  "acp",
+ "base64 0.22.1",
  "futures-util",
  "hex",
  "identity",

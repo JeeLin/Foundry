@@ -41,6 +41,13 @@ impl TempDb {
         self.dir.join("db.sqlite")
     }
 
+    /// Directory itself. Fixtures that need a real directory tree (for
+    /// example a fake bare git repository) root there instead of at
+    /// `path()`, which points at the SQLite file inside it.
+    pub fn dir(&self) -> &PathBuf {
+        &self.dir
+    }
+
     /// Make `Drop`'s directory removal fail (for cleanup-error tests).
     pub fn sabotage_cleanup(&self) -> Result<(), std::io::Error> {
         std::fs::remove_dir_all(&self.dir)

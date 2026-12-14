@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 futures-util.workspace = true
 identity.workspace = true
 hex.workspace = true

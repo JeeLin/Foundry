@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use protocol::vocabulary::{
     ExecutionState, ProjectStatus, TaskState, EXECUTION_STATE_FAILED, PROJECT_STATUS_ACTIVE,
@@ -12,8 +12,8 @@ use rusqlite::Row;
 const SCHEMA_MIGRATED_KIND: &str = "schema_migrated";
 
 /// Latest `PRAGMA user_version` written by `Storage::migrate`. The migrate
-/// chain bumps 2 → 3 → 4, so an opened database always lands here.
-const SCHEMA_VERSION: i32 = 4;
+/// chain bumps 2 → 3 → 4 → 5, so an opened database always lands here.
+const SCHEMA_VERSION: i32 = 5;
 
 /// Canonical device status values shared by all producers.
 pub const DEVICE_STATUS_ONLINE: &str = "online";
@@ -91,8 +91,27 @@ impl std::error::Error for StorageError {}
 /// Build a readable business-rule error without adding a new `StorageError`
 /// variant (which would force unrelated consumers to change). The reason is
 /// preserved in the underlying rusqlite error and surfaces in `Display`.
-fn invalid(reason: impl Into<String>) -> StorageError {
+pub fn invalid(reason: impl Into<String>) -> StorageError {
     StorageError::Query(rusqlite::Error::InvalidParameterName(reason.into()))
+}
+
+impl StorageError {
+    /// True when this error is a business-rule rejection built by [`invalid`]
+    /// (as opposed to a genuine storage failure). HTTP handlers map business
+    /// rejections to 400 so the documented remote-form behavior holds.
+    pub fn is_invalid(&self) -> bool {
+        self.invalid_reason().is_some()
+    }
+
+    /// Reason text of a business-rule rejection, if this error is one.
+    pub fn invalid_reason(&self) -> Option<&str> {
+        match self {
+            StorageError::Query(rusqlite::Error::InvalidParameterName(reason)) => {
+                Some(reason.as_str())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The single execution-state validation rule shared by insert and update
@@ -494,7 +513,109 @@ pub struct EnvProfileSkill {
     pub skill_id: String,
 }
 
+/// The single bare repository owned by a `has_code = 1` project. Hub is the
+/// only writer; `storage_path` stays empty until the Hub creates the bare
+/// repository and records its absolute path (subtask 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRepo {
+    pub repo_id: String,
+    pub project_id: String,
+    pub storage_path: String,
+    pub default_branch: String,
+    pub created_at: i64,
+}
+
+impl ProjectRepo {
+    /// Literal default branch name for every Foundry bare repository.
+    pub fn default_branch_name() -> &'static str {
+        "main"
+    }
+}
+
+/// One upstream remote bound to a project's bare repository. `policy`
+/// selects pull-only, push-only, or push-after-pull; at most one remote per
+/// repository may be the push default and one the pull default (partial
+/// unique indexes enforce this at the storage layer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRemote {
+    pub remote_id: String,
+    pub repo_id: String,
+    pub name: String,
+    pub url: String,
+    pub policy: String,
+    pub is_push_default: bool,
+    pub is_pull_default: bool,
+    pub last_fetched_sha: Option<String>,
+    pub divergence: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A credential in a repository's shared pool. Only the secret *file name*
+/// and its fingerprint are stored; plaintext lives in a `0600` file under
+/// `<data_dir>/secrets/git/` and never enters the database or any frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoCredential {
+    pub credential_id: String,
+    pub repo_id: String,
+    pub kind: String,
+    pub username: Option<String>,
+    pub secret_ref: String,
+    pub fingerprint: String,
+    pub created_at: i64,
+}
+
+/// Join row between a remote and one pooled credential it may use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCredential {
+    pub remote_id: String,
+    pub credential_id: String,
+}
+
+/// The task branch `fd/<project_id>/<session_id>` and its head tracking.
+/// `base_sha` is fixed at dispatch time; `head_sha` advances on retries
+/// while the previous head stays reachable in the bare repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskBranch {
+    pub session_id: String,
+    pub project_id: String,
+    pub branch_name: String,
+    pub base_sha: String,
+    pub head_sha: Option<String>,
+    pub pushed_at: Option<i64>,
+}
+
+/// One durable outward git action. The idempotency key
+/// `<kind>:<execution_id>:<head_sha>` is unique, so a retried enqueue of
+/// the same action returns the existing row instead of duplicating it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitOutbox {
+    pub outbox_id: String,
+    pub kind: String,
+    pub project_id: String,
+    pub session_id: Option<String>,
+    pub execution_id: Option<String>,
+    pub payload_json: String,
+    pub idempotency_key: String,
+    pub state: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub next_attempt_at: Option<i64>,
+}
+
 const PROJECT_COLUMNS: &str = "project_id, name, has_code, status, created_at, archived_at";
+const PROJECT_REPO_COLUMNS: &str = "repo_id, project_id, storage_path, default_branch, created_at";
+const REPO_REMOTE_COLUMNS: &str =
+    "remote_id, repo_id, name, url, policy, is_push_default, is_pull_default, \
+     last_fetched_sha, divergence, created_at, updated_at";
+const REPO_CREDENTIAL_COLUMNS: &str =
+    "credential_id, repo_id, kind, username, secret_ref, fingerprint, created_at";
+const REMOTE_CREDENTIAL_COLUMNS: &str = "remote_id, credential_id";
+const TASK_BRANCH_COLUMNS: &str =
+    "session_id, project_id, branch_name, base_sha, head_sha, pushed_at";
+const GIT_OUTBOX_COLUMNS: &str =
+    "outbox_id, kind, project_id, session_id, execution_id, payload_json, \
+     idempotency_key, state, attempts, last_error, next_attempt_at";
 const JOIN_TOKEN_COLUMNS: &str = "token_id, token_hash, created_at, used_at";
 const BINDING_COLUMNS: &str = "binding_id, project_id, node_id, cwd, created_at";
 const LEGACY_TASK_COLUMNS: &str =
@@ -542,6 +663,18 @@ fn execute_insert(
     Ok(())
 }
 
+fn execute_insert_tx(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    columns: &str,
+    column_count: usize,
+    values: &[rusqlite::types::Value],
+) -> Result<(), StorageError> {
+    let sql = insert_sql(table, columns, column_count);
+    tx.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+    Ok(())
+}
+
 /// Delete one resource row by its primary key (F6 single-resource path).
 fn delete_by_pk(
     conn: &rusqlite::Connection,
@@ -551,6 +684,17 @@ fn delete_by_pk(
 ) -> Result<bool, StorageError> {
     let sql = format!("DELETE FROM {table} WHERE {pk_column} = ?1");
     let changed = conn.execute(&sql, rusqlite::params![pk_value])?;
+    Ok(changed > 0)
+}
+
+fn delete_by_pk_tx(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    pk_column: &str,
+    pk_value: &str,
+) -> Result<bool, StorageError> {
+    let sql = format!("DELETE FROM {table} WHERE {pk_column} = ?1");
+    let changed = tx.execute(&sql, rusqlite::params![pk_value])?;
     Ok(changed > 0)
 }
 
@@ -706,6 +850,185 @@ fn map_env_profile_skill(row: &Row<'_>) -> Result<EnvProfileSkill, rusqlite::Err
     Ok(EnvProfileSkill {
         profile_id: row.get(0)?,
         skill_id: row.get(1)?,
+    })
+}
+
+fn map_project_repo(row: &Row<'_>) -> Result<ProjectRepo, rusqlite::Error> {
+    Ok(ProjectRepo {
+        repo_id: row.get(0)?,
+        project_id: row.get(1)?,
+        storage_path: row.get(2)?,
+        default_branch: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+fn map_repo_remote(row: &Row<'_>) -> Result<RepoRemote, rusqlite::Error> {
+    Ok(RepoRemote {
+        remote_id: row.get(0)?,
+        repo_id: row.get(1)?,
+        name: row.get(2)?,
+        url: row.get(3)?,
+        policy: row.get(4)?,
+        is_push_default: row.get::<_, i64>(5)? != 0,
+        is_pull_default: row.get::<_, i64>(6)? != 0,
+        last_fetched_sha: row.get(7)?,
+        divergence: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn map_repo_credential(row: &Row<'_>) -> Result<RepoCredential, rusqlite::Error> {
+    Ok(RepoCredential {
+        credential_id: row.get(0)?,
+        repo_id: row.get(1)?,
+        kind: row.get(2)?,
+        username: row.get(3)?,
+        secret_ref: row.get(4)?,
+        fingerprint: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+fn map_task_branch(row: &Row<'_>) -> Result<TaskBranch, rusqlite::Error> {
+    Ok(TaskBranch {
+        session_id: row.get(0)?,
+        project_id: row.get(1)?,
+        branch_name: row.get(2)?,
+        base_sha: row.get(3)?,
+        head_sha: row.get(4)?,
+        pushed_at: row.get(5)?,
+    })
+}
+
+fn map_remote_credential(row: &Row<'_>) -> Result<RemoteCredential, rusqlite::Error> {
+    Ok(RemoteCredential {
+        remote_id: row.get(0)?,
+        credential_id: row.get(1)?,
+    })
+}
+
+fn validate_remote_fields(remote: &RepoRemote) -> Result<(), StorageError> {
+    if remote.name.trim().is_empty() {
+        return Err(invalid("remote name must not be empty".to_owned()));
+    }
+    validate_remote_url(&remote.url)?;
+    validate_remote_policy(&remote.policy)
+}
+
+/// Remote URL acceptance: an `http(s)://` / `ssh://` / `git://` URL with a
+/// non-empty host, or the scp-like `user@host:path` shape used by SSH
+/// remotes. Local paths and every other shape are refused at the storage
+/// boundary so a stored URL can never become a local-filesystem transfer.
+pub(crate) fn validate_remote_url(url: &str) -> Result<(), StorageError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(invalid("remote url must not be empty".to_owned()));
+    }
+    if url.contains(char::is_whitespace) || url.contains('\n') || url.contains('\r') {
+        return Err(invalid(format!("invalid remote url {url}")));
+    }
+    if let Some(rest) = strip_scheme(url) {
+        if rest.split('/').next().is_some_and(|host| !host.is_empty()) && rest.contains('/') {
+            return Ok(());
+        }
+        return Err(invalid(format!("invalid remote url {url}")));
+    }
+    let Some((user_host, path)) = url.split_once(':') else {
+        return Err(invalid(format!("invalid remote url {url}")));
+    };
+    let valid_scp_like = path.contains('/')
+        && user_host.split_once('@').is_some_and(|(user, host)| {
+            !user.is_empty() && !host.is_empty() && !host.contains('/')
+        });
+    if valid_scp_like {
+        Ok(())
+    } else {
+        Err(invalid(format!("invalid remote url {url}")))
+    }
+}
+
+/// Public alias of [`validate_remote_url`] for the hub HTTP boundary.
+pub fn validate_remote_url_pub(url: &str) -> Result<(), StorageError> {
+    validate_remote_url(url)
+}
+
+fn strip_scheme(url: &str) -> Option<&str> {
+    ["https://", "http://", "ssh://", "git://"]
+        .into_iter()
+        .find_map(|scheme| url.strip_prefix(scheme))
+}
+
+/// Remote policies accepted by this layer. Single source for the Rust
+/// vocabulary: the hub constants read these values, and the `CHECK` in
+/// `create_core_tables` repeats them in SQL. A unit test asserts the two
+/// agree, so a value added here without the matching DDL edit fails the
+/// suite instead of being rejected at write time in production.
+pub const REMOTE_POLICIES: [&str; 3] = ["pull", "push", "push_pull"];
+
+/// Credential kinds accepted by this layer; see [`REMOTE_POLICIES`] for how
+/// the DDL `CHECK` is kept in step.
+pub const CREDENTIAL_KINDS: [&str; 3] = ["basic", "token", "ssh_key"];
+
+fn validate_remote_policy(policy: &str) -> Result<(), StorageError> {
+    if REMOTE_POLICIES.contains(&policy) {
+        Ok(())
+    } else {
+        Err(invalid(format!("invalid remote policy {policy}")))
+    }
+}
+
+fn validate_credential_fields(credential: &RepoCredential) -> Result<(), StorageError> {
+    if !CREDENTIAL_KINDS.contains(&credential.kind.as_str()) {
+        return Err(invalid(format!(
+            "invalid credential kind {}",
+            credential.kind
+        )));
+    }
+    if credential.secret_ref.trim().is_empty() {
+        return Err(invalid(
+            "credential secret_ref must not be empty".to_owned(),
+        ));
+    }
+    if credential.fingerprint.trim().is_empty() {
+        return Err(invalid(
+            "credential fingerprint must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_outbox_fields(entry: &GitOutbox) -> Result<(), StorageError> {
+    if entry.kind.trim().is_empty() {
+        return Err(invalid("git outbox kind must not be empty".to_owned()));
+    }
+    if entry.idempotency_key.trim().is_empty() {
+        return Err(invalid(
+            "git outbox idempotency_key must not be empty".to_owned(),
+        ));
+    }
+    if entry.payload_json.trim().is_empty() {
+        return Err(invalid(
+            "git outbox payload_json must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn map_git_outbox(row: &Row<'_>) -> Result<GitOutbox, rusqlite::Error> {
+    Ok(GitOutbox {
+        outbox_id: row.get(0)?,
+        kind: row.get(1)?,
+        project_id: row.get(2)?,
+        session_id: row.get(3)?,
+        execution_id: row.get(4)?,
+        payload_json: row.get(5)?,
+        idempotency_key: row.get(6)?,
+        state: row.get(7)?,
+        attempts: row.get(8)?,
+        last_error: row.get(9)?,
+        next_attempt_at: row.get(10)?,
     })
 }
 
@@ -954,6 +1277,7 @@ pub enum ConsumeOutcome {
 
 pub struct Storage {
     conn: rusqlite::Connection,
+    path: PathBuf,
 }
 
 impl Storage {
@@ -963,6 +1287,12 @@ impl Storage {
     #[doc(hidden)]
     pub fn storage_conn(&self) -> &rusqlite::Connection {
         &self.conn
+    }
+
+    /// Database file path recorded at [`Storage::open`]. The Hub derives its
+    /// git data root from its parent directory, keeping one source of truth.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -1120,7 +1450,67 @@ fn create_core_tables(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError
                  profile_id TEXT NOT NULL,
                  skill_id TEXT NOT NULL,
                  PRIMARY KEY (profile_id, skill_id)
-              );",
+              );
+              CREATE TABLE IF NOT EXISTS project_repo (
+                 repo_id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL UNIQUE,
+                 storage_path TEXT NOT NULL DEFAULT '',
+                 default_branch TEXT NOT NULL DEFAULT 'main',
+                 created_at INTEGER NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS repo_remote (
+                 remote_id TEXT PRIMARY KEY,
+                 repo_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 policy TEXT NOT NULL CHECK (policy IN ('pull', 'push', 'push_pull')),
+                 is_push_default INTEGER NOT NULL DEFAULT 0,
+                 is_pull_default INTEGER NOT NULL DEFAULT 0,
+                 last_fetched_sha TEXT,
+                 divergence TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 UNIQUE (repo_id, name)
+              );
+              CREATE TABLE IF NOT EXISTS repo_credential (
+                 credential_id TEXT PRIMARY KEY,
+                 repo_id TEXT NOT NULL,
+                 kind TEXT NOT NULL CHECK (kind IN ('basic', 'token', 'ssh_key')),
+                 username TEXT,
+                 secret_ref TEXT NOT NULL,
+                 fingerprint TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS remote_credential (
+                 remote_id TEXT NOT NULL,
+                 credential_id TEXT NOT NULL,
+                 PRIMARY KEY (remote_id, credential_id)
+              );
+              CREATE TABLE IF NOT EXISTS task_branch (
+                 session_id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL,
+                 branch_name TEXT NOT NULL,
+                 base_sha TEXT NOT NULL,
+                 head_sha TEXT,
+                 pushed_at INTEGER
+              );
+              CREATE TABLE IF NOT EXISTS git_outbox (
+                 outbox_id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 project_id TEXT NOT NULL,
+                 session_id TEXT,
+                 execution_id TEXT,
+                 payload_json TEXT NOT NULL,
+                 idempotency_key TEXT NOT NULL UNIQUE,
+                 state TEXT NOT NULL,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 last_error TEXT,
+                 next_attempt_at INTEGER
+              );
+              CREATE UNIQUE INDEX IF NOT EXISTS repo_remote_one_push_default
+                  ON repo_remote (repo_id) WHERE is_push_default = 1;
+              CREATE UNIQUE INDEX IF NOT EXISTS repo_remote_one_pull_default
+                  ON repo_remote (repo_id) WHERE is_pull_default = 1;",
     )
     .map_err(StorageError::Query)?;
     Ok(())
@@ -1130,7 +1520,10 @@ impl Storage {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let conn = rusqlite::Connection::open(path).map_err(StorageError::Open)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
-        let storage = Self { conn };
+        let storage = Self {
+            conn,
+            path: path.to_path_buf(),
+        };
         storage.migrate()?;
         Ok(storage)
     }
@@ -1210,6 +1603,14 @@ impl Storage {
                 .map_err(StorageError::Query)?;
         }
         if user_version < SCHEMA_VERSION {
+            // v4→v5: code projects that predated project_repo get their
+            // single record now (idempotent NOT EXISTS guard; the bare
+            // repository itself is created by the Hub on next need).
+            tx.execute(
+                "INSERT INTO project_repo (repo_id, project_id, storage_path,                  default_branch, created_at)                  SELECT p.project_id, p.project_id, '', 'main', p.created_at                  FROM project p                  WHERE p.has_code = 1                    AND NOT EXISTS (SELECT 1 FROM project_repo r                                    WHERE r.project_id = p.project_id)",
+                [],
+            )
+            .map_err(StorageError::Query)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(StorageError::Query)?;
         }
@@ -1645,8 +2046,12 @@ impl Storage {
         if project.status == PROJECT_STATUS_ARCHIVED && project.archived_at.is_none() {
             return Err(invalid("archived project requires archived_at".to_owned()));
         }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StorageError::Query)?;
         execute_insert(
-            &self.conn,
+            &tx,
             "project",
             PROJECT_COLUMNS,
             6,
@@ -1658,7 +2063,27 @@ impl Storage {
                 project.created_at.into(),
                 project.archived_at.into(),
             ],
-        )
+        )?;
+        // Code projects get their single bare-repository record in the same
+        // transaction: either both rows land or neither does. The Hub
+        // records the on-disk path after `git init --bare` succeeds
+        // (subtask 2); until then storage_path stays empty.
+        if project.has_code {
+            execute_insert(
+                &tx,
+                "project_repo",
+                PROJECT_REPO_COLUMNS,
+                5,
+                &[
+                    project.project_id.clone().into(),
+                    project.project_id.clone().into(),
+                    String::new().into(),
+                    ProjectRepo::default_branch_name().to_owned().into(),
+                    project.created_at.into(),
+                ],
+            )?;
+        }
+        tx.commit().map_err(StorageError::Query)
     }
 
     pub fn get_project(&self, project_id: &str) -> Result<Option<Project>, StorageError> {
@@ -2175,6 +2600,629 @@ impl Storage {
             Some(row) => map_env_profile(row).map(Some).map_err(StorageError::Query),
             None => Ok(None),
         }
+    }
+
+    // ---- Code area (schema v5) -----------------------------------------
+    // project_repo / repo_remote / repo_credential / remote_credential /
+    // task_branch / git_outbox. Ownership is checked here (project and
+    // repository existence) the same way insert_binding does; foreign keys
+    // stay off by design.
+
+    /// Load the single bare-repository record of a project, if any.
+    pub fn get_project_repo(&self, project_id: &str) -> Result<Option<ProjectRepo>, StorageError> {
+        let sql = format!("SELECT {PROJECT_REPO_COLUMNS} FROM project_repo WHERE project_id = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![project_id])?;
+        match rows.next()? {
+            Some(row) => map_project_repo(row).map(Some).map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    /// Load a project_repo row by its own id.
+    /// Insert the single bare-repository record of a project. The record
+    /// starts with an empty `storage_path`; the Hub fills it after the bare
+    /// repository is created on disk.
+    pub fn insert_project_repo(&self, repo: &ProjectRepo) -> Result<(), StorageError> {
+        execute_insert(
+            &self.conn,
+            "project_repo",
+            PROJECT_REPO_COLUMNS,
+            5,
+            &[
+                repo.repo_id.clone().into(),
+                repo.project_id.clone().into(),
+                repo.storage_path.clone().into(),
+                repo.default_branch.clone().into(),
+                repo.created_at.into(),
+            ],
+        )
+    }
+
+    pub fn get_project_repo_by_id(
+        &self,
+        repo_id: &str,
+    ) -> Result<Option<ProjectRepo>, StorageError> {
+        let sql = format!("SELECT {PROJECT_REPO_COLUMNS} FROM project_repo WHERE repo_id = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![repo_id])?;
+        match rows.next()? {
+            Some(row) => map_project_repo(row).map(Some).map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    /// Record the on-disk path after the Hub created the bare repository.
+    /// Returns `false` when the project has no repository record.
+    pub fn update_project_repo_path(
+        &self,
+        project_id: &str,
+        storage_path: &str,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE project_repo SET storage_path = ?2 WHERE project_id = ?1",
+            rusqlite::params![project_id, storage_path],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Remove a project's repository record (code area disabled). Remotes,
+    /// credential links and credentials of that repository are removed in
+    /// the same transaction so no dangling binding survives; the Hub decides
+    /// what may be disabled before calling this. Task-branch rows stay as
+    /// historical session records.
+    pub fn delete_project_repo(&self, project_id: &str) -> Result<bool, StorageError> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StorageError::Query)?;
+        let repo_id = {
+            let mut stmt = tx.prepare("SELECT repo_id FROM project_repo WHERE project_id = ?1")?;
+            let mut rows = stmt.query(rusqlite::params![project_id])?;
+            match rows.next()? {
+                Some(row) => Some(row.get::<_, String>(0)?),
+                None => None,
+            }
+        };
+        if let Some(repo_id) = repo_id.as_deref() {
+            tx.execute(
+                "DELETE FROM remote_credential WHERE remote_id IN \
+                 (SELECT remote_id FROM repo_remote WHERE repo_id = ?1)",
+                rusqlite::params![repo_id],
+            )?;
+            tx.execute(
+                "DELETE FROM repo_remote WHERE repo_id = ?1",
+                rusqlite::params![repo_id],
+            )?;
+            tx.execute(
+                "DELETE FROM repo_credential WHERE repo_id = ?1",
+                rusqlite::params![repo_id],
+            )?;
+        }
+        let changed = delete_by_pk_tx(&tx, "project_repo", "project_id", project_id)?;
+        tx.commit().map_err(StorageError::Query)?;
+        Ok(changed)
+    }
+
+    /// Credential ids that belong to one repository, for secret-file
+    /// cleanup after the rows are gone. Keyed by `repo_id` (not
+    /// `project_id`): the first-create path may allocate a repo id that
+    /// differs from the project id, and a project lookup would silently
+    /// return an empty list there.
+    pub fn repo_credential_ids(&self, repo_id: &str) -> Result<Vec<String>, StorageError> {
+        let sql = "SELECT credential_id FROM repo_credential WHERE repo_id = ?1 \
+                   ORDER BY credential_id";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params![repo_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// Insert one remote and its credential links atomically: every linked
+    /// credential must already exist in the same repository pool, or the
+    /// whole insert is refused. A duplicate credential id in the list is
+    /// stored once.
+    pub fn insert_repo_remote_with_credentials(
+        &self,
+        remote: &RepoRemote,
+        credential_ids: &[String],
+    ) -> Result<(), StorageError> {
+        validate_remote_fields(remote)?;
+        if !self.repo_exists(&remote.repo_id)? {
+            return Err(invalid(format!(
+                "repository {} does not exist; cannot bind remote {}",
+                remote.repo_id, remote.remote_id
+            )));
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StorageError::Query)?;
+        for credential_id in credential_ids {
+            let mut stmt = tx.prepare(
+                "SELECT 1 FROM repo_credential WHERE credential_id = ?1 AND repo_id = ?2",
+            )?;
+            if !stmt.exists(rusqlite::params![credential_id, remote.repo_id])? {
+                return Err(invalid(format!(
+                    "credential {credential_id} does not belong to repository {}",
+                    remote.repo_id
+                )));
+            }
+        }
+        execute_insert_tx(
+            &tx,
+            "repo_remote",
+            REPO_REMOTE_COLUMNS,
+            11,
+            &[
+                remote.remote_id.clone().into(),
+                remote.repo_id.clone().into(),
+                remote.name.clone().into(),
+                remote.url.clone().into(),
+                remote.policy.clone().into(),
+                i64::from(remote.is_push_default).into(),
+                i64::from(remote.is_pull_default).into(),
+                remote.last_fetched_sha.clone().into(),
+                remote.divergence.clone().into(),
+                remote.created_at.into(),
+                remote.updated_at.into(),
+            ],
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        for credential_id in credential_ids {
+            if seen.insert(credential_id.as_str()) {
+                execute_insert_tx(
+                    &tx,
+                    "remote_credential",
+                    REMOTE_CREDENTIAL_COLUMNS,
+                    2,
+                    &[
+                        remote.remote_id.clone().into(),
+                        credential_id.clone().into(),
+                    ],
+                )?;
+            }
+        }
+        tx.commit().map_err(StorageError::Query)
+    }
+
+    pub fn get_repo_remote(&self, remote_id: &str) -> Result<Option<RepoRemote>, StorageError> {
+        let sql = format!("SELECT {REPO_REMOTE_COLUMNS} FROM repo_remote WHERE remote_id = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![remote_id])?;
+        match rows.next()? {
+            Some(row) => map_repo_remote(row).map(Some).map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_repo_remotes(&self, repo_id: &str) -> Result<Vec<RepoRemote>, StorageError> {
+        let sql = format!(
+            "SELECT {REPO_REMOTE_COLUMNS} FROM repo_remote WHERE repo_id = ?1 ORDER BY name"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![repo_id], map_repo_remote)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// Update the mutable fields of a remote (name/url/policy/defaults and
+    /// fetch tracking). Repository, id and creation time are immutable.
+    pub fn update_repo_remote(&self, remote: &RepoRemote) -> Result<bool, StorageError> {
+        validate_remote_fields(remote)?;
+        let changed = self.conn.execute(
+            "UPDATE repo_remote SET name = ?2, url = ?3, policy = ?4, \
+             is_push_default = ?5, is_pull_default = ?6, last_fetched_sha = ?7, \
+             divergence = ?8, updated_at = ?9 WHERE remote_id = ?1",
+            rusqlite::params![
+                remote.remote_id,
+                remote.name,
+                remote.url,
+                remote.policy,
+                i64::from(remote.is_push_default),
+                i64::from(remote.is_pull_default),
+                remote.last_fetched_sha,
+                remote.divergence,
+                remote.updated_at,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Record the outcome of one remote fetch: the new upstream head (when
+    /// observed) and the divergence verdict (`None` keeps the previous
+    /// value only when `divergence` is `Some`; pass `Some("")` to clear).
+    pub fn update_repo_remote_fetch(
+        &self,
+        remote_id: &str,
+        last_fetched_sha: Option<&str>,
+        divergence: Option<&str>,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE repo_remote SET last_fetched_sha = COALESCE(?2, last_fetched_sha), \
+             divergence = CASE WHEN ?3 IS NULL THEN divergence \
+                               WHEN ?3 = '' THEN NULL ELSE ?3 END, \
+             updated_at = ?4 WHERE remote_id = ?1",
+            rusqlite::params![remote_id, last_fetched_sha, divergence, updated_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Delete a remote binding and its credential links. Pooled credentials
+    /// themselves survive (shared pool); drafts referencing the remote are
+    /// the caller's concern.
+    pub fn delete_repo_remote(&self, remote_id: &str) -> Result<bool, StorageError> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StorageError::Query)?;
+        delete_by_pk(&tx, "remote_credential", "remote_id", remote_id)?;
+        let changed = delete_by_pk(&tx, "repo_remote", "remote_id", remote_id)?;
+        tx.commit().map_err(StorageError::Query)?;
+        Ok(changed)
+    }
+
+    pub fn get_repo_credential(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<RepoCredential>, StorageError> {
+        let sql = format!(
+            "SELECT {REPO_CREDENTIAL_COLUMNS} FROM repo_credential WHERE credential_id = ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![credential_id])?;
+        match rows.next()? {
+            Some(row) => map_repo_credential(row)
+                .map(Some)
+                .map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_repo_credentials(
+        &self,
+        repo_id: &str,
+    ) -> Result<Vec<RepoCredential>, StorageError> {
+        let sql = format!(
+            "SELECT {REPO_CREDENTIAL_COLUMNS} FROM repo_credential WHERE repo_id = ?1 \
+             ORDER BY credential_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![repo_id], map_repo_credential)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// Delete a pooled credential and its remote links in one transaction.
+    /// The caller must have unlinked every remote first (HTTP layer checks);
+    /// the secret file removal is the caller's file-system job.
+    pub fn delete_repo_credential(&self, credential_id: &str) -> Result<bool, StorageError> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StorageError::Query)?;
+        delete_by_pk(&tx, "remote_credential", "credential_id", credential_id)?;
+        let changed = delete_by_pk(&tx, "repo_credential", "credential_id", credential_id)?;
+        tx.commit().map_err(StorageError::Query)?;
+        Ok(changed)
+    }
+
+    /// Insert one pooled credential and, when `remote_id` is given, its
+    /// remote link atomically. A rejected link (remote missing or belonging
+    /// to another repository) rolls the credential row back, so the caller
+    /// may remove the just-written secret file without leaving a usable row
+    /// without the intended binding behind.
+    pub fn insert_repo_credential_with_remote(
+        &self,
+        credential: &RepoCredential,
+        remote_id: Option<&str>,
+    ) -> Result<(), StorageError> {
+        validate_credential_fields(credential)?;
+        if !self.repo_exists(&credential.repo_id)? {
+            return Err(invalid(format!(
+                "repository {} does not exist; cannot store credential {}",
+                credential.repo_id, credential.credential_id
+            )));
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StorageError::Query)?;
+        if let Some(remote_id) = remote_id {
+            let mut stmt = tx.prepare("SELECT repo_id FROM repo_remote WHERE remote_id = ?1")?;
+            let remote_repo = stmt
+                .query_row(rusqlite::params![remote_id], |row| row.get::<_, String>(0))
+                .optional()?;
+            drop(stmt);
+            match remote_repo.as_deref() {
+                None => {
+                    return Err(invalid(format!("remote {remote_id} does not exist")));
+                }
+                Some(remote_repo_id) if remote_repo_id != credential.repo_id => {
+                    return Err(invalid(format!(
+                        "remote {remote_id} does not belong to repository {}",
+                        credential.repo_id
+                    )));
+                }
+                _ => {}
+            }
+        }
+        execute_insert_tx(
+            &tx,
+            "repo_credential",
+            REPO_CREDENTIAL_COLUMNS,
+            7,
+            &[
+                credential.credential_id.clone().into(),
+                credential.repo_id.clone().into(),
+                credential.kind.clone().into(),
+                credential.username.clone().into(),
+                credential.secret_ref.clone().into(),
+                credential.fingerprint.clone().into(),
+                credential.created_at.into(),
+            ],
+        )?;
+        if let Some(remote_id) = remote_id {
+            execute_insert_tx(
+                &tx,
+                "remote_credential",
+                REMOTE_CREDENTIAL_COLUMNS,
+                2,
+                &[
+                    remote_id.to_owned().into(),
+                    credential.credential_id.clone().into(),
+                ],
+            )?;
+        }
+        tx.commit().map_err(StorageError::Query)
+    }
+
+    /// Link one pooled credential to one remote.
+    pub fn insert_remote_credential(&self, link: &RemoteCredential) -> Result<(), StorageError> {
+        execute_insert(
+            &self.conn,
+            "remote_credential",
+            REMOTE_CREDENTIAL_COLUMNS,
+            2,
+            &[
+                link.remote_id.clone().into(),
+                link.credential_id.clone().into(),
+            ],
+        )
+    }
+
+    pub fn list_remote_credentials(
+        &self,
+        remote_id: &str,
+    ) -> Result<Vec<RemoteCredential>, StorageError> {
+        let sql = format!(
+            "SELECT {REMOTE_CREDENTIAL_COLUMNS} FROM remote_credential \
+             WHERE remote_id = ?1 ORDER BY credential_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![remote_id], map_remote_credential)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    pub fn delete_remote_credential(&self, link: &RemoteCredential) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM remote_credential WHERE remote_id = ?1 AND credential_id = ?2",
+            rusqlite::params![link.remote_id, link.credential_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    fn repo_exists(&self, repo_id: &str) -> Result<bool, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM project_repo WHERE repo_id = ?1")?;
+        Ok(stmt.exists(rusqlite::params![repo_id])?)
+    }
+
+    /// Record (or refresh) the task branch row for one session. The row is
+    /// created at dispatch time with head still unknown; `INSERT OR IGNORE`
+    /// keeps a retry from rewriting the branch name or base.
+    pub fn insert_task_branch(&self, branch: &TaskBranch) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO task_branch \
+             (session_id, project_id, branch_name, base_sha, head_sha, pushed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                branch.session_id,
+                branch.project_id,
+                branch.branch_name,
+                branch.base_sha,
+                branch.head_sha,
+                branch.pushed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_task_branch(&self, session_id: &str) -> Result<Option<TaskBranch>, StorageError> {
+        let sql = format!("SELECT {TASK_BRANCH_COLUMNS} FROM task_branch WHERE session_id = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![session_id])?;
+        match rows.next()? {
+            Some(row) => map_task_branch(row).map(Some).map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    /// Advance the recorded head of a task branch (retry pushes a new head
+    /// while the old one stays reachable in the bare repository).
+    pub fn update_task_branch_head(
+        &self,
+        session_id: &str,
+        head_sha: &str,
+        pushed_at: i64,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE task_branch SET head_sha = ?2, pushed_at = ?3 WHERE session_id = ?1",
+            rusqlite::params![session_id, head_sha, pushed_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Enqueue one durable outward git action. Idempotent on
+    /// `idempotency_key`: a retry returns the existing row unchanged
+    /// instead of duplicating the action.
+    pub fn insert_git_outbox(&self, entry: &GitOutbox) -> Result<GitOutbox, StorageError> {
+        validate_outbox_fields(entry)?;
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO git_outbox \
+             (outbox_id, kind, project_id, session_id, execution_id, payload_json, \
+              idempotency_key, state, attempts, last_error, next_attempt_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                entry.outbox_id,
+                entry.kind,
+                entry.project_id,
+                entry.session_id,
+                entry.execution_id,
+                entry.payload_json,
+                entry.idempotency_key,
+                entry.state,
+                entry.attempts,
+                entry.last_error,
+                entry.next_attempt_at,
+            ],
+        )?;
+        if inserted > 0 {
+            return Ok(entry.clone());
+        }
+        match self.get_git_outbox_by_key(&entry.idempotency_key)? {
+            Some(existing) => Ok(existing),
+            None => Err(invalid(format!(
+                "git outbox {} vanished after idempotent insert",
+                entry.idempotency_key
+            ))),
+        }
+    }
+
+    pub fn get_git_outbox_by_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<GitOutbox>, StorageError> {
+        let sql = format!("SELECT {GIT_OUTBOX_COLUMNS} FROM git_outbox WHERE idempotency_key = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![idempotency_key])?;
+        match rows.next()? {
+            Some(row) => map_git_outbox(row).map(Some).map_err(StorageError::Query),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_git_outbox(&self, project_id: &str) -> Result<Vec<GitOutbox>, StorageError> {
+        let sql = format!(
+            "SELECT {GIT_OUTBOX_COLUMNS} FROM git_outbox WHERE project_id = ?1 \
+             ORDER BY rowid"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![project_id], map_git_outbox)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::Query)
+    }
+
+    /// How long a claimed row may stay `running` before another worker
+    /// pass may take it over. A worker that crashes between claim and
+    /// finish leaves its row `running`; without an expiry that row would
+    /// never run again and would keep `delete_repo` blocked forever.
+    pub const GIT_OUTBOX_LEASE_MS: i64 = 60_000;
+
+    /// Claim up to `limit` due actions for one project, flipping each to
+    /// `running` in the same write. `next_attempt_at` is the single gate for
+    /// "is this row due", so the three states it governs agree with the rest
+    /// of the worker:
+    /// - `pending`: due immediately unless a retry delay was set;
+    /// - `failed`: due once the worker's retry delay has elapsed, which is
+    ///   what makes a failed action replayable without operator input;
+    /// - `running`: due once its lease ([`Self::GIT_OUTBOX_LEASE_MS`]) has
+    ///   expired, which recovers a row left behind by a crashed worker and
+    ///   keeps it from blocking `delete_repo` forever.
+    ///
+    /// The claim writes a fresh lease in the same transaction, so two workers
+    /// cannot both take the same expired row.
+    pub fn claim_pending_git_outbox(
+        &self,
+        project_id: &str,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<GitOutbox>, StorageError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let lease_until = now.saturating_add(Self::GIT_OUTBOX_LEASE_MS);
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StorageError::Query)?;
+        let claimed_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT outbox_id FROM git_outbox WHERE project_id = ?1 \
+                 AND state IN ('pending', 'failed', 'running') \
+                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?2) \
+                 ORDER BY outbox_id LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![project_id, now, limit_i64], |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StorageError::Query)?
+        };
+        for outbox_id in &claimed_ids {
+            tx.execute(
+                "UPDATE git_outbox SET state = 'running', next_attempt_at = ?2 \
+                 WHERE outbox_id = ?1 AND state IN ('pending', 'failed', 'running')",
+                rusqlite::params![outbox_id, lease_until],
+            )?;
+        }
+        tx.commit().map_err(StorageError::Query)?;
+        let mut claimed = Vec::new();
+        for outbox_id in &claimed_ids {
+            let sql = format!("SELECT {GIT_OUTBOX_COLUMNS} FROM git_outbox WHERE outbox_id = ?1");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params![outbox_id])?;
+            if let Some(row) = rows.next()? {
+                claimed.push(map_git_outbox(row).map_err(StorageError::Query)?);
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Finish one claimed action. Only `done`/`failed` are accepted finish
+    /// states; `attempts` is incremented and the error/next-attempt pair is
+    /// written so a failed action can be replayed by the worker loop.
+    pub fn finish_git_outbox(
+        &self,
+        outbox_id: &str,
+        state: &str,
+        last_error: Option<&str>,
+        next_attempt_at: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        if state != "done" && state != "failed" {
+            return Err(invalid(format!("invalid git outbox finish state {state}")));
+        }
+        let changed = self.conn.execute(
+            "UPDATE git_outbox SET state = ?2, attempts = attempts + 1, \
+             last_error = ?3, next_attempt_at = ?4 WHERE outbox_id = ?1",
+            rusqlite::params![outbox_id, state, last_error, next_attempt_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Re-queue a failed action for the next worker pass.
+    pub fn requeue_git_outbox(
+        &self,
+        outbox_id: &str,
+        next_attempt_at: i64,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE git_outbox SET state = 'pending', next_attempt_at = ?2 \
+             WHERE outbox_id = ?1 AND state = 'failed'",
+            rusqlite::params![outbox_id, next_attempt_at],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn list_env_profiles(&self, project_id: &str) -> Result<Vec<EnvProfile>, StorageError> {
@@ -4349,6 +5397,196 @@ mod tests {
             )
             .expect("read has_code");
         assert_eq!(has_code, 0);
+    }
+
+    /// v4→v5: every code project that predated `project_repo` gets exactly
+    /// one row, keyed by its own project id, and non-code projects get none.
+    #[test]
+    fn v4_database_backfills_one_project_repo_row_per_code_project() {
+        let db = storage_temp_db();
+        {
+            let storage = Storage::open(&db.path()).expect("open storage");
+            storage
+                .insert_project(&sample_project("code-proj"))
+                .expect("insert code project");
+            let mut plain = sample_project("plain-proj");
+            plain.has_code = false;
+            storage
+                .insert_project(&plain)
+                .expect("insert plain project");
+            storage
+                .conn
+                .execute_batch("DROP TABLE project_repo; PRAGMA user_version = 4;")
+                .expect("reshape database as v4");
+        }
+        let storage = Storage::open(&db.path()).expect("reopen storage");
+        let rows: Vec<(String, String)> = storage
+            .conn
+            .prepare("SELECT repo_id, project_id FROM project_repo ORDER BY project_id")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+        assert_eq!(
+            rows,
+            vec![("code-proj".to_string(), "code-proj".to_string())],
+            "only the code project is backfilled, keyed by its own id"
+        );
+        assert_eq!(user_version(&storage.conn), SCHEMA_VERSION);
+    }
+
+    /// A project without code never gets a repository record: `has_code`
+    /// decides whether the transaction writes one.
+    #[test]
+    fn plain_project_gets_no_project_repo_row() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let mut plain = sample_project("plain-only");
+        plain.has_code = false;
+        storage
+            .insert_project(&plain)
+            .expect("insert plain project");
+        let count: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM project_repo", [], |row| row.get(0))
+            .expect("count repo rows");
+        assert_eq!(count, 0, "plain project must not create a repo row");
+    }
+
+    /// `project_repo.project_id` is UNIQUE: a second row for the same
+    /// project is refused by the schema, not silently duplicated.
+    #[test]
+    fn second_project_repo_row_for_one_project_is_rejected() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("dup-proj"))
+            .expect("insert code project");
+        let extra = ProjectRepo {
+            repo_id: "fd-repo-other".to_string(),
+            project_id: "dup-proj".to_string(),
+            storage_path: String::new(),
+            default_branch: "main".to_string(),
+            created_at: 1,
+        };
+        let error = storage
+            .insert_project_repo(&extra)
+            .expect_err("second repo row must be rejected");
+        assert!(
+            error.to_string().contains("UNIQUE"),
+            "unexpected error: {error}"
+        );
+    }
+
+    fn sample_outbox(id: &str, state: &str, next_attempt_at: Option<i64>) -> GitOutbox {
+        GitOutbox {
+            outbox_id: id.to_string(),
+            kind: "push_branch".to_string(),
+            project_id: "claim-proj".to_string(),
+            session_id: None,
+            execution_id: None,
+            payload_json: "{}".to_string(),
+            idempotency_key: format!("key-{id}"),
+            state: state.to_string(),
+            attempts: 0,
+            last_error: None,
+            next_attempt_at,
+        }
+    }
+
+    /// The worker's single due-gate: a pending row is due at once, a failed
+    /// row once its retry delay passed, and a running row once its lease
+    /// expired — the last case is what recovers a row abandoned by a crashed
+    /// worker instead of blocking the project forever.
+    #[test]
+    fn claim_takes_pending_failed_and_expired_running_rows() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        let now = 1_000_000;
+        for entry in [
+            sample_outbox("pending", "pending", None),
+            sample_outbox("failed-due", "failed", Some(now - 1)),
+            sample_outbox("failed-waiting", "failed", Some(now + 10_000)),
+            sample_outbox("running-expired", "running", Some(now - 1)),
+            sample_outbox("running-live", "running", Some(now + 10_000)),
+            sample_outbox("done", "done", None),
+        ] {
+            storage.insert_git_outbox(&entry).expect("insert outbox");
+        }
+
+        let claimed = storage
+            .claim_pending_git_outbox("claim-proj", now, 16)
+            .expect("claim due rows");
+        let ids: Vec<&str> = claimed
+            .iter()
+            .map(|entry| entry.outbox_id.as_str())
+            .collect();
+        assert_eq!(ids, ["failed-due", "pending", "running-expired"]);
+        let lease = now + Storage::GIT_OUTBOX_LEASE_MS;
+        for entry in &claimed {
+            assert_eq!(entry.state, "running", "claimed rows run");
+            assert_eq!(
+                entry.next_attempt_at,
+                Some(lease),
+                "the claim stamps a fresh lease"
+            );
+        }
+
+        let again = storage
+            .claim_pending_git_outbox("claim-proj", now, 16)
+            .expect("second claim");
+        assert!(
+            again.is_empty(),
+            "a live lease must not be claimed twice: {again:?}"
+        );
+
+        let after_lease = storage
+            .claim_pending_git_outbox("claim-proj", lease, 16)
+            .expect("claim after lease");
+        assert_eq!(
+            after_lease.len(),
+            5,
+            "once the lease and the retry delays have all elapsed every non-done row \
+             is due again; only `done` stays out"
+        );
+    }
+
+    /// The Rust vocabulary and the SQL `CHECK` constraints must agree: a
+    /// value added to one without the other would pass validation and then
+    /// be rejected at write time.
+    #[test]
+    fn declared_vocabulary_matches_the_schema_checks() {
+        let db = storage_temp_db();
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&sample_project("vocab-proj"))
+            .expect("insert code project");
+        for (index, policy) in REMOTE_POLICIES.iter().enumerate() {
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO repo_remote (remote_id, repo_id, name, url, policy, \
+                     is_push_default, is_pull_default, created_at, updated_at) \
+                     VALUES (?1, 'vocab-proj', ?2, 'https://example.invalid/r.git', ?3, 0, 0, 1, 1)",
+                    rusqlite::params![format!("remote-{index}"), format!("r{index}"), policy],
+                )
+                .unwrap_or_else(|error| {
+                    panic!("schema CHECK rejects declared policy {policy}: {error}")
+                });
+        }
+        for (index, kind) in CREDENTIAL_KINDS.iter().enumerate() {
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO repo_credential (credential_id, repo_id, kind, secret_ref, \
+                     fingerprint, created_at) VALUES (?1, 'vocab-proj', ?2, 'ref', 'fp', 1)",
+                    rusqlite::params![format!("cred-{index}"), kind],
+                )
+                .unwrap_or_else(|error| {
+                    panic!("schema CHECK rejects declared kind {kind}: {error}")
+                });
+        }
     }
 
     #[test]
