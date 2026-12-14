@@ -499,7 +499,7 @@ describe('ProjectPage code area', () => {
     expect(area.get('[data-outbox-id="outbox-1"]').text()).toContain('失败：git fetch 失败')
     expect(
       area.find('[data-field="remote-suggestion"]').exists(),
-      'a diverged row without a Hub suggestion renders no command'
+      'a diverged row without a Hub suggestion renders no command',
     ).toBe(false)
   })
 
