@@ -65,6 +65,7 @@
 | 抽屉阴影 | `--fd-shadow-drawer` | 任务详情右侧抽屉的横向投影 |
 | 任务板列最小宽 | `--fd-board-column-min` | 项目页任务板列的最小宽度 |
 | 内容最大宽度 | `--fd-content-max` | 页面正文区的最大宽度 |
+| 工作区最大宽度 | `--fd-content-workspace-max` | 对话工作区（三列并排）的主区最大宽度：工作区不是阅读栏，中间列是唯一交互面，套用正文上限会压到屏宽四分之一 |
 | 中等字重 | `--fd-font-weight-medium` | 次级强调文字的字重 |
 | 图标尺寸 | `--fd-icon-size` | 导航与操作图标的统一尺寸 |
 | 行高（布局） | `--fd-row-height` | 左栏与表格行的统一行高 |
@@ -112,7 +113,8 @@ bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边�
 - 圆角：`--fd-radius-sm`=3px（标签、状态点外框）、`--fd-radius`=6px（默认）、
   `--fd-radius-lg`=8px（弹层、大卡片）。边框宽度 `--fd-border-width`=1px。
 - 布局宽度：`--fd-sidebar-width`=240px、`--fd-content-max`=1080px、
-  `--fd-board-column-min`=240px。
+  `--fd-content-workspace-max`=1680px（对话三列工作区专用，正文仍走
+  `--fd-content-max`）、`--fd-board-column-min`=240px。
 - 动效：`--fd-duration-fast`=120ms、`--fd-ease`；
   `prefers-reduced-motion: reduce` 下时长归零，不依赖动效也能完整理解界面。
 - 页面外壳 `.fd-shell`：登录后是**满宽 app frame**——`grid`、无内边距、无最大宽，

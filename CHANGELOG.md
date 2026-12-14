@@ -29,6 +29,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 修复调度过滤为空时降级凑数问题：调度为空即停下说明，不自动回退。
 - Rust 与前端行覆盖率均为 100%（Rust 719/719，前端全量 100%）。
 
+### Added
+
+- Project and task foundation: the project boolean `has_code` code toggle with archive/restore; the old three shapes (center/mirror/isolated) are mapped only during the one-time migration (`center→1`, `mirror`/`isolated→0`, unknown values roll back) and are no longer projected at runtime.
+- Tasks carry 1:N executions with six states on `session` attributes: fixed-directory binding, capability hard-filtering with load ordering, retry with changed conditions after failure, and `done_when` criteria on two tracks (a machine check plus human-readable text, with `must` marked "needs manual acceptance").
+- Resource library: provider / MCP / skill / agent_config CRUD with credential fingerprints (first 12 hex chars of SHA-256); credentials store fingerprints only, never plaintext, with directory 0700 and files 0600.
+- Environment profiles and materialization: project-level profiles, a three-state `workspace_config`, a startup-action whitelist, and node-side `.foundry/profile.json` materialization that preserves the original reason/output on failure.
+- Web minimal project/task loop: three navigation entries, the home page's three columns and input box, settings sections (devices/agents moved in), the resource library and environment-profile pages, and the `has_code` toggle with project switching and archive/restore; per-page screenshot acceptance across all three themes (11 shots).
+
+### Changed
+
+- Protocol/storage decoupling: the `ProjectShape` enum and shape endpoints are deleted and replaced with session-state constants; deprecated wire values are rejected outright.
+- Single-track home page: the old dual-track home is removed; only the `use-app-home.ts` implementation remains.
+- Version bumped to 0.10.0; the Rust workspace and web package versions match and `Cargo.lock` is synchronized.
+
+### Fixed
+
+- Fixed 179 milestone bugs (four review rounds, two bounce-backs, then all green): deleted the TOCTOU race, the credential-directory permission window (directory created before chmod), silently lost warnings on parse failure, the migration that dropped columns without carrying values, and CSS that silently failed on undefined tokens.
+- Fixed scheduling degradation: when filtering yields nothing, scheduling stops and explains itself instead of falling back to a degraded match.
+- Rust and frontend line coverage both stand at 100% (Rust 719/719, frontend fully covered).
+
 ## [0.9.0] - 2026-12-05
 
 ### Added
