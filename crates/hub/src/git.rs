@@ -14,17 +14,24 @@
 //! [`engine`] (executor + bare-repo operations), [`outbox`] (durable
 //! outward actions) and [`http`] (web code-area handlers), re-exported
 //! here so every existing `crate::git::…` call site stays unchanged.
+//!
+//! `GitCommandOutput` / `GitInvocation` are re-exported at this wide
+//! facade even though no in-repo caller currently reaches them through
+//! `hub::git::…`: the paths are part of the documented public surface
+//! (v0.11.1 interface design) and stay for downstream compatibility.
 
 pub mod engine;
 pub mod http;
 pub mod outbox;
 
-pub use self::engine::{GitCommandOutput, GitEngine, GitInvocation, ProcessGitExecutor};
+pub use self::engine::{
+    CappedGitOutput, GitCommandOutput, GitEngine, GitExecutor, GitInvocation, ProcessGitExecutor,
+};
 pub(crate) use self::http::create_repo_impl;
 pub use self::http::routes;
 pub(crate) use self::outbox::OUTBOX_POLL_SECS;
 pub use self::outbox::{
-    enqueue_push_branch, record_task_branch, run_outbox_pass_all, PushBranchBundle,
-    DIVERGENCE_DIVERGED, KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY, OUTBOX_PUSH_BRANCH,
-    OUTBOX_SYNC_REMOTE, POLICY_PULL, POLICY_PUSH, POLICY_PUSH_PULL,
+    enqueue_push_branch, record_task_branch, run_outbox_pass, run_outbox_pass_all,
+    PushBranchBundle, DIVERGENCE_DIVERGED, KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY,
+    OUTBOX_PUSH_BRANCH, OUTBOX_SYNC_REMOTE, POLICY_PULL, POLICY_PUSH, POLICY_PUSH_PULL,
 };
