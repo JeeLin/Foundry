@@ -1555,7 +1555,15 @@ mod tests {
             .setup(&setup_token, "pw", now)
             .expect("setup")
             .expect("session");
-        let state = AppState::with_external_access(auth, storage, false);
+        let state = AppState::with_external_access(
+            auth,
+            storage,
+            false,
+            Arc::new(crate::git::GitEngine::new(
+                &std::env::temp_dir(),
+                Arc::new(crate::git::ProcessGitExecutor),
+            )),
+        );
         let app = routes(state.clone());
         Fixture {
             _db: db,

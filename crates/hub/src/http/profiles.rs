@@ -453,7 +453,15 @@ mod tests {
         let now = protocol::now_millis().expect("clock");
         let storage = Storage::open(&db.path()).expect("storage");
         let (auth, setup_token) = AuthState::open(&db.path(), now).expect("auth");
-        let state = AppState::with_external_access(auth, storage, false);
+        let state = AppState::with_external_access(
+            auth,
+            storage,
+            false,
+            Arc::new(crate::git::GitEngine::new(
+                &std::env::temp_dir(),
+                Arc::new(crate::git::ProcessGitExecutor),
+            )),
+        );
         let session = {
             let mut guard = state.auth.lock().expect("auth lock");
             guard
@@ -503,6 +511,7 @@ mod tests {
             ws_idle_timeout: state.ws_idle_timeout,
             live_txs: Arc::clone(&state.live_txs),
             agent_session_lists: Arc::clone(&state.agent_session_lists),
+            git: Arc::clone(&state.git),
         }
     }
 

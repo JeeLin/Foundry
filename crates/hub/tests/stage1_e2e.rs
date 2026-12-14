@@ -37,7 +37,15 @@ impl Fixture {
         let now = protocol::now_millis().expect("current time");
         let (auth, setup_token) = AuthState::open(&db.path(), now).expect("open auth");
         let storage = Storage::open(&db.path()).expect("open storage");
-        let state = AppState::with_external_access(auth, storage, false);
+        let state = AppState::with_external_access(
+            auth,
+            storage,
+            false,
+            std::sync::Arc::new(hub::git::GitEngine::new(
+                &std::env::temp_dir(),
+                std::sync::Arc::new(hub::git::ProcessGitExecutor),
+            )),
+        );
         let router = hub::http::router(state);
         let request = axum::http::Request::builder()
             .method("POST")

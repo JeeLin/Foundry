@@ -490,6 +490,7 @@ enum CommandDecision {
     SessionEvent(SessionEventReport),
     SessionState(SessionStateReport),
     TaskState(TaskStateReport),
+    TaskBranchBundle(protocol::TaskBranchBundlePacket),
     UpdateStatus(UpdateStatusReport),
     Shutdown,
     Ignore,
@@ -636,6 +637,57 @@ fn handle_task_state(report: &TaskStateReport, storage: &Storage) -> Result<(), 
 /// only merges the two update keys and preserves all other metadata. A
 /// missing/malformed stored value is replaced with an empty object, so a bad
 /// value cannot block status writes or crash the ingress.
+/// Verify and enqueue one node branch bundle. Ownership: the execution
+/// must belong to the reporting node and to the same task; the branch row
+/// recorded at dispatch must match the bundle's branch/base pair. The
+/// bundle bytes themselves are landed by the outbox worker, never here.
+fn handle_task_branch_bundle(
+    packet: &protocol::TaskBranchBundlePacket,
+    storage: &Storage,
+) -> Result<(), IngressError> {
+    let execution = storage
+        .get_execution(&packet.task_id, &packet.execution_id)?
+        .ok_or_else(|| IngressError::Unauthorized(SESSION_REJECTED.into()))?;
+    if execution.node_id != packet.node_id {
+        return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+    }
+    let branch = storage
+        .get_task_branch(&packet.task_id)?
+        .ok_or_else(|| IngressError::Unauthorized(SESSION_REJECTED.into()))?;
+    if branch.branch_name != packet.branch_name || branch.base_sha != packet.base_sha {
+        return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+    }
+    let bundle_b64 = match packet.fd_bundle_b64.as_deref() {
+        Some(bytes) if !bytes.trim().is_empty() => bytes,
+        Some(_) => return Err(IngressError::Unauthorized(SESSION_REJECTED.into())),
+        None => {
+            // Empty outcome: the node ran and changed nothing
+            // (`head == base`, no bundle bytes). Accept it without
+            // enqueueing anything so "ran, no diff" stays distinct
+            // from a broken frame. A missing payload claiming new
+            // commits is still a protocol violation.
+            if packet.head_sha == packet.base_sha {
+                return Ok(());
+            }
+            return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+        }
+    };
+    let outbox_id = format!("fd-outbox-{}", now_millis()?);
+    crate::git::enqueue_push_branch(
+        storage,
+        || outbox_id.clone(),
+        &crate::git::PushBranchBundle {
+            execution_id: packet.execution_id.clone(),
+            session_id: packet.task_id.clone(),
+            project_id: branch.project_id.clone(),
+            branch_name: packet.branch_name.clone(),
+            head_sha: packet.head_sha.clone(),
+            bundle_b64: bundle_b64.to_owned(),
+        },
+    )?;
+    Ok(())
+}
+
 fn handle_update_status(
     report: &UpdateStatusReport,
     storage: &Storage,
@@ -743,6 +795,15 @@ fn decide_command(
                 finished_at: packet.finished_at,
             }))
         }
+        Ok(Command::TaskBranchBundle(packet)) => {
+            let Some(node_id) = registered.clone() else {
+                return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+            };
+            if !packet.node_id_matches(&node_id) {
+                return Err(IngressError::Unauthorized(SESSION_REJECTED.into()));
+            }
+            Ok(CommandDecision::TaskBranchBundle(packet))
+        }
         Ok(Command::Shutdown) => Ok(CommandDecision::Shutdown),
         // UpdateStatus is node → Hub. The frame's self-reported node_id is
         // checked against the identity established at hello: a mismatch is
@@ -837,6 +898,10 @@ pub fn handle_command(
             handle_task_state(&report, storage)?;
             Ok((None, false))
         }
+        CommandDecision::TaskBranchBundle(packet) => {
+            handle_task_branch_bundle(&packet, storage)?;
+            Ok((None, false))
+        }
         CommandDecision::UpdateStatus(report) => {
             handle_update_status(&report, storage)?;
             Ok((None, false))
@@ -924,6 +989,14 @@ impl StorageActor {
             CommandDecision::TaskState(report) => {
                 self.apply(move |storage| {
                     handle_task_state(&report, storage)?;
+                    Ok(String::new())
+                })
+                .await?;
+                Ok((None, false))
+            }
+            CommandDecision::TaskBranchBundle(packet) => {
+                self.apply(move |storage| {
+                    handle_task_branch_bundle(&packet, storage)?;
                     Ok(String::new())
                 })
                 .await?;
@@ -3308,6 +3381,148 @@ mod tests {
         assert!(
             CLEANUP_ERRORS.load(Ordering::SeqCst) > before,
             "Drop must report the cleanup failure through the shared callback"
+        );
+    }
+
+    fn seed_branch_bundle_storage(storage: &storage::Storage) {
+        storage
+            .insert_project(&storage::Project {
+                project_id: "p1".to_owned(),
+                name: "Foundry".to_owned(),
+                has_code: true,
+                status: "active".to_owned(),
+                created_at: 10,
+                archived_at: None,
+            })
+            .expect("insert project");
+        storage
+            .insert_binding(&storage::Binding {
+                binding_id: "b1".to_owned(),
+                project_id: "p1".to_owned(),
+                node_id: "node-1".to_owned(),
+                cwd: "/srv/work".to_owned(),
+                created_at: 11,
+            })
+            .expect("insert binding");
+        storage
+            .create_session(&storage::Session {
+                session_id: "t1".to_owned(),
+                node_id: "node-1".to_owned(),
+                agent_id: "dsh".to_owned(),
+                origin: "fd_created".to_owned(),
+                title: Some("Implement stage1".to_owned()),
+                cwd: "/workspace".to_owned(),
+                state: Some(protocol::vocabulary::TASK_STATE_PENDING.to_owned()),
+                created_at: 12,
+                last_seq: 0,
+                project_id: Some("p1".to_owned()),
+                prompt: Some("Read the milestone".to_owned()),
+                done_when_criteria: Some("tests pass".to_owned()),
+                done_when_description: Some("All gates green".to_owned()),
+                needs_human_acceptance: true,
+                failure_reason: None,
+                allowed_node_ids_json: Some("[]".to_owned()),
+                allowed_agent_ids_json: Some("[]".to_owned()),
+                profile_id: None,
+                current_execution_id: None,
+                updated_at: Some(12),
+            })
+            .expect("insert task session");
+        storage
+            .insert_execution(&storage::Execution {
+                execution_id: "e1".to_owned(),
+                task_id: "t1".to_owned(),
+                project_id: "p1".to_owned(),
+                node_id: "node-1".to_owned(),
+                agent_id: "claude".to_owned(),
+                state: "queued".to_owned(),
+                reason: None,
+                output_json: None,
+                created_at: 13,
+                started_at: None,
+                finished_at: None,
+            })
+            .expect("insert execution");
+        storage
+            .insert_task_branch(&storage::TaskBranch {
+                session_id: "t1".to_owned(),
+                project_id: "p1".to_owned(),
+                branch_name: "fd/t1".to_owned(),
+                base_sha: "base0001".to_owned(),
+                head_sha: None,
+                pushed_at: None,
+            })
+            .expect("insert task branch");
+    }
+
+    fn branch_bundle_packet(
+        head_sha: &str,
+        fd_bundle_b64: Option<String>,
+    ) -> protocol::TaskBranchBundlePacket {
+        protocol::TaskBranchBundlePacket {
+            execution_id: "e1".to_owned(),
+            task_id: "t1".to_owned(),
+            node_id: "node-1".to_owned(),
+            branch_name: "fd/t1".to_owned(),
+            head_sha: head_sha.to_owned(),
+            base_sha: "base0001".to_owned(),
+            fd_bundle_b64,
+        }
+    }
+
+    #[test]
+    fn task_branch_bundle_empty_outcome_is_accepted_without_outbox() {
+        let (_db, storage) = sample_storage();
+        seed_branch_bundle_storage(&storage);
+        handle_task_branch_bundle(&branch_bundle_packet("base0001", None), &storage)
+            .expect("empty outcome accepted");
+        assert!(
+            storage
+                .list_git_outbox("p1")
+                .expect("list outbox")
+                .is_empty(),
+            "empty outcome must not enqueue any git work"
+        );
+    }
+
+    #[test]
+    fn task_branch_bundle_missing_payload_with_new_head_is_rejected() {
+        let (_db, storage) = sample_storage();
+        seed_branch_bundle_storage(&storage);
+        let error = handle_task_branch_bundle(&branch_bundle_packet("head0002", None), &storage)
+            .expect_err("missing payload with new head must be rejected");
+        assert_session_rejected(error);
+    }
+
+    #[test]
+    fn task_branch_bundle_blank_payload_is_rejected() {
+        let (_db, storage) = sample_storage();
+        seed_branch_bundle_storage(&storage);
+        let error = handle_task_branch_bundle(
+            &branch_bundle_packet("head0002", Some("  ".to_owned())),
+            &storage,
+        )
+        .expect_err("blank bundle payload must be rejected");
+        assert_session_rejected(error);
+    }
+
+    #[test]
+    fn task_branch_bundle_nonempty_payload_enqueues_push_branch() {
+        let (_db, storage) = sample_storage();
+        seed_branch_bundle_storage(&storage);
+        handle_task_branch_bundle(
+            &branch_bundle_packet("head0002", Some("QUJD".to_owned())),
+            &storage,
+        )
+        .expect("nonempty bundle accepted");
+        let outbox = storage.list_git_outbox("p1").expect("list outbox");
+        assert_eq!(outbox.len(), 1, "exactly one push-branch action enqueued");
+        assert_eq!(outbox[0].kind, crate::git::OUTBOX_PUSH_BRANCH);
+        assert_eq!(outbox[0].execution_id.as_deref(), Some("e1"));
+        assert!(
+            outbox[0].payload_json.contains("QUJD"),
+            "payload carries the bundle bytes: {}",
+            outbox[0].payload_json
         );
     }
 

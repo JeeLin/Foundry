@@ -103,9 +103,9 @@ const NODE_BINARY_FILENAME_WINDOWS: &str = "fdnode.exe";
 const STAGE1_ID_PREFIX: &str = "fd-stage1";
 /// Directory inside a project's fixed root that holds per-execution worktrees.
 const WORKTREE_DIR: &str = ".worktrees";
-const PROJECT_NOT_FOUND: &str = "项目不存在";
+pub(crate) const PROJECT_NOT_FOUND: &str = "项目不存在";
 const PROJECT_ARCHIVED: &str = "项目已归档，不能继续写入";
-const TASK_NOT_FOUND: &str = "任务不存在";
+pub(crate) const TASK_NOT_FOUND: &str = "任务不存在";
 const TASK_NAME_REQUIRED: &str = "项目名称不能为空";
 const TASK_TITLE_REQUIRED: &str = "任务标题不能为空";
 const TASK_PROMPT_REQUIRED: &str = "任务提示词不能为空";
@@ -136,12 +136,13 @@ type ClockResult = Result<i64, protocol::ClockError>;
 /// drift between endpoints.
 macro_rules! now_or_return {
     ($state:expr) => {
-        match now_for($state) {
+        match crate::http::now_for($state) {
             Ok(now) => now,
             Err(response) => return *response,
         }
     };
 }
+pub(crate) use now_or_return;
 
 /// Unwrap an `HttpError` result in a `Response`-returning handler. All callers
 /// share the macro body's `return` line, which is covered by any one concrete
@@ -155,6 +156,7 @@ macro_rules! http_try {
         }
     };
 }
+pub(crate) use http_try;
 
 /// Shared application state for HTTP and WebSocket handlers.
 #[derive(Clone)]
@@ -179,6 +181,9 @@ pub struct AppState {
     /// so they bypass event persistence and are served directly to the HTTP
     /// listing endpoint.
     agent_session_lists: Arc<Mutex<HashMap<String, AgentSessionListCache>>>,
+    /// Hub-local git engine (bare repos, remotes, outbox worker). Shared by
+    /// every code-area handler; credential plaintext never leaves it.
+    git: Arc<crate::git::GitEngine>,
 }
 
 /// One node's most recent answer to a `SessionList` command. `updated_at`
@@ -196,30 +201,29 @@ struct AgentSessionListCache {
 impl AppState {
     /// Construct application state from an already opened auth state and store.
     /// Production constructor that carries the bind scope into HTTP handlers.
-    pub fn with_external_access(auth: AuthState, storage: Storage, external_access: bool) -> Self {
-        Self::with_clock_and_external_access(
+    pub fn with_external_access(
+        auth: AuthState,
+        storage: Storage,
+        external_access: bool,
+        git: Arc<crate::git::GitEngine>,
+    ) -> Self {
+        Self::with_clock_ws_git(
             auth,
             storage,
             Arc::new(protocol::now_millis),
+            WS_IDLE_TIMEOUT,
             external_access,
+            git,
         )
     }
 
-    fn with_clock_and_external_access(
-        auth: AuthState,
-        storage: Storage,
-        clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
-        external_access: bool,
-    ) -> Self {
-        Self::with_clock_and_ws_timeout(auth, storage, clock, WS_IDLE_TIMEOUT, external_access)
-    }
-
-    fn with_clock_and_ws_timeout(
+    fn with_clock_ws_git(
         auth: AuthState,
         storage: Storage,
         clock: Arc<dyn Fn() -> ClockResult + Send + Sync>,
         ws_idle_timeout: tokio::time::Duration,
         external_access: bool,
+        git: Arc<crate::git::GitEngine>,
     ) -> Self {
         Self {
             auth: Arc::new(Mutex::new(auth)),
@@ -229,7 +233,26 @@ impl AppState {
             ws_idle_timeout,
             live_txs: Arc::new(Mutex::new(HashMap::new())),
             agent_session_lists: Arc::new(Mutex::new(HashMap::new())),
+            git,
         }
+    }
+
+    /// Shared git engine for code-area handlers.
+    pub(crate) fn git_engine(&self) -> Arc<crate::git::GitEngine> {
+        self.git.clone()
+    }
+
+    /// Locked storage guard shared with the git handlers. `Err` carries the
+    /// poisoned-lock response so no handler unwraps the lock.
+    pub(crate) fn storage_guard(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Storage>, Box<Response>> {
+        self.storage.lock().map_err(|_| {
+            Box::new(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage unavailable",
+            ))
+        })
     }
 }
 
@@ -641,6 +664,7 @@ pub fn router(state: AppState) -> Router {
 fn router_with_web_source(state: AppState, web: WebSource) -> Router {
     let WebSource { html, asset } = web;
     let resource_state = state.clone();
+    let git_state = state.clone();
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/setup", post(setup))
@@ -700,13 +724,54 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         .merge(profiles::routes(state.clone()))
         .with_state((state, html, asset))
         .merge(resources::routes(resource_state))
+        .merge(crate::git::routes().with_state(git_state))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(CookieManagerLayer::new())
 }
 
 /// Bind and serve the Hub on an already validated loopback address.
 pub async fn serve(addr: SocketAddr, state: AppState) -> Result<(), IngressError> {
+    spawn_outbox_worker(state.clone());
     serve_router(addr, router(state)).await
+}
+
+/// Start the git outbox worker loop: every
+/// [`crate::git::OUTBOX_POLL_SECS`] seconds one pass drains pending rows
+/// for every project. Storage lock failures are logged and retried next
+/// tick rather than terminating the Hub. The handle is intentionally
+/// detached: the worker lives as long as the process does.
+fn spawn_outbox_worker(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(crate::git::OUTBOX_POLL_SECS)).await;
+            let now = match protocol::now_millis() {
+                Ok(now) => now,
+                Err(error) => {
+                    eprintln!("hub: git outbox worker cannot read clock: {error}");
+                    continue;
+                }
+            };
+            let engine = state.git_engine();
+            let outcome = {
+                let guard = match state.storage_guard() {
+                    Ok(guard) => guard,
+                    Err(response) => {
+                        eprintln!("hub: git outbox worker storage unavailable: {response:?}");
+                        continue;
+                    }
+                };
+                // `run_outbox_pass_all` needs `&mut Storage`; the guard's
+                // `DerefMut` provides it, so move the guard into a local
+                // mutable binding and pass `&mut` of that binding. No raw
+                // pointers are involved.
+                let mut storage = guard;
+                crate::git::run_outbox_pass_all(&mut storage, &engine, now)
+            };
+            if let Err(error) = outcome {
+                eprintln!("hub: git outbox worker pass failed: {error}");
+            }
+        }
+    });
 }
 
 fn bind_error(addr: SocketAddr, error: &std::io::Error) -> IngressError {
@@ -927,7 +992,11 @@ fn finish_auth(result: Result<Option<String>, HttpError>, cookies: &Cookies) -> 
 /// Preamble shared by every authenticated read: a missing cookie, an unknown
 /// or expired token and a poisoned auth lock each map to one fixed response,
 /// so `me` and `devices` cannot drift apart.
-fn require_session(state: &AppState, cookies: &Cookies, now: i64) -> Result<(), HttpError> {
+pub(crate) fn require_session(
+    state: &AppState,
+    cookies: &Cookies,
+    now: i64,
+) -> Result<(), HttpError> {
     let Some(token) = cookie_value(cookies) else {
         return Err(Box::new(unauthorized()));
     };
@@ -1076,7 +1145,19 @@ async fn create_project(
         |storage| storage.insert_project(&project),
         storage_error,
     ) {
-        Ok(()) => (StatusCode::CREATED, Json(payload)).into_response(),
+        Ok(()) => {
+            // has_code=1 建项目即自动建裸仓（pending 行在 insert_project 时
+            // 已落，storage_path 为空）；建仓失败不回滚项目，pending 行会由
+            // POST /repo（git::create_repo_impl）或后续重试补齐真实路径。
+            if project.has_code {
+                if let Err(response) =
+                    crate::git::create_repo_impl(&state, &project.project_id, None, now)
+                {
+                    return *response;
+                }
+            }
+            (StatusCode::CREATED, Json(payload)).into_response()
+        }
         Err(response) => *response,
     }
 }
@@ -1465,7 +1546,7 @@ async fn assign_task(
     let frame = http_try!(with_storage(
         state.storage.lock(),
         |storage| -> Result<String, HttpError> {
-            let frame = encode_task_assign(storage, &task, &binding, &execution)?;
+            let frame = encode_task_assign(storage, &state.git, &task, &binding, &execution)?;
             storage
                 .insert_execution(&execution)
                 .map_err(storage_error)?;
@@ -1585,7 +1666,7 @@ async fn retry_task(
     let frame = http_try!(with_storage(
         state.storage.lock(),
         |storage| -> Result<String, HttpError> {
-            let frame = encode_task_assign(storage, &task, &binding, &execution)?;
+            let frame = encode_task_assign(storage, &state.git, &task, &binding, &execution)?;
             storage
                 .insert_execution(&execution)
                 .map_err(storage_error)?;
@@ -1971,8 +2052,59 @@ fn expand_session_profile(
     })
 }
 
+/// Resolve the dispatch baseline for one task execution. For a code
+/// project the entry is recorded (branch `fd/<project>/<session>`, base =
+/// current default-branch head) before the frame is sent; a non-code
+/// project (or a code project without a repo yet) yields `None` and no
+/// branch row, exactly like the pre-code dispatch path. The head is read
+/// through the shared git engine; the recorded row is reused on retry so
+/// the node bundles against the same base.
+fn resolve_dispatch_baseline(
+    storage: &Storage,
+    engine: &crate::git::GitEngine,
+    project_id: &str,
+    task_id: &str,
+) -> Result<Option<(String, String)>, HttpError> {
+    let Some(project) = storage.get_project(project_id).map_err(storage_error)? else {
+        return Ok(None);
+    };
+    if !project.has_code {
+        return Ok(None);
+    }
+    let Some(repo) = storage
+        .get_project_repo(project_id)
+        .map_err(storage_error)?
+    else {
+        return Ok(None);
+    };
+    if repo.storage_path.is_empty() {
+        return Ok(None);
+    }
+    if let Some(existing) = storage.get_task_branch(task_id).map_err(storage_error)? {
+        return Ok(Some((existing.base_sha, existing.branch_name)));
+    }
+    // First dispatch for this task: record the branch at the current
+    // default-branch head, read through the shared git engine.
+    let head = engine
+        .default_branch_head(&repo.storage_path, &repo.default_branch)
+        .map_err(|error| {
+            Box::new(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("cannot read repository head: {error}"),
+            ))
+        })?;
+    let Some(base_sha) = head else {
+        return Ok(None);
+    };
+    let branch_name = format!("fd/{project_id}/{task_id}");
+    crate::git::record_task_branch(storage, task_id, project_id, &branch_name, &base_sha)
+        .map_err(storage_error)?;
+    Ok(Some((base_sha, branch_name)))
+}
+
 fn encode_task_assign(
     storage: &Storage,
+    engine: &crate::git::GitEngine,
     task: &Session,
     binding: &Binding,
     execution: &Execution,
@@ -1992,6 +2124,11 @@ fn encode_task_assign(
         .join(&task_id)
         .to_string_lossy()
         .into_owned();
+    let (baseline_base_sha, baseline_branch_name) =
+        match resolve_dispatch_baseline(storage, engine, &project_id, &task_id)? {
+            Some((base_sha, branch_name)) => (Some(base_sha), Some(branch_name)),
+            None => (None, None),
+        };
     let expansion = expand_session_profile(storage, task)?;
     encode_hub_frame(&protocol::Command::TaskAssign(
         protocol::TaskAssignRequest {
@@ -2011,6 +2148,8 @@ fn encode_task_assign(
             fd_skills: expansion.skills,
             fd_mcps: expansion.mcps,
             fd_pre_actions_json: expansion.pre_actions_json,
+            fd_base_sha: baseline_base_sha,
+            fd_branch_name: baseline_branch_name,
         },
     ))
 }
@@ -2211,7 +2350,7 @@ fn cannot_scan() -> Response {
 }
 
 /// JSON error response with a `{"error": "..."}` body and the given status.
-fn json_error(status: StatusCode, message: &str) -> Response {
+pub(crate) fn json_error(status: StatusCode, message: &str) -> Response {
     (
         status,
         [(http::header::CONTENT_TYPE, CONTENT_TYPE_JSON)],
@@ -3425,9 +3564,9 @@ fn cookie_value(cookies: &Cookies) -> Option<String> {
         .map(|cookie| cookie.value().to_owned())
 }
 
-type HttpError = Box<Response>;
+pub(crate) type HttpError = Box<Response>;
 
-fn now_for(state: &AppState) -> Result<i64, HttpError> {
+pub(crate) fn now_for(state: &AppState) -> Result<i64, HttpError> {
     (state.clock)().map_err(|error| clock_error(&error.to_string()))
 }
 
@@ -3471,7 +3610,7 @@ fn ingress_error(error: IngressError) -> HttpError {
     server_error("ingress error", error)
 }
 
-fn storage_error(error: storage::StorageError) -> HttpError {
+pub(crate) fn storage_error(error: storage::StorageError) -> HttpError {
     server_error("storage error", format!("{error:?}"))
 }
 
@@ -3657,7 +3796,17 @@ mod tests {
 
     fn fixture_with_clock(clock: Arc<dyn Fn() -> ClockResult + Send + Sync>) -> Fixture {
         let (db, storage, auth, setup_token) = temp_state_inputs("fd-hub-http");
-        let state = AppState::with_clock_and_external_access(auth, storage, clock, false);
+        let state = AppState::with_clock_ws_git(
+            auth,
+            storage,
+            clock,
+            WS_IDLE_TIMEOUT,
+            false,
+            Arc::new(crate::git::GitEngine::new(
+                &std::env::temp_dir(),
+                Arc::new(crate::git::ProcessGitExecutor),
+            )),
+        );
         let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
             _db: Some(db),
@@ -3669,7 +3818,15 @@ mod tests {
 
     fn fixture_with_external_access(external_access: bool) -> Fixture {
         let (db, storage, auth, setup_token) = temp_state_inputs("fd-hub-http-external");
-        let state = AppState::with_external_access(auth, storage, external_access);
+        let state = AppState::with_external_access(
+            auth,
+            storage,
+            external_access,
+            Arc::new(crate::git::GitEngine::new(
+                &std::env::temp_dir(),
+                Arc::new(crate::git::ProcessGitExecutor),
+            )),
+        );
         let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
             _db: Some(db),
@@ -3681,12 +3838,16 @@ mod tests {
 
     fn fixture_with_ws_timeout(timeout: tokio::time::Duration) -> Fixture {
         let (db, storage, auth, setup_token) = temp_state_inputs("fd-hub-http-ws");
-        let state = AppState::with_clock_and_ws_timeout(
+        let state = AppState::with_clock_ws_git(
             auth,
             storage,
             Arc::new(protocol::now_millis),
             timeout,
             false,
+            Arc::new(crate::git::GitEngine::new(
+                &std::env::temp_dir(),
+                Arc::new(crate::git::ProcessGitExecutor),
+            )),
         );
         let app = router_with_web_source(state.clone(), WebSource::embedded());
         Fixture {
@@ -5115,6 +5276,7 @@ mod tests {
             ws_idle_timeout: fixture.state.ws_idle_timeout,
             live_txs: Arc::clone(&fixture.state.live_txs),
             agent_session_lists: Arc::clone(&fixture.state.agent_session_lists),
+            git: Arc::clone(&fixture.state.git),
         };
         let failing_clock_app = router_with_web_source(failing_clock_state, WebSource::embedded());
         for (method, uri, body) in [
@@ -5182,7 +5344,15 @@ mod tests {
     #[tokio::test]
     async fn production_state_constructor_uses_real_clock() {
         let (_db, storage, auth, _) = temp_state_inputs("fd-hub-http-prod-state");
-        let state = AppState::with_external_access(auth, storage, false);
+        let state = AppState::with_external_access(
+            auth,
+            storage,
+            false,
+            Arc::new(crate::git::GitEngine::new(
+                &std::env::temp_dir(),
+                Arc::new(crate::git::ProcessGitExecutor),
+            )),
+        );
         let app = router(state);
         let response = app
             .oneshot(
@@ -5287,7 +5457,15 @@ mod tests {
         let db_path = db.path();
         std::fs::create_dir(crate::auth::setup_token_path(&db_path))
             .expect("block removal with a directory");
-        let state = AppState::with_external_access(auth, storage, false);
+        let state = AppState::with_external_access(
+            auth,
+            storage,
+            false,
+            Arc::new(crate::git::GitEngine::new(
+                &std::env::temp_dir(),
+                Arc::new(crate::git::ProcessGitExecutor),
+            )),
+        );
         let app = router_with_web_source(state, WebSource::embedded());
 
         let body = serde_json::json!({ "token": &setup_token, "password": "pw" }).to_string();
@@ -9679,6 +9857,450 @@ mod tests {
         assert!(body.contains("#!/usr/bin/env bash"));
         assert!(body.contains("--token"));
         assert!(!body.contains("github.com/"));
+    }
+
+    fn write_bare_repo_fixture(
+        root: &std::path::Path,
+        head: Option<&str>,
+        loose: Option<&str>,
+        packed: Option<&str>,
+    ) {
+        std::fs::create_dir_all(root.join("refs/heads")).expect("bare refs dir");
+        if let Some(head) = head {
+            std::fs::write(root.join("HEAD"), head).expect("bare HEAD");
+        }
+        if let Some(loose) = loose {
+            std::fs::write(root.join("refs/heads/main"), loose).expect("loose ref");
+        }
+        if let Some(packed) = packed {
+            std::fs::write(root.join("packed-refs"), packed).expect("packed refs");
+        }
+    }
+
+    #[test]
+    fn bare_default_head_prefers_detached_head_sha() {
+        let db = temp_db("fd-hub-bare-head");
+        let root = db.dir().clone();
+        write_bare_repo_fixture(
+            &root,
+            Some("aaaa1111bbbb2222\n"),
+            Some("cccc3333dddd4444\n"),
+            None,
+        );
+        let engine = crate::git::GitEngine::new(
+            &std::env::temp_dir(),
+            std::sync::Arc::new(crate::git::ProcessGitExecutor),
+        );
+        assert_eq!(
+            engine
+                .default_branch_head(&root.to_string_lossy(), "main")
+                .expect("head resolves"),
+            Some("aaaa1111bbbb2222".to_owned())
+        );
+    }
+
+    #[test]
+    fn bare_default_head_resolves_symref_to_loose_ref() {
+        let db = temp_db("fd-hub-bare-symref");
+        let root = db.dir().clone();
+        write_bare_repo_fixture(
+            &root,
+            Some("ref: refs/heads/main\n"),
+            Some("cccc3333dddd4444\n"),
+            None,
+        );
+        let engine = crate::git::GitEngine::new(
+            &std::env::temp_dir(),
+            std::sync::Arc::new(crate::git::ProcessGitExecutor),
+        );
+        assert_eq!(
+            engine
+                .default_branch_head(&root.to_string_lossy(), "main")
+                .expect("head resolves"),
+            Some("cccc3333dddd4444".to_owned())
+        );
+    }
+
+    #[test]
+    fn bare_default_head_falls_back_to_packed_refs() {
+        let db = temp_db("fd-hub-bare-packed");
+        let root = db.dir().clone();
+        write_bare_repo_fixture(
+            &root,
+            Some("ref: refs/heads/other\n"),
+            None,
+            Some(
+                "eeee5555ffff6666 refs/heads/main\n\
+                 1111222233334444 refs/heads/other\n",
+            ),
+        );
+        let engine = crate::git::GitEngine::new(
+            &std::env::temp_dir(),
+            std::sync::Arc::new(crate::git::ProcessGitExecutor),
+        );
+        assert_eq!(
+            engine
+                .default_branch_head(&root.to_string_lossy(), "main")
+                .expect("head resolves"),
+            Some("eeee5555ffff6666".to_owned())
+        );
+    }
+
+    #[test]
+    fn bare_default_head_is_none_when_unborn() {
+        let db = temp_db("fd-hub-bare-unborn");
+        let root = db.dir().clone();
+        write_bare_repo_fixture(&root, Some("ref: refs/heads/main\n"), None, None);
+        let engine = crate::git::GitEngine::new(
+            &std::env::temp_dir(),
+            std::sync::Arc::new(crate::git::ProcessGitExecutor),
+        );
+        assert_eq!(
+            engine
+                .default_branch_head(&root.to_string_lossy(), "main")
+                .expect("unborn head resolves to none"),
+            None
+        );
+    }
+
+    fn baseline_engine() -> crate::git::GitEngine {
+        crate::git::GitEngine::new(
+            &std::env::temp_dir(),
+            std::sync::Arc::new(crate::git::ProcessGitExecutor),
+        )
+    }
+
+    fn baseline_storage(project_id: &str, has_code: bool) -> (TempDb, Storage) {
+        let db = temp_db("fd-hub-baseline");
+        let storage = Storage::open(&db.path()).expect("open storage");
+        storage
+            .insert_project(&storage::Project {
+                project_id: project_id.to_owned(),
+                name: "Foundry".to_owned(),
+                has_code,
+                status: "active".to_owned(),
+                created_at: 10,
+                archived_at: None,
+            })
+            .expect("insert project");
+        (db, storage)
+    }
+
+    fn insert_test_project_repo(storage: &Storage, project_id: &str, storage_path: &str) {
+        // Code projects already carry a migration-seeded project_repo row
+        // (empty storage_path, per the v4->v5 backfill); only point that
+        // row at the fixture bare repository instead of inserting twice.
+        if storage
+            .get_project_repo(project_id)
+            .expect("get project repo")
+            .is_some()
+        {
+            storage
+                .update_project_repo_path(project_id, storage_path)
+                .expect("point seeded repo at fixture");
+        } else {
+            storage
+                .insert_project_repo(&storage::ProjectRepo {
+                    repo_id: format!("repo-{project_id}"),
+                    project_id: project_id.to_owned(),
+                    storage_path: storage_path.to_owned(),
+                    default_branch: "main".to_owned(),
+                    created_at: 10,
+                })
+                .expect("insert project repo");
+        }
+    }
+
+    #[test]
+    fn dispatch_baseline_skips_non_code_projects() {
+        let (_db, storage) = baseline_storage("p-plain", false);
+        insert_test_project_repo(&storage, "p-plain", "/nonexistent/bare");
+        let resolved =
+            resolve_dispatch_baseline(&storage, &baseline_engine(), "p-plain", "t-plain")
+                .expect("non-code project resolves");
+        assert_eq!(resolved, None);
+        let resolved =
+            resolve_dispatch_baseline(&storage, &baseline_engine(), "missing-project", "t-plain")
+                .expect("missing project resolves");
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn dispatch_baseline_records_first_dispatch_from_bare_head() {
+        let (_db, storage) = baseline_storage("p-code-first", true);
+        let bare = temp_db("fd-hub-baseline-bare");
+        write_bare_repo_fixture(
+            bare.dir(),
+            Some("1234567890abcdef1234567890abcdef12345678\n"),
+            None,
+            None,
+        );
+        insert_test_project_repo(&storage, "p-code-first", &bare.dir().to_string_lossy());
+
+        let resolved =
+            resolve_dispatch_baseline(&storage, &baseline_engine(), "p-code-first", "t-code")
+                .expect("first dispatch resolves");
+        let (base, branch) = resolved.expect("code project resolves a baseline");
+        assert_eq!(base, "1234567890abcdef1234567890abcdef12345678");
+        assert_eq!(branch, "fd/p-code-first/t-code");
+
+        let recorded = storage
+            .get_task_branch("t-code")
+            .expect("get task branch")
+            .expect("recorded at first dispatch");
+        assert_eq!(
+            recorded.base_sha,
+            "1234567890abcdef1234567890abcdef12345678"
+        );
+        assert_eq!(recorded.project_id, "p-code-first");
+        assert!(recorded.head_sha.is_none(), "head is filled by the worker");
+
+        drop(bare);
+    }
+
+    #[test]
+    fn dispatch_baseline_reuses_recorded_branch_on_retry() {
+        let (_db, storage) = baseline_storage("p-code-retry", true);
+        let bare = temp_db("fd-hub-baseline-bare2");
+        write_bare_repo_fixture(
+            bare.dir(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+            None,
+            None,
+        );
+        insert_test_project_repo(&storage, "p-code-retry", &bare.dir().to_string_lossy());
+
+        let resolved =
+            resolve_dispatch_baseline(&storage, &baseline_engine(), "p-code-retry", "t-code")
+                .expect("first dispatch resolves");
+        let (base, _branch) = resolved.expect("code project resolves a baseline");
+        assert_eq!(base, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+        // Even if the bare head has since moved, a retry must reuse the
+        // recorded baseline so the node bundles against the same base.
+        write_bare_repo_fixture(
+            bare.dir(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"),
+            None,
+            None,
+        );
+        let resolved =
+            resolve_dispatch_baseline(&storage, &baseline_engine(), "p-code-retry", "t-code")
+                .expect("retry resolves");
+        let (base, branch) = resolved.expect("retry reuses the recorded baseline");
+        assert_eq!(base, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(branch, "fd/p-code-retry/t-code");
+
+        drop(bare);
+    }
+
+    #[test]
+    fn dispatch_baseline_without_bare_head_dispatches_without_code() {
+        let (_db, storage) = baseline_storage("p-code-unborn", true);
+        let bare = temp_db("fd-hub-baseline-bare3");
+        write_bare_repo_fixture(bare.dir(), Some("ref: refs/heads/main\n"), None, None);
+        insert_test_project_repo(&storage, "p-code-unborn", &bare.dir().to_string_lossy());
+
+        let resolved =
+            resolve_dispatch_baseline(&storage, &baseline_engine(), "p-code-unborn", "t-code")
+                .expect("unborn bare repo resolves");
+        assert_eq!(resolved, None);
+        assert!(
+            storage
+                .get_task_branch("t-code")
+                .expect("get task branch")
+                .is_none(),
+            "no baseline row is recorded without a head"
+        );
+
+        drop(bare);
+    }
+
+    /// Storage trio wiring (round-2 step 3): credential delete consumes
+    /// `delete_repo_credential`, PATCH credential_ids reconcile consumes
+    /// `delete_remote_credential` (+insert), and outbox retry consumes
+    /// `requeue_git_outbox`. Each path is driven through the real router.
+    #[tokio::test]
+    async fn git_credential_delete_patch_reconcile_and_outbox_retry_are_wired() {
+        let (fixture, session) = signed_in_fixture().await;
+
+        // Code project + bare repo (real git via the fixture engine).
+        let created = fixture
+            .request(
+                Method::POST,
+                "/api/projects",
+                r#"{"name":"Code","has_code":true}"#,
+                Some(&session),
+            )
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let project_id = body_json(created).await["project_id"]
+            .as_str()
+            .expect("project id")
+            .to_owned();
+        let repo = fixture
+            .request(
+                Method::POST,
+                &format!("/api/projects/{project_id}/repo"),
+                "{}",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(repo.status(), StatusCode::CREATED);
+
+        // Two credentials in the shared pool.
+        let mut created_ids: Vec<String> = Vec::new();
+        for secret in ["s1", "s2"] {
+            let response = fixture
+                .request(
+                    Method::POST,
+                    &format!("/api/projects/{project_id}/credentials"),
+                    &serde_json::json!({
+                        "kind": "token",
+                        "secret": format!("{secret}-{}", "x".repeat(40)),
+                    })
+                    .to_string(),
+                    Some(&session),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::CREATED, "secret={secret}");
+            created_ids.push(
+                body_json(response).await["credential_id"]
+                    .as_str()
+                    .expect("credential id")
+                    .to_owned(),
+            );
+        }
+        let (cred_a, cred_b) = (created_ids[0].clone(), created_ids[1].clone());
+
+        // Remote linked to both credentials.
+        let remote_response = fixture
+            .request(
+                Method::POST,
+                &format!("/api/projects/{project_id}/remotes"),
+                &serde_json::json!({
+                    "name": "origin",
+                    "url": "https://example.com/repo.git",
+                    "policy": "pull",
+                    "is_push_default": false,
+                    "is_pull_default": true,
+                    "credential_ids": [cred_a, cred_b],
+                })
+                .to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(remote_response.status(), StatusCode::CREATED);
+        let remote_id = body_json(remote_response).await["remote_id"]
+            .as_str()
+            .expect("remote id")
+            .to_owned();
+
+        // PATCH reconcile: drop cred_a, keep cred_b.
+        let patched = fixture
+            .request(
+                Method::PATCH,
+                &format!("/api/remotes/{remote_id}"),
+                &serde_json::json!({ "credential_ids": [cred_b] }).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+        {
+            let storage = fixture.state.storage.lock().expect("storage lock");
+            let links = storage
+                .list_remote_credentials(&remote_id)
+                .expect("list links");
+            assert_eq!(links.len(), 1, "links after reconcile: {links:?}");
+            assert_eq!(links[0].credential_id, cred_b);
+            // cred_a is unlinked but still exists in the pool.
+            assert!(storage
+                .get_repo_credential(&cred_a)
+                .expect("get cred_a")
+                .is_some());
+        }
+
+        // PATCH reconcile rejects an unknown credential id.
+        let bad = fixture
+            .request(
+                Method::PATCH,
+                &format!("/api/remotes/{remote_id}"),
+                &serde_json::json!({ "credential_ids": ["missing"] }).to_string(),
+                Some(&session),
+            )
+            .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // DELETE the unlinked credential: row and secret file go away.
+        let deleted = fixture
+            .request(
+                Method::DELETE,
+                &format!("/api/projects/{project_id}/credentials/{cred_a}"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        {
+            let storage = fixture.state.storage.lock().expect("storage lock");
+            assert!(storage
+                .get_repo_credential(&cred_a)
+                .expect("get cred_a after delete")
+                .is_none());
+        }
+
+        // DELETE again: not found.
+        let again = fixture
+            .request(
+                Method::DELETE,
+                &format!("/api/projects/{project_id}/credentials/{cred_a}"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+
+        // Outbox retry: seed a failed row directly, retry flips it pending,
+        // a second retry conflicts.
+        {
+            let storage = fixture.state.storage.lock().expect("storage lock");
+            storage
+                .insert_git_outbox(&storage::GitOutbox {
+                    outbox_id: "fd-outbox-test".to_owned(),
+                    kind: "fetch".to_owned(),
+                    project_id: project_id.clone(),
+                    session_id: None,
+                    execution_id: None,
+                    payload_json: "{}".to_owned(),
+                    idempotency_key: "test:fetch:1".to_owned(),
+                    state: "failed".to_owned(),
+                    attempts: 2,
+                    last_error: Some("boom".to_owned()),
+                    next_attempt_at: Some(1),
+                })
+                .expect("seed failed outbox");
+        }
+        let retried = fixture
+            .request(
+                Method::POST,
+                &format!("/api/projects/{project_id}/outbox/fd-outbox-test/retry"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(retried.status(), StatusCode::OK);
+        let payload = body_json(retried).await;
+        assert_eq!(payload["state"], "pending");
+        assert_eq!(payload["last_error"], "boom");
+        let second = fixture
+            .request(
+                Method::POST,
+                &format!("/api/projects/{project_id}/outbox/fd-outbox-test/retry"),
+                "",
+                Some(&session),
+            )
+            .await;
+        assert_eq!(second.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

@@ -71,12 +71,20 @@ fn main() -> std::process::ExitCode {
                 eprintln!("hub: initial setup token: {setup_token}");
             }
         }
-        hub::http::serve(
-            addr,
-            hub::http::AppState::with_external_access(auth, storage, external_access),
-        )
-        .await
-        .map_err(|error| eprintln!("hub: HTTP service stopped: {error}"))
+        let state = hub::http::AppState::with_external_access(
+            auth,
+            storage,
+            external_access,
+            std::sync::Arc::new(hub::git::GitEngine::new(
+                db_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+                std::sync::Arc::new(hub::git::ProcessGitExecutor),
+            )),
+        );
+        hub::http::serve(addr, state)
+            .await
+            .map_err(|error| eprintln!("hub: HTTP service stopped: {error}"))
     });
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
