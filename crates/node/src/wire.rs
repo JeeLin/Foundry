@@ -642,7 +642,6 @@ mod tests {
     /// request line below is simply left unconsumed (the probe closes the
     /// pipe after its response), which is exactly what `head -n 1 >/dev/null`
     /// never needed either.
-    #[cfg(windows)]
     fn windows_script_body(body: &str) -> String {
         format!("@echo off\r\n{}\r\n", cmd_fixture_body(body))
     }
@@ -683,12 +682,53 @@ mod tests {
     ///
     /// Pure string substitution so the rendering is unit-testable on any host;
     /// the Windows runner still executes the generated script for real.
-    #[cfg(windows)]
     fn cmd_fixture_body(body: &str) -> String {
         body.replace("head -n 1 >/dev/null; ", "")
             .replace("; ", "\r\n")
             .replace('\'', "")
             .replace("sleep 30", "ping -n 31 127.0.0.1 >nul")
+    }
+    #[test]
+    fn cmd_fixture_body_translates_posix_fixtures() {
+        // ready response: drop the one-line stdin read and the single quotes
+        assert_eq!(
+            cmd_fixture_body("head -n 1 >/dev/null; echo '{\"ok\":true}'"),
+            "echo {\"ok\":true}"
+        );
+        // nonzero exit: `;` becomes a real command separator
+        assert_eq!(
+            cmd_fixture_body("head -n 1 >/dev/null; echo '{\"ok\":true}'; exit 7"),
+            "echo {\"ok\":true}\r\nexit 7"
+        );
+        // malformed json fixture
+        assert_eq!(
+            cmd_fixture_body("head -n 1 >/dev/null; echo 'not json'"),
+            "echo not json"
+        );
+        // exit-only fixture: nothing to translate but the drain
+        assert_eq!(cmd_fixture_body("head -n 1 >/dev/null; exit 0"), "exit 0");
+        // hung/timeout fixtures: sleep has a portable replacement
+        assert_eq!(
+            cmd_fixture_body("head -n 1 >/dev/null; sleep 30"),
+            "ping -n 31 127.0.0.1 >nul"
+        );
+        // stdin-closed fixture: passes through unchanged
+        assert_eq!(cmd_fixture_body("echo never-runs"), "echo never-runs");
+    }
+    #[test]
+    fn windows_script_body_leaves_stdin_unconsumed() {
+        let body = windows_script_body("head -n 1 >/dev/null; echo '{\"ok\":true}'");
+        // No stdin drain: the probe holds stdin open until the response, so
+        // a drain-to-EOF wrapper would deadlock the fixture (fc0e4fd).
+        assert!(body.starts_with("@echo off\r\n"));
+        assert!(
+            !body.contains("find /v"),
+            "stdin drain-to-EOF deadlocks the probe"
+        );
+        assert!(body.contains("echo {\"ok\":true}"));
+        // Regression: `type con` reads the console and hangs under a pipe/null
+        // stdin on windows-latest; it must never appear in a fixture.
+        assert!(!body.contains("type con"), "console device drain hangs");
     }
     #[test]
     fn join_frame_uses_exact_wire_shape() {
