@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-14
+
+### Added
+
+- 代码区最小闭环：`has_code=1` 项目自动在 Hub 建裸仓库（`SCHEMA_VERSION 4→5`，创建项目即建仓），远端绑定（名称/URL/策略/凭证指纹）与凭证池（secret 只落 0600 文件、响应只回指纹、永不入日志/轨迹），单默认唯一索引。
+- Hub Git 引擎与任务分支：`git init --bare`、分支基线（`default_branch_head`、任务分支自基线分叉）、先推 Hub 再同步远端（push/pull/push_pull 完整策略，先 pull 快进后 push）、分叉只报错并产出建议合并命令；diff 输出有界（分块读 + 截断标记）。
+- Web 代码区：项目页远端绑定表单、凭证创建/删除、同步队列与失败提示；任务详情抽屉的 diff 区块、分支行与推送动作、分叉文案（已收敛单点常量）。
+- 端到端脚本 `scripts/e2e-v011.sh`：建仓→绑远端→推分支→diff→人工合入全链路断言。
+
+### Changed
+
+- git 子进程环境清父进程 `GIT_*`/`SSH_*`（`scrubbed_git_env` 单点于 protocol）；任务分发经 bundle 传递基线对象；outbox 幂等键含内容（fetch 含时间戳，终身键消除）。
+- 版本升到 0.11.0；Rust 工作区与 Web 包版本一致，`Cargo.lock` 同步。
+
+### Fixed
+
+- 修复 84 个里程碑 bug（5 轮审查、3 次打回后全绿）：worker/routes 零注册未接线、引擎根落 /tmp、running 行无超时回收、删凭证先删行留孤儿明文、push_pull 静默跳过、diff 全量读入截断失效等。
+- Rust 与前端行覆盖率均为 100%（Rust 文本报告 753/753，前端全量 100%）。
+
+### Added
+
+- Code-area minimal loop: `has_code=1` projects auto-create a bare Hub repository (`SCHEMA_VERSION 4→5`, repository created with the project), remote binding (name/URL/policy/credential fingerprint) and a credential pool (secrets land only in 0600 files, responses return fingerprints only, never logged or traced), with a single-default unique index.
+- Hub Git engine and task branches: `git init --bare`, branch baselines (`default_branch_head`, task branches forked from baseline), push-to-Hub-then-sync-remote (full push/pull/push_pull policies; fast-forward pull before push), divergence errors only (with a suggested merge command), and bounded diff output (chunked reads with a truncation marker).
+- Web code area: remote-binding forms, credential create/delete, sync queue and failure hints on the project page; diff block, branch row and push action, plus the divergence notice (now single-sourced) in the task drawer.
+- End-to-end script `scripts/e2e-v011.sh`: full-loop assertions from repo creation through remote binding, branch push, diff, to manual merge.
+
+### Changed
+
+- Git subprocess environments scrub parent `GIT_*`/`SSH_*` (`scrubbed_git_env` single-sourced in protocol); task dispatch carries baseline objects via bundle; outbox idempotency keys carry content (fetch keys include a timestamp; the lifetime key is eliminated).
+- Version bumped to 0.11.0; Rust workspace and web package versions match and `Cargo.lock` is synchronized.
+
+### Fixed
+
+- Fixed 84 milestone bugs (five review rounds, three bounce-backs, then all green): unwired worker/routes registration, the `/tmp` engine root, unreclaimed `running` rows, orphan plaintext secrets from delete-order, silently skipped push_pull, and diff truncation defeated by full-buffer reads, among others.
+- Rust and frontend line coverage both stand at 100% (Rust text report 753/753; frontend fully covered).
+
 ## [0.10.0] - 2026-12-12
 
 ### Added
