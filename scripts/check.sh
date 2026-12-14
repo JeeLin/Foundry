@@ -62,6 +62,10 @@ c2_offenders() {
   local f
   [ -d "$repo_root/crates" ] || return 0
   while IFS= read -r f; do
+    # A file mounted solely under #[cfg(test)]: its whole body is test code.
+    case "$f" in
+      */src/*/tests.rs|*/src/tests.rs) continue ;;
+    esac
     awk '
       function emit(  probe) {
         if (skip_depth > 0) return
