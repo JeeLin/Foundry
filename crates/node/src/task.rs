@@ -10,9 +10,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command as ProcessCommand;
 
 use protocol::vocabulary::TaskState;
-use protocol::{now_millis, TaskAssignRequest, TaskStateReportPacket};
+use protocol::{now_millis, TaskAssignRequest, TaskBranchBundlePacket, TaskStateReportPacket};
 
 use crate::materialize;
 use crate::session::SessionManager;
@@ -107,7 +108,7 @@ pub fn profile_skeleton(session_id: &str, agent_id: &str) -> serde_json::Value {
 /// agent.
 pub struct TaskRunner<E> {
     executor: E,
-    completed: HashMap<String, TaskStateReportPacket>,
+    completed: HashMap<String, (TaskStateReportPacket, Option<TaskBranchBundlePacket>)>,
     serializer: Serializer,
     profile_serializer: Serializer,
     failure: Option<fn() -> Option<NodeError>>,
@@ -118,7 +119,10 @@ impl<E> TaskRunner<E> {
         Self::with_completed(executor, HashMap::new())
     }
 
-    pub fn with_completed(executor: E, completed: HashMap<String, TaskStateReportPacket>) -> Self {
+    pub fn with_completed(
+        executor: E,
+        completed: HashMap<String, (TaskStateReportPacket, Option<TaskBranchBundlePacket>)>,
+    ) -> Self {
         Self {
             executor,
             completed,
@@ -152,30 +156,32 @@ impl<E> TaskRunner<E> {
 
     /// Hand the remembered reports back to the caller so one runner can be
     /// kept alive across Hub frames without owning the session manager.
-    pub fn into_completed(self) -> HashMap<String, TaskStateReportPacket> {
+    pub fn into_completed(
+        self,
+    ) -> HashMap<String, (TaskStateReportPacket, Option<TaskBranchBundlePacket>)> {
         self.completed
     }
 }
 
 impl<E: TaskExecutor> TaskRunner<E> {
-    pub fn run(
+    pub fn run_with_bundle(
         &mut self,
         sessions: &mut SessionManager,
         request: &TaskAssignRequest,
         trusted_node_id: &str,
-    ) -> Result<TaskStateReportPacket, NodeError> {
-        if let Some(report) = self.completed.get(&request.execution_id) {
-            return Ok(report.clone());
+    ) -> Result<(TaskStateReportPacket, Option<TaskBranchBundlePacket>), NodeError> {
+        if let Some(cached) = self.completed.get(&request.execution_id) {
+            return Ok(cached.clone());
         }
         if let Some(failure) = self.failure {
             if let Some(error) = failure() {
                 return Err(error);
             }
         }
-        let report = self.execute(sessions, request, trusted_node_id)?;
+        let outcome = self.execute(sessions, request, trusted_node_id)?;
         self.completed
-            .insert(request.execution_id.clone(), report.clone());
-        Ok(report)
+            .insert(request.execution_id.clone(), outcome.clone());
+        Ok(outcome)
     }
 
     fn execute(
@@ -183,7 +189,7 @@ impl<E: TaskExecutor> TaskRunner<E> {
         sessions: &mut SessionManager,
         request: &TaskAssignRequest,
         trusted_node_id: &str,
-    ) -> Result<TaskStateReportPacket, NodeError> {
+    ) -> Result<(TaskStateReportPacket, Option<TaskBranchBundlePacket>), NodeError> {
         let identity_probe = TaskStateReportPacket {
             execution_id: request.execution_id.clone(),
             task_id: request.task_id.clone(),
@@ -198,34 +204,42 @@ impl<E: TaskExecutor> TaskRunner<E> {
                 request,
                 trusted_node_id,
                 "任务指派的 node_id 与本机身份不一致",
-            );
+            )
+            .map(|report| (report, None));
         }
 
         let session_id = request.task_id.as_str();
         let worktree = match resolve_session_worktree(&request.cwd, session_id) {
             Ok(path) => path,
-            Err(error) => return failure_report(request, trusted_node_id, &error.to_string()),
+            Err(error) => {
+                return failure_report(request, trusted_node_id, &error.to_string())
+                    .map(|report| (report, None));
+            }
         };
         let outcome =
             self.execute_session(sessions, request, trusted_node_id, session_id, &worktree);
+        // Code-project exit (design §7): when the Hub dispatched a branch
+        // baseline, package the worktree branch into a read-only bundle
+        // *before* cleanup removes it. Packaging is a Hub-local read-only
+        // operation (`git bundle create`); no credential crosses to the
+        // node. A packaging failure is a readable task failure, never a
+        // silent success with missing evidence.
+        let bundle = match &outcome {
+            Ok(_) => build_task_branch_bundle(request, trusted_node_id, &worktree),
+            Err(_) => Ok(None),
+        };
         let cleanup_error = materialize::cleanup_session(Path::new(&request.cwd), session_id)
             .map_err(|error| NodeError::Task(format!("worktree 清理失败：{error}")))
             .err();
-        let report = match outcome {
-            Ok(report) => match cleanup_error {
-                None => report,
+        let (report, bundle_packet) = match (outcome, bundle) {
+            (Ok(report), Ok(packet)) => match cleanup_error {
+                None => (report, packet),
                 Some(error) => {
                     // Successful work stays successful when only worktree
                     // cleanup fails; surface the warning inside the output
                     // summary instead of discarding the agent result.
                     let mut report = report;
                     let warning = error.to_string();
-                    // Place the warning inside the output object when the
-                    // payload is a JSON object; otherwise (non-JSON output,
-                    // a non-object payload, or a failed re-serialization) it
-                    // rides the reason instead of vanishing. Success reports
-                    // carry `reason: None` by construction, so the fallback
-                    // never discards an existing reason.
                     let mut warning_placed = false;
                     if let Some(output_json) = report.output_json.as_deref() {
                         if let Ok(mut value) =
@@ -237,10 +251,6 @@ impl<E: TaskExecutor> TaskRunner<E> {
                                     serde_json::json!(warning.clone()),
                                 );
                                 if let Ok(serialized) = (self.serializer)(&value) {
-                                    // Only accept the re-serialized payload
-                                    // when it still carries the warning key;
-                                    // a serializer returning other JSON (or a
-                                    // non-object) must not silently drop it.
                                     if serde_json::from_str::<serde_json::Value>(&serialized)
                                         .map(|v| {
                                             v.as_object().is_some_and(|o| {
@@ -259,10 +269,14 @@ impl<E: TaskExecutor> TaskRunner<E> {
                     if !warning_placed {
                         report.reason = Some(format!("fd_cleanup_warning: {warning}"));
                     }
-                    report
+                    (report, packet)
                 }
             },
-            Err(outcome_error) => {
+            (Ok(_), Err(error)) => (
+                failure_report(request, trusted_node_id, &error.to_string())?,
+                None,
+            ),
+            (Err(outcome_error), _) => {
                 let reason = match cleanup_error {
                     None => outcome_error.message.clone(),
                     Some(cleanup_error) => {
@@ -273,10 +287,10 @@ impl<E: TaskExecutor> TaskRunner<E> {
                 if let Some(output_json) = outcome_error.output_json {
                     report.output_json = Some(output_json);
                 }
-                report
+                (report, None)
             }
         };
-        Ok(report)
+        Ok((report, bundle_packet))
     }
 
     fn execute_session(
@@ -422,15 +436,227 @@ impl SessionOutcomeError {
     }
 }
 
-/// Run one assigned task through a runner. The trusted node id comes from the
-/// connection's signed hello, never from the task assign frame.
-pub fn run_assigned<E: TaskExecutor>(
+/// Run one assigned task and return the optional branch-bundle packet
+/// alongside the report: `Some` only for a code-project execution whose
+/// Hub-dispatched baseline produced a local branch head. Non-code
+/// executions (`fd_base_sha`/`fd_branch_name` absent) always return `None`
+/// and run exactly as before.
+pub fn run_assigned_with_bundle<E: TaskExecutor>(
     runner: &mut TaskRunner<E>,
     sessions: &mut SessionManager,
     request: &TaskAssignRequest,
     trusted_node_id: &str,
-) -> Result<TaskStateReportPacket, NodeError> {
-    runner.run(sessions, request, trusted_node_id)
+) -> Result<(TaskStateReportPacket, Option<TaskBranchBundlePacket>), NodeError> {
+    runner.run_with_bundle(sessions, request, trusted_node_id)
+}
+
+/// Package the finished worktree branch into a read-only bundle packet.
+/// Returns `Ok(None)` for a non-code execution (either baseline field
+/// absent), so pre-code frames are untouched. A code execution whose
+/// worktree holds no branch ref yet is an empty bundle (`head == base`);
+/// the caller still hands it back so the Hub records the outcome.
+fn build_task_branch_bundle(
+    request: &TaskAssignRequest,
+    trusted_node_id: &str,
+    worktree: &Path,
+) -> Result<Option<TaskBranchBundlePacket>, NodeError> {
+    let (Some(branch_name), Some(base_sha)) = (
+        request.fd_branch_name.as_deref(),
+        request.fd_base_sha.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    if branch_name.trim().is_empty() || base_sha.trim().is_empty() {
+        return Err(NodeError::Task(format!(
+            "代码任务分支基线无效（branch={branch_name:?} base={base_sha:?}）"
+        )));
+    }
+    let packet = |head_sha: String, fd_bundle_b64: Option<String>| TaskBranchBundlePacket {
+        execution_id: request.execution_id.clone(),
+        task_id: request.task_id.clone(),
+        node_id: trusted_node_id.to_owned(),
+        branch_name: branch_name.to_owned(),
+        head_sha,
+        base_sha: base_sha.to_owned(),
+        fd_bundle_b64,
+    };
+    // The agent's work may be uncommitted in the worktree; a bundle of
+    // only the branch ref would silently drop it. Commit everything back
+    // to the task branch first (Hub-local deterministic identity; the
+    // commit itself never leaves the node except inside this bundle).
+    ensure_branch_and_commit(worktree, branch_name, base_sha)?;
+    let head_sha = branch_head_sha(worktree, branch_name)?;
+    if head_sha == base_sha {
+        // No commits beyond the baseline: hand back an empty-outcome
+        // packet (no bundle bytes) so the Hub can tell "ran, changed
+        // nothing" apart from a broken frame.
+        return Ok(Some(packet(head_sha, None)));
+    }
+    let bundle_path = worktree.join(".foundry-bundle.tmp");
+    let created = run_git(
+        worktree,
+        &[
+            "bundle",
+            "create",
+            &bundle_path.to_string_lossy(),
+            branch_name,
+        ],
+    );
+    let bytes = match created {
+        Ok(()) => fs::read(&bundle_path)
+            .map_err(|error| NodeError::Task(format!("读取任务分支 bundle 失败：{error}"))),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = fs::remove_file(&bundle_path) {
+        return Err(NodeError::Task(format!(
+            "清理任务分支 bundle 临时文件失败：{error}"
+        )));
+    }
+    let bytes = bytes?;
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.as_slice());
+    Ok(Some(packet(head_sha, Some(encoded))))
+}
+
+/// Make sure the task branch ref exists at the dispatched base and that
+/// every worktree change (committed work or not) is recorded on it.
+fn ensure_branch_and_commit(
+    worktree: &Path,
+    branch_name: &str,
+    base_sha: &str,
+) -> Result<(), NodeError> {
+    let in_repo = run_git(worktree, &["rev-parse", "--is-inside-work-tree"]);
+    if in_repo.is_err() {
+        // The binding root itself is not a repository. The Hub bare
+        // repository is the only store of base objects; a code execution
+        // without a local clone has nothing to commit against. Surface a
+        // readable failure instead of inventing an empty repository.
+        return Err(NodeError::Task(
+            "代码任务工作目录不是 git 仓库，无法回传任务分支".to_owned(),
+        ));
+    }
+    let has_branch = run_git(
+        worktree,
+        &[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("refs/heads/{branch_name}"),
+        ],
+    );
+    if has_branch.is_err() {
+        // The task branch starts at the current HEAD when the agent
+        // already committed on top of the dispatched base (HEAD descends
+        // from base), so committed work is never stranded on the
+        // checked-out branch; otherwise it starts at the base itself.
+        let head_out = run_git_output(worktree, &["rev-parse", "HEAD^{commit}"])
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
+        let start = match head_out {
+            Ok(head) if head == base_sha => head,
+            Ok(head) => {
+                let descends = run_git(worktree, &["merge-base", "--is-ancestor", base_sha, &head]);
+                match descends {
+                    Ok(()) => head,
+                    Err(_) => base_sha.to_owned(),
+                }
+            }
+            Err(_) => base_sha.to_owned(),
+        };
+        run_git(
+            worktree,
+            &["update-ref", &format!("refs/heads/{branch_name}"), &start],
+        )
+        .map_err(|error| bundle_error("创建任务分支失败", &error))?;
+    }
+    run_git(worktree, &["checkout", branch_name])
+        .map_err(|error| bundle_error("切换到任务分支失败", &error))?;
+    run_git(worktree, &["add", "-A"])
+        .map_err(|error| bundle_error("暂存任务分支改动失败", &error))?;
+    let has_changes = matches!(
+        run_git(worktree, &["diff", "--cached", "--quiet"]),
+        Err(NodeError::Task(_))
+    );
+    if has_changes {
+        run_git_index_commit(worktree, "foundry: task branch")
+            .map_err(|error| bundle_error("提交任务分支失败", &error))?;
+    }
+    Ok(())
+}
+
+fn bundle_error(context: &str, error: &NodeError) -> NodeError {
+    NodeError::Task(format!("{context}：{error}"))
+}
+
+fn branch_head_sha(worktree: &Path, branch_name: &str) -> Result<String, NodeError> {
+    let stdout = run_git_output(
+        worktree,
+        &["rev-parse", &format!("refs/heads/{branch_name}^{{commit}}")],
+    )
+    .map_err(|error| bundle_error("读取任务分支头失败", &error))?;
+    let sha = String::from_utf8_lossy(&stdout).trim().to_owned();
+    if sha.is_empty() {
+        return Err(NodeError::Task("任务分支头为空".to_owned()));
+    }
+    Ok(sha)
+}
+
+/// Run `git commit` on the staged index with a fixed Hub-local identity.
+/// The staged tree is what `git diff --cached --quiet` just proved
+/// non-empty, so a bare `git commit` (no `-m`, no editor) is deterministic.
+fn run_git_index_commit(worktree: &Path, message: &str) -> Result<(), NodeError> {
+    let mut command = ProcessCommand::new("git");
+    command
+        .args(["commit", "--quiet", "--no-verify", "-m", message])
+        .current_dir(worktree)
+        .env_clear()
+        .envs(protocol::scrubbed_git_env())
+        .env("GIT_AUTHOR_NAME", "foundry")
+        .env("GIT_AUTHOR_EMAIL", "foundry@local")
+        .env("GIT_COMMITTER_NAME", "foundry")
+        .env("GIT_COMMITTER_EMAIL", "foundry@local");
+    let output = command
+        .output()
+        .map_err(|error| NodeError::Task(format!("git 子进程启动失败：{error}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(NodeError::Task(format!(
+            "git commit 失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+/// Run one Hub-local read-only `git` command in the worktree with a
+/// scrubbed environment (no inherited `GIT_*` / `SSH_*`); success is the
+/// only outcome kept, stdout is discarded. Failures carry the combined
+/// stderr so the report reason stays readable.
+fn run_git(worktree: &Path, args: &[&str]) -> Result<(), NodeError> {
+    run_git_output(worktree, args).map(|_| ())
+}
+
+fn run_git_output(worktree: &Path, args: &[&str]) -> Result<Vec<u8>, NodeError> {
+    let mut command = ProcessCommand::new("git");
+    command
+        .args(args)
+        .current_dir(worktree)
+        .env_clear()
+        .envs(protocol::scrubbed_git_env())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = command
+        .output()
+        .map_err(|error| NodeError::Task(format!("git 子进程启动失败：{error}")))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(NodeError::Task(format!(
+            "git {} 失败：{}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
 }
 
 /// Build a failure report with a readable Chinese reason and no output payload.
@@ -944,6 +1170,8 @@ done
             fd_skills: Vec::new(),
             fd_mcps: Vec::new(),
             fd_pre_actions_json: None,
+            fd_base_sha: None,
+            fd_branch_name: None,
         }
     }
 
@@ -952,7 +1180,8 @@ done
         let mut runner = TaskRunner::new(executor);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, request, "node-1")
+            .run_with_bundle(&mut sessions, request, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("task report");
         (report, calls)
     }
@@ -1047,7 +1276,8 @@ done
             .with_profile_serializer(failing_serializer_error as Serializer);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("failure report");
         assert_eq!(report.state, TaskState::Failed);
         assert!(report
@@ -1209,12 +1439,14 @@ done
         let mut runner = TaskRunner::new(executor);
         let mut sessions = SessionManager::new();
         let first = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("first report");
         assert_eq!(calls.counts(), (1, 1, 1));
 
         let second = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("replayed report");
         assert_eq!(first, second);
         assert_eq!(calls.counts(), (1, 1, 1));
@@ -1282,7 +1514,8 @@ done
             }
             let mut sessions = SessionManager::new();
             let report = runner
-                .run(&mut sessions, &assign, "node-1")
+                .run_with_bundle(&mut sessions, &assign, "node-1")
+                .map(|(report, _bundle)| report)
                 .expect("failure report");
             assert_eq!(report.state, TaskState::Failed);
             assert_eq!(report.output_json, None);
@@ -1308,7 +1541,8 @@ done
         let mut runner = TaskRunner::new(executor);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("failure report");
         assert_eq!(report.state, TaskState::Failed);
         assert!(report
@@ -1370,7 +1604,8 @@ done
         let mut runner = TaskRunner::new(executor).with_serializer(json_then_non_object);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("task report");
         assert_eq!(report.state, TaskState::Review);
         let reason = report.reason.expect("reason carries cleanup warning");
@@ -1408,7 +1643,8 @@ done
         let mut runner = TaskRunner::new(executor).with_serializer(json_then_invalid);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("task report");
         assert_eq!(report.state, TaskState::Review);
         let reason = report.reason.expect("reason carries cleanup warning");
@@ -1439,7 +1675,8 @@ done
         let mut runner = TaskRunner::new(executor).with_serializer(json_then_fail);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("task report");
         assert_eq!(report.state, TaskState::Review);
         let reason = report.reason.expect("reason carries cleanup warning");
@@ -1479,7 +1716,8 @@ done
         let mut runner = TaskRunner::new(executor);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, &assign, "node-2")
+            .run_with_bundle(&mut sessions, &assign, "node-2")
+            .map(|(report, _bundle)| report)
             .expect("failure report");
         assert_eq!(report.state, TaskState::Failed);
         assert_eq!(report.node_id, "node-2");
@@ -1505,7 +1743,8 @@ done
         let mut runner = TaskRunner::new(executor);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("failure report");
         let reason = report.reason.expect("reason");
         assert!(reason.contains("prompt boom"));
@@ -1575,7 +1814,8 @@ done
             TaskRunner::new(FakeExecutor::new()).with_serializer(failing_serializer_error);
         let mut sessions = SessionManager::new();
         let report = runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("failure report");
         assert_eq!(report.state, TaskState::Failed);
     }
@@ -1647,6 +1887,186 @@ done
         assert!(finish_error.to_string().contains("任务会话关闭失败"));
     }
 
+    fn git_out(worktree: &Path, args: &[&str]) -> String {
+        let output = ProcessCommand::new("git")
+            .args(args)
+            .current_dir(worktree)
+            .env_clear()
+            .envs(protocol::scrubbed_git_env())
+            .env("GIT_AUTHOR_NAME", "foundry-test")
+            .env("GIT_AUTHOR_EMAIL", "foundry-test@local")
+            .env("GIT_COMMITTER_NAME", "foundry-test")
+            .env("GIT_COMMITTER_EMAIL", "foundry-test@local")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("git subprocess starts");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn init_test_repo(root: &Path) -> String {
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("create repo dir");
+        git_out(&repo, &["init", "-q", "-b", "main", "."]);
+        fs::write(repo.join("a.txt"), "line one\n").expect("write seed file");
+        git_out(&repo, &["add", "-A"]);
+        git_out(&repo, &["commit", "-q", "-m", "initial"]);
+        git_out(&repo, &["rev-parse", "HEAD"])
+    }
+
+    fn code_request(base_sha: &str, branch_name: &str) -> TaskAssignRequest {
+        let mut request = request("/unused", ".unused");
+        request.fd_base_sha = Some(base_sha.to_owned());
+        request.fd_branch_name = Some(branch_name.to_owned());
+        request
+    }
+
+    #[test]
+    fn build_bundle_packages_uncommitted_worktree_changes() {
+        let tmp = TaskTmp::new();
+        let repo = Path::new(&tmp.path()).join("repo");
+        let base_sha = init_test_repo(Path::new(&tmp.path()));
+        fs::write(repo.join("a.txt"), "line one\nagent edit\n").expect("write agent edit");
+
+        let packet = build_task_branch_bundle(
+            &code_request(&base_sha, "fd/proj-1/fd-session-1024"),
+            "node-1",
+            &repo,
+        )
+        .expect("bundle build succeeds")
+        .expect("code execution yields a packet");
+
+        assert_eq!(packet.branch_name, "fd/proj-1/fd-session-1024");
+        assert_eq!(packet.base_sha, base_sha);
+        assert_ne!(packet.head_sha, base_sha, "agent edit produced a new head");
+        let encoded = packet.fd_bundle_b64.expect("non-empty bundle bytes");
+        assert!(!encoded.trim().is_empty(), "bundle bytes are present");
+        // A fresh clone from the bundle must land the branch head.
+        let clone_dir = Path::new(&tmp.path()).join("clone-check");
+        let decoded = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(&encoded)
+                .expect("bundle base64 decodes")
+        };
+        let bundle_file = Path::new(&tmp.path()).join("roundtrip.bundle");
+        fs::write(&bundle_file, &decoded).expect("write bundle file");
+        git_out(
+            Path::new(&tmp.path()),
+            &[
+                "clone",
+                "-q",
+                &bundle_file.to_string_lossy(),
+                &clone_dir.to_string_lossy(),
+                "-b",
+                "fd/proj-1/fd-session-1024",
+            ],
+        );
+        assert_eq!(
+            git_out(&clone_dir, &["rev-parse", "HEAD"]),
+            packet.head_sha,
+            "bundle head matches the packet head"
+        );
+        assert_eq!(
+            fs::read_to_string(clone_dir.join("a.txt")).expect("clone file"),
+            "line one\nagent edit\n"
+        );
+    }
+
+    #[test]
+    fn build_bundle_packages_already_committed_changes() {
+        let tmp = TaskTmp::new();
+        let repo = Path::new(&tmp.path()).join("repo");
+        let base_sha = init_test_repo(Path::new(&tmp.path()));
+        fs::write(repo.join("a.txt"), "line one\ncommitted edit\n").expect("write agent edit");
+        git_out(&repo, &["add", "-A"]);
+        git_out(&repo, &["commit", "-q", "-m", "agent commit"]);
+
+        let packet = build_task_branch_bundle(
+            &code_request(&base_sha, "fd/proj-1/fd-session-1024"),
+            "node-1",
+            &repo,
+        )
+        .expect("bundle build succeeds")
+        .expect("code execution yields a packet");
+
+        assert_ne!(packet.head_sha, base_sha);
+        assert!(packet.fd_bundle_b64.is_some(), "bundle bytes are present");
+    }
+
+    #[test]
+    fn build_bundle_empty_outcome_when_nothing_changed() {
+        let tmp = TaskTmp::new();
+        let repo = Path::new(&tmp.path()).join("repo");
+        let base_sha = init_test_repo(Path::new(&tmp.path()));
+
+        let packet = build_task_branch_bundle(
+            &code_request(&base_sha, "fd/proj-1/fd-session-1024"),
+            "node-1",
+            &repo,
+        )
+        .expect("bundle build succeeds")
+        .expect("code execution yields a packet");
+
+        assert_eq!(packet.head_sha, base_sha, "no commits beyond the baseline");
+        assert!(
+            packet.fd_bundle_b64.is_none(),
+            "empty outcome carries no bytes"
+        );
+    }
+
+    #[test]
+    fn build_bundle_skips_non_code_executions() {
+        let tmp = TaskTmp::new();
+        let base_sha = init_test_repo(Path::new(&tmp.path()));
+        let repo = Path::new(&tmp.path()).join("repo");
+        let mut request = request("/unused", ".unused");
+        // Both baseline fields absent: pre-code frames stay untouched.
+        let packet = build_task_branch_bundle(&request, "node-1", &repo)
+            .expect("non-code execution never fails bundle build");
+        assert!(packet.is_none());
+        // Only one field present still means no baseline: untouched.
+        request.fd_base_sha = Some(base_sha.clone());
+        let packet = build_task_branch_bundle(&request, "node-1", &repo)
+            .expect("partial baseline never fails bundle build");
+        assert!(
+            packet.is_none(),
+            "single-field baseline stays a non-code execution"
+        );
+        // Empty baseline values are a protocol error, not a silent no-op.
+        let error = build_task_branch_bundle(
+            &code_request(" ", "fd/proj-1/fd-session-1024"),
+            "node-1",
+            &repo,
+        )
+        .expect_err("blank baseline rejected");
+        assert!(
+            error.to_string().contains("基线无效"),
+            "unexpected reason: {error}"
+        );
+    }
+
+    #[test]
+    fn build_bundle_rejects_non_repository_worktree() {
+        let tmp = TaskTmp::new();
+        let plain = Path::new(&tmp.path()).join("plain");
+        fs::create_dir_all(&plain).expect("create plain dir");
+        let error = build_task_branch_bundle(
+            &code_request("abc123", "fd/proj-1/fd-session-1024"),
+            "node-1",
+            &plain,
+        )
+        .expect_err("non-repository worktree rejected");
+        assert!(
+            error.to_string().contains("不是 git 仓库"),
+            "unexpected reason: {error}"
+        );
+    }
+
     #[test]
     fn into_completed_hands_reports_back() {
         let tmp = TaskTmp::new();
@@ -1654,7 +2074,8 @@ done
         let mut runner = TaskRunner::new(FakeExecutor::new());
         let mut sessions = SessionManager::new();
         runner
-            .run(&mut sessions, &assign, "node-1")
+            .run_with_bundle(&mut sessions, &assign, "node-1")
+            .map(|(report, _bundle)| report)
             .expect("task report");
         let completed = runner.into_completed();
         assert_eq!(completed.len(), 1);

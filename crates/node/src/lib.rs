@@ -540,13 +540,26 @@ where
         }
         Command::TaskAssign(request) => {
             let trusted_node_id = identity::node_id(&key_pair.public_key());
-            let report = match task::run_assigned(tasks, sessions, &request, &trusted_node_id) {
-                Ok(report) => report,
-                Err(error) => task::failure_report(&request, &trusted_node_id, &error.to_string())?,
-            };
-            let frame = protocol::encode(&Command::TaskStateReport(report))?;
+            let (report, bundle) =
+                match task::run_assigned_with_bundle(tasks, sessions, &request, &trusted_node_id) {
+                    Ok(pair) => pair,
+                    Err(error) => (
+                        task::failure_report(&request, &trusted_node_id, &error.to_string())?,
+                        None,
+                    ),
+                };
+            if let Some(bundle) = bundle {
+                let frame = protocol::encode(&Command::TaskBranchBundle(bundle))?;
+                stream
+                    .send(Message::Text(frame.into()))
+                    .await
+                    .map_err(|error| {
+                        NodeError::Transport(format!("task branch bundle send failed: {error}"))
+                    })?;
+            }
+            let report_frame = protocol::encode(&Command::TaskStateReport(report))?;
             stream
-                .send(Message::Text(frame.into()))
+                .send(Message::Text(report_frame.into()))
                 .await
                 .map_err(|error| {
                     NodeError::Transport(format!("task report send failed: {error}"))
@@ -887,6 +900,11 @@ fn probe_path_result_with_write(
             return Err("agent closed stdout without an initialize result".to_owned());
         }
     };
+    // Close the child's stdin now (drop = EOF) so agents that exit on EOF
+    // can finish before `wait_with_timeout` reaps them below. No explicit
+    // flush: `ChildStdin` writes straight to the pipe, so `write_all` in
+    // `write_initialize_request` already put every byte on the wire.
+    drop(child.stdin.take());
     let result = match acp::decode_initialize_result(line.trim()) {
         Ok(result) => result,
         Err(error) => {
@@ -907,7 +925,7 @@ fn spawn_probe(path: &std::path::Path) -> Result<std::process::Child, String> {
         .args(launch_args_for_bin(path))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .env_clear()
         .env("PATH", path_env())
         .envs(sanitized_environment(std::env::vars()))
@@ -916,12 +934,19 @@ fn spawn_probe(path: &std::path::Path) -> Result<std::process::Child, String> {
 }
 
 /// Write one newline-terminated ACP initialize request to the child's stdin.
+///
+/// The stdin handle is deliberately *kept open* on the child: it is closed
+/// (dropped) only after the initialize response line has been read, in
+/// [`probe_path_result_with_write`]. `take()`-ing it here and letting the
+/// temporary handle drop at the end of this function closed the pipe before
+/// agents that wait for EOF before answering (`opencode acp` probes as
+/// "closed stdout without an initialize result") could respond.
 fn write_initialize_request(child: &mut std::process::Child) -> Result<(), String> {
-    let mut stdin = child.stdin.take().ok_or("stdin unavailable".to_owned())?;
     let request = format!(
         "{}\n",
         acp::initialize_request_line().map_err(|error| error.to_string())?
     );
+    let mut stdin = child.stdin.as_mut().ok_or("stdin unavailable".to_owned())?;
     std::io::Write::write_all(&mut stdin, request.as_bytes())
         .map_err(|error| format!("initialize write failed: {error}"))
 }
@@ -966,6 +991,23 @@ fn read_one_line_with_timeout(
     child: &mut std::process::Child,
     timeout: Duration,
 ) -> Result<Option<String>, String> {
+    let stderr = child.stderr.take();
+    let stderr_handle = stderr.map(|pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = String::new();
+            let mut pipe = pipe;
+            // A stderr read failure only loses diagnostic text; surface
+            // the partial buffer instead of swallowing the error.
+            match pipe.read_to_string(&mut buf) {
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("node: draining agent stderr failed: {error}");
+                }
+            }
+            buf
+        })
+    });
     let stdout = child.stdout.take().ok_or("stdout unavailable".to_owned())?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -976,11 +1018,24 @@ fn read_one_line_with_timeout(
             .unwrap_or_default();
         let _sent = sender.send((size, line));
     });
+    // NOTE: no `drain_stderr` join here. The stderr thread reads to EOF,
+    // which only arrives when every process holding the pipe has exited;
+    // a shell fixture's `sleep` grandchild keeps the pipe open for its full
+    // 30s after the shell itself is killed, so an unconditional join would
+    // stall this timeout path. The captured stderr is only a diagnostic
+    // suffix — see the timeout arm below, which deliberately does not join.
     match receiver.recv_timeout(timeout) {
         Ok((0, _)) => Ok(None),
         Ok((_, line)) => Ok(Some(line)),
         Err(_) => {
             terminate(child);
+            // The drain thread only returns at EOF, which a shell fixture's
+            // `sleep` grandchild can hold off long past the timeout, so it
+            // is detached rather than joined. That also means no stderr text
+            // is available here — the drain would still be blocked mid-read
+            // — so the error carries the timeout alone instead of pretending
+            // to attach a stderr suffix it can never have.
+            drop(stderr_handle);
             Err("initialize timed out".to_owned())
         }
     }
@@ -992,27 +1047,92 @@ fn terminate(child: &mut std::process::Child) {
     let _waited = child.wait();
 }
 
-/// Current process PATH, with a safe default when unset.
+/// Current process PATH, augmented with the conventional per-user install
+/// locations agents are usually found in. A node started by a supervisor
+/// with a minimal PATH (no mise shims, no `~/.local/bin`) would otherwise
+/// report every compiled-in agent as missing even though the binaries are
+/// installed — the user just never exported a richer PATH to the service.
+/// Entries are appended only when the directory exists, and the process
+/// PATH always wins by keeping its order, so a deliberate PATH choice is
+/// never shadowed by a fallback install location.
 fn path_env() -> String {
-    std::env::var("PATH").unwrap_or_default()
+    let current = std::env::var("PATH").unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        for extra in [
+            home.join(".local/share/mise/shims"),
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join(".asdf/shims"),
+        ] {
+            if extra.is_dir() && !dirs.contains(&extra) {
+                dirs.push(extra);
+            }
+        }
+    }
+    match std::env::join_paths(dirs) {
+        Ok(joined) => joined.to_string_lossy().into_owned(),
+        Err(_) => current,
+    }
 }
 
 /// Keep only benign variables safe to hand to a scanned agent. The stage-0
 /// decision keeps permission confirmation local, so credentials never cross
 /// into the probed process; the pure iterator input is directly testable.
+/// The allowlist itself lives in [`is_benign_agent_env`].
 fn sanitized_environment(
     vars: impl IntoIterator<Item = (String, String)>,
 ) -> Vec<(String, String)> {
     vars.into_iter()
-        .filter(|(key, _)| {
-            key == "PATH"
-                || key == "HOME"
-                || key == "LANG"
-                || key == "TERM"
-                || key == "TMPDIR"
-                || key.starts_with("LC_")
-        })
+        .filter(|(key, value)| !value.is_empty() && is_benign_agent_env(key))
         .collect()
+}
+
+/// Whether one variable name is safe and useful for a scanned agent process.
+/// Pure and iterator-free so the rule is directly testable. Beyond the
+/// locale/terminal basics this also passes the *runtime* variables a typical
+/// agent shim needs to start at all: node script agents (`dsh`, `opencode`,
+/// `claude-agent-acp`) resolve their interpreter through `PATH` and the
+/// shims (mise/asdf) read their data-dir variables to find the real binary.
+/// Without them a correctly installed agent cannot answer the initialize
+/// handshake and the scan reports it unavailable. Credential-shaped names
+/// (anything ending in `_TOKEN`/`_SECRET`/`_KEY`/`_PASSWORD`, or containing
+/// `AUTH`) stay blocked even when they share a prefix with an allowed
+/// runtime family such as `NODE_` or `MISE_`.
+fn is_benign_agent_env(key: &str) -> bool {
+    if is_credential_shaped(key) {
+        return false;
+    }
+    key == "PATH"
+        || key == "HOME"
+        || key == "LANG"
+        || key == "TERM"
+        || key == "TMPDIR"
+        || key == "USER"
+        || key == "LOGNAME"
+        || key == "SHELL"
+        || key.starts_with("LC_")
+        || key.starts_with("XDG_")
+        || key == "NODE_PATH"
+        || key == "NODE_OPTIONS"
+        || key == "MISE_DATA_DIR"
+        || key == "MISE_SHELL"
+        || key == "MISE_STATE_DIR"
+        || key == "MISE_CACHE_DIR"
+        || key == "MISE_CONFIG_DIR"
+        || key == "ASDF_DATA_DIR"
+        || key == "ASDF_DIR"
+}
+
+/// Credential-shaped variable names never cross into a scanned agent, even
+/// when they share a prefix with an allowed runtime family.
+fn is_credential_shaped(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.ends_with("_TOKEN")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_KEY")
+        || upper.ends_with("_PASSWORD")
+        || upper.contains("AUTH")
 }
 
 fn unavailable(note: String) -> ProbeResult {
@@ -1236,8 +1356,8 @@ mod tests {
     /// Translate a POSIX-authored fixture body into equivalent `cmd.exe`
     /// commands. Fixtures are written once in shell syntax and shared by both
     /// platforms; four constructs do not carry over to `cmd.exe`:
-    ///   * `cat >/dev/null; ` drains stdin — the Windows wrapper already does
-    ///     that with `find /v "" >nul`, so drop it.
+    ///   * `head -n 1 >/dev/null; ` reads one stdin line — the Windows wrapper
+    ///     already does that with `find /v "" >nul`, so drop it.
     ///
     ///   * `; ` is not a command separator in `cmd.exe` — use a newline.
     ///
@@ -1248,7 +1368,7 @@ mod tests {
     /// Pure string substitution so the rendering is unit-testable on any host;
     /// the Windows runner still executes the generated script for real.
     fn cmd_fixture_body(body: &str) -> String {
-        body.replace("cat >/dev/null; ", "")
+        body.replace("head -n 1 >/dev/null; ", "")
             .replace("; ", "\r\n")
             .replace('\'', "")
             .replace("sleep 30", "ping -n 31 127.0.0.1 >nul")
@@ -1256,26 +1376,26 @@ mod tests {
 
     #[test]
     fn cmd_fixture_body_translates_posix_fixtures() {
-        // ready response: drop the stdin drain and the single quotes
+        // ready response: drop the one-line stdin read and the single quotes
         assert_eq!(
-            cmd_fixture_body("cat >/dev/null; echo '{\"ok\":true}'"),
+            cmd_fixture_body("head -n 1 >/dev/null; echo '{\"ok\":true}'"),
             "echo {\"ok\":true}"
         );
         // nonzero exit: `;` becomes a real command separator
         assert_eq!(
-            cmd_fixture_body("cat >/dev/null; echo '{\"ok\":true}'; exit 7"),
+            cmd_fixture_body("head -n 1 >/dev/null; echo '{\"ok\":true}'; exit 7"),
             "echo {\"ok\":true}\r\nexit 7"
         );
         // malformed json fixture
         assert_eq!(
-            cmd_fixture_body("cat >/dev/null; echo 'not json'"),
+            cmd_fixture_body("head -n 1 >/dev/null; echo 'not json'"),
             "echo not json"
         );
         // exit-only fixture: nothing to translate but the drain
-        assert_eq!(cmd_fixture_body("cat >/dev/null; exit 0"), "exit 0");
+        assert_eq!(cmd_fixture_body("head -n 1 >/dev/null; exit 0"), "exit 0");
         // hung/timeout fixtures: sleep has a portable replacement
         assert_eq!(
-            cmd_fixture_body("cat >/dev/null; sleep 30"),
+            cmd_fixture_body("head -n 1 >/dev/null; sleep 30"),
             "ping -n 31 127.0.0.1 >nul"
         );
         // stdin-closed fixture: passes through unchanged
@@ -1284,7 +1404,7 @@ mod tests {
 
     #[test]
     fn windows_script_body_drains_stdin_without_console_device() {
-        let body = windows_script_body("cat >/dev/null; echo '{\"ok\":true}'");
+        let body = windows_script_body("head -n 1 >/dev/null; echo '{\"ok\":true}'");
         assert!(body.starts_with("@echo off\r\nfind /v \"\" >nul\r\n"));
         assert!(body.contains("echo {\"ok\":true}"));
         // Regression: `type con` reads the console and hangs under a pipe/null
@@ -1606,7 +1726,7 @@ mod tests {
         let tmp = ScanTmp::new();
         let bin = tmp.write_script(
             "hub-agent",
-            &format!("cat >/dev/null; echo '{}'", READY_RESPONSE),
+            &format!("head -n 1 >/dev/null; echo '{}'", READY_RESPONSE),
         );
         let key_pair = KeyPair::generate();
         let request = Command::ScanAgents(ScanAgentsRequest {
@@ -2332,7 +2452,7 @@ mod tests {
         // probe fails — this proves the wiring, not just the mapping table.
         #[cfg(not(windows))]
         let body = format!(
-            "printf '%s ' \"$@\" > '{}'; cat >/dev/null; echo '{}'",
+            "printf '%s ' \"$@\" > '{}'; head -n 1 >/dev/null; echo '{}'",
             args_file.display(),
             READY_RESPONSE
         );
@@ -2353,7 +2473,7 @@ mod tests {
     #[test]
     fn native_claude_cli_is_not_mistaken_for_an_acp_server() {
         let tmp = ScanTmp::new();
-        let bin = tmp.write_script("claude", "cat >/dev/null; echo 'not json'");
+        let bin = tmp.write_script("claude", "head -n 1 >/dev/null; echo 'not json'");
         assert!(std::path::Path::new(&bin).exists());
         let result = probe_by_path("claude", &tmp.path(), Duration::from_millis(10));
         assert_eq!(result.state, AgentState::Missing);
@@ -2391,7 +2511,7 @@ mod tests {
         let tmp = ScanTmp::new();
         let bin = tmp.write_script(
             "ready",
-            &format!("cat >/dev/null; echo '{}'", READY_RESPONSE),
+            &format!("head -n 1 >/dev/null; echo '{}'", READY_RESPONSE),
         );
         let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
         assert_eq!(result.state, AgentState::Ready);
@@ -2405,7 +2525,7 @@ mod tests {
     #[test]
     fn invalid_json_response_is_unavailable() {
         let tmp = ScanTmp::new();
-        let bin = tmp.write_script("bad-json", "cat >/dev/null; echo 'not json'");
+        let bin = tmp.write_script("bad-json", "head -n 1 >/dev/null; echo 'not json'");
         let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
         assert_eq!(result.state, AgentState::Unavailable);
     }
@@ -2415,7 +2535,7 @@ mod tests {
         let tmp = ScanTmp::new();
         let bin = tmp.write_script(
             "nonzero",
-            &format!("cat >/dev/null; echo '{}'; exit 7", READY_RESPONSE),
+            &format!("head -n 1 >/dev/null; echo '{}'; exit 7", READY_RESPONSE),
         );
         let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
         assert_eq!(result.state, AgentState::Unavailable);
@@ -2436,7 +2556,7 @@ mod tests {
     #[test]
     fn script_fixture_is_runnable_by_the_platform_loader() {
         let tmp = ScanTmp::new();
-        let bin = tmp.write_script("loader", "cat >/dev/null; exit 0");
+        let bin = tmp.write_script("loader", "head -n 1 >/dev/null; exit 0");
         let status = std::process::Command::new(&bin)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -2449,7 +2569,7 @@ mod tests {
     #[test]
     fn empty_stdout_is_unavailable() {
         let tmp = ScanTmp::new();
-        let bin = tmp.write_script("silent", "cat >/dev/null; exit 0");
+        let bin = tmp.write_script("silent", "head -n 1 >/dev/null; exit 0");
         let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_secs(2));
         assert_eq!(result.state, AgentState::Unavailable);
         assert!(result
@@ -2462,7 +2582,7 @@ mod tests {
     #[test]
     fn timeout_probe_kills_hung_agent() {
         let tmp = ScanTmp::new();
-        let bin = tmp.write_script("hung", "cat >/dev/null; sleep 30");
+        let bin = tmp.write_script("hung", "head -n 1 >/dev/null; sleep 30");
         let started = std::time::Instant::now();
         let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_millis(100));
         assert_eq!(result.state, AgentState::Unavailable);
@@ -2475,7 +2595,7 @@ mod tests {
         let tmp = ScanTmp::new();
         let bin = tmp.write_script(
             "slow-exit",
-            &format!("cat >/dev/null; echo '{}'; sleep 30", READY_RESPONSE),
+            &format!("head -n 1 >/dev/null; echo '{}'; sleep 30", READY_RESPONSE),
         );
         let started = std::time::Instant::now();
         let result = probe_path_initialize(std::path::Path::new(&bin), Duration::from_millis(150));
@@ -2652,7 +2772,7 @@ mod tests {
         let tmp = ScanTmp::new();
         let bin = tmp.write_script(
             "manual-agent",
-            &format!("cat >/dev/null; echo '{}'", READY_RESPONSE),
+            &format!("head -n 1 >/dev/null; echo '{}'", READY_RESPONSE),
         );
         let key_pair = KeyPair::generate();
         let reports = scan_agents(
@@ -3307,6 +3427,8 @@ done
             fd_skills: Vec::new(),
             fd_mcps: Vec::new(),
             fd_pre_actions_json: None,
+            fd_base_sha: None,
+            fd_branch_name: None,
         };
         Message::Text(
             protocol::encode(&Command::TaskAssign(request))
