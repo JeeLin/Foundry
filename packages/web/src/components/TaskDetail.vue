@@ -13,6 +13,7 @@ import { executionStateLabel, taskStateLabel } from '../stage1-state'
 import {
   canPushRemote,
   DIVERGENCE_DIVERGED,
+  DIVERGENCE_NOTICE,
   diffDivergenceText,
   diffText,
   divergenceEnvName,
@@ -206,7 +207,7 @@ function materializationClass(execution: ExecutionView): string {
           class="fd-task-detail__divergence-hint"
           data-field="divergence-hint"
         >
-          上游已分叉，需人工处理。本地处理时先导出
+          {{ DIVERGENCE_NOTICE }}。本地处理时先导出
           <code>{{ divergenceEnvName(props.diff.branch_name) }}</code>，处理完成后再推送。
         </p>
         <pre
@@ -235,7 +236,7 @@ function materializationClass(execution: ExecutionView): string {
               v-else-if="pushAction(remote) === 'diverged'"
               class="fd-task-detail__remote-hint"
             >
-              上游已分叉，需人工处理
+              {{ DIVERGENCE_NOTICE }}
               <code
                 v-if="remoteSuggestion(remote) !== null"
                 data-field="remote-suggestion"

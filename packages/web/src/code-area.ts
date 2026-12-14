@@ -84,6 +84,9 @@ export function divergenceEnvName(branchName: string): string {
   return `FD_DIVERGENCE_${branchName.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`
 }
 
+/** Divergence warning prefix shared by the diff hint and the remote row. */
+export const DIVERGENCE_NOTICE = '上游已分叉，需人工处理'
+
 /** Diff body for the drawer: the raw unified diff, or an honest empty note. */
 export function diffText(diff: DiffView | null): string {
   if (diff === null) {
