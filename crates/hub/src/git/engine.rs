@@ -445,34 +445,7 @@ impl GitEngine {
         }
         self.branch_head(storage_path, default_branch)
     }
-}
 
-fn read_bare_ref(root: &Path, default_branch: &str) -> Option<String> {
-    let loose = root.join("refs/heads").join(default_branch);
-    if let Ok(text) = std::fs::read_to_string(&loose) {
-        let sha = text.trim().to_owned();
-        if !sha.is_empty() {
-            return Some(sha);
-        }
-    }
-    let packed = root.join("packed-refs");
-    if let Ok(text) = std::fs::read_to_string(&packed) {
-        for line in text.lines() {
-            let mut parts = line.splitn(2, ' ');
-            if let (Some(sha), Some(name)) = (parts.next(), parts.next()) {
-                if name.trim() == format!("refs/heads/{default_branch}") {
-                    let sha = sha.trim().to_owned();
-                    if !sha.is_empty() {
-                        return Some(sha);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-impl GitEngine {
     /// True when `ancestor` is reachable from `descendant` (`--is-ancestor`).
     pub fn is_ancestor(
         &self,
@@ -711,6 +684,47 @@ impl GitEngine {
         }
         Ok(self.invocation_with_env(current_dir, args, env))
     }
+
+    /// Persist one credential plaintext to its `0600` file. The database
+    /// only ever sees the file name and fingerprint.
+    pub fn write_secret(&self, credential_id: &str, secret: &str) -> Result<(), String> {
+        write_secret_file(&self.secret_path(credential_id), secret)
+    }
+
+    /// Remove one credential plaintext file. A missing file is not an error.
+    pub fn remove_secret(&self, credential_id: &str) -> Result<(), String> {
+        let path = self.secret_path(credential_id);
+        if path.exists() {
+            fs::remove_file(path).map_err(|error| format!("remove secret file failed: {error}"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn read_bare_ref(root: &Path, default_branch: &str) -> Option<String> {
+    let loose = root.join("refs/heads").join(default_branch);
+    if let Ok(text) = std::fs::read_to_string(&loose) {
+        let sha = text.trim().to_owned();
+        if !sha.is_empty() {
+            return Some(sha);
+        }
+    }
+    let packed = root.join("packed-refs");
+    if let Ok(text) = std::fs::read_to_string(&packed) {
+        for line in text.lines() {
+            let mut parts = line.splitn(2, ' ');
+            if let (Some(sha), Some(name)) = (parts.next(), parts.next()) {
+                if name.trim() == format!("refs/heads/{default_branch}") {
+                    let sha = sha.trim().to_owned();
+                    if !sha.is_empty() {
+                        return Some(sha);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Environment for the deterministic initial commit.
@@ -802,28 +816,9 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-impl GitEngine {
-    /// Persist one credential plaintext to its `0600` file. The database
-    /// only ever sees the file name and fingerprint.
-    pub fn write_secret(&self, credential_id: &str, secret: &str) -> Result<(), String> {
-        write_secret_file(&self.secret_path(credential_id), secret)
-    }
-
-    /// Remove one credential plaintext file. A missing file is not an error.
-    pub fn remove_secret(&self, credential_id: &str) -> Result<(), String> {
-        let path = self.secret_path(credential_id);
-        if path.exists() {
-            fs::remove_file(path).map_err(|error| format!("remove secret file failed: {error}"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::engine::*;
-    use super::super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -835,31 +830,6 @@ mod tests {
             std::env::temp_dir().join(format!("fd-git-test-{tag}-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         dir
-    }
-
-    /// The hub reads its policy/kind vocabulary out of `storage`, so this
-    /// pins the wire strings that API clients and the SQL `CHECK`
-    /// constraints see: reordering `storage::REMOTE_POLICIES` or
-    /// `storage::CREDENTIAL_KINDS` without touching these aliases would
-    /// silently swap the meaning of a policy or kind.
-    #[test]
-    fn policy_and_kind_constants_keep_their_wire_values() {
-        assert_eq!(POLICY_PULL, "pull");
-        assert_eq!(POLICY_PUSH, "push");
-        assert_eq!(POLICY_PUSH_PULL, "push_pull");
-        assert_eq!(KIND_BASIC, "basic");
-        assert_eq!(KIND_ACCESS_TOKEN, "token");
-        assert_eq!(KIND_SSH_KEY, "ssh_key");
-        assert_eq!(
-            [POLICY_PULL, POLICY_PUSH, POLICY_PUSH_PULL],
-            storage::REMOTE_POLICIES,
-            "hub policies must be exactly the storage vocabulary"
-        );
-        assert_eq!(
-            [KIND_BASIC, KIND_ACCESS_TOKEN, KIND_SSH_KEY],
-            storage::CREDENTIAL_KINDS,
-            "hub credential kinds must be exactly the storage vocabulary"
-        );
     }
 
     fn run_git_in(dir: &Path, args: &[&str]) -> String {

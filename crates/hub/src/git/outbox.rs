@@ -467,4 +467,29 @@ mod tests {
         assert!(!is_terminal_state("running"));
         assert!(!is_terminal_state(""));
     }
+
+    /// The hub reads its policy/kind vocabulary out of `storage`, so this
+    /// pins the wire strings that API clients and the SQL `CHECK`
+    /// constraints see: reordering `storage::REMOTE_POLICIES` or
+    /// `storage::CREDENTIAL_KINDS` without touching these aliases would
+    /// silently swap the meaning of a policy or kind.
+    #[test]
+    fn policy_and_kind_constants_keep_their_wire_values() {
+        assert_eq!(POLICY_PULL, "pull");
+        assert_eq!(POLICY_PUSH, "push");
+        assert_eq!(POLICY_PUSH_PULL, "push_pull");
+        assert_eq!(KIND_BASIC, "basic");
+        assert_eq!(KIND_ACCESS_TOKEN, "token");
+        assert_eq!(KIND_SSH_KEY, "ssh_key");
+        assert_eq!(
+            [POLICY_PULL, POLICY_PUSH, POLICY_PUSH_PULL],
+            storage::REMOTE_POLICIES,
+            "hub policies must be exactly the storage vocabulary"
+        );
+        assert_eq!(
+            [KIND_BASIC, KIND_ACCESS_TOKEN, KIND_SSH_KEY],
+            storage::CREDENTIAL_KINDS,
+            "hub credential kinds must be exactly the storage vocabulary"
+        );
+    }
 }
