@@ -72,6 +72,124 @@ describe('TaskDetail materialization variants', () => {
   })
 })
 
+const credential = {
+  credential_id: 'cred-1', repo_id: 'repo-1', kind: 'token', username: 'acme-bot',
+  fingerprint: 'ab12cd', created_at: 1,
+}
+const divergedDiff = {
+  task_id: 'task-1', branch_name: 'fd/task-1', base_sha: 'base1', head_sha: 'head1',
+  divergence: 'diverged', diff_text: '+变更',
+}
+const cleanDiff = {
+  task_id: 'task-1', branch_name: 'fd/task-1', base_sha: 'base1', head_sha: 'head1',
+  divergence: null, diff_text: '',
+}
+const branchlessDiff = {
+  task_id: 'task-1', branch_name: null, base_sha: 'base1', head_sha: 'head1',
+  divergence: null, diff_text: '+主干变更',
+}
+const pullRemote = {
+  remote_id: 'remote-1', repo_id: 'repo-1', name: 'origin',
+  url: 'git@example.com:acme/widgets.git', policy: 'pull',
+  is_push_default: false, is_pull_default: true,
+  last_fetched_sha: null, divergence: null, suggestion: null,
+  created_at: 1, updated_at: 1,
+}
+const pushRemoteRow = { ...pullRemote, remote_id: 'remote-2', name: 'upstream', policy: 'push_pull' as const }
+const divergedRemote = { ...pullRemote, remote_id: 'remote-3', name: 'fork', divergence: 'diverged' }
+
+describe('TaskDetail code branch', () => {
+  it('shows the branch block only when a diff exists or loads or errors', () => {
+    const clean = mount(TaskDetail, { props: { task } })
+    expect(clean.find('[data-group="task-branch"]').exists()).toBe(false)
+
+    const loading = mount(TaskDetail, { props: { task, diffLoading: true } })
+    expect(loading.find('[data-group="task-branch"]').exists()).toBe(true)
+    expect(loading.get('[data-state="diff-loading"]').text()).toBe('正在读取 diff…')
+
+    const failed = mount(TaskDetail, { props: { task, diffError: '读取 diff 失败' } })
+    expect(failed.find('[data-group="task-branch"]').exists()).toBe(true)
+    expect(failed.get('[data-field="diff-error"]').text()).toBe('读取 diff 失败')
+
+    const found = mount(TaskDetail, { props: { task, diff: divergedDiff } })
+    expect(found.find('[data-group="task-branch"]').exists()).toBe(true)
+    expect(found.get('[data-field="branch-name"]').text()).toBe('fd/task-1')
+    expect(found.get('[data-field="base-sha"]').text()).toBe('base1')
+    expect(found.get('[data-field="head-sha"]').text()).toBe('head1')
+    expect(found.get('[data-field="diff-divergence"]').text()).toBe('已分叉')
+    expect(found.get('[data-field="divergence-hint"]').text()).toContain('FD_DIVERGENCE_FD_TASK_1')
+    expect(found.get('[data-field="diff-text"]').text()).toBe('+变更')
+  })
+
+  it('renders the diff without a branch row when the diff has no branch', () => {
+    const wrapper = mount(TaskDetail, { props: { task, diff: branchlessDiff } })
+    expect(wrapper.find('[data-group="task-branch"]').exists()).toBe(true)
+    expect(wrapper.find('[data-field="branch-name"]').exists()).toBe(false)
+    expect(wrapper.get('[data-field="base-sha"]').text()).toBe('base1')
+    expect(wrapper.get('[data-field="head-sha"]').text()).toBe('head1')
+    expect(wrapper.get('[data-field="diff-text"]').text()).toBe('+主干变更')
+    expect(wrapper.find('[data-field="divergence-hint"]').exists()).toBe(false)
+  })
+
+  it('shows the honest empty-diff note and hides the divergence hint when clean', () => {
+    const wrapper = mount(TaskDetail, { props: { task, diff: cleanDiff } })
+    expect(wrapper.get('[data-field="diff-text"]').text()).toBe('（与基线无差异）')
+    expect(wrapper.find('[data-field="diff-divergence"]').exists()).toBe(false)
+    expect(wrapper.find('[data-field="divergence-hint"]').exists()).toBe(false)
+  })
+
+  it('emits push for a pushable remote once credentials exist', async () => {
+    const wrapper = mount(TaskDetail, {
+      props: { task, diff: cleanDiff, remotes: [pushRemoteRow], credentials: [credential] },
+    })
+    await wrapper.get('[data-action="push-remote-2"]').trigger('click')
+    expect(wrapper.emitted('push')).toEqual([['remote-2']])
+  })
+
+  it('hides push for a pull-only remote and links configure when no credentials exist', () => {
+    const pullOnly = mount(TaskDetail, {
+      props: { task, diff: cleanDiff, remotes: [pullRemote], credentials: [credential] },
+    })
+    expect(pullOnly.find('[data-action="push-remote-1"]').exists()).toBe(false)
+    expect(pullOnly.get('[data-remote-id="remote-1"]').text()).toContain('origin')
+
+    const unconfigured = mount(TaskDetail, {
+      props: { task, diff: cleanDiff, remotes: [pushRemoteRow], credentials: [] },
+    })
+    expect(unconfigured.get('[data-remote-id="remote-2"]').text()).toContain('未绑定凭证，请先在项目页代码区添加凭证')
+    expect(unconfigured.find('[data-action="push-remote-2"]').exists()).toBe(false)
+  })
+
+  it('shows the diverged hint instead of push for a diverged remote', () => {
+    const wrapper = mount(TaskDetail, {
+      props: { task, diff: cleanDiff, remotes: [divergedRemote], credentials: [credential] },
+    })
+    expect(wrapper.get('[data-remote-id="remote-3"]').text()).toContain('上游已分叉，需人工处理')
+    expect(wrapper.find('[data-action="push-remote-3"]').exists()).toBe(false)
+    expect(wrapper.find('[data-field="remote-suggestion"]').exists()).toBe(false)
+  })
+
+  it('shows the Hub merge command when the diverged remote carries one', () => {
+    const suggestion = 'git fetch fork && git merge fork/main'
+    const wrapper = mount(TaskDetail, {
+      props: {
+        task,
+        diff: cleanDiff,
+        remotes: [{ ...divergedRemote, suggestion }],
+        credentials: [credential],
+      },
+    })
+    expect(wrapper.get('[data-field="remote-suggestion"]').text()).toBe(suggestion)
+  })
+
+  it('shows feedback synced from the push action', () => {
+    const wrapper = mount(TaskDetail, {
+      props: { task, diff: cleanDiff, feedback: '已排队（outbox-1 · pending）' },
+    })
+    expect(wrapper.get('[data-field="push-feedback"]').text()).toBe('已排队（outbox-1 · pending）')
+  })
+})
+
 describe('TaskDetail materialization', () => {
   it('renders the unsupported fixed copy and explicit fallbacks', () => {
     const unsupported = mount(TaskDetail, { props: { task, executions: [{ ...execution, output_json: JSON.stringify({ fd_materialization_state: '不支持', fd_materialization_message: '该 agent 未声明配置约定，未物化' }) }] } })

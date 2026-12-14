@@ -4,6 +4,7 @@ import App from './App.vue'
 import HomePage from './components/HomePage.vue'
 import SettingsPage from './components/SettingsPage.vue'
 import type { AgentView, SessionState } from './api'
+import { REPO_NOT_CREATED_MESSAGE, TASK_NO_BRANCH_MESSAGE } from './api'
 import { AGENT_STATE_READY } from './agent-state'
 
 export const probe = (kind: SessionState['kind'], externalAccess = false): SessionState => ({
@@ -39,6 +40,17 @@ vi.mock('./api', async () => {
     demoteSession: vi.fn(),
     fetchAgents: vi.fn(),
     fetchTokens: vi.fn(),
+    fetchProjectRepo: vi.fn(),
+    createProjectRepo: vi.fn(),
+    fetchCredentials: vi.fn(),
+    createCredential: vi.fn(),
+    deleteCredential: vi.fn(),
+    requeueOutbox: vi.fn(),
+    fetchRemotes: vi.fn(),
+    createRemote: vi.fn(),
+    fetchOutbox: vi.fn(),
+    fetchTaskDiff: vi.fn(),
+    pushRemote: vi.fn(),
     fetchProjects: vi.fn(),
     fetchProfiles: vi.fn(),
     fetchBindings: vi.fn(),
@@ -99,6 +111,17 @@ export const mockedRevokeToken = vi.mocked(api.revokeToken)
 export const mockedRescanAgents = vi.mocked(api.rescanAgents)
 export const mockedRenameDevice = vi.mocked(api.renameDevice)
 export const mockedProbe = vi.mocked(api.probeInitialized)
+export const mockedFetchProjectRepo = vi.mocked(api.fetchProjectRepo)
+export const mockedCreateProjectRepo = vi.mocked(api.createProjectRepo)
+export const mockedFetchCredentials = vi.mocked(api.fetchCredentials)
+export const mockedCreateCredential = vi.mocked(api.createCredential)
+export const mockedDeleteCredential = vi.mocked(api.deleteCredential)
+export const mockedRequeueOutbox = vi.mocked(api.requeueOutbox)
+export const mockedFetchRemotes = vi.mocked(api.fetchRemotes)
+export const mockedCreateRemote = vi.mocked(api.createRemote)
+export const mockedFetchOutbox = vi.mocked(api.fetchOutbox)
+export const mockedFetchTaskDiff = vi.mocked(api.fetchTaskDiff)
+export const mockedPushRemote = vi.mocked(api.pushRemote)
 
 export interface AuthField {
   selector: string
@@ -161,6 +184,8 @@ export interface AppVm {
   openProjectTasks(projectId: string): Promise<void>
   openNewConversation(): Promise<void>
   navigate(page: string): Promise<void>
+  openTaskDetail(taskId: string): Promise<void>
+  refreshWorkspace(): Promise<void>
 }
 
 export const appVm = (wrapper: VueWrapper) => wrapper.vm as unknown as AppVm
@@ -328,6 +353,55 @@ export function resetApiStubs(): void {
   mockedRescanAgents.mockResolvedValue(undefined)
   mockedRenameDevice.mockResolvedValue(undefined)
   mockedProbe.mockResolvedValue(probe('unauthenticated'))
+  mockedFetchProjectRepo.mockRejectedValue(new Error(REPO_NOT_CREATED_MESSAGE))
+  mockedCreateProjectRepo.mockResolvedValue({
+    repo_id: 'repo-1',
+    project_id: 'proj-1',
+    storage_path: '/data/repos/repo-1',
+    default_branch: 'main',
+    created_at: 1,
+  })
+  mockedFetchCredentials.mockResolvedValue([])
+  mockedCreateCredential.mockResolvedValue({
+    credential_id: 'cred-1',
+    repo_id: 'repo-1',
+    kind: 'token',
+    username: 'acme-bot',
+    fingerprint: 'ab12cd',
+    created_at: 1,
+  })
+  mockedFetchRemotes.mockResolvedValue([])
+  mockedCreateRemote.mockResolvedValue({
+    remote_id: 'remote-1',
+    repo_id: 'repo-1',
+    name: 'origin',
+    url: 'git@example.com:acme/widgets.git',
+    policy: 'pull',
+    is_push_default: false,
+    is_pull_default: true,
+    last_fetched_sha: null,
+    divergence: null,
+    suggestion: null,
+    created_at: 1,
+    updated_at: 1,
+  })
+  mockedFetchOutbox.mockResolvedValue([])
+  mockedDeleteCredential.mockResolvedValue(undefined)
+  mockedRequeueOutbox.mockResolvedValue({
+    outbox_id: 'outbox-1',
+    kind: 'sync_remote',
+    project_id: 'proj-1',
+    session_id: null,
+    execution_id: null,
+    payload_json: '{}',
+    state: 'pending',
+    attempts: 0,
+    last_error: null,
+    next_attempt_at: null,
+    idempotency_key: 'k1',
+  })
+  mockedFetchTaskDiff.mockRejectedValue(new Error(TASK_NO_BRANCH_MESSAGE))
+  mockedPushRemote.mockResolvedValue({ outbox_id: 'outbox-1', state: 'pending' })
 }
 
 /** Register the shared per-test reset. Call once at module top in each App test file. */
@@ -372,6 +446,17 @@ export function registerAppTestReset(): void {
     mockedRescanAgents.mockReset()
     mockedRenameDevice.mockReset()
     mockedProbe.mockReset()
+    mockedFetchProjectRepo.mockReset()
+    mockedCreateProjectRepo.mockReset()
+    mockedFetchCredentials.mockReset()
+    mockedCreateCredential.mockReset()
+    mockedFetchRemotes.mockReset()
+    mockedCreateRemote.mockReset()
+    mockedFetchOutbox.mockReset()
+    mockedDeleteCredential.mockReset()
+    mockedRequeueOutbox.mockReset()
+    mockedFetchTaskDiff.mockReset()
+    mockedPushRemote.mockReset()
     resetApiStubs()
   })
 }

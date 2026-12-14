@@ -183,11 +183,17 @@ function onKeydown(event: KeyboardEvent): void {
               {{ event.text }}
             </p>
             <p
+              v-else-if="event.kind === 'error'"
+              class="fd-conversation__error"
+            >
+              {{ event.text ? event.text : `未渲染事件（${event.kind}）` }}
+            </p>
+            <p
               v-else
               class="fd-conversation__unknown"
               :data-kind="event.kind"
             >
-              未渲染事件（{{ event.kind }}）
+              {{ event.text ? event.text : `未渲染事件（${event.kind}）` }}
             </p>
           </li>
         </ol>

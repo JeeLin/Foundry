@@ -32,6 +32,20 @@ import {
   updateResource,
   promoteSession,
   demoteSession,
+  fetchProjectRepo,
+  createProjectRepo,
+  deleteProjectRepo,
+  fetchCredentials,
+  createCredential,
+  deleteCredential,
+  requeueOutbox,
+  fetchRemotes,
+  createRemote,
+  deleteRemote,
+  fetchRemote,
+  pushRemote,
+  fetchOutbox,
+  fetchTaskDiff,
   parseMaterialization,
   isKnownMaterializationState,
   retryTask,
@@ -1248,6 +1262,183 @@ describe('stage 1 transport', () => {
 
     await expect(restoreProject('proj/1')).resolves.toEqual(restored)
     expectNoBodyPostRequest(fetchMock, '/api/projects/proj%2F1/restore')
+  })
+})
+
+describe('code area transport', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const repo = {
+    repo_id: 'repo-1', project_id: 'proj-1', storage_path: '/srv/repos/repo-1',
+    default_branch: 'main', created_at: 1,
+  }
+  const remote = {
+    remote_id: 'remote-1', repo_id: 'repo-1', name: 'origin', url: 'git@example.com:acme/widgets.git',
+    policy: 'pull', is_push_default: false, is_pull_default: true,
+    last_fetched_sha: null, divergence: null, suggestion: null, created_at: 1, updated_at: 1,
+  }
+  const credentialRow = {
+    credential_id: 'cred-1', repo_id: 'repo-1', kind: 'token', username: 'acme-bot',
+    fingerprint: 'ab12cd', created_at: 1,
+  }
+  const outboxRow = {
+    outbox_id: 'outbox-1', kind: 'sync_remote', project_id: 'proj-1',
+    session_id: null, execution_id: null, payload_json: '{}', state: 'pending',
+    attempts: 0, last_error: null, next_attempt_at: null, idempotency_key: 'k1',
+  }
+  const diffRow = {
+    diff_text: 'diff --git a/a b/a\n+hello\n', base_sha: 'base1', head_sha: 'head1',
+    branch_name: 'fd/task-1', divergence: null,
+  }
+
+  it('reads repo, credentials, remotes, outbox and diff with same-origin requests', async () => {
+    const responses = [repo, [credentialRow], [remote], [outboxRow], diffRow]
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => responses.shift() }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchProjectRepo('proj-1')).resolves.toEqual(repo)
+    await expect(fetchCredentials('proj-1')).resolves.toEqual([credentialRow])
+    await expect(fetchRemotes('proj-1')).resolves.toEqual([remote])
+    await expect(fetchOutbox('proj-1')).resolves.toEqual([outboxRow])
+    await expect(fetchTaskDiff('proj-1', 'task-1')).resolves.toEqual(diffRow)
+
+    expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
+      '/api/projects/proj-1/repo',
+      '/api/projects/proj-1/credentials',
+      '/api/projects/proj-1/remotes',
+      '/api/projects/proj-1/outbox',
+      '/api/projects/proj-1/tasks/task-1/diff',
+    ])
+    for (const call of fetchMock.mock.calls) {
+      expect((call.at(1) ?? {}) as RequestInit).toEqual({ credentials: 'same-origin' })
+    }
+  })
+
+  it('maps a missing repo and a branchless task to their own messages', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 404 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(fetchProjectRepo('proj-missing')).rejects.toThrow('仓库尚未创建')
+    await expect(fetchTaskDiff('proj-1', 'task-1')).rejects.toThrow('任务没有代码分支')
+  })
+
+  it('posts repo creation with an empty body and returns the repo projection', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 201, json: async () => repo }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(createProjectRepo('proj-1')).resolves.toEqual(repo)
+    expectPostRequest(fetchMock, '/api/projects/proj-1/repo', JSON.stringify({}))
+  })
+
+  it('deletes the repo and a remote with same-origin DELETE requests', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(deleteProjectRepo('proj-1')).resolves.toBeUndefined()
+    await expect(deleteRemote('remote-1')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
+      '/api/projects/proj-1/repo',
+      '/api/remotes/remote-1',
+    ])
+    for (const call of fetchMock.mock.calls) {
+      expect((call.at(1) ?? {}) as RequestInit).toEqual({ method: 'DELETE', credentials: 'same-origin' })
+    }
+  })
+
+  it('deletes a credential with a same-origin DELETE request', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(deleteCredential('proj-1', 'cred-1')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
+      '/api/projects/proj-1/credentials/cred-1',
+    ])
+    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
+      method: 'DELETE',
+      credentials: 'same-origin',
+    })
+  })
+
+  it('requeues a failed outbox entry and returns the refreshed row', async () => {
+    const queued = { ...outboxRow, state: 'pending' }
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => queued }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(requeueOutbox('proj-1', 'outbox-1')).resolves.toEqual(queued)
+    expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
+      '/api/projects/proj-1/outbox/outbox-1/retry',
+    ])
+    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
+      method: 'POST',
+      credentials: 'same-origin',
+    })
+  })
+
+  it('maps a delete 401 to session expiry', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(deleteProjectRepo('proj-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    await expect(deleteRemote('remote-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+  })
+
+  it('posts a credential and returns its metadata row', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 201, json: async () => credentialRow }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(createCredential('proj-1', { kind: 'token', username: 'acme-bot', secret: 's3cret' })).resolves.toEqual(credentialRow)
+    expectPostRequest(fetchMock, '/api/projects/proj-1/credentials', JSON.stringify({ kind: 'token', username: 'acme-bot', secret: 's3cret' }))
+  })
+
+  it('posts a remote with its credential links and returns the remote row', async () => {
+    const request = {
+      name: 'origin', url: 'git@example.com:acme/widgets.git', policy: 'pull',
+      is_push_default: false, is_pull_default: true, credential_ids: ['cred-1'],
+    }
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 201, json: async () => remote }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(createRemote('proj-1', request)).resolves.toEqual(remote)
+    expectPostRequest(fetchMock, '/api/projects/proj-1/remotes', JSON.stringify(request))
+  })
+
+  it('posts fetch without a body and push with branch and head', async () => {
+    const queued = { outbox_id: 'outbox-9', state: 'pending' }
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => queued }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchRemote('remote-1')).resolves.toEqual(queued)
+    await expect(pushRemote('remote-1', 'fd/task-1', 'head1')).resolves.toEqual(queued)
+    expectNoBodyPostRequest(fetchMock, '/api/remotes/remote-1/fetch')
+    const pushCall = fetchMock.mock.calls.at(1)
+    expect(pushCall?.at(0)).toBe('/api/remotes/remote-1/push')
+    expect((pushCall?.at(1) ?? {}) as RequestInit).toEqual({
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ branch_name: 'fd/task-1', head_sha: 'head1' }),
+    })
+  })
+
+  it('maps a write 401 to session expiry', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(createProjectRepo('proj-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+    await expect(deleteProjectRepo('proj-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
+  })
+
+  it('encodes ids in every code-area path', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => repo }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await fetchProjectRepo('proj/a')
+    await fetchTaskDiff('proj/a', 'task/a')
+    await fetchRemote('remote/a')
+    expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
+      '/api/projects/proj%2Fa/repo',
+      '/api/projects/proj%2Fa/tasks/task%2Fa/diff',
+      '/api/remotes/remote%2Fa/fetch',
+    ])
   })
 })
 

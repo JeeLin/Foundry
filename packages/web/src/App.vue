@@ -5,7 +5,11 @@ import {
   assignTask,
   cancelSession,
   changePassword,
+  createCredential,
+  deleteCredential,
   createProject,
+  createProjectRepo,
+  createRemote,
   createSession,
   createTask,
   createToken,
@@ -14,24 +18,32 @@ import {
   fetchAgentSessions,
   fetchAgents,
   fetchBindings,
+  fetchCredentials,
   fetchDevices,
   fetchExecutions,
   fetchProfiles,
+  fetchOutbox,
+  fetchProjectRepo,
   fetchProjects,
+  fetchRemotes,
   fetchSessionEvents,
   fetchSessions,
   fetchTasks,
   fetchTokens,
   login,
   logout,
+  fetchTaskDiff,
   probeInitialized,
   promoteSession,
+  REPO_NOT_CREATED_MESSAGE,
   renameDevice,
   rescanAgents,
   restoreProject,
   retryTask,
   revokeToken,
   SESSION_EXPIRED_MESSAGE,
+  pushRemote,
+  requeueOutbox,
   sendPrompt,
   setup,
   importSession,
@@ -39,9 +51,16 @@ import {
   type AgentSessionView,
   type BindingView,
   type ConversationEvent,
+  type CreateCredentialRequest,
+  type CreateRemoteRequest,
+  type DiffView,
   type ExecutionView,
+  type OutboxEntryView,
   type ProfileView,
+  type ProjectRepoView,
   type ProjectView,
+  type RemoteView,
+  type RepoCredentialView,
   type SessionView,
   type TaskView,
   type TokenView,
@@ -74,6 +93,7 @@ import SettingsPage from './components/SettingsPage.vue'
 import HomePage from './components/HomePage.vue'
 import { useAppHome } from './use-app-home'
 import { useAppSettings } from './use-app-settings'
+import { syncFeedback } from './code-area'
 
 const authenticated = ref(false)
 const externalAccess = ref(false)
@@ -102,6 +122,17 @@ const tasks = ref<TaskView[]>([])
 const executions = ref<ExecutionView[]>([])
 const tasksLoading = ref(false)
 const taskError = ref<string | undefined>(undefined)
+/** Code area is project-scoped like tasks; diff additionally scopes to the open task. */
+const repo = ref<ProjectRepoView | null>(null)
+const remotes = ref<RemoteView[]>([])
+const credentials = ref<RepoCredentialView[]>([])
+const outbox = ref<OutboxEntryView[]>([])
+const codeAreaLoading = ref(false)
+const codeAreaError = ref<string | undefined>(undefined)
+const codeAreaFeedback = ref<string | undefined>(undefined)
+const taskDiff = ref<DiffView | null>(null)
+const taskDiffLoading = ref(false)
+const taskDiffError = ref<string | undefined>(undefined)
 const selectedProjectId = ref<string | null>(null)
 const selectedTaskId = ref<string | null>(null)
 const activePage = ref<PageKey>(pageFromHash(window.location.hash))
@@ -261,6 +292,16 @@ function clearSessionState(): void {
   executions.value = []
   tasksLoading.value = false
   taskError.value = undefined
+  repo.value = null
+  remotes.value = []
+  credentials.value = []
+  outbox.value = []
+  codeAreaLoading.value = false
+  codeAreaError.value = undefined
+  codeAreaFeedback.value = undefined
+  taskDiff.value = null
+  taskDiffLoading.value = false
+  taskDiffError.value = undefined
   selectedProjectId.value = null
   selectedTaskId.value = null
   activePage.value = 'home'
@@ -429,6 +470,45 @@ async function loadProjects(): Promise<void> {
   )
 }
 
+/** Repository rows are read together with tasks so the code area never lags. */
+async function loadCodeArea(): Promise<void> {
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    repo.value = null
+    remotes.value = []
+    credentials.value = []
+    outbox.value = []
+    return
+  }
+  await withLoader(
+    codeAreaLoading,
+    codeAreaError,
+    '',
+    async () => {
+      let repoRow: ProjectRepoView | null = null
+      try {
+        repoRow = await fetchProjectRepo(projectId)
+      } catch (caught) {
+        if (!(caught instanceof Error && caught.message === REPO_NOT_CREATED_MESSAGE)) {
+          throw caught
+        }
+      }
+      const [credentialRows, remoteRows, outboxRows] = await Promise.all([
+        fetchCredentials(projectId),
+        fetchRemotes(projectId),
+        fetchOutbox(projectId),
+      ])
+      return { repoRow, credentialRows, remoteRows, outboxRows }
+    },
+    (value) => {
+      repo.value = value.repoRow
+      credentials.value = value.credentialRows
+      remotes.value = value.remoteRows
+      outbox.value = value.outboxRows
+    },
+  )
+}
+
 /** Tasks and their executions are read together; assign/retry refresh both. */
 async function loadTasks(): Promise<void> {
   const projectId = selectedProjectId.value
@@ -460,6 +540,134 @@ async function loadTasks(): Promise<void> {
     () => fetchExecutions(taskId),
     (value) => {
       executions.value = value
+    },
+  )
+}
+
+/** The drawer diff is read alongside executions; no branch means no diff. */
+async function loadTaskDiff(projectId: string, taskId: string): Promise<void> {
+  await withLoader(
+    taskDiffLoading,
+    taskDiffError,
+    '',
+    () => fetchTaskDiff(projectId, taskId),
+    (value) => {
+      taskDiff.value = value
+    },
+    {
+      onFailure: () => {
+        taskDiff.value = null
+      },
+    },
+  )
+}
+
+/** Create the project's repo, then reload the code area to show it. */
+async function createRepo(): Promise<void> {
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    return
+  }
+  await runAuthed(
+    () => createProjectRepo(projectId),
+    (caught) => {
+      codeAreaError.value = message(caught)
+    },
+    async () => {
+      codeAreaError.value = undefined
+      await loadCodeArea()
+    },
+  )
+}
+
+/** Record a credential; the response row only ever carries its fingerprint. */
+async function createCredentialAndReload(request: CreateCredentialRequest): Promise<void> {
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    return
+  }
+  await runAuthed(
+    () => createCredential(projectId, request),
+    (caught) => {
+      codeAreaError.value = message(caught)
+    },
+    async () => {
+      codeAreaError.value = undefined
+      await loadCodeArea()
+    },
+  )
+}
+
+/** Bind a remote to the repository and its credentials, then reload. */
+async function createRemoteAndReload(request: CreateRemoteRequest): Promise<void> {
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    return
+  }
+  await runAuthed(
+    () => createRemote(projectId, request),
+    (caught) => {
+      codeAreaError.value = message(caught)
+    },
+    async () => {
+      codeAreaError.value = undefined
+      await loadCodeArea()
+    },
+  )
+}
+
+/** Delete one pooled credential, then reload the code area. */
+async function deleteCredentialAndReload(credentialId: string): Promise<void> {
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    return
+  }
+  await runAuthed(
+    () => deleteCredential(projectId, credentialId),
+    (caught) => {
+      codeAreaError.value = message(caught)
+    },
+    async () => {
+      codeAreaError.value = undefined
+      await loadCodeArea()
+    },
+  )
+}
+
+/** Re-queue one failed outbox row, then reload the code area. */
+async function retryOutboxAndReload(outboxId: string): Promise<void> {
+  const projectId = selectedProjectId.value
+  if (projectId === null) {
+    return
+  }
+  await runAuthed(
+    () => requeueOutbox(projectId, outboxId),
+    (caught) => {
+      codeAreaError.value = message(caught)
+    },
+    async () => {
+      codeAreaError.value = undefined
+      await loadCodeArea()
+    },
+  )
+}
+
+/** Enqueue one push of the open task's branch; the outbox row is the ack. */
+async function pushSelectedTaskBranch(remoteId: string): Promise<void> {
+  const projectId = selectedProjectId.value
+  const diff = taskDiff.value
+  if (projectId === null || diff === null || diff.branch_name === null) {
+    return
+  }
+  await runAuthed(
+    () => pushRemote(remoteId, diff.branch_name as string, diff.head_sha),
+    (caught) => {
+      codeAreaError.value = message(caught)
+    },
+    async (result) => {
+      codeAreaFeedback.value = syncFeedback(result)
+      codeAreaError.value = undefined
+      await loadCodeArea()
     },
   )
 }
@@ -532,17 +740,25 @@ async function restoreSelectedProject(projectId: string): Promise<void> {
       await loadProjects()
       await loadBindings(restored.project_id)
       await loadTasks()
+      await loadCodeArea()
     },
   )
 }
 
 async function openTaskDetail(taskId: string): Promise<void> {
   selectedTaskId.value = taskId
+  const projectId = selectedProjectId.value
   await loadTasks()
+  if (projectId !== null) {
+    await loadTaskDiff(projectId, taskId)
+  }
 }
 
 function closeTaskDetail(): void {
   selectedTaskId.value = null
+  taskDiff.value = null
+  taskDiffLoading.value = false
+  taskDiffError.value = undefined
 }
 
 async function assign(taskId: string): Promise<void> {
@@ -963,6 +1179,12 @@ async function refreshWorkspace(): Promise<void> {
     await loadProjects()
     if (selectedProjectId.value !== null) {
       await loadTasks()
+      await loadCodeArea()
+      const projectId = selectedProjectId.value
+      const taskId = selectedTaskId.value
+      if (projectId !== null && taskId !== null) {
+        await loadTaskDiff(projectId, taskId)
+      }
     }
   }
 }
@@ -1044,9 +1266,11 @@ async function openProjectTasks(projectId: string): Promise<void> {
   closeConversation()
   selectedProjectId.value = projectId
   selectedTaskId.value = null
+  closeTaskDetail()
   activatePage('project')
   await loadBindings(projectId)
   await loadTasks()
+  await loadCodeArea()
 }
 
 async function openSettingsAgent(): Promise<void> {
@@ -1479,8 +1703,14 @@ onBeforeUnmount(() => {
             :tasks="tasks"
             :executions="executions"
             :selected-task-id="selectedTaskId ?? undefined"
-            :loading="selectedProjectId === null ? projectsLoading : tasksLoading || projectsLoading"
-            :error="projectError ?? taskError"
+            :loading="selectedProjectId === null ? projectsLoading : tasksLoading || projectsLoading || codeAreaLoading"
+            :error="projectError ?? taskError ?? codeAreaError"
+            :repo="repo"
+            :remotes="remotes"
+            :credentials="credentials"
+            :outbox="outbox"
+            :code-area-error="codeAreaError"
+            :code-area-feedback="codeAreaFeedback"
             @create-project="createNewProject"
             @open-task="(projectId) => void openProjectTasks(projectId)"
             @select-project="(projectId) => void openProjectTasks(projectId)"
@@ -1493,6 +1723,11 @@ onBeforeUnmount(() => {
             @open-task-detail="openTaskDetail"
             @close-task-detail="closeTaskDetail"
             @demote-task="demoteTask"
+            @create-repo="createRepo"
+            @create-credential="createCredentialAndReload"
+            @create-remote="createRemoteAndReload"
+            @delete-credential="deleteCredentialAndReload"
+            @retry-outbox="retryOutboxAndReload"
           >
             <template
               v-if="selectedTask !== undefined"
@@ -1503,6 +1738,13 @@ onBeforeUnmount(() => {
                 :executions="executions"
                 :loading="tasksLoading"
                 :error="taskError"
+                :remotes="remotes"
+                :credentials="credentials"
+                :diff="taskDiff"
+                :diff-loading="taskDiffLoading"
+                :diff-error="taskDiffError"
+                :feedback="codeAreaFeedback"
+                @push="(remoteId) => void pushSelectedTaskBranch(remoteId)"
               />
             </template>
           </ProjectPage>

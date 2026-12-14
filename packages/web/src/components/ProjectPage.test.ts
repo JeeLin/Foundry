@@ -25,6 +25,28 @@ const execution = {
   agent_id: 'dsh', state: 'queued', reason: null, output_json: null,
   created_at: 1, started_at: null, finished_at: null,
 }
+const codeProject = { ...project, has_code: true }
+const repo = {
+  repo_id: 'repo-1', project_id: 'proj-1', storage_path: '/data/repos/repo-1',
+  default_branch: 'main', created_at: 1,
+}
+const credential = {
+  credential_id: 'cred-1', repo_id: 'repo-1', kind: 'token', username: 'acme-bot',
+  fingerprint: 'ab12cd', created_at: 1,
+}
+const remote = {
+  remote_id: 'remote-1', repo_id: 'repo-1', name: 'origin',
+  url: 'git@example.com:acme/widgets.git', policy: 'pull',
+  is_push_default: false, is_pull_default: true,
+  last_fetched_sha: null, divergence: 'diverged', suggestion: null,
+  created_at: 1, updated_at: 1,
+}
+const outboxEntry = {
+  outbox_id: 'outbox-1', kind: 'sync_remote', project_id: 'proj-1',
+  session_id: null, execution_id: null, payload_json: '{}',
+  state: 'failed', attempts: 2, last_error: 'git fetch 失败', next_attempt_at: null,
+  idempotency_key: 'k1',
+}
 
 const newProjectField = (wrapper: ReturnType<typeof mount>) => wrapper.find('[data-field="create-project"]')
 const newTaskField = (wrapper: ReturnType<typeof mount>) => wrapper.find('[data-field="create-task"]')
@@ -51,7 +73,7 @@ describe('ProjectPage', () => {
     const wrapper = mount(ProjectPage)
     await wrapper.get('[data-field="new-project"]').trigger('click')
     expect(wrapper.text()).toContain('启用代码区')
-    expect(wrapper.text()).toContain('为项目启用代码区。代码区将在下一阶段提供。')
+    expect(wrapper.text()).toContain('为项目启用代码区（Hub 裸仓库与远端绑定）。')
     expect(wrapper.text()).not.toContain('项目可归档，不可删除。')
     expect(wrapper.text()).not.toContain('设备和 agent 的范围由项目设置统一管理。')
     expect(wrapper.find('#fd-project-shape').exists()).toBe(false)
@@ -433,5 +455,211 @@ describe('ProjectPage', () => {
     const failed = mount(ProjectPage, { props: { error: '读取失败' } })
     expect(failed.get('[data-field="project-error"]').text()).toBe('读取失败')
     expect(failed.find('[data-state="project-loading"]').exists()).toBe(false)
+  })
+})
+
+describe('ProjectPage code area', () => {
+  it('hides the code area when has_code is false', () => {
+    const wrapper = mount(ProjectPage, {
+      props: { projects: [project], selectedProjectId: 'proj-1', tasks: [task], repo },
+    })
+    expect(wrapper.find('[data-group="code-area"]').exists()).toBe(false)
+  })
+
+  it('offers repo creation when the code area is on and no repo exists', async () => {
+    const wrapper = mount(ProjectPage, {
+      props: { projects: [codeProject], selectedProjectId: 'proj-1', tasks: [task] },
+    })
+    expect(wrapper.get('[data-group="code-area"]').text()).toContain('还没有仓库。')
+    await wrapper.get('[data-action="create-repo"]').trigger('click')
+    expect(wrapper.emitted('create-repo')).toEqual([[]])
+  })
+
+  it('renders repo, diverged remote, credential summary and outbox hints', () => {
+    const wrapper = mount(ProjectPage, {
+      props: {
+        projects: [codeProject],
+        selectedProjectId: 'proj-1',
+        tasks: [task],
+        repo,
+        remotes: [remote],
+        credentials: [credential],
+        outbox: [outboxEntry],
+      },
+    })
+    const area = wrapper.get('[data-group="code-area"]')
+    expect(area.get('[data-field="repo-storage-path"]').text()).toBe('/data/repos/repo-1')
+    expect(area.get('[data-field="repo-default-branch"]').text()).toBe('main')
+    expect(area.get('[data-remote-id="remote-1"]').text()).toContain('origin')
+    expect(area.get('[data-remote-id="remote-1"]').text()).toContain('git@example.com:acme/widgets.git')
+    expect(area.get('[data-remote-id="remote-1"]').text()).toContain('已分叉')
+    expect(area.get('[data-credential-id="cred-1"]').text()).toContain('token · acme-bot · 指纹 ab12cd')
+    expect(area.text()).not.toContain('s3cret')
+    expect(area.get('[data-outbox-id="outbox-1"]').text()).toContain('sync_remote')
+    expect(area.get('[data-outbox-id="outbox-1"]').text()).toContain('失败：git fetch 失败')
+    expect(
+      area.find('[data-field="remote-suggestion"]').exists(),
+      'a diverged row without a Hub suggestion renders no command'
+    ).toBe(false)
+  })
+
+  it('renders the Hub merge command for a diverged remote that carries one', () => {
+    const suggestion = 'git fetch origin && git merge origin/main'
+    const wrapper = mount(ProjectPage, {
+      props: {
+        projects: [codeProject],
+        selectedProjectId: 'proj-1',
+        repo,
+        remotes: [{ ...remote, suggestion }],
+      },
+    })
+    expect(wrapper.get('[data-field="remote-suggestion"]').text()).toBe(suggestion)
+  })
+
+  it('emits delete-credential when the credential delete button is clicked', async () => {
+    const wrapper = mount(ProjectPage, {
+      props: {
+        projects: [codeProject],
+        selectedProjectId: 'proj-1',
+        tasks: [task],
+        repo,
+        credentials: [credential],
+      },
+    })
+    await wrapper.get('[data-action="delete-credential-cred-1"]').trigger('click')
+    expect(wrapper.emitted('delete-credential')).toEqual([['cred-1']])
+  })
+
+  it('offers retry only for a failed outbox entry and emits retry-outbox', async () => {
+    const wrapper = mount(ProjectPage, {
+      props: {
+        projects: [codeProject],
+        selectedProjectId: 'proj-1',
+        tasks: [task],
+        repo,
+        outbox: [outboxEntry],
+      },
+    })
+    expect(wrapper.find('[data-action="retry-outbox-outbox-1"]').exists()).toBe(true)
+    await wrapper.get('[data-action="retry-outbox-outbox-1"]').trigger('click')
+    expect(wrapper.emitted('retry-outbox')).toEqual([['outbox-1']])
+
+    const pending = mount(ProjectPage, {
+      props: {
+        projects: [codeProject],
+        selectedProjectId: 'proj-1',
+        tasks: [task],
+        repo,
+        outbox: [{ ...outboxEntry, state: 'pending' }],
+      },
+    })
+    expect(pending.find('[data-action="retry-outbox-outbox-1"]').exists()).toBe(false)
+  })
+
+  it('shows code-area error and feedback lines', () => {
+    const wrapper = mount(ProjectPage, {
+      props: {
+        projects: [codeProject],
+        selectedProjectId: 'proj-1',
+        tasks: [task],
+        repo,
+        codeAreaError: '读取代码区失败',
+        codeAreaFeedback: '已排队（outbox-1 · pending）',
+      },
+    })
+    expect(wrapper.get('[data-field="code-area-error"]').text()).toBe('读取代码区失败')
+    expect(wrapper.get('[data-field="code-area-feedback"]').text()).toContain('已排队（outbox-1 · pending）')
+  })
+
+  it('shows empty states for remotes and outbox', () => {
+    const wrapper = mount(ProjectPage, {
+      props: { projects: [codeProject], selectedProjectId: 'proj-1', tasks: [task], repo },
+    })
+    expect(wrapper.get('[data-group="remotes"]').text()).toContain('还没有远端。')
+    expect(wrapper.get('[data-group="outbox"]').text()).toContain('队列为空。')
+  })
+
+  it('submits a trimmed credential without the username when blank', async () => {
+    const wrapper = mount(ProjectPage, {
+      props: { projects: [codeProject], selectedProjectId: 'proj-1', tasks: [task], repo },
+    })
+    await wrapper.get('#fd-credential-kind').setValue('token')
+    const secret = wrapper.get('#fd-credential-secret')
+    ;(secret.element as HTMLInputElement).value = 's3cret'
+    await secret.trigger('input')
+    await wrapper.get('[data-field="create-credential"]').trigger('submit')
+    expect(wrapper.emitted('create-credential')).toEqual([[{ kind: 'token', username: null, secret: 's3cret' }]])
+
+    const second = mount(ProjectPage, {
+      props: { projects: [codeProject], selectedProjectId: 'proj-1', tasks: [task], repo },
+    })
+    await second.get('#fd-credential-kind').setValue('basic')
+    const username = second.get('#fd-credential-username')
+    ;(username.element as HTMLInputElement).value = '  acme-bot  '
+    await username.trigger('input')
+    const secret2 = second.get('#fd-credential-secret')
+    ;(secret2.element as HTMLInputElement).value = 's3cret'
+    await secret2.trigger('input')
+    await second.get('[data-field="create-credential"]').trigger('submit')
+    expect(second.emitted('create-credential')).toEqual([[{ kind: 'basic', username: 'acme-bot', secret: 's3cret' }]])
+  })
+
+  it('blocks a credential submit while kind or secret is missing', async () => {
+    const wrapper = mount(ProjectPage, {
+      props: { projects: [codeProject], selectedProjectId: 'proj-1', tasks: [task], repo },
+    })
+    const submit = wrapper.get('[data-field="create-credential"]').get('button[type="submit"]')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.get('#fd-credential-kind').setValue('token')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true)
+    const secret = wrapper.get('#fd-credential-secret')
+    ;(secret.element as HTMLInputElement).value = 's3cret'
+    await secret.trigger('input')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(false)
+    await wrapper.get('[data-field="create-credential"]').trigger('submit')
+    expect(wrapper.emitted('create-credential')).toEqual([[{ kind: 'token', username: null, secret: 's3cret' }]])
+  })
+
+  it('ignores a credential or remote submit triggered before the guards pass', async () => {
+    const wrapper = mount(ProjectPage, {
+      props: { projects: [codeProject], selectedProjectId: 'proj-1', tasks: [task], repo },
+    })
+    await wrapper.get('[data-field="create-credential"]').trigger('submit')
+    expect(wrapper.emitted('create-credential')).toBeUndefined()
+    await wrapper.get('[data-field="create-remote"]').trigger('submit')
+    expect(wrapper.emitted('create-remote')).toBeUndefined()
+  })
+
+  it('submits a remote bound to the picked credential and blocks until picked', async () => {
+    const wrapper = mount(ProjectPage, {
+      props: {
+        projects: [codeProject],
+        selectedProjectId: 'proj-1',
+        tasks: [task],
+        repo,
+        credentials: [credential],
+      },
+    })
+    const submit = wrapper.get('[data-field="create-remote"]').get('button[type="submit"]')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true)
+    const nameInput = wrapper.get('#fd-remote-name')
+    ;(nameInput.element as HTMLInputElement).value = '  origin  '
+    await nameInput.trigger('input')
+    const urlInput = wrapper.get('#fd-remote-url')
+    ;(urlInput.element as HTMLInputElement).value = '  git@example.com:acme/widgets.git  '
+    await urlInput.trigger('input')
+    await wrapper.get('#fd-remote-policy').setValue('push_pull')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.get('#fd-remote-credential').setValue('cred-1')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(false)
+    await wrapper.get('[data-field="create-remote"]').trigger('submit')
+    expect(wrapper.emitted('create-remote')).toEqual([[{
+      name: 'origin',
+      url: 'git@example.com:acme/widgets.git',
+      policy: 'push_pull',
+      is_push_default: false,
+      is_pull_default: true,
+      credential_ids: ['cred-1'],
+    }]])
   })
 })

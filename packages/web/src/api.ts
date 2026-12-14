@@ -142,6 +142,12 @@ export const LOGIN_HINT = '该 Hub 已设置密码，请用密码登录'
 /** `/api/devices` 401: the session expired, so the UI must return to login. */
 export const SESSION_EXPIRED_MESSAGE = '未登录或会话已过期'
 
+/** The 404 message `fetchProjectRepo` raises when no repo exists yet. */
+export const REPO_NOT_CREATED_MESSAGE = '仓库尚未创建'
+
+/** The 404 message `fetchTaskDiff` raises when a task has no branch yet. */
+export const TASK_NO_BRANCH_MESSAGE = '任务没有代码分支'
+
 /** A session id that the Hub no longer knows about. */
 export const SESSION_NOT_FOUND_MESSAGE = '未找到该会话'
 
@@ -1245,4 +1251,212 @@ async function requireDeleteSuccess(response: Response, notFoundMessage: string)
   if (!response.ok) {
     throw new Error(await readableHubError(response, notFoundMessage))
   }
+}
+
+/** Project bare repo row (`GET|POST /api/projects/{id}/repo`). */
+export interface ProjectRepoView {
+  repo_id: string
+  project_id: string
+  storage_path: string
+  default_branch: string
+  created_at: number
+}
+
+/** Remote row; `suggestion` is the Hub's merge hint when diverged. */
+export interface RemoteView {
+  remote_id: string
+  repo_id: string
+  name: string
+  url: string
+  policy: string
+  is_push_default: boolean
+  is_pull_default: boolean
+  last_fetched_sha: string | null
+  divergence: string | null
+  suggestion: string | null
+  created_at: number
+  updated_at: number
+}
+
+/** Credential metadata row; plaintext secrets never leave the Hub. */
+export interface RepoCredentialView {
+  credential_id: string
+  repo_id: string
+  kind: string
+  username: string | null
+  fingerprint: string
+  created_at: number
+}
+
+/** One git outbox row (`GET /api/projects/{id}/outbox`). */
+export interface OutboxEntryView {
+  outbox_id: string
+  kind: string
+  project_id: string
+  session_id: string | null
+  execution_id: string | null
+  payload_json: string
+  state: string
+  attempts: number
+  last_error: string | null
+  next_attempt_at: number | null
+  idempotency_key: string
+}
+
+/** Task branch diff (`GET /api/projects/{id}/tasks/{id}/diff`). */
+export interface DiffView {
+  diff_text: string
+  base_sha: string
+  head_sha: string
+  branch_name: string | null
+  divergence: string | null
+}
+
+/** Fetch/push enqueue acknowledgement (`POST /api/remotes/{id}/fetch|push`). */
+export interface SyncResultView {
+  outbox_id: string
+  state: string
+}
+
+/** Request body for `POST /api/projects/{id}/credentials`. */
+export interface CreateCredentialRequest {
+  kind: string
+  username?: string | null
+  secret: string
+  remote_id?: string | null
+}
+
+/** Request body for `POST /api/projects/{id}/remotes`. */
+export interface CreateRemoteRequest {
+  name: string
+  url: string
+  policy?: string
+  is_push_default: boolean
+  is_pull_default: boolean
+  credential_ids: string[]
+}
+
+/**
+ * Read one project's repo (404 when the code area has no repo yet — the
+ * caller treats that exact message as "not created").
+ */
+export async function fetchProjectRepo(projectId: string): Promise<ProjectRepoView> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/repo`, {
+    credentials: 'same-origin',
+  })
+  return readStage1Response<ProjectRepoView>(response, REPO_NOT_CREATED_MESSAGE)
+}
+
+export async function createProjectRepo(projectId: string): Promise<ProjectRepoView> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/repo`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  })
+  return writeStage1Response<ProjectRepoView>(response)
+}
+
+export async function deleteProjectRepo(projectId: string): Promise<void> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/repo`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  })
+  await requireDeleteSuccess(response, '仓库尚未创建')
+}
+
+export async function fetchCredentials(projectId: string): Promise<RepoCredentialView[]> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/credentials`, {
+    credentials: 'same-origin',
+  })
+  return readStage1Response<RepoCredentialView[]>(response, '未找到该项目')
+}
+
+export async function createCredential(projectId: string, request: CreateCredentialRequest): Promise<RepoCredentialView> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/credentials`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  return writeStage1Response<RepoCredentialView>(response)
+}
+
+export async function deleteCredential(projectId: string, credentialId: string): Promise<void> {
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/credentials/${encodeURIComponent(credentialId)}`,
+    {
+      method: 'DELETE',
+      credentials: 'same-origin',
+    },
+  )
+  await requireDeleteSuccess(response, '凭证不存在')
+}
+
+export async function fetchRemotes(projectId: string): Promise<RemoteView[]> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/remotes`, {
+    credentials: 'same-origin',
+  })
+  return readStage1Response<RemoteView[]>(response, '未找到该项目')
+}
+
+export async function createRemote(projectId: string, request: CreateRemoteRequest): Promise<RemoteView> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/remotes`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  return writeStage1Response<RemoteView>(response)
+}
+
+export async function deleteRemote(remoteId: string): Promise<void> {
+  const response = await fetch(`/api/remotes/${encodeURIComponent(remoteId)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  })
+  await requireDeleteSuccess(response, '远程不存在')
+}
+
+export async function fetchRemote(remoteId: string): Promise<SyncResultView> {
+  const response = await fetch(`/api/remotes/${encodeURIComponent(remoteId)}/fetch`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  return writeStage1Response<SyncResultView>(response)
+}
+
+export async function pushRemote(remoteId: string, branchName: string, headSha: string): Promise<SyncResultView> {
+  const response = await fetch(`/api/remotes/${encodeURIComponent(remoteId)}/push`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ branch_name: branchName, head_sha: headSha }),
+  })
+  return writeStage1Response<SyncResultView>(response)
+}
+
+export async function fetchOutbox(projectId: string): Promise<OutboxEntryView[]> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/outbox`, {
+    credentials: 'same-origin',
+  })
+  return readStage1Response<OutboxEntryView[]>(response, '未找到该项目')
+}
+
+export async function requeueOutbox(projectId: string, outboxId: string): Promise<OutboxEntryView> {
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/outbox/${encodeURIComponent(outboxId)}/retry`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+    },
+  )
+  return writeStage1Response<OutboxEntryView>(response)
+}
+
+export async function fetchTaskDiff(projectId: string, taskId: string): Promise<DiffView> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/diff`, {
+    credentials: 'same-origin',
+  })
+  return readStage1Response<DiffView>(response, TASK_NO_BRANCH_MESSAGE)
 }

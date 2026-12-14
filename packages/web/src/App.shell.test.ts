@@ -1,16 +1,27 @@
 import {
   registerAppTestReset,
+  mockedCreateCredential,
+  mockedCreateProjectRepo,
+  mockedCreateRemote,
   mockedCreateSession,
   mockedDemoteSession,
   mockedFetchAgents,
+  mockedFetchCredentials,
   mockedFetchExecutions,
   mockedFetchHome,
+  mockedFetchOutbox,
+  mockedDeleteCredential,
+  mockedRequeueOutbox,
   mockedFetchProfiles,
+  mockedFetchProjectRepo,
   mockedFetchProjects,
+  mockedFetchRemotes,
   mockedFetchSessionEvents,
   mockedFetchSessions,
+  mockedFetchTaskDiff,
   mockedFetchTasks,
   mockedProbe,
+  mockedPushRemote,
   mockedPromoteSession,
   showSettings,
   appVm,
@@ -26,6 +37,7 @@ import App from './App.vue'
 
 import PageShell from './components/PageShell.vue'
 import ProjectPage from './components/ProjectPage.vue'
+import TaskDetail from './components/TaskDetail.vue'
 import HomePage from './components/HomePage.vue'
 import SettingsPage from './components/SettingsPage.vue'
 
@@ -422,6 +434,512 @@ describe('App', () => {
     const before = mockedFetchAgents.mock.calls.length
     await wrapper.get('[data-agent-retry-button]').trigger('click')
     await vi.waitFor(() => expect(mockedFetchAgents.mock.calls.length).toBeGreaterThan(before))
+    wrapper.unmount()
+  })
+
+  it('loads the code area when a code project opens and offers repo creation', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      {
+        project_id: 'proj-1',
+        name: 'AlphaCode',
+        has_code: true,
+        status: 'active',
+        created_at: 1,
+        archived_at: null,
+      },
+    ])
+    mockedFetchTasks.mockResolvedValue([])
+    mockedFetchExecutions.mockResolvedValue([])
+    const wrapper = await login()
+    await showProjectTasks(wrapper, 'proj-1')
+    await flushPromises()
+
+    expect(mockedFetchProjectRepo).toHaveBeenCalledWith('proj-1')
+    expect(wrapper.get('[data-group="code-area"]').text()).toContain('还没有仓库。')
+    expect(wrapper.find('[data-action="create-repo"]').exists()).toBe(true)
+
+    await wrapper.get('[data-action="create-repo"]').trigger('click')
+    await flushPromises()
+    expect(mockedCreateProjectRepo).toHaveBeenCalledWith('proj-1')
+    wrapper.unmount()
+  })
+
+  it('creates a credential then a remote through the code-area forms', async () => {
+    const credentialRow = {
+      credential_id: 'cred-1',
+      repo_id: 'repo-1',
+      kind: 'token',
+      username: 'acme-bot',
+      fingerprint: 'ab12cd',
+      created_at: 1,
+    }
+    mockedFetchProjects.mockResolvedValue([
+      {
+        project_id: 'proj-1',
+        name: 'AlphaCode',
+        has_code: true,
+        status: 'active',
+        created_at: 1,
+        archived_at: null,
+      },
+    ])
+    mockedFetchProjectRepo.mockResolvedValue({
+      repo_id: 'repo-1',
+      project_id: 'proj-1',
+      storage_path: '/data/repos/repo-1',
+      default_branch: 'main',
+      created_at: 1,
+    })
+    mockedFetchCredentials
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([credentialRow])
+    mockedFetchRemotes
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        {
+          remote_id: 'remote-1',
+          repo_id: 'repo-1',
+          name: 'origin',
+          url: 'git@example.com:acme/widgets.git',
+          policy: 'pull',
+          is_push_default: false,
+          is_pull_default: true,
+          last_fetched_sha: null,
+          divergence: null,
+          suggestion: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      ])
+    mockedCreateCredential.mockResolvedValue(credentialRow)
+    const wrapper = await login()
+    await showProjectTasks(wrapper, 'proj-1')
+    await flushPromises()
+
+    await wrapper.get('#fd-credential-kind').setValue('token')
+    const secret = wrapper.get('#fd-credential-secret')
+    ;(secret.element as HTMLInputElement).value = 's3cret'
+    await secret.trigger('input')
+    await wrapper.get('[data-field="create-credential"]').trigger('submit')
+    await flushPromises()
+    expect(mockedCreateCredential).toHaveBeenCalledWith('proj-1', {
+      kind: 'token',
+      username: null,
+      secret: 's3cret',
+    })
+    expect(wrapper.get('[data-group="code-area"]').text()).toContain('token · acme-bot · 指纹 ab12cd')
+
+    const nameInput = wrapper.get('#fd-remote-name')
+    ;(nameInput.element as HTMLInputElement).value = '  origin  '
+    await nameInput.trigger('input')
+    const urlInput = wrapper.get('#fd-remote-url')
+    ;(urlInput.element as HTMLInputElement).value = '  git@example.com:acme/widgets.git  '
+    await urlInput.trigger('input')
+    await wrapper.get('#fd-remote-credential').setValue('cred-1')
+    await wrapper.get('[data-field="create-remote"]').trigger('submit')
+    await flushPromises()
+    expect(mockedCreateRemote).toHaveBeenCalledWith('proj-1', {
+      name: 'origin',
+      url: 'git@example.com:acme/widgets.git',
+      policy: 'pull',
+      is_push_default: false,
+      is_pull_default: true,
+      credential_ids: ['cred-1'],
+    })
+    expect(wrapper.get('[data-remote-id="remote-1"]').text()).toContain('origin')
+    wrapper.unmount()
+  })
+
+  it('loads the task diff on detail open and pushes the branch from the drawer', async () => {
+    const credentialRow = {
+      credential_id: 'cred-1',
+      repo_id: 'repo-1',
+      kind: 'token',
+      username: 'acme-bot',
+      fingerprint: 'ab12cd',
+      created_at: 1,
+    }
+    mockedFetchProjects.mockResolvedValue([
+      {
+        project_id: 'proj-1',
+        name: 'AlphaCode',
+        has_code: true,
+        status: 'active',
+        created_at: 1,
+        archived_at: null,
+      },
+    ])
+    mockedFetchProjectRepo.mockResolvedValue({
+      repo_id: 'repo-1',
+      project_id: 'proj-1',
+      storage_path: '/data/repos/repo-1',
+      default_branch: 'main',
+      created_at: 1,
+    })
+    mockedFetchCredentials.mockResolvedValue([credentialRow])
+    mockedFetchRemotes.mockResolvedValue([
+      {
+        remote_id: 'remote-1',
+        repo_id: 'repo-1',
+        name: 'origin',
+        url: 'git@example.com:acme/widgets.git',
+        policy: 'push_pull',
+        is_push_default: true,
+        is_pull_default: true,
+        last_fetched_sha: null,
+        divergence: null,
+        suggestion: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ])
+    mockedFetchTasks.mockResolvedValue([
+      {
+        task_id: 'task-1',
+        project_id: 'proj-1',
+        title: '整理发布说明',
+        prompt: '写好发布说明',
+        done_when_description: '交付齐备',
+        state: 'pending',
+        failure_reason: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ])
+    mockedFetchExecutions.mockResolvedValue([])
+    mockedFetchTaskDiff.mockResolvedValue({
+      branch_name: 'fd/task-1',
+      base_sha: 'base1',
+      head_sha: 'head1',
+      divergence: 'diverged',
+      diff_text: '+变更',
+    })
+    mockedFetchOutbox.mockResolvedValue([
+      {
+        outbox_id: 'outbox-9',
+        kind: 'sync_remote',
+        project_id: 'proj-1',
+        session_id: null,
+        execution_id: null,
+        payload_json: '{}',
+        state: 'failed',
+        attempts: 2,
+        last_error: 'git fetch 失败',
+        next_attempt_at: null,
+        idempotency_key: 'k9',
+      },
+    ])
+    mockedPushRemote.mockResolvedValue({ outbox_id: 'outbox-1', state: 'pending' })
+    const wrapper = await login()
+    await showProjectTasks(wrapper, 'proj-1')
+    await flushPromises()
+    expect(wrapper.get('[data-group="code-area"]').text()).toContain('失败：git fetch 失败')
+
+    const taskCard = wrapper.get('[data-open-task="task-1"]')
+    await taskCard.trigger('click')
+    await flushPromises()
+    expect(mockedFetchTaskDiff).toHaveBeenCalledWith('proj-1', 'task-1')
+    expect(wrapper.get('[data-field="diff-text"]').text()).toBe('+变更')
+    expect(wrapper.get('[data-field="divergence-hint"]').text()).toContain('FD_DIVERGENCE_FD_TASK_1')
+
+    await wrapper.get('[data-action="push-remote-1"]').trigger('click')
+    await flushPromises()
+    expect(mockedPushRemote).toHaveBeenCalledWith('remote-1', 'fd/task-1', 'head1')
+    expect(wrapper.text()).toContain('已排队（outbox-1 · pending）')
+    wrapper.unmount()
+  })
+
+  it('deletes a credential and retries a failed outbox entry from the code area', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      {
+        project_id: 'proj-1',
+        name: 'AlphaCode',
+        has_code: true,
+        status: 'active',
+        created_at: 1,
+        archived_at: null,
+      },
+    ])
+    mockedFetchTasks.mockResolvedValue([
+      {
+        task_id: 'task-1',
+        project_id: 'proj-1',
+        title: '整理发布说明',
+        prompt: '写好发布说明',
+        done_when_description: '交付齐备',
+        state: 'pending',
+        failure_reason: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ])
+    mockedFetchExecutions.mockResolvedValue([])
+    mockedFetchProjectRepo.mockResolvedValue({
+      repo_id: 'repo-1',
+      project_id: 'proj-1',
+      storage_path: '/data/repos/repo-1',
+      default_branch: 'main',
+      created_at: 1,
+    })
+    mockedFetchCredentials.mockResolvedValue([
+      {
+        credential_id: 'cred-1',
+        repo_id: 'repo-1',
+        kind: 'token',
+        username: 'acme-bot',
+        fingerprint: 'ab12cd',
+        created_at: 1,
+      },
+    ])
+    mockedFetchOutbox.mockResolvedValue([
+      {
+        outbox_id: 'outbox-1',
+        kind: 'sync_remote',
+        project_id: 'proj-1',
+        session_id: null,
+        execution_id: null,
+        payload_json: '{}',
+        state: 'failed',
+        attempts: 2,
+        last_error: 'git fetch 失败',
+        next_attempt_at: null,
+        idempotency_key: 'k1',
+      },
+    ])
+    const wrapper = await login()
+    await showProjectTasks(wrapper, 'proj-1')
+    await flushPromises()
+
+    await wrapper.get('[data-action="delete-credential-cred-1"]').trigger('click')
+    await flushPromises()
+    expect(mockedDeleteCredential).toHaveBeenCalledWith('proj-1', 'cred-1')
+
+    await wrapper.get('[data-action="retry-outbox-outbox-1"]').trigger('click')
+    await flushPromises()
+    expect(mockedRequeueOutbox).toHaveBeenCalledWith('proj-1', 'outbox-1')
+    wrapper.unmount()
+  })
+
+  it('covers code-area guards, load failures and the refresh diff reload', async () => {
+    const credentialRow = {
+      credential_id: 'cred-1',
+      repo_id: 'repo-1',
+      kind: 'token',
+      username: 'acme-bot',
+      fingerprint: 'ab12cd',
+      created_at: 1,
+    }
+    mockedFetchProjects.mockResolvedValue([
+      {
+        project_id: 'proj-1',
+        name: 'AlphaCode',
+        has_code: true,
+        status: 'active',
+        created_at: 1,
+        archived_at: null,
+      },
+    ])
+    mockedFetchTasks.mockResolvedValue([
+      {
+        task_id: 'task-1',
+        project_id: 'proj-1',
+        title: '整理发布说明',
+        prompt: '写好发布说明',
+        done_when_description: '交付齐备',
+        state: 'pending',
+        failure_reason: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ])
+    mockedFetchExecutions.mockResolvedValue([])
+    mockedFetchTaskDiff.mockResolvedValue({
+      branch_name: 'fd/task-1',
+      base_sha: 'base1',
+      head_sha: 'head1',
+      divergence: null,
+      diff_text: '+变更',
+    })
+    mockedFetchProjectRepo.mockResolvedValue({
+      repo_id: 'repo-1',
+      project_id: 'proj-1',
+      storage_path: '/data/repos/repo-1',
+      default_branch: 'main',
+      created_at: 1,
+    })
+    mockedFetchCredentials.mockResolvedValue([credentialRow])
+    mockedFetchOutbox.mockResolvedValue([
+      {
+        outbox_id: 'outbox-1',
+        kind: 'sync_remote',
+        project_id: 'proj-1',
+        session_id: null,
+        execution_id: null,
+        payload_json: '{}',
+        state: 'failed',
+        attempts: 2,
+        last_error: 'git fetch 失败',
+        next_attempt_at: null,
+        idempotency_key: 'k1',
+      },
+    ])
+    mockedFetchRemotes.mockResolvedValue([
+      {
+        remote_id: 'remote-1',
+        repo_id: 'repo-1',
+        name: 'origin',
+        url: 'git@example.com:acme/widgets.git',
+        policy: 'push_pull',
+        is_push_default: true,
+        is_pull_default: true,
+        last_fetched_sha: null,
+        divergence: null,
+        suggestion: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ])
+    const wrapper = await login()
+    await showProjectTasks(wrapper, 'proj-1')
+    await flushPromises()
+
+    await wrapper.get('[data-open-task="task-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-field="diff-text"]').text()).toBe('+变更')
+
+    // refreshWorkspace on the project page reloads tasks + code area + diff.
+    mockedFetchTaskDiff.mockClear()
+    await wrapper.get('#fd-refresh').trigger('click')
+    await flushPromises()
+    expect(mockedFetchTaskDiff).toHaveBeenCalledWith('proj-1', 'task-1')
+
+    // A non-"not created" repo read failure surfaces in the code area line.
+    mockedFetchProjectRepo.mockRejectedValue(new Error('仓库读取炸了'))
+    await appVm(wrapper).refreshWorkspace()
+    await flushPromises()
+    expect(wrapper.get('[data-field="code-area-error"]').text()).toContain('仓库读取炸了')
+
+    // Recover the default stub so the form stays mounted while the write
+    // failures below run; loadCodeArea's own failure already set the line.
+    mockedFetchProjectRepo.mockResolvedValue({
+      repo_id: 'repo-1',
+      project_id: 'proj-1',
+      storage_path: '/data/repos/repo-1',
+      default_branch: 'main',
+      created_at: 1,
+    })
+    await appVm(wrapper).refreshWorkspace()
+    await flushPromises()
+
+    // Write failures land in the same line instead of throwing past the UI.
+    mockedCreateProjectRepo.mockRejectedValue(new Error('建仓失败'))
+    await wrapper.findComponent(ProjectPage).vm.$emit('create-repo' as never)
+    await flushPromises()
+    expect(wrapper.get('[data-field="code-area-error"]').text()).toContain('建仓失败')
+
+    mockedCreateCredential.mockRejectedValue(new Error('凭证失败'))
+    await wrapper.get('#fd-credential-kind').setValue('token')
+    const secret = wrapper.get('#fd-credential-secret')
+    ;(secret.element as HTMLInputElement).value = 's3cret'
+    await secret.trigger('input')
+    await wrapper.get('[data-field="create-credential"]').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[data-field="code-area-error"]').text()).toContain('凭证失败')
+
+    mockedCreateRemote.mockRejectedValue(new Error('远端失败'))
+    const nameInput = wrapper.get('#fd-remote-name')
+    ;(nameInput.element as HTMLInputElement).value = 'origin'
+    await nameInput.trigger('input')
+    const urlInput = wrapper.get('#fd-remote-url')
+    ;(urlInput.element as HTMLInputElement).value = 'git@example.com:acme/widgets.git'
+    await urlInput.trigger('input')
+    await wrapper.get('#fd-remote-credential').setValue('cred-1')
+    await wrapper.get('[data-field="create-remote"]').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[data-field="code-area-error"]').text()).toContain('远端失败')
+
+    mockedDeleteCredential.mockRejectedValue(new Error('删除凭证失败'))
+    await wrapper.get('[data-action="delete-credential-cred-1"]').trigger('click')
+    await flushPromises()
+    expect(mockedDeleteCredential).toHaveBeenCalledWith('proj-1', 'cred-1')
+    expect(wrapper.get('[data-field="code-area-error"]').text()).toContain('删除凭证失败')
+
+    mockedRequeueOutbox.mockRejectedValue(new Error('重试失败'))
+    await wrapper.get('[data-action="retry-outbox-outbox-1"]').trigger('click')
+    await flushPromises()
+    expect(mockedRequeueOutbox).toHaveBeenCalledWith('proj-1', 'outbox-1')
+    expect(wrapper.get('[data-field="code-area-error"]').text()).toContain('重试失败')
+
+    mockedPushRemote.mockRejectedValue(new Error('推送失败'))
+    await wrapper.get('[data-action="push-remote-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-field="code-area-error"]').text()).toContain('推送失败')
+
+    // A push click while the drawer has no diff is a no-op (taskDiff null).
+    mockedPushRemote.mockClear()
+    mockedFetchTaskDiff.mockRejectedValueOnce(new Error('任务没有代码分支'))
+    await wrapper.get('[data-open-task="task-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-field="push-remote-1"]').exists()).toBe(false)
+    void wrapper.find('[data-remote-id="remote-1"]')
+    void wrapper.findComponent(TaskDetail).vm.$emit('push' as never, 'remote-1')
+    await flushPromises()
+    expect(mockedPushRemote).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-remote-id="remote-1"]').exists()).toBe(true)
+
+    // Null-project guards: emits with no selection are no-ops.
+    mockedCreateProjectRepo.mockClear()
+    mockedCreateCredential.mockClear()
+    mockedCreateRemote.mockClear()
+    mockedPushRemote.mockClear()
+    const vm = wrapper.vm as unknown as { selectedProjectId: string | null }
+    vm.selectedProjectId = null
+    mockedFetchProjectRepo.mockClear()
+    await appVm(wrapper).refreshWorkspace()
+    await flushPromises()
+    expect(mockedFetchProjectRepo).not.toHaveBeenCalled()
+    await wrapper.findComponent(ProjectPage).vm.$emit('create-repo' as never)
+    await flushPromises()
+    expect(mockedCreateProjectRepo).not.toHaveBeenCalled()
+
+    // The remaining null guards are unreachable from the rendered forms
+    // (no project means no code area), so drive them through the vm emits.
+    const page = wrapper.findComponent(ProjectPage)
+    void page.vm.$emit('create-credential' as never, { kind: 'token', username: null, secret: 's3cret' })
+    await flushPromises()
+    expect(mockedCreateCredential).not.toHaveBeenCalled()
+    void page.vm.$emit('create-remote' as never, {
+      name: 'origin',
+      url: 'git@example.com:acme/widgets.git',
+      policy: 'pull',
+      is_push_default: false,
+      is_pull_default: true,
+      credential_ids: ['cred-1'],
+    })
+    await flushPromises()
+    expect(mockedCreateRemote).not.toHaveBeenCalled()
+    mockedDeleteCredential.mockClear()
+    mockedRequeueOutbox.mockClear()
+    void page.vm.$emit('delete-credential' as never, 'cred-1')
+    void page.vm.$emit('retry-outbox' as never, 'outbox-1')
+    await flushPromises()
+    expect(mockedDeleteCredential).not.toHaveBeenCalled()
+    expect(mockedRequeueOutbox).not.toHaveBeenCalled()
+
+    // Opening a task with no selected project skips the diff read.
+    mockedFetchTaskDiff.mockClear()
+    vm.selectedProjectId = null
+    await appVm(wrapper).openTaskDetail('task-1')
+    await flushPromises()
+    expect(mockedFetchTaskDiff).not.toHaveBeenCalled()
+
+    // loadCodeArea with no selection clears the rows without fetching.
+    const pageBefore = appVm(wrapper).activePage
+    mockedFetchProjectRepo.mockClear()
+    await appVm(wrapper).openProjectTasks(null as never)
+    await flushPromises()
+    expect(mockedFetchProjectRepo).not.toHaveBeenCalled()
+    expect(appVm(wrapper).activePage).toBe(pageBefore)
     wrapper.unmount()
   })
 })

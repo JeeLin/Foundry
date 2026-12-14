@@ -1,19 +1,67 @@
 <script setup lang="ts">
-import { parseMaterialization, isKnownMaterializationState, type ExecutionView, type TaskView } from '../api'
+import { computed } from 'vue'
+import {
+  isKnownMaterializationState,
+  parseMaterialization,
+  type DiffView,
+  type ExecutionView,
+  type RemoteView,
+  type RepoCredentialView,
+  type TaskView,
+} from '../api'
 import { executionStateLabel, taskStateLabel } from '../stage1-state'
+import {
+  canPushRemote,
+  DIVERGENCE_DIVERGED,
+  diffDivergenceText,
+  diffText,
+  divergenceEnvName,
+  remoteSuggestion,
+  remoteHeadAction,
+  type RemoteHeadAction,
+} from '../code-area'
 
 interface Props {
   task: TaskView
   executions?: ExecutionView[]
   loading?: boolean
   error?: string
+  remotes?: RemoteView[]
+  credentials?: RepoCredentialView[]
+  diff?: DiffView | null
+  diffLoading?: boolean
+  diffError?: string
+  feedback?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   executions: () => [],
   loading: false,
   error: undefined,
+  remotes: () => [],
+  credentials: () => [],
+  diff: null,
+  diffLoading: false,
+  diffError: undefined,
+  feedback: undefined,
 })
+
+const emit = defineEmits<{
+  (event: 'push', remoteId: string): void
+}>()
+
+/** The drawer shows a code block only once a branch diff exists (or errors). */
+const showBranchBlock = computed(
+  () => props.diff !== null || props.diffLoading || props.diffError !== undefined,
+)
+
+function pushAction(remote: RemoteView): RemoteHeadAction {
+  return remoteHeadAction(remote, props.credentials.length)
+}
+
+function canPush(remote: RemoteView): boolean {
+  return canPushRemote(remote) && props.diff !== null && props.diff.branch_name !== null
+}
 
 function materializationText(execution: ExecutionView): string {
   const info = parseMaterialization(execution.output_json)
@@ -100,8 +148,120 @@ function materializationClass(execution: ExecutionView): string {
     >
       还没有执行。
     </p>
+    <section
+      v-if="showBranchBlock"
+      class="fd-task-detail__branch"
+      data-group="task-branch"
+    >
+      <h3 class="fd-task-detail__section-title">
+        代码变更
+      </h3>
+      <p
+        v-if="props.diffLoading"
+        class="fd-state-line"
+        data-state="diff-loading"
+      >
+        正在读取 diff…
+      </p>
+      <p
+        v-else-if="props.diffError !== undefined"
+        class="fd-error"
+        role="alert"
+        data-field="diff-error"
+      >
+        {{ props.diffError }}
+      </p>
+      <template v-else-if="props.diff !== null">
+        <dl class="fd-task-detail__facts">
+          <div v-if="props.diff.branch_name !== null">
+            <dt>分支</dt>
+            <dd data-field="branch-name">
+              {{ props.diff.branch_name }}
+            </dd>
+          </div>
+          <div>
+            <dt>基线</dt>
+            <dd data-field="base-sha">
+              {{ props.diff.base_sha }}
+            </dd>
+          </div>
+          <div>
+            <dt>head</dt>
+            <dd data-field="head-sha">
+              {{ props.diff.head_sha }}
+            </dd>
+          </div>
+          <div v-if="diffDivergenceText(props.diff) !== null">
+            <dt>分叉状态</dt>
+            <dd
+              class="fd-task-detail__divergence"
+              data-field="diff-divergence"
+            >
+              {{ diffDivergenceText(props.diff) }}
+            </dd>
+          </div>
+        </dl>
+        <p
+          v-if="props.diff.branch_name !== null && props.diff.divergence === DIVERGENCE_DIVERGED"
+          class="fd-task-detail__divergence-hint"
+          data-field="divergence-hint"
+        >
+          上游已分叉，需人工处理。本地处理时先导出
+          <code>{{ divergenceEnvName(props.diff.branch_name) }}</code>，处理完成后再推送。
+        </p>
+        <pre
+          class="fd-task-detail__diff"
+          data-field="diff-text"
+        >{{ diffText(props.diff) }}</pre>
+        <div
+          v-if="props.remotes.length > 0"
+          class="fd-task-detail__remotes"
+          data-group="push-remotes"
+        >
+          <article
+            v-for="remote in props.remotes"
+            :key="remote.remote_id"
+            class="fd-task-detail__remote"
+            :data-remote-id="remote.remote_id"
+          >
+            <span>{{ remote.name }}</span>
+            <span
+              v-if="pushAction(remote) === 'configure'"
+              class="fd-task-detail__remote-hint"
+            >
+              未绑定凭证，请先在项目页代码区添加凭证
+            </span>
+            <span
+              v-else-if="pushAction(remote) === 'diverged'"
+              class="fd-task-detail__remote-hint"
+            >
+              上游已分叉，需人工处理
+              <code
+                v-if="remoteSuggestion(remote) !== null"
+                data-field="remote-suggestion"
+              >{{ remoteSuggestion(remote) }}</code>
+            </span>
+            <button
+              v-else-if="canPush(remote)"
+              class="fd-button fd-button--quiet"
+              type="button"
+              :data-action="`push-${remote.remote_id}`"
+              @click="emit('push', remote.remote_id)"
+            >
+              推送分支
+            </button>
+          </article>
+        </div>
+      </template>
+    </section>
+    <p
+      v-if="props.feedback !== undefined"
+      class="fd-task-detail__diff-feedback"
+      data-field="push-feedback"
+    >
+      {{ props.feedback }}
+    </p>
     <div
-      v-else
       class="fd-task-detail__executions"
       data-group="executions"
     >

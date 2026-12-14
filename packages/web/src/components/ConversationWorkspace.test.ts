@@ -111,17 +111,29 @@ describe('ConversationWorkspace', () => {
         toolEvent(2),
         { seq: 3, kind: 'agent_message', text: '内容是 hello', tool_call: null },
         { seq: 4, kind: 'plan', text: '内部思考', tool_call: null },
+        { seq: 5, kind: 'error', text: '上游连接已断开（transport）', tool_call: null },
+        { seq: 6, kind: 'mystery', text: '', tool_call: null },
+        { seq: 7, kind: 'error', text: '', tool_call: null },
       ],
     })
     const events = wrapper.findAll('.fd-conversation__event')
-    expect(events).toHaveLength(4)
+    expect(events).toHaveLength(7)
     expect(events[0]!.get('.fd-conversation__text').text()).toBe('看一下 a.txt')
     // The tool call is aggregated into one card, with the five elements intact.
     expect(events[1]!.findComponent(ToolCallCard).exists()).toBe(true)
     expect(events[1]!.get('[data-field="duration"]').text()).toBe('500ms')
     expect(events[2]!.get('.fd-conversation__text').text()).toBe('内容是 hello')
-    expect(events[3]!.get('.fd-conversation__unknown').text()).toBe('未渲染事件（plan）')
+    // Unknown kinds keep their raw text; the kind alone must never hide it.
+    expect(events[3]!.get('.fd-conversation__unknown').text()).toBe('内部思考')
     expect(events[3]!.attributes('data-kind')).toBe('plan')
+    // An error event renders its reason in error styling, never as a bare kind.
+    expect(events[4]!.get('.fd-conversation__error').text()).toBe('上游连接已断开（transport）')
+    expect(events[4]!.attributes('data-kind')).toBe('error')
+    // An unknown kind with no text falls back to naming the kind.
+    expect(events[5]!.get('.fd-conversation__unknown').text()).toBe('未渲染事件（mystery）')
+    // An error with no text falls back the same way, in error styling.
+    expect(events[6]!.get('.fd-conversation__error').text()).toBe('未渲染事件（error）')
+    expect(events[6]!.attributes('data-kind')).toBe('error')
   })
 
   it('keeps the composer disabled and hinted when the session cannot send', () => {

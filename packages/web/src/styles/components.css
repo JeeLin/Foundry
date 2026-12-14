@@ -85,6 +85,21 @@ body {
   margin-inline: auto;
 }
 
+/* 非回环访问的明文警告只占一行：它曾无专属样式、在 login grid 里被拉满整行高，
+   把登录卡压到四分之一屏以下。警告可见且不抢首屏主内容。 */
+.external-access-warning {
+  margin-inline: auto;
+  width: fit-content;
+  max-width: 100%;
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border: var(--fd-border-width) solid var(--fd-danger);
+  border-radius: var(--fd-radius-sm);
+  color: var(--fd-danger);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+  text-align: center;
+}
+
 .fd-card {
   border: var(--fd-border-width) solid var(--fd-border);
   border-radius: var(--fd-radius-lg);
@@ -899,7 +914,8 @@ select.fd-input option:disabled {
 }
 
 .fd-siderail__nav-link svg,
-.fd-siderail__chat svg {
+.fd-siderail__chat svg,
+.fd-siderail__theme-toggle svg {
   width: var(--fd-icon-size);
   height: var(--fd-icon-size);
   flex: none;
@@ -1200,12 +1216,15 @@ select.fd-input option:disabled {
 }
 
 /* Conversation workspace: session list, event stream and local permission
-   panel are three columns; the right column collapses first on narrow screens. */
+   panel are three columns; the right column collapses first on narrow screens.
+   The conversation page is a workspace, not a reading column, so it widens
+   past the shared reading width: at a 1080px cap the middle column (the only
+   interactive surface) shrinks to about a quarter of a wide screen. */
 .fd-conversation-page {
   display: grid;
   gap: var(--fd-space-5);
   width: 100%;
-  max-width: var(--fd-content-max);
+  max-width: var(--fd-content-workspace-max);
   margin-inline: auto;
   padding-inline: var(--fd-space-6);
   align-content: start;
@@ -1329,10 +1348,14 @@ select.fd-input option:disabled {
 
 .fd-conversation__session {
   margin: 0;
+  min-width: 0;
+  overflow: hidden;
   color: var(--fd-text-muted);
   font-family: var(--fd-font-mono);
   font-size: var(--fd-font-sm);
   line-height: var(--fd-line-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .fd-conversation__stream {
@@ -1369,6 +1392,19 @@ select.fd-input option:disabled {
   color: var(--fd-text-muted);
   font-size: var(--fd-font-xs);
   line-height: var(--fd-line-xs);
+  white-space: pre-wrap;
+}
+
+/* An error event shows its reason, so a failure is never a bare kind name. */
+.fd-conversation__error {
+  margin: 0;
+  padding: var(--fd-space-2) var(--fd-space-3);
+  border: var(--fd-border-width) solid var(--fd-danger);
+  border-radius: var(--fd-radius-sm);
+  color: var(--fd-danger);
+  font-size: var(--fd-font-xs);
+  line-height: var(--fd-line-xs);
+  white-space: pre-wrap;
 }
 
 .fd-toolcall {

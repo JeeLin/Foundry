@@ -1,5 +1,5 @@
 <script lang="ts">
-export type NavIconName = 'home' | 'conversation' | 'agent'
+export type NavIconName = 'home' | 'conversation' | 'agent' | 'theme'
 </script>
 
 <script setup lang="ts">
@@ -40,6 +40,14 @@ defineProps<{ name: NavIconName }>()
         rx="2"
       />
       <path d="M8 4.5V2.5M6 8h.01M10 8h.01" />
+    </template>
+    <template v-else-if="name === 'theme'">
+      <circle
+        cx="8"
+        cy="8"
+        r="5.5"
+      />
+      <path d="M8 2.5v11M8 2.5a5.5 5.5 0 0 1 0 11z" />
     </template>
   </svg>
 </template>

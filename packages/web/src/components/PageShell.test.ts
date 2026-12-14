@@ -83,6 +83,9 @@ describe('PageShell', () => {
     await shell.get('[data-testid="theme-toggle"]').trigger('click')
     expect(shell.emitted('set-theme')).toEqual([['eye'], ['eye']])
     expect(shell.get('#fd-theme-toggle').text()).toContain('切换主题')
+    // The theme row uses the same NavIcon glyph box as the other rail rows.
+    expect(shell.get('#fd-theme-toggle').find('svg').exists()).toBe(true)
+    expect(shell.get('#fd-theme-toggle').text()).not.toContain('◐')
     expect(nextTheme('eye')).toBe('light')
     expect(nextTheme('light')).toBe('dark')
     expect(nextTheme('dark')).toBe('eye')

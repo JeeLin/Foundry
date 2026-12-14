@@ -65,7 +65,7 @@ describe('design tokens', () => {
     // Shape, motion and metric tokens are theme-independent; only colours are
     // restated, so the guard must not demand a row height in every theme.
     const colourTokens = [...allTokens].filter(
-      (name) => !/^--fd-(font|line|space|radius|border-width|accent-border-width|sidebar|duration|ease|row-height|icon-size|content-max|siderail)/.test(name),
+      (name) => !/^--fd-(font|line|space|radius|border-width|accent-border-width|sidebar|duration|ease|row-height|icon-size|content-max|content-workspace-max|siderail)/.test(name),
     )
     expect(colourTokens.length).toBeGreaterThan(10)
     for (const theme of ['eye', 'light']) {

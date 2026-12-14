@@ -115,7 +115,8 @@ function onThemeToggleClick(): void {
           data-testid="theme-toggle"
           @click="onThemeToggleClick"
         >
-          ◐ 切换主题
+          <NavIcon name="theme" />
+          <span>切换主题</span>
         </button>
         <button
           id="fd-open-help"

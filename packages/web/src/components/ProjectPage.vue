@@ -1,6 +1,27 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { isProjectArchived, type BindingView, type ExecutionView, type ProjectView, type TaskView } from '../api'
+import {
+  isProjectArchived,
+  type BindingView,
+  type CreateCredentialRequest,
+  type CreateRemoteRequest,
+  type ExecutionView,
+  type OutboxEntryView,
+  type ProjectRepoView,
+  type ProjectView,
+  type RemoteView,
+  type RepoCredentialView,
+  type TaskView,
+} from '../api'
+import {
+  canSubmitCredential,
+  canSubmitRemote,
+  credentialSummary,
+  divergenceText,
+  remoteSuggestion,
+  shouldOfferRepoCreate,
+  syncStateHint,
+} from '../code-area'
 import TaskBoard from './TaskBoard.vue'
 
 interface Props {
@@ -12,6 +33,12 @@ interface Props {
   tasks?: TaskView[]
   executions?: ExecutionView[]
   selectedTaskId?: string | null
+  repo?: ProjectRepoView | null
+  remotes?: RemoteView[]
+  credentials?: RepoCredentialView[]
+  outbox?: OutboxEntryView[]
+  codeAreaError?: string
+  codeAreaFeedback?: string
 }
 
 type Mode = 'list' | 'board' | 'new-project' | 'new-task'
@@ -31,6 +58,12 @@ const props = withDefaults(defineProps<Props>(), {
   tasks: () => [],
   executions: () => [],
   selectedTaskId: null,
+  repo: null,
+  remotes: () => [],
+  credentials: () => [],
+  outbox: () => [],
+  codeAreaError: undefined,
+  codeAreaFeedback: undefined,
 })
 
 const emit = defineEmits<{
@@ -46,6 +79,11 @@ const emit = defineEmits<{
   (event: 'retry', taskId: string): void
   (event: 'open-task-detail', taskId: string): void
   (event: 'close-task-detail'): void
+  (event: 'create-repo'): void
+  (event: 'create-credential', value: CreateCredentialRequest): void
+  (event: 'create-remote', value: CreateRemoteRequest): void
+  (event: 'delete-credential', credentialId: string): void
+  (event: 'retry-outbox', outboxId: string): void
 }>()
 
 const mode = ref<Mode>(props.selectedProjectId !== null && props.selectedProjectId !== '' ? 'board' : 'list')
@@ -56,6 +94,15 @@ const taskPrompt = ref('')
 const taskAcceptance = ref('')
 /** Two-step archive confirmation: the first click arms, the second emits. */
 const archiveConfirming = ref(false)
+/** Code-area credential form; the secret leaves the page only on submit. */
+const credentialKind = ref('')
+const credentialUsername = ref('')
+const credentialSecret = ref('')
+/** Code-area remote form; credentialIds are the linked rows to select. */
+const remoteName = ref('')
+const remoteUrl = ref('')
+const remotePolicy = ref('pull')
+const remoteCredentialId = ref('')
 
 watch(
   () => props.selectedProjectId,
@@ -69,6 +116,41 @@ watch(
     }
   },
 )
+
+const codeAreaEnabled = computed(() => selectedProject.value?.has_code === true)
+const showRepoCreate = computed(() => shouldOfferRepoCreate(codeAreaEnabled.value, props.repo))
+
+function submitCredential(): void {
+  if (!canSubmitCredential(credentialKind.value, credentialSecret.value)) {
+    return
+  }
+  emit('create-credential', {
+    kind: credentialKind.value.trim(),
+    username: credentialUsername.value.trim() === '' ? null : credentialUsername.value.trim(),
+    secret: credentialSecret.value,
+  })
+  credentialKind.value = ''
+  credentialUsername.value = ''
+  credentialSecret.value = ''
+}
+
+function submitRemote(): void {
+  if (!canSubmitRemote(remoteName.value, remoteUrl.value, remoteCredentialId.value)) {
+    return
+  }
+  emit('create-remote', {
+    name: remoteName.value.trim(),
+    url: remoteUrl.value.trim(),
+    policy: remotePolicy.value,
+    is_push_default: false,
+    is_pull_default: true,
+    credential_ids: [remoteCredentialId.value],
+  })
+  remoteName.value = ''
+  remoteUrl.value = ''
+  remotePolicy.value = 'pull'
+  remoteCredentialId.value = ''
+}
 
 function onArchiveClick(): void {
   if (!archiveConfirming.value) {
@@ -196,7 +278,7 @@ function backToBoard(): void {
               type="checkbox"
             >
             <span class="fd-project__hint">
-              为项目启用代码区。代码区将在下一阶段提供。
+              为项目启用代码区（Hub 裸仓库与远端绑定）。
             </span>
           </span>
         </label>
@@ -411,6 +493,286 @@ function backToBoard(): void {
         @retry="emit('retry', $event)"
         @demote="emit('demote-task', $event)"
       />
+      <section
+        v-if="codeAreaEnabled"
+        class="fd-project__section fd-project__codearea"
+        data-group="code-area"
+      >
+        <h3 class="fd-project__section-title">
+          代码区
+        </h3>
+        <p
+          v-if="props.codeAreaError !== undefined"
+          class="fd-error"
+          role="alert"
+          data-field="code-area-error"
+        >
+          {{ props.codeAreaError }}
+        </p>
+        <p
+          v-if="props.codeAreaFeedback !== undefined"
+          class="fd-state-line"
+          data-field="code-area-feedback"
+        >
+          {{ props.codeAreaFeedback }}
+        </p>
+        <template v-if="showRepoCreate">
+          <p class="fd-empty">
+            还没有仓库。
+          </p>
+          <button
+            class="fd-button fd-button--primary"
+            type="button"
+            data-action="create-repo"
+            @click="emit('create-repo')"
+          >
+            创建仓库
+          </button>
+        </template>
+        <template v-else-if="props.repo">
+          <p class="fd-project__meta">
+            <span data-field="repo-storage-path">{{ props.repo.storage_path }}</span>
+            · 默认分支 <span data-field="repo-default-branch">{{ props.repo.default_branch }}</span>
+          </p>
+          <div
+            class="fd-project__remotes"
+            data-group="remotes"
+          >
+            <p
+              v-if="props.remotes.length === 0"
+              class="fd-empty"
+            >
+              还没有远端。
+            </p>
+            <article
+              v-for="remote in props.remotes"
+              :key="remote.remote_id"
+              class="fd-card fd-project__card"
+              :data-remote-id="remote.remote_id"
+            >
+              <div class="fd-project__card-main">
+                <strong class="fd-project__name">{{ remote.name }}</strong>
+                <span class="fd-project__meta">
+                  {{ remote.url }} · 策略 {{ remote.policy }}
+                </span>
+                <span
+                  v-if="divergenceText(remote) !== null"
+                  class="fd-project__meta"
+                >
+                  {{ divergenceText(remote) }}
+                </span>
+                <code
+                  v-if="remoteSuggestion(remote) !== null"
+                  class="fd-project__meta"
+                  data-field="remote-suggestion"
+                >{{ remoteSuggestion(remote) }}</code>
+              </div>
+            </article>
+          </div>
+          <div
+            class="fd-project__credentials"
+            data-group="credentials"
+          >
+            <div
+              v-for="credential in props.credentials"
+              :key="credential.credential_id"
+              class="fd-project__meta"
+              :data-credential-id="credential.credential_id"
+            >
+              <span>{{ credentialSummary(credential) }}</span>
+              <button
+                class="fd-button fd-button--quiet"
+                type="button"
+                :data-action="`delete-credential-${credential.credential_id}`"
+                @click="emit('delete-credential', credential.credential_id)"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+          <form
+            class="fd-card fd-project__form"
+            data-field="create-credential"
+            @submit.prevent="submitCredential"
+          >
+            <h4 class="fd-project__section-title">
+              添加凭证
+            </h4>
+            <label
+              class="fd-field"
+              for="fd-credential-kind"
+            >
+              <span class="fd-label">类型</span>
+              <select
+                id="fd-credential-kind"
+                v-model="credentialKind"
+                class="fd-input"
+                required
+              >
+                <option
+                  value=""
+                  disabled
+                >选择类型</option>
+                <option value="ssh_key">ssh_key</option>
+                <option value="basic">basic</option>
+                <option value="token">token</option>
+              </select>
+            </label>
+            <label
+              class="fd-field"
+              for="fd-credential-username"
+            >
+              <span class="fd-label">用户名</span>
+              <input
+                id="fd-credential-username"
+                v-model="credentialUsername"
+                class="fd-input"
+                type="text"
+                placeholder="可选"
+              >
+            </label>
+            <label
+              class="fd-field"
+              for="fd-credential-secret"
+            >
+              <span class="fd-label">私钥 / 令牌</span>
+              <input
+                id="fd-credential-secret"
+                v-model="credentialSecret"
+                class="fd-input"
+                type="password"
+                required
+              >
+            </label>
+            <div class="fd-project__form-actions">
+              <button
+                class="fd-button fd-button--primary"
+                type="submit"
+                :disabled="props.loading || !canSubmitCredential(credentialKind, credentialSecret)"
+              >
+                保存凭证
+              </button>
+            </div>
+          </form>
+          <form
+            class="fd-card fd-project__form"
+            data-field="create-remote"
+            @submit.prevent="submitRemote"
+          >
+            <h4 class="fd-project__section-title">
+              绑定远端
+            </h4>
+            <label
+              class="fd-field"
+              for="fd-remote-name"
+            >
+              <span class="fd-label">名称</span>
+              <input
+                id="fd-remote-name"
+                v-model="remoteName"
+                class="fd-input"
+                type="text"
+                required
+                placeholder="例如：origin"
+              >
+            </label>
+            <label
+              class="fd-field"
+              for="fd-remote-url"
+            >
+              <span class="fd-label">地址</span>
+              <input
+                id="fd-remote-url"
+                v-model="remoteUrl"
+                class="fd-input"
+                type="text"
+                required
+                placeholder="例如：git@example.com:acme/widgets.git"
+              >
+            </label>
+            <label
+              class="fd-field"
+              for="fd-remote-policy"
+            >
+              <span class="fd-label">策略</span>
+              <select
+                id="fd-remote-policy"
+                v-model="remotePolicy"
+                class="fd-input"
+                required
+              >
+                <option value="pull">pull</option>
+                <option value="push">push</option>
+                <option value="push_pull">push_pull</option>
+              </select>
+            </label>
+            <label
+              class="fd-field"
+              for="fd-remote-credential"
+            >
+              <span class="fd-label">凭证</span>
+              <select
+                id="fd-remote-credential"
+                v-model="remoteCredentialId"
+                class="fd-input"
+                required
+              >
+                <option
+                  value=""
+                  disabled
+                >选择凭证</option>
+                <option
+                  v-for="credential in props.credentials"
+                  :key="credential.credential_id"
+                  :value="credential.credential_id"
+                >
+                  {{ credentialSummary(credential) }}
+                </option>
+              </select>
+            </label>
+            <div class="fd-project__form-actions">
+              <button
+                class="fd-button fd-button--primary"
+                type="submit"
+                :disabled="props.loading || !canSubmitRemote(remoteName, remoteUrl, remoteCredentialId)"
+              >
+                绑定远端
+              </button>
+            </div>
+          </form>
+          <div
+            class="fd-project__outbox"
+            data-group="outbox"
+          >
+            <h4 class="fd-project__section-title">
+              同步队列
+            </h4>
+            <p
+              v-if="props.outbox.length === 0"
+              class="fd-empty"
+            >
+              队列为空。
+            </p>
+            <div
+              v-for="entry in props.outbox"
+              :key="entry.outbox_id"
+              class="fd-project__meta"
+              :data-outbox-id="entry.outbox_id"
+            >
+              <span>{{ entry.kind }} · {{ syncStateHint(entry) }}</span>
+              <button
+                v-if="entry.state === 'failed'"
+                class="fd-button fd-button--quiet"
+                type="button"
+                :data-action="`retry-outbox-${entry.outbox_id}`"
+                @click="emit('retry-outbox', entry.outbox_id)"
+              >
+                重试
+              </button>
+            </div>
+          </div>
+        </template>
+      </section>
       <template v-if="$slots.detail !== undefined && props.selectedTaskId !== null && props.selectedTaskId !== undefined">
         <div
           class="fd-task-drawer-backdrop"

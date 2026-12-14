@@ -80,6 +80,7 @@
   --fd-sidebar-width: 240px;
   /* Content is read in a column, not stretched across a 4K monitor. */
   --fd-content-max: 1080px;
+  --fd-content-workspace-max: 1680px;
 
   /* motion — zeroed under prefers-reduced-motion below */
   --fd-duration-fast: 120ms;
