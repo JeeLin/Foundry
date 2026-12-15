@@ -644,12 +644,13 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    // MIRROR: probe↔wire 测试基建镜像对（第3轮修复）。本文件与 wire.rs 的
+    // MIRROR: probe↔wire 测试基建镜像对（第3轮修复，第4轮收口）。本文件与 wire.rs 的
     // script_name/windows_script_body/cmd_fixture_body/script_body、
-    // ScanTmp（含 NEXT_TMP 与 Drop）、READY_RESPONSE 为逐字节镜像双份；改
-    // 任一侧必同步另一侧（check.sh C9 差分门禁自动校验，见 scripts/check.sh
+    // make_script_executable（PermissionsExt 引入行除外，归一化比对）、
+    // ScanTmp（含 NEXT_TMP、fn path 与 impl Drop）、READY_RESPONSE 为逐字节镜像
+    // 双份；改任一侧必同步另一侧（check.sh C9 差分门禁自动校验，见 scripts/check.sh
     // check_c9）。wire 专有 interactive_script_body + write_interactive_script
-    // 不在本镜像内。probe 侧两条常绿直测为唯一常绿覆盖入口。
+    // 不在本镜像内。两条常绿直测两侧各一份。
     #[cfg(unix)]
     fn make_script_executable(path: &std::path::Path) {
         let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
