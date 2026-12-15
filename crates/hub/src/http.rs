@@ -15,9 +15,9 @@ use axum::extract::ws::{
     rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
 };
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{self, StatusCode};
+use axum::http::{self, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,10 @@ use protocol::NODE_UPDATE_SHA256_FROM_HEADER;
 mod profiles;
 mod resources;
 
+/// `X-Forwarded-Proto` set by a trusted reverse proxy when the client-facing
+/// hop is HTTPS. Only this signal drives the session cookie `Secure` flag.
+const FORWARDED_PROTO_HEADER: &str = "x-forwarded-proto";
+const FORWARDED_PROTO_HTTPS: &str = "https";
 const SESSION_COOKIE: &str = "fd_session";
 /// Nodes connect to `protocol::DEFAULT_HUB_BIND` (unless `FDHUB_BIND`
 /// overrides it) and upgrade the root path, so `/` stays authoritative.
@@ -338,6 +342,17 @@ struct ProjectPayload {
     status: String,
     created_at: i64,
     archived_at: Option<i64>,
+}
+
+/// Partial update for a pending task's device/agent allow-lists. Each field
+/// is `Option`: an absent key leaves that list unchanged, an explicit empty
+/// array clears it, and a non-empty array replaces it.
+#[derive(Deserialize)]
+struct TaskAllowListUpdate {
+    #[serde(default)]
+    allowed_node_ids: Option<Vec<String>>,
+    #[serde(default)]
+    allowed_agent_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -685,6 +700,7 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
             "/api/projects/{project_id}/bindings",
             get(project_bindings).post(create_binding),
         )
+        .route("/api/tasks/{task_id}", patch(update_task_allow_lists))
         .route("/api/tasks/{task_id}/assign", post(assign_task))
         .route("/api/tasks/{task_id}/retry", post(retry_task))
         .route("/api/tasks/{task_id}/executions", get(task_executions))
@@ -926,6 +942,7 @@ async fn node_binary(Query(query): Query<NodeBinaryQuery>) -> Response {
 
 async fn setup(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    headers: HeaderMap,
     cookies: Cookies,
     Json(request): Json<SetupRequest>,
 ) -> Response {
@@ -933,21 +950,23 @@ async fn setup(
     let result = auth_result(state.auth.lock(), |auth| {
         auth.setup(&request.token, &request.password, now)
     });
-    finish_auth(result, &cookies)
+    finish_auth(result, &cookies, request_wants_secure(&headers))
 }
 
 async fn login(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    headers: HeaderMap,
     cookies: Cookies,
     Json(request): Json<LoginRequest>,
 ) -> Response {
     let now = now_or_return!(&state);
     let result = auth_result(state.auth.lock(), |auth| auth.login(&request.password, now));
-    finish_auth(result, &cookies)
+    finish_auth(result, &cookies, request_wants_secure(&headers))
 }
 
 async fn logout(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    headers: HeaderMap,
     cookies: Cookies,
 ) -> Response {
     // Same shape as `me`: no session cookie means the caller is not signed
@@ -959,7 +978,7 @@ async fn logout(
     };
     match result {
         Ok(()) => {
-            cookies.remove(session_cookie(""));
+            cookies.remove(session_cookie("", request_wants_secure(&headers)));
             StatusCode::OK.into_response()
         }
         Err(response) => *response,
@@ -968,6 +987,7 @@ async fn logout(
 
 async fn change_password(
     State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    headers: HeaderMap,
     cookies: Cookies,
     Json(request): Json<PasswordRequest>,
 ) -> Response {
@@ -975,13 +995,17 @@ async fn change_password(
     let result = auth_result(state.auth.lock(), |auth| {
         auth.change_password(&request.current_password, &request.new_password, now)
     });
-    finish_auth(result, &cookies)
+    finish_auth(result, &cookies, request_wants_secure(&headers))
 }
 
-fn finish_auth(result: Result<Option<String>, HttpError>, cookies: &Cookies) -> Response {
+fn finish_auth(
+    result: Result<Option<String>, HttpError>,
+    cookies: &Cookies,
+    secure: bool,
+) -> Response {
     match result {
         Ok(Some(token)) => {
-            add_session_cookie(cookies, &token);
+            add_session_cookie(cookies, &token, secure);
             StatusCode::OK.into_response()
         }
         Ok(None) => unauthorized(),
@@ -1490,6 +1514,63 @@ fn require_task_project_id(task: &Session) -> Result<String, HttpError> {
     task.project_id
         .clone()
         .ok_or_else(|| Box::new(json_error(StatusCode::CONFLICT, PROJECT_MISSING)))
+}
+
+/// Outcome of a pending-task allow-list update, kept distinct so the handler
+/// maps each storage state to its HTTP status instead of guessing.
+enum TaskAllowListOutcome {
+    Updated(Box<Session>),
+    NotFound,
+    NotPending,
+}
+
+/// Replace a pending task's device/agent allow-lists. Only a `pending` task
+/// may be retargeted: once assigned (queued/running/review/done/failed) the
+/// placement is fixed, so any other state is a 409. An absent field leaves
+/// that list untouched; an explicit empty array clears it to `"[]"` (the
+/// scheduler will then refuse the task with `NODE_ALLOWLIST_EMPTY`, exactly
+/// as a task created with an empty list behaves).
+async fn update_task_allow_lists(
+    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
+    Path(task_id): Path<String>,
+    cookies: Cookies,
+    Json(request): Json<TaskAllowListUpdate>,
+) -> Response {
+    let now = now_or_return!(&state);
+    if let Err(response) = require_session(&state, &cookies, now) {
+        return *response;
+    }
+    let result = with_storage(
+        state.storage.lock(),
+        |storage| -> Result<TaskAllowListOutcome, StorageError> {
+            let Some(mut task) = load_task(storage, &task_id)? else {
+                return Ok(TaskAllowListOutcome::NotFound);
+            };
+            if task.state.as_deref() != Some(protocol::vocabulary::TASK_STATE_PENDING) {
+                return Ok(TaskAllowListOutcome::NotPending);
+            }
+            if let Some(node_ids) = request.allowed_node_ids {
+                task.allowed_node_ids_json = Some(string_list_json(node_ids));
+            }
+            if let Some(agent_ids) = request.allowed_agent_ids {
+                task.allowed_agent_ids_json = Some(string_list_json(agent_ids));
+            }
+            task.updated_at = Some(now);
+            if !storage.update_session(&task)? {
+                return Ok(TaskAllowListOutcome::NotFound);
+            }
+            Ok(TaskAllowListOutcome::Updated(Box::new(task)))
+        },
+        storage_error,
+    );
+    match result {
+        Ok(TaskAllowListOutcome::Updated(task)) => Json(task_payload(*task)).into_response(),
+        Ok(TaskAllowListOutcome::NotFound) => json_error(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
+        Ok(TaskAllowListOutcome::NotPending) => {
+            json_error(StatusCode::CONFLICT, TASK_STATE_INVALID)
+        }
+        Err(response) => *response,
+    }
 }
 
 /// Queue one pending task on the first whitelist candidate and notify that
@@ -3541,21 +3622,34 @@ fn finish_registration(
     }
 }
 
-/// The Hub never terminates TLS or observes HTTPS: TLS is owned by an external
-/// reverse proxy. The cookie is therefore always plain HTTP, and `Secure` is
-/// deliberately off for both loopback and externally bound deployments.
-fn session_cookie(value: &str) -> Cookie<'static> {
+/// Whether a trusted reverse proxy has told this plaintext-facing Hub that
+/// the client-facing hop is HTTPS. Only the first `X-Forwarded-Proto` value
+/// is read (trimmed, lowercased); a direct HTTP request carries no such
+/// header and stays `false`. TLS termination and HSTS remain deployment-side
+/// concerns — this only mirrors the proxy's signal onto the session cookie.
+fn request_wants_secure(headers: &HeaderMap) -> bool {
+    headers
+        .get(FORWARDED_PROTO_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(FORWARDED_PROTO_HTTPS))
+}
+
+/// Build the session cookie. `Secure` is on only when a trusted reverse
+/// proxy signals HTTPS via `X-Forwarded-Proto: https` (see
+/// [`request_wants_secure`]); plain HTTP loopback and direct deployments
+/// keep it off so the cookie still works without TLS.
+fn session_cookie(value: &str, secure: bool) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE, value.to_owned()))
         .max_age(Duration::seconds(crate::SESSION_TTL_MS / 1000))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
-        .secure(false)
+        .secure(secure)
         .build()
 }
 
-fn add_session_cookie(cookies: &Cookies, token: &str) {
-    cookies.add(session_cookie(token));
+fn add_session_cookie(cookies: &Cookies, token: &str, secure: bool) {
+    cookies.add(session_cookie(token, secure));
 }
 
 fn cookie_value(cookies: &Cookies) -> Option<String> {

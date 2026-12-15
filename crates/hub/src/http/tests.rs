@@ -595,10 +595,26 @@ async fn send_request(
     body: &str,
     cookie: Option<&str>,
 ) -> Response {
+    send_request_with_headers(app, method, uri, body, cookie, &[]).await
+}
+
+/// Like [`send_request`] but with caller-set headers (e.g. a reverse-proxy
+/// `X-Forwarded-Proto`) so the trust-signal branches are exercised for real.
+async fn send_request_with_headers(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: &str,
+    cookie: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Response {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, *value);
+    }
     if let Some(cookie) = cookie {
         builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"));
     }
@@ -1724,11 +1740,186 @@ async fn production_state_constructor_uses_real_clock() {
 }
 
 #[test]
-fn session_cookie_never_sets_secure() {
-    let cookie = session_cookie("token").to_string();
-    assert!(cookie.starts_with(SESSION_COOKIE));
-    assert!(cookie.contains("HttpOnly"));
-    assert!(!cookie.contains("Secure"));
+fn session_cookie_secure_follows_forwarded_proto_signal() {
+    let plain = session_cookie("token", false).to_string();
+    assert!(plain.starts_with(SESSION_COOKIE));
+    assert!(plain.contains("HttpOnly"));
+    assert!(
+        !plain.contains("Secure"),
+        "direct HTTP must not set Secure: {plain}"
+    );
+
+    let proxied = session_cookie("token", true).to_string();
+    assert!(proxied.starts_with(SESSION_COOKIE));
+    assert!(proxied.contains("HttpOnly"));
+    assert!(
+        proxied.contains("Secure"),
+        "proxy-signalled HTTPS must set Secure: {proxied}"
+    );
+
+    // The signal reader itself: only the first X-Forwarded-Proto value,
+    // trimmed and case-insensitive, counts as HTTPS.
+    let mut headers = axum::http::HeaderMap::new();
+    assert!(!request_wants_secure(&headers));
+    headers.insert(
+        FORWARDED_PROTO_HEADER,
+        "https".parse().expect("header value"),
+    );
+    assert!(request_wants_secure(&headers));
+    headers.insert(
+        FORWARDED_PROTO_HEADER,
+        " HTTPS ".parse().expect("header value"),
+    );
+    assert!(request_wants_secure(&headers));
+    headers.insert(
+        FORWARDED_PROTO_HEADER,
+        "http".parse().expect("header value"),
+    );
+    assert!(!request_wants_secure(&headers));
+}
+
+#[tokio::test]
+async fn patch_task_allow_lists_updates_pending_task_and_guards_state() {
+    let (fixture, session) = signed_in_fixture().await;
+    insert_project_row(&fixture, &sample_project("project-allowlist"));
+    let mut task = sample_task_session("project-allowlist", "task-allowlist");
+    task.created_at = 1_700_000_000_000;
+    task.updated_at = Some(1_700_000_000_000);
+    insert_task_session(&fixture, &task);
+
+    // Happy path: both lists replaced, updated_at advances past created_at.
+    let response = fixture
+        .request(
+            Method::PATCH,
+            "/api/tasks/task-allowlist",
+            r#"{"allowed_node_ids":["node-1","node-2"],"allowed_agent_ids":["dsh"]}"#,
+            Some(&session),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["allowed_node_ids_json"], "[\"node-1\",\"node-2\"]");
+    assert_eq!(body["allowed_agent_ids_json"], "[\"dsh\"]");
+    assert!(
+        body["updated_at"].as_i64().expect("updated_at") > 1_700_000_000_000,
+        "PATCH must advance updated_at: {body}"
+    );
+
+    // Read back through GET tasks: the stored lists match what PATCH wrote.
+    let response = fixture
+        .request(
+            Method::GET,
+            "/api/projects/project-allowlist/tasks",
+            "",
+            Some(&session),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let stored = body["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .find(|entry| entry["task_id"] == "task-allowlist")
+        .expect("task in list");
+    assert_eq!(stored["allowed_node_ids_json"], "[\"node-1\",\"node-2\"]");
+    assert_eq!(stored["allowed_agent_ids_json"], "[\"dsh\"]");
+
+    // Missing field leaves that list untouched; explicit empty clears it.
+    let response = fixture
+        .request(
+            Method::PATCH,
+            "/api/tasks/task-allowlist",
+            r#"{"allowed_agent_ids":[]}"#,
+            Some(&session),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["allowed_node_ids_json"], "[\"node-1\",\"node-2\"]");
+    assert_eq!(body["allowed_agent_ids_json"], "[]");
+
+    // Empty body changes nothing.
+    let response = fixture
+        .request(
+            Method::PATCH,
+            "/api/tasks/task-allowlist",
+            "{}",
+            Some(&session),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["allowed_node_ids_json"], "[\"node-1\",\"node-2\"]");
+    assert_eq!(body["allowed_agent_ids_json"], "[]");
+
+    // Unknown task is a 404 with the shared task-not-found text.
+    let response = fixture
+        .request(
+            Method::PATCH,
+            "/api/tasks/task-unknown",
+            r#"{"allowed_node_ids":["node-1"]}"#,
+            Some(&session),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(response).await["error"], TASK_NOT_FOUND);
+
+    // A non-pending task refuses the retarget with 409.
+    insert_task_session(
+        &fixture,
+        &Session {
+            state: Some(protocol::vocabulary::TASK_STATE_RUNNING.to_owned()),
+            ..sample_task_session("project-allowlist", "task-running")
+        },
+    );
+    let response = fixture
+        .request(
+            Method::PATCH,
+            "/api/tasks/task-running",
+            r#"{"allowed_node_ids":["node-9"]}"#,
+            Some(&session),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["error"], TASK_STATE_INVALID);
+}
+
+#[tokio::test]
+async fn login_cookie_secure_follows_forwarded_proto() {
+    let fixture = fixture();
+    let body = serde_json::json!({ "token": fixture.setup_token, "password": "pw" }).to_string();
+    let response = fixture
+        .request(Method::POST, "/api/setup", &body, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = serde_json::json!({ "password": "pw" }).to_string();
+    let response = fixture
+        .request(Method::POST, "/api/login", &body, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !cookie_header(&response).contains("Secure"),
+        "direct login must stay plain: {}",
+        cookie_header(&response)
+    );
+
+    let response = send_request_with_headers(
+        &fixture.app,
+        Method::POST,
+        "/api/login",
+        &body,
+        None,
+        &[(FORWARDED_PROTO_HEADER, "https")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        cookie_header(&response).contains("Secure"),
+        "proxied HTTPS login must set Secure: {}",
+        cookie_header(&response)
+    );
 }
 
 #[tokio::test]
