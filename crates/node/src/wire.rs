@@ -429,7 +429,7 @@ where
             Ok(())
         }
         Command::SessionPrompt { session_id, text } => {
-            if let Err(error) = sessions.prompt(&session_id, &text) {
+            if let Err(error) = sessions.begin_prompt(&session_id, &text) {
                 sessions.record_failure(&session_id, &error);
             }
             Ok(())
@@ -559,6 +559,11 @@ where
     let mut tasks = task::TaskRunner::new(task::SessionTaskExecutor);
     loop {
         tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                // Streamed session events must leave promptly, not only on
+                // the next heartbeat (which can be minutes apart).
+                flush_sessions(stream, &mut sessions).await?;
+            }
             inbound = stream.next() => {
                 let frame = inbound_step(inbound)?;
                 handle_inbound_command(
@@ -1940,6 +1945,7 @@ done
   case "$line" in
     *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}}' ;;
     *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-1"}}' ;;
+    *'"session/prompt"'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agent-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}' ; sleep 0.05; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}' ;;
     *'"id":3'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}' ;;
     *'"session/cancel"'*) ;;
   esac

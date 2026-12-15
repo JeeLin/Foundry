@@ -953,6 +953,15 @@ fn collect_agent_text(sessions: &mut SessionManager, session_id: &str) -> String
                     parts.push(text);
                 }
             }
+            // Since the kind now mirrors the ACP `sessionUpdate`
+            // discriminator, real agent chunks arrive as
+            // `agent_message_chunk`; accepting both keeps legacy events
+            // working.
+            if kind == "agent_message_chunk" {
+                if let Some(text) = agent_text_from_payload(&payload_json) {
+                    parts.push(text);
+                }
+            }
         }
     }
     parts.join("")

@@ -22,14 +22,17 @@ use acp::{
 };
 use protocol::Command;
 
-use crate::{find_bin, path_env, sanitized_environment, INITIALIZE_TIMEOUT};
+use crate::{find_bin, launch_args_for_bin, path_env, sanitized_environment, INITIALIZE_TIMEOUT};
 
 /// Grace period between SIGTERM and SIGKILL during session close.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// Budget for a single `session/prompt` response. A real agent turn routinely
 /// outlasts the 2s initialize handshake, so prompts need their own timeout.
-pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Real agent turns (reading files, running tools, drafting a long answer)
+/// routinely run for minutes, and a 30s cap turned slow replies into
+/// spurious `Failed` states. Ten minutes still bounds a wedged agent.
+pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Reserved JSON-RPC id for `session/list` requests issued on an existing
 /// session. Keeping it distinct from `next_id` avoids colliding with an
@@ -124,10 +127,26 @@ impl SessionState {
 /// elements (`name`, `raw_input`, `raw_output`, `fd_started_at`,
 /// `fd_finished_at`) verbatim in `payload_json`.
 pub fn project_notification(update: &SessionEventKind) -> UnsequencedEvent {
-    let (kind, fd_started_at, fd_finished_at) = match update {
-        SessionEventKind::Text(_) => ("text", None, None),
-        SessionEventKind::ToolCall(call) => ("tool_call", call.fd_started_at, call.fd_finished_at),
-        SessionEventKind::Unknown(_) => ("unknown", None, None),
+    // The Hub kind is the ACP `sessionUpdate` discriminator itself, so the
+    // web layer can dispatch on the same values it renders. Tool calls
+    // keep their `fd_*` stamps as projected columns; text without a
+    // discriminator (legacy fixtures) keeps the plain `text` kind.
+    let kind = match update {
+        SessionEventKind::Text(value) => value
+            .get("sessionUpdate")
+            .and_then(|discriminator| discriminator.as_str())
+            .unwrap_or("text")
+            .to_owned(),
+        SessionEventKind::ToolCall(call) => call.session_update.clone(),
+        SessionEventKind::Unknown(value) => value
+            .get("sessionUpdate")
+            .and_then(|discriminator| discriminator.as_str())
+            .unwrap_or("unknown")
+            .to_owned(),
+    };
+    let (fd_started_at, fd_finished_at) = match update {
+        SessionEventKind::ToolCall(call) => (call.fd_started_at, call.fd_finished_at),
+        SessionEventKind::Text(_) | SessionEventKind::Unknown(_) => (None, None),
     };
     // Every variant is a serde_json::Value plus Option<i64>; Value's Serialize
     // never fails, so a fallible Result would only add an unreachable branch.
@@ -135,7 +154,7 @@ pub fn project_notification(update: &SessionEventKind) -> UnsequencedEvent {
         .unwrap_or(serde_json::Value::Null)
         .to_string();
     UnsequencedEvent {
-        kind: kind.to_owned(),
+        kind,
         payload_json,
         fd_started_at,
         fd_finished_at,
@@ -145,8 +164,9 @@ pub fn project_notification(update: &SessionEventKind) -> UnsequencedEvent {
 /// Classify one raw agent JSON-RPC line.
 ///
 /// Returns `(permission_request, notification)`: a `session/request_permission`
-/// request is answered locally, a `session_notification` becomes an event,
-/// and every other line is ignored here (responses are routed separately).
+/// request is answered locally, a `session/update` (or legacy
+/// `session_notification`) becomes an event, and every other line is ignored
+/// here (responses are routed separately).
 type ParsedAgentLine = (
     Option<(i64, RequestPermissionParams)>,
     Option<SessionEventKind>,
@@ -164,7 +184,7 @@ pub fn parse_agent_line(line: &str) -> Result<ParsedAgentLine, SessionError> {
         .cloned()
         .unwrap_or_else(|| serde_json::Value::Null);
     match method {
-        "session_notification" => {
+        "session/update" | "session_notification" => {
             let notification: SessionNotification = serde_json::from_value(params_value)
                 .map_err(|error| SessionError::Protocol(format!("bad notification: {error}")))?;
             Ok((None, Some(notification.update)))
@@ -191,6 +211,13 @@ fn protocol_error(error: impl std::fmt::Display) -> SessionError {
     SessionError::Protocol(error.to_string())
 }
 
+/// Wrap a validated initialize result back into the `{"result": …}`
+/// envelope shape the generic request path returns, so callers keep doing
+/// their usual `result` extraction.
+fn result_envelope(result: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "result": result })
+}
+
 /// Default local policy: select the first offered option, or cancel when no
 /// option is offered. No Hub state is consulted.
 fn default_policy(params: &RequestPermissionParams) -> RequestPermissionResult {
@@ -204,12 +231,26 @@ fn default_policy(params: &RequestPermissionParams) -> RequestPermissionResult {
     }
 }
 
+/// An in-flight `session/prompt` waiting for its JSON-RPC response. The
+/// wire loop stays free to flush notifications while the agent streams, so
+/// only `(id, deadline)` is tracked here and completion is detected by
+/// [`SessionManager::poll`].
+struct PendingPrompt {
+    request_id: i64,
+    deadline: Instant,
+}
+
 struct ActiveSession {
     agent_session_id: String,
     child: Child,
     stdin: StdinHandle,
     responses: Receiver<(i64, String)>,
     next_id: i64,
+    pending_prompt: Option<PendingPrompt>,
+    /// Outcome of the most recent prompt turn, consumed by the blocking
+    /// [`SessionManager::prompt`] wrapper. The wire loop ignores it (the
+    /// resulting frames are already queued by `poll`).
+    prompt_outcome: Option<Result<(), SessionError>>,
 }
 
 type StdinHandle = Arc<Mutex<dyn Write + Send>>;
@@ -232,6 +273,16 @@ impl ActiveSession {
         params: &serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, SessionError> {
+        // The blocking entry points (handshake, synchronous prompt) run
+        // with no prompt in flight, but a `session/list` issued &self-style
+        // during a streaming turn must not hijack the prompt's reply slot:
+        // the channel is FIFO per session, so collecting replies here would
+        // steal the prompt response. Guarding keeps the invariant explicit.
+        if self.pending_prompt.is_some() {
+            return Err(SessionError::Protocol(format!(
+                "{method} cannot be issued while a prompt is in flight"
+            )));
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.send_request_with_id(method, params, id, timeout)
@@ -262,7 +313,80 @@ impl ActiveSession {
                 "{method} response id {reply_id} != {id}"
             )));
         }
-        decode_response_with_id::<serde_json::Value>(&reply, id).map_err(protocol_error)
+        self.decode_call_result(method, id, reply)
+    }
+
+    fn decode_call_result(
+        &self,
+        method: &str,
+        id: i64,
+        reply: String,
+    ) -> Result<serde_json::Value, SessionError> {
+        match method {
+            // Real agents omit optional initialize fields (e.g.
+            // `agentCapabilities.auth`), so the result must go through the
+            // schema-validated decoder; on success the whole envelope is
+            // re-wrapped so callers keep the same `result` extraction.
+            "initialize" => acp::decode_initialize_value_for_id(
+                serde_json::from_str::<serde_json::Value>(&reply).map_err(protocol_error)?,
+                id,
+            )
+            .map(|init| {
+                let result_value = serde_json::to_value(&init).unwrap_or(serde_json::Value::Null);
+                result_envelope(&result_value)
+            })
+            .map_err(protocol_error),
+            _ => decode_response_with_id::<serde_json::Value>(&reply, id).map_err(protocol_error),
+        }
+    }
+
+    /// Write `session/prompt` without blocking and record it as pending.
+    /// The reader thread keeps streaming `session/update` notifications;
+    /// [`SessionManager::poll`] detects the response and completes the turn.
+    fn begin_request(
+        &mut self,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<i64, SessionError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = encode_request_line(method, params, id).map_err(protocol_error)?;
+        let mut request = line;
+        request.push('\n');
+        self.write_line(&request)?;
+        Ok(id)
+    }
+
+    /// Non-blocking completion check for the pending prompt. `Ok(Some)`
+    /// means the turn finished (`Err` carries the failure to report); the
+    /// deadline is enforced by the caller.
+    fn take_prompt_result(
+        &mut self,
+        method: &str,
+    ) -> Result<Option<Result<serde_json::Value, SessionError>>, SessionError> {
+        let pending = match &self.pending_prompt {
+            Some(pending) => pending,
+            None => return Ok(None),
+        };
+        match self.responses.try_recv() {
+            Ok((reply_id, reply)) => {
+                let request_id = pending.request_id;
+                self.pending_prompt = None;
+                if reply_id != request_id {
+                    return Ok(Some(Err(SessionError::Protocol(format!(
+                        "{method} response id {reply_id} != {request_id}"
+                    )))));
+                }
+                Ok(Some(self.decode_call_result(method, request_id, reply)))
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_prompt = None;
+                Ok(Some(Err(SessionError::Protocol(format!(
+                    "{method} response channel closed"
+                )))))
+            }
+        }
     }
 
     fn send_notification(
@@ -356,6 +480,8 @@ impl SessionManager {
             stdin,
             responses: responses_rx,
             next_id: 1,
+            pending_prompt: None,
+            prompt_outcome: None,
         };
         let init_params = serde_json::to_value(InitializeParams::new()).map_err(protocol_error)?;
         let init_value = match session.send_request("initialize", &init_params, INITIALIZE_TIMEOUT)
@@ -363,7 +489,11 @@ impl SessionManager {
             Ok(value) => value,
             Err(error) => return fail_session(&mut session.child, error),
         };
-        let init: acp::InitializeResult = match serde_json::from_value(init_value) {
+        let init_result = init_value
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let init: acp::InitializeResult = match serde_json::from_value(init_result) {
             Ok(init) => init,
             Err(error) => {
                 return fail_session(
@@ -542,23 +672,77 @@ impl SessionManager {
         Ok(hub_session_id)
     }
 
-    /// Send one prompt and wait for its ACP result.
-    pub fn prompt(&mut self, hub_session_id: &str, text: &str) -> Result<(), SessionError> {
-        if !self.sessions.contains_key(hub_session_id) {
-            return Err(SessionError::Unknown(hub_session_id.to_owned()));
-        }
-        self.push_state(hub_session_id, SessionState::Running);
+    /// Start one prompt turn without blocking: write `session/prompt`,
+    /// mark the session Running, and let [`poll`](Self::poll) complete the
+    /// turn when the response arrives. Streamed agent notifications keep
+    /// flowing to the Hub in the meantime. A second begin while a turn is
+    /// in flight is a Protocol error so user input cannot interleave.
+    pub fn begin_prompt(&mut self, hub_session_id: &str, text: &str) -> Result<(), SessionError> {
         let session = self
             .sessions
             .get_mut(hub_session_id)
             .ok_or_else(|| SessionError::Unknown(hub_session_id.to_owned()))?;
+        if session.pending_prompt.is_some() {
+            return Err(SessionError::Protocol(format!(
+                "session {hub_session_id} already has a prompt in flight"
+            )));
+        }
         let params = SessionPromptParams {
             session_id: session.agent_session_id.clone(),
             prompt: vec![serde_json::json!({"type": "text", "text": text})],
             meta: None,
         };
         let value = serde_json::to_value(&params).map_err(protocol_error)?;
-        let result_value = session.send_request("session/prompt", &value, PROMPT_TIMEOUT)?;
+        let request_id = session.begin_request("session/prompt", &value)?;
+        session.pending_prompt = Some(PendingPrompt {
+            request_id,
+            deadline: Instant::now() + PROMPT_TIMEOUT,
+        });
+        self.push_state(hub_session_id, SessionState::Running);
+        Ok(())
+    }
+
+    /// Send one prompt and wait for its ACP result (blocking form for the
+    /// task executor, which needs the collected text before reporting).
+    pub fn prompt(&mut self, hub_session_id: &str, text: &str) -> Result<(), SessionError> {
+        if !self.sessions.contains_key(hub_session_id) {
+            return Err(SessionError::Unknown(hub_session_id.to_owned()));
+        }
+        self.begin_prompt(hub_session_id, text)?;
+        let deadline = Instant::now() + PROMPT_TIMEOUT;
+        loop {
+            self.poll();
+            let Some(session) = self.sessions.get_mut(hub_session_id) else {
+                return Err(SessionError::Unknown(hub_session_id.to_owned()));
+            };
+            if let Some(outcome) = session.prompt_outcome.take() {
+                return outcome;
+            }
+            if session.pending_prompt.is_none() {
+                // `poll` settled the turn without recording an outcome
+                // (the in-flight prompt was answered by a path that does
+                // not fill one in); treat the bare completion as success.
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                if let Some(session) = self.sessions.get_mut(hub_session_id) {
+                    session.pending_prompt = None;
+                }
+                let error = SessionError::Timeout("session/prompt timed out".to_owned());
+                self.record_failure(hub_session_id, &error);
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Complete a pending prompt from its decoded result: Idle state, plus
+    /// a `prompt_stopped` event for refusal/cancelled turns.
+    fn finish_prompt(
+        &mut self,
+        hub_session_id: &str,
+        result_value: serde_json::Value,
+    ) -> Result<(), SessionError> {
         let result: SessionPromptResult =
             serde_json::from_value(result_value).map_err(protocol_error)?;
         self.push_state(hub_session_id, SessionState::Idle);
@@ -665,6 +849,54 @@ impl SessionManager {
                         self.push_state(&hub_session_id, SessionState::Failed);
                     }
                 }
+            }
+        }
+        self.complete_pending_prompts();
+    }
+
+    /// Detect finished prompt turns (and deadline expiries) without
+    /// blocking, so the wire loop can keep flushing streamed events.
+    fn complete_pending_prompts(&mut self) {
+        let mut settled: Vec<(String, Result<serde_json::Value, SessionError>)> = Vec::new();
+        for (hub_session_id, session) in &mut self.sessions {
+            let Some(pending) = &session.pending_prompt else {
+                continue;
+            };
+            if Instant::now() >= pending.deadline {
+                session.pending_prompt = None;
+                session.prompt_outcome = Some(Err(SessionError::Timeout(
+                    "session/prompt timed out".to_owned(),
+                )));
+                continue;
+            }
+            match session.take_prompt_result("session/prompt") {
+                Ok(Some(Ok(result_value))) => {
+                    settled.push((hub_session_id.clone(), Ok(result_value)));
+                }
+                Ok(Some(Err(error))) => {
+                    settled.push((hub_session_id.clone(), Err(error)));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    settled.push((hub_session_id.clone(), Err(error)));
+                }
+            }
+        }
+        for (hub_session_id, outcome) in settled {
+            let result = match outcome {
+                Ok(result_value) => self.finish_prompt(&hub_session_id, result_value),
+                Err(error) => Err(error),
+            };
+            let verdict = match &result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(error),
+            };
+            match verdict {
+                Ok(()) => {}
+                Err(error) => self.record_failure(&hub_session_id, error),
+            }
+            if let Some(session) = self.sessions.get_mut(&hub_session_id) {
+                session.prompt_outcome = Some(result);
             }
         }
     }
@@ -803,6 +1035,7 @@ fn event_frame(event: ProjectedEvent) -> Command {
 
 fn spawn_agent(path: &Path) -> Result<Child, std::io::Error> {
     ProcessCommand::new(path)
+        .args(launch_args_for_bin(path))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1530,7 +1763,9 @@ done
         );
         assert_eq!(events[0].0, 1);
         assert_eq!(events[1].0, 2);
-        assert_eq!(events[0].1, "text");
+        // The projected kind mirrors the ACP `sessionUpdate`
+        // discriminator so the web layer can dispatch on it.
+        assert_eq!(events[0].1, "agent_message_chunk");
         assert_eq!(events[1].1, "tool_call");
         let tool: serde_json::Value = serde_json::from_str(events[1].2.as_str()).unwrap();
         assert_eq!(tool["toolCallId"], "t1");
@@ -1627,7 +1862,7 @@ done
             tmp.path().to_string_lossy().into_owned(),
             script.to_string_lossy().into_owned(),
         );
-        expect_protocol_error(result, "initialize response decode failed");
+        expect_protocol_error(result, "invalid initialize result");
         assert!(mgr.is_empty());
         assert!(
             marker.exists(),
@@ -1748,11 +1983,14 @@ done
         assert_eq!(decoded["fdStartedAt"], 11);
         assert_eq!(decoded["fdFinishedAt"], 22);
         let text = project_notification(&SessionEventKind::Text(serde_json::json!({"text":"hi"})));
+        // Without a `sessionUpdate` discriminator the kind falls back to
+        // `text` for legacy Text payloads; real agent chunks carry
+        // `agent_message_chunk`.
         assert_eq!(text.kind, "text");
         let unknown = project_notification(&SessionEventKind::Unknown(
             serde_json::json!({"sessionUpdate":"other"}),
         ));
-        assert_eq!(unknown.kind, "unknown");
+        assert_eq!(unknown.kind, "other");
     }
 
     #[test]

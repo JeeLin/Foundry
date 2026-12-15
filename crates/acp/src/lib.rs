@@ -55,11 +55,15 @@ impl Default for InitializeParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
+    #[serde(default)]
     pub protocol_version: u16,
+    #[serde(default)]
     pub agent_capabilities: AgentCapabilities,
+    #[serde(default)]
     pub auth_methods: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_info: Option<serde_json::Value>,
-    #[serde(rename = "_meta")]
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
 }
 
@@ -69,12 +73,17 @@ pub struct InitializeResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
+    #[serde(default)]
     pub load_session: bool,
+    #[serde(default)]
     pub prompt_capabilities: serde_json::Value,
+    #[serde(default)]
     pub session_capabilities: serde_json::Value,
+    #[serde(default)]
     pub mcp_capabilities: serde_json::Value,
+    #[serde(default)]
     pub auth: serde_json::Value,
-    #[serde(rename = "_meta")]
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
 }
 
@@ -94,7 +103,9 @@ pub struct SessionNewParams {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Some agents (opencode) reject `session/new` when `mcpServers` is
+    // absent entirely, so the field is always emitted.
+    #[serde(default)]
     pub mcp_servers: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<serde_json::Value>,
@@ -388,6 +399,16 @@ pub fn decode_initialize_result(text: &str) -> Result<InitializeResult, AcpError
 
 /// Validate and project an already-parsed JSON-RPC response value.
 fn decode_initialize_value(value: serde_json::Value) -> Result<InitializeResult, AcpError> {
+    decode_initialize_value_for_id(value, INITIALIZE_REQUEST_ID)
+}
+
+/// Validate and project a response to an `initialize` request with an
+/// explicit expected id. Node issues the handshake through a generic
+/// request/response channel, so it passes the id it actually sent.
+pub fn decode_initialize_value_for_id(
+    value: serde_json::Value,
+    expected_id: i64,
+) -> Result<InitializeResult, AcpError> {
     let object = value
         .as_object()
         .ok_or_else(|| AcpError::InvalidEnvelope("response is not an object".to_owned()))?;
@@ -399,7 +420,7 @@ fn decode_initialize_value(value: serde_json::Value) -> Result<InitializeResult,
     let id = object
         .get("id")
         .ok_or_else(|| AcpError::InvalidEnvelope("missing id".to_owned()))?;
-    let expected_id = serde_json::json!(INITIALIZE_REQUEST_ID);
+    let expected_id = serde_json::json!(expected_id);
     if id != &expected_id {
         return Err(AcpError::UnexpectedId);
     }
@@ -418,12 +439,22 @@ fn decode_initialize_value(value: serde_json::Value) -> Result<InitializeResult,
 
 /// Project a validated schema response into our local types.
 fn project_result(schema: &InitializeResponse) -> InitializeResult {
+    fn to_value<T: Serialize>(value: &T) -> serde_json::Value {
+        serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+    }
     InitializeResult {
         protocol_version: schema.protocol_version.as_u16(),
         agent_capabilities: project_capabilities(&schema.agent_capabilities),
-        auth_methods: Vec::new(),
-        agent_info: None,
-        meta: None,
+        auth_methods: to_value(&schema.auth_methods)
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+        agent_info: schema
+            .agent_info
+            .as_ref()
+            .map(to_value)
+            .filter(|v| !v.is_null()),
+        meta: schema.meta.as_ref().map(to_value).filter(|v| !v.is_null()),
     }
 }
 
@@ -733,7 +764,8 @@ mod tests {
             meta: None,
         };
         let value = serde_json::to_value(&params).expect("serialize");
-        assert_eq!(value, serde_json::json!({"cwd": "/"}));
+        // `mcpServers` is always emitted (some agents reject its absence).
+        assert_eq!(value, serde_json::json!({"cwd": "/", "mcpServers": []}));
     }
 
     #[test]
