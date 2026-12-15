@@ -446,7 +446,6 @@ stale_tokens = (
 )
 expected_tokens = ("fdhub", "fdnode")
 
-
 def as_str_list(value):
     if value is None:
         return []
@@ -454,13 +453,11 @@ def as_str_list(value):
         return [str(v) for v in value]
     return [str(value)]
 
-
 def steps_of(job):
     if not isinstance(job, dict):
         return []
     steps = job.get("steps")
     return steps if isinstance(steps, list) else []
-
 
 def runs_of(job):
     result = []
@@ -468,7 +465,6 @@ def runs_of(job):
         if isinstance(step, dict) and step.get("run") is not None:
             result.append(str(step["run"]))
     return result
-
 
 def task_of_step(step):
     if not isinstance(step, dict):
@@ -478,7 +474,6 @@ def task_of_step(step):
         return None
     match = gate_task_re.search(name)
     return match.group(1) if match else None
-
 
 # (a) exactly one workflow file.
 if not os.path.isdir(wf_dir):
@@ -915,69 +910,16 @@ check_c8() {
   return 0
 }
 
-# C9: probe.rs <-> wire.rs test-infra mirror must stay byte-identical.
-# The shared helpers (script_name/windows_script_body/cmd_fixture_body/
-# script_body, ScanTmp incl. NEXT_TMP+Drop, READY_RESPONSE) exist as
-# verbatim mirrored copies in both files' #[cfg(test)] blocks; canonical
-# convergence to one shared module is deferred to a later milestone
-# (v0.11.1 round-3): editing one side alone must FAIL here until the
-# other side is synced, which makes the drift falsifiable instead of
-# relying on convention. Wire-only interactive_script_body +
-# write_interactive_script are excluded from the mirror by design.
-c9_extract() {
-  local file="$1" start_pat="$2" end_pat="$3"
-  awk -v sp="$start_pat" -v ep="$end_pat" '
-    $0 ~ sp { on=1 }
-    on { print }
-    on && $0 ~ ep { exit }
-  ' "$file"
-}
-c9_offenders() {
-  local repo_root="$1"
-  local probe="$repo_root/crates/node/src/probe.rs"
-  local wire="$repo_root/crates/node/src/wire.rs"
-  [ -f "$probe" ] && [ -f "$wire" ] || { printf 'C9: probe.rs or wire.rs missing\n'; return 0; }
-  local seg_p seg_w
-  # Segment 1: script_name doc+body through script_body (unix branch end).
-  seg_p="$(c9_extract "$probe" 'Name used for a runnable' '#!/bin/sh')"
-  seg_w="$(c9_extract "$wire"  'Name used for a runnable' '#!/bin/sh')"
-  [ "$seg_p" = "$seg_w" ] || printf 'C9 MIRROR: script helpers differ probe.rs vs wire.rs\n'
-  # Segment 2: cmd_fixture_body doc+body (doc head .. .replace sleep line).
-  seg_p="$(c9_extract "$probe" 'Translate a POSIX-authored' 'ping -n 31')"
-  seg_w="$(c9_extract "$wire"  'Translate a POSIX-authored' 'ping -n 31')"
-  [ "$seg_p" = "$seg_w" ] || printf 'C9 MIRROR: cmd_fixture_body differs probe.rs vs wire.rs\n'
-  # Segment 3: ScanTmp block (static NEXT_TMP .. READY_RESPONSE const line),
-  # now spanning impl ScanTmp (incl. fn path) and impl Drop for ScanTmp.
-  # The wire-only write_interactive_script sits between write_script and
-  # path in wire.rs only; normalize it out structurally: everything between
-  # write_script's closing brace and fn path (doc comment included)
-  # exists in wire.rs only, regardless of doc wording
-  # line up to (excluding) the shared `fn path` line, so a doc-wording
-  # drift cannot silently disable the exclusion (round-4 fix).
-  seg_p="$(c9_extract "$probe" 'static NEXT_TMP' 'READY_RESPONSE')"
-  seg_w="$(c9_extract "$wire"  'static NEXT_TMP' 'READY_RESPONSE')"
-  seg_w="$(printf '%s\n' "$seg_w" | awk '/fn write_script\(/ {ws=1} ws && /^        }$/ {ws=0; after_ws=1; print; next} after_ws && $0=="" {next} after_ws && /fn path\(/ {after_ws=0; print ""; print; next} after_ws {next} {print}')"
-  [ "$seg_p" = "$seg_w" ] || printf 'C9 MIRROR: ScanTmp/Drop differs probe.rs vs wire.rs\n'
-  # Segment 4: make_script_executable pair (first occurrence .. the
-  # not(unix) empty stub line). probe imports PermissionsExt at module
-  # top while wire imports it inline; normalize that single import line
-  # out before comparing the chmod bodies.
-  seg_p="$(c9_extract "$probe" 'fn make_script_executable' '_path: &std::path::Path')"
-  seg_w="$(c9_extract "$wire" 'fn make_script_executable' '_path: &std::path::Path')"
-  seg_w="$(printf '%s\n' "$seg_w" | grep -v 'PermissionsExt' || true)"
-  [ "$seg_p" = "$seg_w" ] || printf 'C9 MIRROR: make_script_executable differs probe.rs vs wire.rs\n'
-}
-check_c9() {
-  local repo_root="$1"
-  local hits
-  hits="$(c9_offenders "$repo_root")"
-  if [ -n "$hits" ]; then
-    printf 'C9 FAIL: probe/wire test-infra mirror drift:\n%s\n' "$hits"
-    return 1
-  fi
-  printf 'C9 PASS: probe.rs and wire.rs test-infra mirror byte-identical\n'
-  return 0
-}
+# C9 (removed, v0.11.1 round-5 L156): the probe/wire test-infra mirror
+# drift gate is deleted because the helpers it guarded
+# (script_name/windows_script_body/cmd_fixture_body/script_body,
+# make_script_executable, ScanTmp incl. NEXT_TMP+Drop+path,
+# write_interactive_script/interactive_script_body, READY_RESPONSE) now
+# live once in crates/node/src/tests.rs (mounted via #[cfg(test)] mod tests
+# in lib.rs, #[cfg(test)]-gated, imported by both suites). With a single
+# definition there is no second
+# copy left to drift, so no diff gate remains to run; the always-green
+# direct tests in both suites now exercise the one shared implementation.
 
 # ---------------------------------------------------------------------------
 # Runner: records each C item's PASS/FAIL and exact exit code.
@@ -1591,46 +1533,6 @@ fn fallback() {
 EOF
 }
 
-# C9 negative: copy the real probe/wire pair, then drift ONE side only.
-# The same check_c9 must reject it — proving the mirror guard is falsifiable.
-neg_c9_drift_setup() {
-  mkdir -p "$1/crates/node/src"
-  local src_root="${FDHUB_CHECK_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
-  cp "$src_root/crates/node/src/probe.rs" "$1/crates/node/src/probe.rs"
-  cp "$src_root/crates/node/src/wire.rs" "$1/crates/node/src/wire.rs"
-  sed -i 's/\.replace("; ", "\\r\\n")/.replace("; ", "\\n")/' "$1/crates/node/src/probe.rs"
-}
-
-# C9 negative (round-4): drift ONE side of the ScanTmp Drop body only.
-neg_c9_drop_setup() {
-  mkdir -p "$1/crates/node/src"
-  local src_root="${FDHUB_CHECK_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
-  cp "$src_root/crates/node/src/probe.rs" "$1/crates/node/src/probe.rs"
-  cp "$src_root/crates/node/src/wire.rs" "$1/crates/node/src/wire.rs"
-  sed -i 's/node: removing scan temp dir/DROP-DRIFT removing scan temp dir/' "$1/crates/node/src/probe.rs"
-}
-
-# C9 negative (round-4): drift ONE side of make_script_executable only.
-neg_c9_chmod_setup() {
-  mkdir -p "$1/crates/node/src"
-  local src_root="${FDHUB_CHECK_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
-  cp "$src_root/crates/node/src/probe.rs" "$1/crates/node/src/probe.rs"
-  cp "$src_root/crates/node/src/wire.rs" "$1/crates/node/src/wire.rs"
-  sed -i 's/permissions.set_mode(0o755)/permissions.set_mode(0o777)/' "$1/crates/node/src/probe.rs"
-}
-
-# C9 anchor contract (round-4): segment-3 normalization anchors on the
-# function name fn write_interactive_script, not its doc comment.
-# Rewording wire's doc comment alone (function unchanged) must keep
-# check_c9 green; the dedicated positive-anchor runner below asserts it.
-neg_c9_anchor_setup() {
-  mkdir -p "$1/crates/node/src"
-  local src_root="${FDHUB_CHECK_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
-  cp "$src_root/crates/node/src/probe.rs" "$1/crates/node/src/probe.rs"
-  cp "$src_root/crates/node/src/wire.rs" "$1/crates/node/src/wire.rs"
-  sed -i 's/Write an interactive mock agent/ANCHORED-DOC-REWORD mock agent/' "$1/crates/node/src/wire.rs"
-}
-
 run_negative() {
   local id="$1"
   local label="$2"
@@ -1670,7 +1572,6 @@ run_gate C5 'Vite binds 0.0.0.0' check_c5 "$root"
 run_gate C6 'bypass routes; dev bind derives solely from JSON (no global/wildcard FDHUB_BIND)' check_c6 "$root"
 run_gate C7 'single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean; CI runtime independent of mise' check_c7 "$root"
 run_gate C8 'Hub-hosted node binaries with strict whitelist and SHA-256, no GitHub fallback' check_c8 "$root"
-run_gate C9 'probe/wire test-infra mirror byte-identical (drift fails)' check_c9 "$root"
 
 printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
@@ -1704,20 +1605,6 @@ run_negative C8 'node-binary endpoint removed' check_c8 neg_c8_missing_endpoint_
 run_negative C8 'hardcoded x-sha256 header instead of protocol constant' check_c8 neg_c8_hardcoded_header_setup
 run_negative C8 'node-binary whitelist removed' check_c8 neg_c8_no_whitelist_setup
 run_negative C8 'production GitHub release fallback' check_c8 neg_c8_github_fallback_setup
-run_negative C9 'probe/wire mirror drift (single-side edit)' check_c9 neg_c9_drift_setup
-run_negative C9 'probe/wire mirror drift in ScanTmp Drop body (single-side edit)' check_c9 neg_c9_drop_setup
-run_negative C9 'probe/wire mirror drift in make_script_executable (single-side edit)' check_c9 neg_c9_chmod_setup
-
-# C9 anchor positive (round-4): doc-comment rewording alone must stay
-# green because segment-3 normalization anchors on the function name.
-c9_tmp="$(mktemp -d)"
-if neg_c9_anchor_setup "$c9_tmp" && check_c9 "$c9_tmp" >/dev/null 2>&1; then
-  printf '[C9-anchor] PASS rc=0 — doc reword alone stays green (function-name anchor)\n'
-else
-  printf '[C9-anchor] FAIL rc=1 — doc reword broke C9 (anchor regressed to doc text)\n'
-  negative_fail=1
-fi
-rm -rf -- "$c9_tmp"
 
 printf '\n=== Summary ===\n'
 failed=0

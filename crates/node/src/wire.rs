@@ -593,11 +593,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::testsupport::*;
     use futures_util::StreamExt;
     use protocol::{AgentScanReportPacket, AgentState, JoinAckPacket, ScanAgentsRequest};
     use std::net::TcpListener as StdTcpListener;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{duplex, DuplexStream};
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
@@ -610,95 +610,6 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
-    }
-    // MIRROR: probe↔wire 测试基建镜像对（第3轮修复，第4轮收口）。本文件与 probe.rs 的
-    // script_name/windows_script_body/cmd_fixture_body/script_body、
-    // make_script_executable（PermissionsExt 引入行除外，归一化比对）、
-    // ScanTmp（含 NEXT_TMP、fn path 与 impl Drop）、READY_RESPONSE 为逐字节镜像
-    // 双份；改任一侧必同步另一侧（check.sh C9 差分门禁自动校验，见 scripts/check.sh
-    // check_c9）。wire 专有 interactive_script_body + write_interactive_script
-    // 不在本镜像内。两条常绿直测两侧各一份。
-    #[cfg(unix)]
-    fn make_script_executable(path: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("chmod script");
-    }
-    #[cfg(not(unix))]
-    fn make_script_executable(_path: &std::path::Path) {}
-    /// Name used for a runnable agent fixture. Only Windows needs the suffix:
-    /// `CreateProcess` resolves the executable by extension, so a suffix-less
-    /// file is rejected with `%1 is not a valid Win32 application` (os error
-    /// 193) no matter which permissions it has.
-    /// Uppercase `.CMD` matches the case of the PATHEXT candidate returned by
-    /// [`bin_candidates`], so `find_bin("name", path)` resolves to the exact
-    /// written path even on the case-insensitive Windows filesystem.
-    #[cfg(windows)]
-    fn script_name(name: &str) -> String {
-        format!("{name}.CMD")
-    }
-    #[cfg(not(windows))]
-    fn script_name(name: &str) -> String {
-        name.to_owned()
-    }
-    /// Fixture body for a runnable agent on Windows. `cmd.exe` needs `@echo off`;
-    /// POSIX-only body commands are translated first (see [`cmd_fixture_body`]).
-    ///
-    /// IMPORTANT: never use `type con` here. `con` is the console device on
-    /// Windows and ignores redirected stdin, so with a pipe or `Stdio::null()`
-    /// it waits for keyboard input forever (observed as a hung test on the
-    /// GitHub `windows-latest` runner). Windows fixtures never drain stdin:
-    /// since `fc0e4fd` the probe keeps stdin open until the initialize
-    /// response arrives, so a drain-to-EOF wrapper waits forever. The one
-    /// request line below is simply left unconsumed (the probe closes the
-    /// pipe after its response), which is exactly what `head -n 1 >/dev/null`
-    /// never needed either.
-    fn windows_script_body(body: &str) -> String {
-        format!("@echo off\r\n{}\r\n", cmd_fixture_body(body))
-    }
-    #[cfg(windows)]
-    fn script_body(body: &str) -> String {
-        windows_script_body(body)
-    }
-    #[cfg(not(windows))]
-    fn script_body(body: &str) -> String {
-        format!("#!/bin/sh\n{body}\n")
-    }
-    /// Fixture body for a long-lived interactive agent that reads JSON-RPC
-    /// requests from stdin and answers on stdout. Unlike the scan-probe
-    /// fixtures, these must NOT drain stdin before the body runs: the drain
-    /// would consume every request and leave the agent silent, which the
-    /// Windows runner reports as "no agent initialized" / "does not support
-    /// session/list" even though the dispatch logic is correct.
-    #[cfg(windows)]
-    fn interactive_script_body(body: &str) -> String {
-        let normalized = body.replace("\r\n", "\n").replace('\n', "\r\n");
-        format!("@echo off\r\n{normalized}\r\n")
-    }
-    #[cfg(not(windows))]
-    fn interactive_script_body(body: &str) -> String {
-        format!("#!/bin/sh\n{body}\n")
-    }
-    /// Translate a POSIX-authored fixture body into equivalent `cmd.exe`
-    /// commands. Fixtures are written once in shell syntax and shared by both
-    /// platforms; four constructs do not carry over to `cmd.exe`:
-    ///   * `head -n 1 >/dev/null; ` reads one stdin line — dropped: Windows
-    ///     fixtures leave stdin unconsumed (see [`windows_script_body`]).
-    ///
-    ///   * `; ` is not a command separator in `cmd.exe` — use a newline.
-    ///
-    ///   * `echo 'x'` prints the quotes literally — strip them.
-    ///
-    ///   * `sleep 30` does not exist — `ping` is a portable delay.
-    ///
-    /// Pure string substitution so the rendering is unit-testable on any host;
-    /// the Windows runner still executes the generated script for real.
-    fn cmd_fixture_body(body: &str) -> String {
-        body.replace("head -n 1 >/dev/null; ", "")
-            .replace("; ", "\r\n")
-            .replace('\'', "")
-            .replace("sleep 30", "ping -n 31 127.0.0.1 >nul")
     }
     #[test]
     fn cmd_fixture_body_translates_posix_fixtures() {
@@ -1571,53 +1482,6 @@ mod tests {
         let now = now_millis().expect("system clock");
         assert!(now > 1_600_000_000_000);
     }
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    struct ScanTmp {
-        dir: PathBuf,
-    }
-    impl ScanTmp {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "fdnode-scan-{}-{}",
-                std::process::id(),
-                NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("create temp dir");
-            Self { dir }
-        }
-
-        fn write_script(&self, name: &str, body: &str) -> String {
-            let path = self.dir.join(script_name(name));
-            fs::write(&path, script_body(body)).expect("write script");
-            make_script_executable(&path);
-            path.to_string_lossy().into_owned()
-        }
-
-        /// Write an interactive mock agent that keeps stdin available.
-        fn write_interactive_script(&self, name: &str, body: &str) -> String {
-            let path = self.dir.join(script_name(name));
-            fs::write(&path, interactive_script_body(body)).expect("write script");
-            make_script_executable(&path);
-            path.to_string_lossy().into_owned()
-        }
-
-        fn path(&self) -> String {
-            self.dir.to_string_lossy().into_owned()
-        }
-    }
-    impl Drop for ScanTmp {
-        fn drop(&mut self) {
-            // Cleanup failure only leaks a temp dir into $TMPDIR; report it
-            // descriptively instead of swallowing the error silently.
-            if let Err(error) = fs::remove_dir_all(&self.dir) {
-                eprintln!(
-                    "node: removing scan temp dir {} failed: {error}",
-                    self.dir.display()
-                );
-            }
-        }
-    }
-    const READY_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false},"sessionCapabilities":{"list":{},"resume":{}}}}}"#;
 
     const IMPORT_INIT_RESULT: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{"list":{},"resume":{}},"mcpCapabilities":{},"auth":{}},"authMethods":[],"agentInfo":null,"_meta":null}"#;
 

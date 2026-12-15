@@ -14,10 +14,10 @@ use node::update;
 #[cfg(not(test))]
 use node::{
     connect, hub_config_path, load_hub_config, perform_join, run_node_session, save_hub_config,
-    scan_agents, HubConfig,
+    HubConfig,
 };
 #[cfg(not(test))]
-use protocol::{ScanAgentsRequest, UpdatePhase};
+use protocol::UpdatePhase;
 
 fn current_exe_path() -> Result<PathBuf, NodeError> {
     std::env::current_exe()
@@ -199,6 +199,26 @@ fn worker_mode() -> bool {
     matches!(std::env::var("FDNODE_WORKER"), Ok(value) if value == "1")
 }
 
+/// What the binary should do for a given first CLI argument.
+#[derive(Debug, PartialEq, Eq)]
+enum EntryMode {
+    Join,
+    Run,
+    Unknown(String),
+}
+
+fn entry_mode(first: Option<&str>) -> EntryMode {
+    match first {
+        Some("join") => EntryMode::Join,
+        None => EntryMode::Run,
+        Some(other) => EntryMode::Unknown(other.to_owned()),
+    }
+}
+
+fn unknown_entry_message(command: &str) -> String {
+    format!("未知命令：{command}。下一步：扫描请在页面上操作，如需接入设备请运行 fdnode join")
+}
+
 #[cfg(not(test))]
 fn spawn_worker(exe: &Path, key_path: &Path) -> Result<std::process::Child, NodeError> {
     std::process::Command::new(exe)
@@ -361,68 +381,52 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args().skip(1);
     let first = args.next();
-    if matches!(first.as_deref(), Some("scan")) {
-        // CLI: `fdnode scan [agent_id] [bin]`. With no bin, `scan_agents` reports
-        // one agent per compiled-in bin and derives each `agent_id` from the
-        // bin name, so the default `cli` placeholder is never surfaced.
-        let agent_id = args.next().unwrap_or_else(|| "cli".to_owned());
-        let bin = args.next();
-        return match scan_agents(ScanAgentsRequest { agent_id, bin }, &key_pair) {
-            Ok(reports) => match serde_json::to_string(&reports) {
-                Ok(json) => {
-                    println!("{json}");
-                    std::process::ExitCode::SUCCESS
-                }
+    match entry_mode(first.as_deref()) {
+        EntryMode::Unknown(command) => {
+            eprintln!("fdnode: {}", unknown_entry_message(&command));
+            std::process::ExitCode::FAILURE
+        }
+        EntryMode::Join => {
+            let (hub, token) = match parse_join_args(&mut args) {
+                Ok(args) => args,
                 Err(error) => {
-                    eprintln!("fdnode: scan 报告编码失败：{error}。下一步：重试 scan 命令");
+                    eprintln!("fdnode: {error}。用法：fdnode join --hub <ws-url> --token <t>");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            match tokio::runtime::Runtime::new() {
+                Ok(runtime) => match runtime.block_on(run_key_join(&key_pair, &path, &hub, &token))
+                {
+                    Ok(()) => std::process::ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("fdnode: {}", join_failure_hint(&error));
+                        std::process::ExitCode::FAILURE
+                    }
+                },
+                Err(error) => {
+                    eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试 join 命令");
                     std::process::ExitCode::FAILURE
                 }
-            },
-            Err(error) => {
-                eprintln!("fdnode: scan 失败：{error}。下一步：检查 agent 可执行文件路径");
-                std::process::ExitCode::FAILURE
-            }
-        };
-    }
-
-    if first.as_deref() == Some("join") {
-        let (hub, token) = match parse_join_args(&mut args) {
-            Ok(args) => args,
-            Err(error) => {
-                eprintln!("fdnode: {error}。用法：fdnode join --hub <ws-url> --token <t>");
-                return std::process::ExitCode::FAILURE;
-            }
-        };
-        match tokio::runtime::Runtime::new() {
-            Ok(runtime) => match runtime.block_on(run_key_join(&key_pair, &path, &hub, &token)) {
-                Ok(()) => std::process::ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("fdnode: {}", join_failure_hint(&error));
-                    std::process::ExitCode::FAILURE
-                }
-            },
-            Err(error) => {
-                eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试 join 命令");
-                std::process::ExitCode::FAILURE
             }
         }
-    } else {
-        if worker_mode() {
-            match tokio::runtime::Runtime::new() {
-                Ok(runtime) => {
-                    exit_for_worker_result(runtime.block_on(run_worker_session(&key_pair, &path)))
+        EntryMode::Run => {
+            if worker_mode() {
+                match tokio::runtime::Runtime::new() {
+                    Ok(runtime) => exit_for_worker_result(
+                        runtime.block_on(run_worker_session(&key_pair, &path)),
+                    ),
+                    Err(error) => {
+                        eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试启动");
+                        std::process::ExitCode::FAILURE
+                    }
                 }
-                Err(error) => {
-                    eprintln!("fdnode: 无法启动运行时：{error}。下一步：重试启动");
-                    std::process::ExitCode::FAILURE
-                }
-            }
-        } else {
-            match run_supervisor(&path) {
-                Ok(()) => std::process::ExitCode::SUCCESS,
-                Err(error) => {
-                    report_supervisor_error(&error);
-                    std::process::ExitCode::FAILURE
+            } else {
+                match run_supervisor(&path) {
+                    Ok(()) => std::process::ExitCode::SUCCESS,
+                    Err(error) => {
+                        report_supervisor_error(&error);
+                        std::process::ExitCode::FAILURE
+                    }
                 }
             }
         }
@@ -644,6 +648,28 @@ mod tests {
         let parsed = parse_join_args(&mut args.into_iter().map(str::to_owned)).expect("valid args");
         assert_eq!(parsed.0, "ws://127.0.0.1:8080");
         assert_eq!(parsed.1, "t-1");
+    }
+
+    #[test]
+    fn entry_mode_maps_no_arg_and_join() {
+        assert_eq!(entry_mode(None), EntryMode::Run);
+        assert_eq!(entry_mode(Some("join")), EntryMode::Join);
+    }
+
+    #[test]
+    fn entry_mode_rejects_removed_scan_and_unknown_commands() {
+        assert_eq!(
+            entry_mode(Some("scan")),
+            EntryMode::Unknown("scan".to_owned())
+        );
+        assert_eq!(
+            entry_mode(Some("bogus")),
+            EntryMode::Unknown("bogus".to_owned())
+        );
+        assert_eq!(
+            unknown_entry_message("scan"),
+            "未知命令：scan。下一步：扫描请在页面上操作，如需接入设备请运行 fdnode join"
+        );
     }
 
     #[test]

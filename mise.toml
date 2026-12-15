@@ -52,9 +52,6 @@ run = "cargo run -p node --bin fdnode --"
 description = "Run the fdnode node process under cargo watch with hot reload (no argument passthrough)"
 run = "cargo watch -w crates/node -w crates/identity -w crates/protocol -x 'run -p node --bin fdnode'"
 
-[tasks.cli-scan]
-description = "Run one ACP agent scan on this machine"
-run = "cargo run -p node --bin fdnode -- scan"
 
 [tasks.ci]
 description = "Full gate suite; every gate is a dependency, recorded individually"

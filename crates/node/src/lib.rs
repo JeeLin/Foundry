@@ -7,6 +7,10 @@ pub mod task;
 pub mod update;
 pub mod wire;
 
+/// Shared #[cfg(test)] fixtures for the probe/wire suites (test-only).
+#[cfg(test)]
+mod tests;
+
 /// Errors reported by the node process.
 #[derive(Debug)]
 pub enum NodeError {
