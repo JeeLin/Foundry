@@ -7,7 +7,7 @@
  * unavailable the textarea stays in the DOM with its text selected so the
  * user can finish the copy manually (callers surface that state).
  */
-export type CopyTextResult = 'clipboard' | 'fallback' | 'selected' | 'failed'
+type CopyTextResult = 'clipboard' | 'fallback' | 'selected' | 'failed'
 
 /** The textarea left selected by a previous 'selected' result, if any. */
 let selectedFallback: HTMLTextAreaElement | undefined

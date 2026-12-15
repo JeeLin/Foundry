@@ -12,6 +12,7 @@ import {
   type ProjectView,
   type RemoteView,
   type RepoCredentialView,
+  type TaskDraft,
   type TaskView,
 } from '../api'
 import { DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
@@ -46,14 +47,6 @@ interface Props {
 }
 
 type Mode = 'list' | 'board' | 'new-project' | 'new-task'
-
-interface TaskDraft {
-  title: string
-  prompt: string
-  done_when_description: string
-  allowed_node_ids?: string[]
-  allowed_agent_ids?: string[]
-}
 
 const props = withDefaults(defineProps<Props>(), {
   projects: () => [],

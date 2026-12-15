@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { ConversationEvent } from '../api'
-import { AGENT_STATE_READY, type AgentState } from '../agent-state'
+import { NO_USABLE_AGENT_MESSAGE } from '../agent-state'
 import { copyText } from '../clipboard'
 import ToolCallCard from './ToolCallCard.vue'
 import TracePanel from './TracePanel.vue'
@@ -25,11 +25,12 @@ interface Props {
   draft?: string
   sendError?: string
   /**
-   * Agent states on the current device, when known. An absent list means
-   * "not loaded yet" and never blocks; a non-empty list with no usable
-   * (`ready`) agent blocks the empty-guide call to action below.
+   * Whether the shell found no usable (`ready`) agent on the current device.
+   * The shell owns the predicate (`agent-state.ts` `hasUsableAgent`); this
+   * component only renders the block. Absent/false means "not known to be
+   * blocked" and never blocks the empty guide.
    */
-  agentStates?: AgentState[]
+  noUsableAgent?: boolean
   /** Node to re-scan from the empty guide; the shell owns the node list. */
   rescanNodeId?: string
 }
@@ -42,7 +43,7 @@ const props = withDefaults(defineProps<Props>(), {
   sendable: false,
   draft: '',
   sendError: undefined,
-  agentStates: undefined,
+  noUsableAgent: false,
   rescanNodeId: undefined,
 })
 
@@ -144,17 +145,6 @@ async function copyErrorDiagnostic(event: ConversationEvent): Promise<void> {
     copiedErrorSeq.value = undefined
   }
 }
-
-/**
- * True only when the shell reported agent states and none of them is
- * usable (`ready`): `missing`/`unavailable`/`unknown` cannot run a session.
- * An absent or empty list means "nothing loaded yet" and never blocks.
- */
-const noUsableAgent = computed(() =>
-  props.agentStates !== undefined
-  && props.agentStates.length > 0
-  && !props.agentStates.some((state) => state === AGENT_STATE_READY),
-)
 
 function requestRescan(): void {
   if (props.rescanNodeId !== undefined && props.rescanNodeId !== '') {
@@ -392,18 +382,18 @@ function requestRescan(): void {
     >
       <span class="fd-conversation__empty-guide-text">还没有会话。选择左侧会话，或新建一个开始对话。</span>
       <p
-        v-if="noUsableAgent"
+        v-if="props.noUsableAgent"
         class="fd-error"
         role="alert"
         data-field="no-usable-agent"
       >
-        当前设备无可用 agent
+        {{ NO_USABLE_AGENT_MESSAGE }}
       </p>
       <button
         class="fd-button fd-button--primary"
         type="button"
         data-action="new-session"
-        :disabled="noUsableAgent"
+        :disabled="props.noUsableAgent"
         @click="emit('new-session')"
       >
         新建会话
@@ -412,13 +402,13 @@ function requestRescan(): void {
         class="fd-button fd-button--quiet"
         type="button"
         data-empty-browse
-        :disabled="noUsableAgent"
+        :disabled="props.noUsableAgent"
         @click="emit('browse-agents')"
       >
         去设备概览
       </button>
       <button
-        v-if="noUsableAgent && props.rescanNodeId"
+        v-if="props.noUsableAgent && props.rescanNodeId"
         class="fd-button fd-button--quiet"
         type="button"
         data-action="rescan-agent"

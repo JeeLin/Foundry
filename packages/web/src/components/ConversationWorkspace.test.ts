@@ -8,7 +8,7 @@ import {
   type ConversationEvent,
   type ToolCallState,
 } from '../api'
-import { AGENT_STATE_MISSING, AGENT_STATE_READY, type AgentState } from '../agent-state'
+import { NO_USABLE_AGENT_MESSAGE } from '../agent-state'
 
 const toolEvent = (seq: number, state: ToolCallState = TOOL_CALL_COMPLETED): ConversationEvent => ({
   seq,
@@ -35,7 +35,7 @@ type WorkspaceProps = {
   sendable?: boolean
   draft?: string
   sendError?: string
-  agentStates?: AgentState[]
+  noUsableAgent?: boolean
   rescanNodeId?: string
 }
 
@@ -78,11 +78,11 @@ describe('ConversationWorkspace', () => {
 
   it('blocks the empty guide and offers a rescan when no agent is usable', async () => {
     const wrapper = mountWorkspace({
-      agentStates: [AGENT_STATE_MISSING],
+      noUsableAgent: true,
       rescanNodeId: 'mac-mini',
     })
     const empty = wrapper.get('[data-state="no-session"]')
-    expect(empty.get('[data-field="no-usable-agent"]').text()).toBe('当前设备无可用 agent')
+    expect(empty.get('[data-field="no-usable-agent"]').text()).toBe(NO_USABLE_AGENT_MESSAGE)
     expect(empty.get('[data-empty-browse]').attributes()).toHaveProperty('disabled', '')
     expect(empty.get('[data-action="new-session"]').attributes()).toHaveProperty('disabled', '')
     await empty.get('[data-action="rescan-agent"]').trigger('click')
@@ -94,7 +94,7 @@ describe('ConversationWorkspace', () => {
     // the blank-id guard in requestRescan is only reachable by invoking
     // the handler directly with the prop blanked.
     const wrapper = mountWorkspace({
-      agentStates: [AGENT_STATE_MISSING],
+      noUsableAgent: true,
       rescanNodeId: '',
     })
     const vm = wrapper.vm as unknown as { requestRescan(): void }
@@ -102,9 +102,9 @@ describe('ConversationWorkspace', () => {
     expect(wrapper.emitted('rescan-agent') ?? []).toEqual([])
   })
 
-  it('keeps the empty guide enabled when a ready agent is present', () => {
+  it('keeps the empty guide enabled when a usable agent exists', () => {
     const wrapper = mountWorkspace({
-      agentStates: [AGENT_STATE_MISSING, AGENT_STATE_READY],
+      noUsableAgent: false,
       rescanNodeId: 'mac-mini',
     })
     const empty = wrapper.get('[data-state="no-session"]')
@@ -114,8 +114,8 @@ describe('ConversationWorkspace', () => {
     expect(empty.find('[data-action="rescan-agent"]').exists()).toBe(false)
   })
 
-  it('does not block the empty guide while agent states are not loaded yet', () => {
-    for (const props of [{}, { agentStates: [] }] as Partial<WorkspaceProps>[]) {
+  it('does not block the empty guide while the usable-agent state is unknown', () => {
+    for (const props of [{}, { noUsableAgent: false }] as Partial<WorkspaceProps>[]) {
       const wrapper = mountWorkspace(props)
       const empty = wrapper.get('[data-state="no-session"]')
       expect(empty.find('[data-field="no-usable-agent"]').exists()).toBe(false)

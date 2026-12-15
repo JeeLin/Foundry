@@ -38,3 +38,6 @@ export function isAgentUsable(state: AgentState): boolean {
 export function hasUsableAgent(agents: readonly { state: AgentState }[]): boolean {
   return agents.some((agent) => isAgentUsable(agent.state))
 }
+
+/** Alert shown when every known agent is unusable (see `hasUsableAgent`). */
+export const NO_USABLE_AGENT_MESSAGE = '当前设备无可用 agent'

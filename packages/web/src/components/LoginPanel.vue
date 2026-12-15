@@ -3,9 +3,30 @@ export type AuthMode = 'login' | 'setup'
 </script>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineComponent, h, ref, watch } from 'vue'
 import { LOGIN_HINT, SETUP_TOKEN_FILE_HINT, SETUP_TOKEN_HINT } from '../api'
 import PasswordToggle from './PasswordToggle.vue'
+
+/**
+ * The fixed-height error slot shared by both auth cards (login / setup).
+ * Both cards are mutually exclusive branches, so one definition renders
+ * whichever card is active; extraction keeps the `login-error` alert markup
+ * (and its slot styling) in exactly one place.
+ */
+const AuthErrorSlot = defineComponent({
+  name: 'AuthErrorSlot',
+  props: {
+    error: { type: String, default: undefined },
+  },
+  setup(props) {
+    return () =>
+      h('div', { 'class': 'fd-auth-card__error-slot', 'data-auth-error-slot': '' }, [
+        props.error
+          ? h('p', { 'class': 'fd-error', 'role': 'alert', 'data-auth-error': '', 'data-testid': 'login-error' }, props.error)
+          : null,
+      ])
+  },
+})
 
 const props = withDefaults(
   defineProps<{
@@ -92,20 +113,7 @@ function onSetupSubmit() {
             登录
           </h2>
         </div>
-        <div
-          class="fd-auth-card__error-slot"
-          data-auth-error-slot
-        >
-          <p
-            v-if="props.error"
-            class="fd-error"
-            role="alert"
-            data-auth-error
-            data-testid="login-error"
-          >
-            {{ props.error }}
-          </p>
-        </div>
+        <AuthErrorSlot :error="props.error" />
         <p class="fd-hint">
           {{ LOGIN_HINT }}
         </p>
@@ -163,20 +171,7 @@ function onSetupSubmit() {
             首次设置
           </h2>
         </div>
-        <div
-          class="fd-auth-card__error-slot"
-          data-auth-error-slot
-        >
-          <p
-            v-if="props.error"
-            class="fd-error"
-            role="alert"
-            data-auth-error
-            data-testid="login-error"
-          >
-            {{ props.error }}
-          </p>
-        </div>
+        <AuthErrorSlot :error="props.error" />
         <p class="fd-auth-card__intro">
           用服务端生成的 setup token 创建密码。
         </p>
@@ -287,7 +282,7 @@ function onSetupSubmit() {
   min-height: calc(var(--fd-line-sm) + var(--fd-space-3) + var(--fd-space-3) + var(--fd-border-width) + var(--fd-border-width));
 }
 
-.fd-auth-card__error-slot .fd-error {
+.fd-auth-card__error-slot :deep(.fd-error) {
   margin: 0;
 }
 
