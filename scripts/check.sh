@@ -915,6 +915,64 @@ check_c8() {
   return 0
 }
 
+# C9: probe.rs <-> wire.rs test-infra mirror must stay byte-identical.
+# The shared helpers (script_name/windows_script_body/cmd_fixture_body/
+# script_body, ScanTmp incl. NEXT_TMP+Drop, READY_RESPONSE) exist as
+# verbatim mirrored copies in both files' #[cfg(test)] blocks; canonical
+# convergence to one shared module is deferred to a later milestone
+# (v0.11.1 round-3): editing one side alone must FAIL here until the
+# other side is synced, which makes the drift falsifiable instead of
+# relying on convention. Wire-only interactive_script_body +
+# write_interactive_script are excluded from the mirror by design.
+c9_extract() {
+  local file="$1" start_pat="$2" end_pat="$3"
+  awk -v sp="$start_pat" -v ep="$end_pat" '
+    $0 ~ sp { on=1 }
+    on { print }
+    on && $0 ~ ep { exit }
+  ' "$file"
+}
+c9_offenders() {
+  local repo_root="$1"
+  local probe="$repo_root/crates/node/src/probe.rs"
+  local wire="$repo_root/crates/node/src/wire.rs"
+  [ -f "$probe" ] && [ -f "$wire" ] || { printf 'C9: probe.rs or wire.rs missing\n'; return 0; }
+  local seg_p seg_w
+  # Segment 1: script_name doc+body through script_body (unix branch end).
+  seg_p="$(c9_extract "$probe" 'Name used for a runnable' '#!/bin/sh')"
+  seg_w="$(c9_extract "$wire"  'Name used for a runnable' '#!/bin/sh')"
+  [ "$seg_p" = "$seg_w" ] || printf 'C9 MIRROR: script helpers differ probe.rs vs wire.rs\n'
+  # Segment 2: cmd_fixture_body doc+body (doc head .. .replace sleep line).
+  seg_p="$(c9_extract "$probe" 'Translate a POSIX-authored' 'ping -n 31')"
+  seg_w="$(c9_extract "$wire"  'Translate a POSIX-authored' 'ping -n 31')"
+  [ "$seg_p" = "$seg_w" ] || printf 'C9 MIRROR: cmd_fixture_body differs probe.rs vs wire.rs\n'
+  # Segment 3: ScanTmp shared methods (static NEXT_TMP .. fn path body end),
+  # terminating at the shared "fn path" body so the wire-only
+  # write_interactive_script (which sits between write_script and path in
+  # wire.rs only) is excluded by design; plus a separate scan of the
+  # READY_RESPONSE const line.
+  seg_p="$(c9_extract "$probe" 'static NEXT_TMP' 'into_owned')"
+  seg_w="$(c9_extract "$wire"  'static NEXT_TMP' 'into_owned')"
+  # wire carries write_interactive_script between write_script and path:
+  # normalize it out before comparing the shared core.
+  seg_w="$(printf '%s\n' "$seg_w" | awk '/Write an interactive mock agent/ {skip=1} skip && /into_owned/ {skip=0; print; next} !skip {print}')"
+  [ "$seg_p" = "$seg_w" ] || printf 'C9 MIRROR: ScanTmp differs probe.rs vs wire.rs\n'
+  seg_p="$(c9_extract "$probe" 'const READY_RESPONSE' 'READY_RESPONSE')"
+  seg_w="$(c9_extract "$wire"  'const READY_RESPONSE' 'READY_RESPONSE')"
+  [ "$seg_p" = "$seg_w" ] || printf 'C9 MIRROR: READY_RESPONSE differs probe.rs vs wire.rs\n'
+}
+check_c9() {
+  local repo_root="$1"
+  local hits
+  hits="$(c9_offenders "$repo_root")"
+  if [ -n "$hits" ]; then
+    printf 'C9 FAIL: probe/wire test-infra mirror drift:\n%s\n' "$hits"
+    return 1
+  fi
+  printf 'C9 PASS: probe.rs and wire.rs test-infra mirror byte-identical\n'
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # Runner: records each C item's PASS/FAIL and exact exit code.
 # ---------------------------------------------------------------------------
@@ -1527,6 +1585,16 @@ fn fallback() {
 EOF
 }
 
+# C9 negative: copy the real probe/wire pair, then drift ONE side only.
+# The same check_c9 must reject it — proving the mirror guard is falsifiable.
+neg_c9_drift_setup() {
+  mkdir -p "$1/crates/node/src"
+  local src_root="${FDHUB_CHECK_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
+  cp "$src_root/crates/node/src/probe.rs" "$1/crates/node/src/probe.rs"
+  cp "$src_root/crates/node/src/wire.rs" "$1/crates/node/src/wire.rs"
+  sed -i 's/\.replace("; ", "\\r\\n")/.replace("; ", "\\n")/' "$1/crates/node/src/probe.rs"
+}
+
 run_negative() {
   local id="$1"
   local label="$2"
@@ -1566,6 +1634,7 @@ run_gate C5 'Vite binds 0.0.0.0' check_c5 "$root"
 run_gate C6 'bypass routes; dev bind derives solely from JSON (no global/wildcard FDHUB_BIND)' check_c6 "$root"
 run_gate C7 'single release.yml trigger policy; gate tasks match mise.toml; downstream gated; checkout ref pinned; token policy clean; CI runtime independent of mise' check_c7 "$root"
 run_gate C8 'Hub-hosted node binaries with strict whitelist and SHA-256, no GitHub fallback' check_c8 "$root"
+run_gate C9 'probe/wire test-infra mirror byte-identical (drift fails)' check_c9 "$root"
 
 printf '\n'
 run_negative C1 'direct dependency sources in child crate (normal/dev/build)' check_c1 neg_c1_setup
@@ -1599,6 +1668,7 @@ run_negative C8 'node-binary endpoint removed' check_c8 neg_c8_missing_endpoint_
 run_negative C8 'hardcoded x-sha256 header instead of protocol constant' check_c8 neg_c8_hardcoded_header_setup
 run_negative C8 'node-binary whitelist removed' check_c8 neg_c8_no_whitelist_setup
 run_negative C8 'production GitHub release fallback' check_c8 neg_c8_github_fallback_setup
+run_negative C9 'probe/wire mirror drift (single-side edit)' check_c9 neg_c9_drift_setup
 
 printf '\n=== Summary ===\n'
 failed=0
