@@ -329,6 +329,7 @@ export function resetApiStubs(): void {
     done_when_description: '完成',
     state: 'pending',
     failure_reason: null,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
     created_at: 1,
     updated_at: 1,
   })

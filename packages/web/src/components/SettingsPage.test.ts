@@ -985,29 +985,43 @@ describe('SettingsPage library editing', () => {
     fetchProjects.mockRejectedValueOnce(new Error('项目离线'))
     const wrapper = mountPage('library')
     await flushPromises()
-    // Header retry buttons are always present in the library section.
-    // (After a failed load the error region renders a second button with the
-    // same testid, so length is not pinned here — visibility/text/type are.)
+    // FD-16: exactly one retry button per section, and only in error state.
     for (const testid of ['settings-resources-retry', 'settings-profiles-retry'] as const) {
-      const button = wrapper.get(`[data-testid="${testid}"]`)
-      expect(button.element.tagName).toBe('BUTTON')
-      expect(button.text()).toBe('重试')
-      expect(button.isVisible()).toBe(true)
+      const buttons = wrapper.findAll(`[data-testid="${testid}"]`)
+      expect(buttons).toHaveLength(1)
+      const button = buttons[0]
+      expect(button?.element.tagName).toBe('BUTTON')
+      expect(button?.text()).toBe('重试')
+      expect(button?.isVisible()).toBe(true)
     }
 
     fetchResources.mockResolvedValue([])
+    // Clicking either error-state retry reloads the whole library section
+    // (retryResources/retryProfiles both force loadSection('library', true)),
+    // so the still-failing projects side keeps its error. The retry click
+    // awaits the trigger but the retry itself is fire-and-forget, so the
+    // fresh load may still be in flight when this assertion runs; make the
+    // profiles side fail again deterministically for the next click.
+    fetchProjects.mockRejectedValue(new Error('项目离线'))
     const resourcesBefore = fetchResources.mock.calls.length
     await wrapper.get('[data-testid="settings-resources-retry"]').trigger('click')
     await flushPromises()
     // One fetch per resource kind (provider/mcp/skill/config).
     expect(fetchResources.mock.calls.length).toBe(resourcesBefore + 4)
-    expect(wrapper.find('[data-testid="settings-resources-retry"]').exists()).toBe(true)
+    // The resource error cleared, so its retry button must be gone;
+    // profiles is still in error state (projects mock fails the forced
+    // reload) and keeps its single button.
+    expect(wrapper.find('[data-testid="settings-resources-retry"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(1)
 
     fetchProjects.mockResolvedValue([])
     const projectsBefore = fetchProjects.mock.calls.length
     await wrapper.get('[data-testid="settings-profiles-retry"]').trigger('click')
     await flushPromises()
     expect(fetchProjects.mock.calls.length).toBe(projectsBefore + 1)
+    // Both sections loaded: no retry button remains in the normal state.
+    expect(wrapper.find('[data-testid="settings-resources-retry"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="settings-profiles-retry"]').exists()).toBe(false)
   })
 
   it('does not reload a section that already loaded, even with an empty result', async () => {
@@ -1052,12 +1066,12 @@ describe('SettingsPage library editing', () => {
 
   it('supersedes a stale library load when retry fires during flight', async () => {
     let releaseStaleResources: ((rows: ResourceView[]) => void) | null = null
-    let releaseStaleProjects: ((rows: ProjectView[]) => void) | null = null
+    let rejectStaleProjects: ((err: unknown) => void) | null = null
     const staleResources = new Promise<ResourceView[]>((resolve) => {
       releaseStaleResources = resolve
     })
-    const staleProjects = new Promise<ProjectView[]>((resolve) => {
-      releaseStaleProjects = resolve
+    const staleProjects = new Promise<ProjectView[]>((_resolve, reject) => {
+      rejectStaleProjects = reject as (err: unknown) => void
     })
     fetchResources.mockImplementationOnce(() => staleResources)
     fetchProjects.mockImplementationOnce(() => staleProjects)
@@ -1066,16 +1080,23 @@ describe('SettingsPage library editing', () => {
     // resource kind, so four fetchResources calls in total).
     expect(fetchResources).toHaveBeenCalledTimes(4)
     expect(fetchProjects).toHaveBeenCalledTimes(1)
-    fetchResources.mockResolvedValue([provider('prov-fresh', '新鲜')])
+    // FD-16: retry buttons exist only in error state, and both retry
+    // handlers force-load the whole library section. Reject the initial
+    // projects fetch so the profiles error button appears while the
+    // resources stale load stays pending; clicking that button force-loads
+    // both sides, superseding the pending resources epoch. The fresh
+    // profiles reload re-calls fetchProjects (mockResolvedValue below).
     fetchProjects.mockResolvedValue([])
-    await wrapper.get('[data-testid="settings-resources-retry"]').trigger('click')
+    fetchResources.mockResolvedValue([provider('prov-fresh', '新鲜')])
+    ;(rejectStaleProjects as ((err: unknown) => void) | null)?.(new Error('初始项目读取失败'))
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(1)
     await wrapper.get('[data-testid="settings-profiles-retry"]').trigger('click')
     await flushPromises()
-    // Stale successes settle after the fresh ones and must not overwrite them.
-    const releaseRes = releaseStaleResources as ((rows: ResourceView[]) => void) | null
-    const releaseProj = releaseStaleProjects as ((rows: ProjectView[]) => void) | null
-    releaseRes?.([provider('prov-stale', '过期')])
-    releaseProj?.([])
+    expect(wrapper.text()).toContain('新鲜')
+    // Stale resource success settles after the fresh one and must not
+    // overwrite it (epoch guard in loadResources).
+    ;(releaseStaleResources as ((rows: ResourceView[]) => void) | null)?.([provider('prov-stale', '过期')])
     await flushPromises()
     expect(wrapper.text()).toContain('新鲜')
     expect(wrapper.text()).not.toContain('过期')
@@ -1127,6 +1148,11 @@ describe('SettingsPage library editing', () => {
     fetchProjects.mockImplementationOnce(() => staleProjects)
     fetchProjects.mockRejectedValue(new Error('fresh profiles probe failed'))
     const wrapper = mountPage('library')
+    // FD-16: no retry buttons exist while the stale loads are in flight
+    // (no error yet); settle them as failures to surface both buttons.
+    ;(rejectStaleResources as ((err: unknown) => void) | null)?.(new Error('initial resources failed'))
+    ;(rejectStaleProjects as ((err: unknown) => void) | null)?.(new Error('initial projects failed'))
+    await flushPromises()
     await wrapper.get('[data-testid="settings-resources-retry"]').trigger('click')
     await wrapper.get('[data-testid="settings-profiles-retry"]').trigger('click')
     await flushPromises()
@@ -1143,7 +1169,12 @@ describe('SettingsPage library editing', () => {
   it('does not issue a duplicate resource load while one is in flight after a create', async () => {
     liveResources = []
     liveProfiles = []
-    const wrapper = await mountLibrary()
+    // FD-16: the retry button now exists only in error state, so mount with
+    // a failing load first to surface it, then retry into a pending load.
+    fetchResources.mockRejectedValue(new Error('资源离线'))
+    const wrapper = mountPage('library')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-resources-retry"]')).toHaveLength(1)
     // Start a second resource load and keep it pending, then submit a new
     // resource through the drawer: submitResource awaits loadResources()
     // without force, so the in-flight guard must absorb it (no extra
@@ -1177,26 +1208,57 @@ describe('SettingsPage library editing', () => {
   })
 
   it('supersedes a stale profile load after its project fetch settles', async () => {
-    // Cover the second epoch check in loadProfiles: retry fires while
-    // fetchProfiles (not fetchProjects) is still pending, then the stale
-    // profile rows must not overwrite the fresh ones.
+    // Cover the second epoch check in loadProfiles: a forced retry starts a
+    // newer epoch while fetchProfiles from an older load is still pending;
+    // when the stale rows settle they must be discarded.
+    //
+    // FD-16 chain: the profiles retry button exists only in error state, so
+    // the first load is failed at fetchProfiles to surface it. Clicking it
+    // force-loads; that load's fetchProjects resolves and its fetchProfiles
+    // pends (staleProfiles2). A second forced retry cannot be clicked while
+    // loading (no button), so the superseding epoch comes from the OTHER
+    // side's error: resources fails during the same forced reload, and its
+    // button then force-loads again — the last epoch wins.
     liveResources = []
     liveProfiles = [profile('prof-fresh', 'proj-1')]
-    let releaseStaleProfiles!: (value: ProfileView[]) => void
-    const staleProfiles = new Promise<ProfileView[]>((resolve) => {
-      releaseStaleProfiles = resolve
+    let rejectStaleProfiles!: (err: unknown) => void
+    const staleProfiles = new Promise<ProfileView[]>((_resolve, reject) => {
+      rejectStaleProfiles = reject as (err: unknown) => void
     })
+    let releaseStaleProfiles2!: (value: ProfileView[]) => void
+    const staleProfiles2 = new Promise<ProfileView[]>((resolve) => {
+      releaseStaleProfiles2 = resolve
+    })
+    fetchProjects.mockResolvedValue([project('proj-1', 'Alpha')])
     fetchProfiles.mockImplementationOnce(() => staleProfiles)
+    fetchProfiles.mockImplementationOnce(() => staleProfiles2)
+    fetchProfiles.mockResolvedValue([profile('prof-fresh', 'proj-1')])
     const wrapper = mountPage('library')
     await flushPromises()
-    // Fresh retry settles first with the live rows.
+    expect(fetchProfiles).toHaveBeenCalledTimes(1)
+    // Fail the initial profiles load so the error-state retry appears.
+    rejectStaleProfiles(new Error('初始环境档读取失败'))
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(1)
+    // Click profiles retry: force reload pends on staleProfiles2 (epoch N).
+    // Resources also reloads in that click; make it fail so its retry button
+    // appears and can start epoch N+1, superseding staleProfiles2.
+    fetchResources.mockRejectedValue(new Error('资源离线'))
     await wrapper.get('[data-testid="settings-profiles-retry"]').trigger('click')
     await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-resources-retry"]')).toHaveLength(1)
+    // Click resources retry: force load again; profiles resolves fresh rows
+    // now (fetchProfiles falls through to mockResolvedValue).
+    await wrapper.get('[data-testid="settings-resources-retry"]').trigger('click')
+    await flushPromises()
+    // The fresh profiles load painted the Alpha row with its default profile.
+    expect(wrapper.text()).toContain('Alpha')
     expect(wrapper.text()).toContain('默认')
-    // Stale profile rows settle afterwards and must be discarded.
-    releaseStaleProfiles([profile('prof-stale', 'proj-1')])
+    // Settle the superseded fetchProfiles last: its rows must be dropped.
+    releaseStaleProfiles2([profile('prof-stale', 'proj-1')])
     await flushPromises()
     expect(wrapper.text()).toContain('默认')
+    expect(wrapper.findAll('[data-profile-id="prof-stale"]')).toHaveLength(0)
   })
 })
 
@@ -1311,5 +1373,193 @@ describe('SettingsPage resource edit / credential refill', () => {
     await flushPromises()
     const [, , body] = updateResource.mock.calls[0] ?? []
     expect((body as Record<string, unknown>)?.secret).toBe('sk-refill')
+  })
+
+  it('discards a stale profile rejection after a fresh retry painted rows', async () => {
+    // Cover the error-path epoch check in loadProfiles: a load still pending
+    // at fetchProfiles when a forced retry supersedes it; its late rejection
+    // must not clear the fresh rows or raise the error banner. Chain mirrors
+    // the stale-success test: fail the initial profiles load to surface its
+    // retry; click it (epoch N) with resources failing so resources retry
+    // appears; click resources retry (epoch N+1) whose profiles resolve
+    // fresh; only then reject the epoch-N fetchProfiles.
+    fetchProjects.mockResolvedValue([project('proj-1', 'Alpha')])
+    let rejectStaleProfiles2!: (err: unknown) => void
+    const staleProfiles2 = new Promise<ProfileView[]>((_resolve, reject) => {
+      rejectStaleProfiles2 = reject as (err: unknown) => void
+    })
+    let rejectInitial!: (err: unknown) => void
+    const initialProfiles = new Promise<ProfileView[]>((_resolve, reject) => {
+      rejectInitial = reject as (err: unknown) => void
+    })
+    fetchProfiles.mockImplementationOnce(() => initialProfiles)
+    fetchProfiles.mockImplementationOnce(() => staleProfiles2)
+    fetchProfiles.mockResolvedValue([profile('prof-fresh', 'proj-1')])
+    const wrapper = mountPage('library')
+    await flushPromises()
+    rejectInitial(new Error('初始环境档读取失败'))
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(1)
+    fetchResources.mockRejectedValue(new Error('资源离线'))
+    await wrapper.get('[data-testid="settings-profiles-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-resources-retry"]')).toHaveLength(1)
+    await wrapper.get('[data-testid="settings-resources-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Alpha')
+    expect(wrapper.text()).toContain('默认')
+    rejectStaleProfiles2(new Error('stale profiles failed'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('Alpha')
+    expect(wrapper.text()).toContain('默认')
+    expect(wrapper.text()).not.toContain('stale profiles failed')
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(0)
+  })
+
+  it('discards a stale profile success after a fresh retry painted rows', async () => {
+    // Cover the success-path epoch check after the project fetch settles:
+    // a profile load still pending at fetchProfiles when a forced retry
+    // supersedes it must not overwrite the fresh rows. Chain mirrors the
+    // stale-success test below it: fail the initial profiles load to
+    // surface its retry; click it (epoch N) with resources failing so the
+    // resources retry appears; click the resources retry (epoch N+1)
+    // whose profiles resolve fresh; only then resolve the epoch-N
+    // fetchProfiles with stale rows.
+    fetchProjects.mockResolvedValue([project('proj-1', 'Alpha')])
+    let resolveStaleProfiles!: (rows: ProfileView[]) => void
+    const staleProfiles = new Promise<ProfileView[]>((resolve) => {
+      resolveStaleProfiles = resolve
+    })
+    let rejectInitial!: (err: unknown) => void
+    const initialProfiles = new Promise<ProfileView[]>((_resolve, reject) => {
+      rejectInitial = reject as (err: unknown) => void
+    })
+    fetchProfiles.mockImplementationOnce(() => initialProfiles)
+    fetchProfiles.mockImplementationOnce(() => staleProfiles)
+    fetchProfiles.mockResolvedValue([profile('prof-fresh', 'proj-1')])
+    const wrapper = mountPage('library')
+    await flushPromises()
+    rejectInitial(new Error('初始环境档读取失败'))
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(1)
+    fetchResources.mockRejectedValue(new Error('资源离线'))
+    await wrapper.get('[data-testid="settings-profiles-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-resources-retry"]')).toHaveLength(1)
+    fetchResources.mockResolvedValue([provider('prov-fresh', '新鲜')])
+    await wrapper.get('[data-testid="settings-resources-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Alpha')
+    expect(wrapper.text()).toContain('默认')
+    resolveStaleProfiles([profile('prof-stale', 'proj-1')])
+    await flushPromises()
+    expect(wrapper.text()).toContain('Alpha')
+    expect(wrapper.text()).toContain('默认')
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(0)
+  })
+
+  it('discards a stale resource success after a fresh retry painted rows', async () => {
+    // Cover the success-path epoch check in loadResources: a resource
+    // load still pending at fetchResources when a forced retry supersedes
+    // it must not overwrite the fresh rows. loadResources fans out one
+    // fetchResources call per RESOURCE_KIND (4), so pend each epoch with
+    // four calls returning the same deferred promise. Chain mirrors the
+    // stale profiles test: fail the initial resources load to surface
+    // its retry; click it (epoch N) with profiles failing so the profiles
+    // retry appears; click the profiles retry (epoch N+1) whose
+    // resources resolve fresh; only then resolve the epoch-N resources
+    // fetch with stale rows.
+    let rejectInitial!: (err: unknown) => void
+    const initialResources = new Promise<ResourceView[]>((_resolve, reject) => {
+      rejectInitial = reject as (err: unknown) => void
+    })
+    let resolveStaleResources!: (rows: ResourceView[]) => void
+    const staleResources = new Promise<ResourceView[]>((resolve) => {
+      resolveStaleResources = resolve
+    })
+    for (let kind = 0; kind < 4; kind += 1) {
+      fetchResources.mockImplementationOnce(() => initialResources)
+    }
+    for (let kind = 0; kind < 4; kind += 1) {
+      fetchResources.mockImplementationOnce(() => staleResources)
+    }
+    fetchResources.mockResolvedValue([provider('prov-fresh', '新鲜')])
+    fetchProjects.mockResolvedValue([])
+    fetchProfiles.mockResolvedValue([])
+    const wrapper = mountPage('library')
+    await flushPromises()
+    rejectInitial(new Error('初始资源读取失败'))
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-resources-retry"]')).toHaveLength(1)
+    fetchProfiles.mockRejectedValue(new Error('环境档离线'))
+    fetchProjects.mockRejectedValue(new Error('项目离线'))
+    await wrapper.get('[data-testid="settings-resources-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(1)
+    await wrapper.get('[data-testid="settings-profiles-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('新鲜')
+    resolveStaleResources([provider('prov-stale', '过期')])
+    await flushPromises()
+    expect(wrapper.text()).toContain('新鲜')
+    expect(wrapper.text()).not.toContain('过期')
+    expect(wrapper.findAll('[data-testid="settings-resources-retry"]')).toHaveLength(0)
+  })
+
+  it('discards a stale resource rejection after a fresh retry failed', async () => {
+    // Cover the catch-path epoch check in loadResources (the `return`
+    // after `epoch !== resourcesEpoch` in catch): the forced retry paints
+    // its own error first, then the superseded load rejects late and must
+    // leave that error untouched. Invoke the loaders directly through vm
+    // because no retry button exists while the first load is in flight.
+    let rejectStaleResources!: (err: unknown) => void
+    const staleResources = new Promise<ResourceView[]>((_resolve, reject) => {
+      rejectStaleResources = reject as (err: unknown) => void
+    })
+    fetchResources.mockImplementation(() => staleResources)
+    fetchProjects.mockResolvedValue([])
+    fetchProfiles.mockResolvedValue([])
+    const wrapper = mountPage('library')
+    await flushPromises()
+    const vm = wrapper.getComponent(SettingsPage).vm as unknown as {
+      loadResources(force?: boolean): Promise<void>
+    }
+    fetchResources.mockRejectedValue(new Error('fresh resources failed'))
+    await vm.loadResources(true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('fresh resources failed')
+    rejectStaleResources(new Error('stale resources failed'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('fresh resources failed')
+    expect(wrapper.text()).not.toContain('stale resources failed')
+  })
+
+  it('discards a stale profile load superseded while fetching projects', async () => {
+    // Cover the first epoch check in loadProfiles (right after
+    // fetchProjects settles): the forced retry completes and paints its
+    // rows first, then the superseded load's project fetch resolves and
+    // must return without touching projects/profiles.
+    let resolveStaleProjects!: (rows: ProjectView[]) => void
+    const staleProjects = new Promise<ProjectView[]>((resolve) => {
+      resolveStaleProjects = resolve
+    })
+    fetchProjects.mockImplementationOnce(() => staleProjects)
+    fetchResources.mockResolvedValue([])
+    const wrapper = mountPage('library')
+    await flushPromises()
+    const vm = wrapper.getComponent(SettingsPage).vm as unknown as {
+      loadProfiles(force?: boolean): Promise<void>
+    }
+    fetchProjects.mockResolvedValue([project('proj-1', 'Alpha')])
+    fetchProfiles.mockResolvedValue([profile('prof-fresh', 'proj-1')])
+    await vm.loadProfiles(true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('Alpha')
+    expect(wrapper.text()).toContain('默认')
+    resolveStaleProjects([])
+    await flushPromises()
+    expect(wrapper.text()).toContain('Alpha')
+    expect(wrapper.text()).toContain('默认')
+    expect(wrapper.findAll('[data-testid="settings-profiles-retry"]')).toHaveLength(0)
   })
 })

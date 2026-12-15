@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   isProjectArchived,
+  type AgentView,
   type BindingView,
   type CreateCredentialRequest,
   type CreateRemoteRequest,
@@ -13,6 +14,7 @@ import {
   type RepoCredentialView,
   type TaskView,
 } from '../api'
+import { DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
 import {
   canSubmitCredential,
   canSubmitRemote,
@@ -27,6 +29,8 @@ import TaskBoard from './TaskBoard.vue'
 interface Props {
   projects?: ProjectView[]
   bindings?: BindingView[]
+  devices?: DeviceView[]
+  agents?: AgentView[]
   loading?: boolean
   error?: string
   selectedProjectId?: string | null
@@ -47,11 +51,15 @@ interface TaskDraft {
   title: string
   prompt: string
   done_when_description: string
+  allowed_node_ids?: string[]
+  allowed_agent_ids?: string[]
 }
 
 const props = withDefaults(defineProps<Props>(), {
   projects: () => [],
   bindings: () => [],
+  devices: () => [],
+  agents: () => [],
   loading: false,
   error: undefined,
   selectedProjectId: null,
@@ -92,6 +100,8 @@ const hasCode = ref(false)
 const taskTitle = ref('')
 const taskPrompt = ref('')
 const taskAcceptance = ref('')
+const taskNodeIds = ref<string[]>([])
+const taskAgentIds = ref<string[]>([])
 /** Two-step archive confirmation: the first click arms, the second emits. */
 const archiveConfirming = ref(false)
 /** Code-area credential form; the secret leaves the page only on submit. */
@@ -183,6 +193,29 @@ function bindingsFor(projectId: string): BindingView[] {
   return props.bindings.filter((binding) => binding.project_id === projectId)
 }
 
+/** Dispatch targets offered in the new-task form: the project's bound
+ * devices (matched to live device rows for the online mark) and every
+ * scanned agent. An empty selection omits the field entirely, so the hub
+ * keeps its default empty list and refuses dispatch with an explicit reason. */
+const taskNodeOptions = computed(() => {
+  const projectId = props.selectedProjectId ?? ''
+  const boundNodeIds = new Set(
+    props.bindings.filter((binding) => binding.project_id === projectId).map((binding) => binding.node_id),
+  )
+  const devicesByNodeId = new Map(props.devices.map((device) => [device.node_id, device]))
+  return [...boundNodeIds].map((nodeId) => {
+    const device = devicesByNodeId.get(nodeId)
+    return {
+      nodeId,
+      label: `${device?.display_name || nodeId}（${device?.status === DEVICE_STATUS_ONLINE ? '在线' : '离线'}）`,
+    }
+  })
+})
+const taskAgentOptions = computed(() => props.agents.map((agent) => ({
+  agentId: agent.agent_id,
+  label: agent.agent_id,
+})))
+
 function submitProject(): void {
   const trimmed = name.value.trim()
   if (trimmed === '') {
@@ -198,14 +231,23 @@ function submitTask(): void {
   if (taskTitle.value.trim() === '' || taskPrompt.value.trim() === '' || taskAcceptance.value.trim() === '') {
     return
   }
-  emit('create-task', {
+  const draft: TaskDraft = {
     title: taskTitle.value.trim(),
     prompt: taskPrompt.value.trim(),
     done_when_description: taskAcceptance.value.trim(),
-  })
+  }
+  if (taskNodeIds.value.length > 0) {
+    draft.allowed_node_ids = [...taskNodeIds.value]
+  }
+  if (taskAgentIds.value.length > 0) {
+    draft.allowed_agent_ids = [...taskAgentIds.value]
+  }
+  emit('create-task', draft)
   taskTitle.value = ''
   taskPrompt.value = ''
   taskAcceptance.value = ''
+  taskNodeIds.value = []
+  taskAgentIds.value = []
   mode.value = 'board'
 }
 
@@ -226,6 +268,8 @@ function openNewTask(): void {
   taskTitle.value = ''
   taskPrompt.value = ''
   taskAcceptance.value = ''
+  taskNodeIds.value = []
+  taskAgentIds.value = []
   mode.value = 'new-task'
   emit('new-task')
 }
@@ -238,6 +282,7 @@ function backToBoard(): void {
 <template>
   <section
     class="fd-page fd-project"
+    :class="{ 'fd-project--drawer-open': $slots.detail !== undefined && props.selectedTaskId !== null && props.selectedTaskId !== undefined && props.selectedTaskId !== '' }"
     data-page="project-page"
   >
     <template v-if="mode === 'new-project'">
@@ -370,6 +415,57 @@ function backToBoard(): void {
             placeholder="一句话说明什么结果算完成"
           />
         </label>
+        <fieldset class="fd-field fd-task-allowlist">
+          <legend class="fd-label">
+            可执行设备（可多选）
+          </legend>
+          <label
+            v-for="option in taskNodeOptions"
+            :key="option.nodeId"
+            class="fd-task-allowlist__option"
+          >
+            <input
+              v-model="taskNodeIds"
+              type="checkbox"
+              :value="option.nodeId"
+              :data-field="`task-node-${option.nodeId}`"
+            >
+            {{ option.label }}
+          </label>
+          <p
+            v-if="taskNodeOptions.length === 0"
+            class="fd-empty"
+          >
+            本项目尚未绑定设备
+          </p>
+        </fieldset>
+        <fieldset class="fd-field fd-task-allowlist">
+          <legend class="fd-label">
+            可执行 agent（可多选）
+          </legend>
+          <label
+            v-for="option in taskAgentOptions"
+            :key="option.agentId"
+            class="fd-task-allowlist__option"
+          >
+            <input
+              v-model="taskAgentIds"
+              type="checkbox"
+              :value="option.agentId"
+              :data-field="`task-agent-${option.agentId}`"
+            >
+            {{ option.label }}
+          </label>
+          <p
+            v-if="taskAgentOptions.length === 0"
+            class="fd-empty"
+          >
+            尚未扫描到 agent
+          </p>
+        </fieldset>
+        <p class="fd-project__hint">
+          不选设备或 agent 时不发送白名单，派发将按默认规则报错提示——请至少勾选一台可执行设备和一个 agent。
+        </p>
         <div class="fd-project__form-actions">
           <button
             class="fd-button fd-button--quiet"
@@ -853,26 +949,52 @@ function backToBoard(): void {
         >
           <div class="fd-project__card-main">
             <strong class="fd-project__name">{{ project.name }}</strong>
-            <span class="fd-project__meta">
-              代码区{{ project.has_code ? '已启用' : '未启用' }} · {{ project.project_id }}
-            </span>
+            <dl class="fd-project__facts">
+              <div class="fd-project__fact">
+                <dt class="fd-project__fact-term">
+                  代码区
+                </dt>
+                <dd class="fd-project__fact-value">
+                  <span
+                    class="fd-badge"
+                    :class="project.has_code ? 'fd-badge--done' : 'fd-badge--queued'"
+                    data-field="code-area-badge"
+                  >{{ project.has_code ? '已启用' : '未启用' }}</span>
+                </dd>
+              </div>
+              <div class="fd-project__fact">
+                <dt class="fd-project__fact-term">
+                  项目 ID
+                </dt>
+                <dd class="fd-project__fact-value">
+                  {{ project.project_id }}
+                </dd>
+              </div>
+            </dl>
           </div>
-          <div class="fd-project__bindings">
-            <span class="fd-project__bindings-title">固定目录</span>
-            <p
-              v-if="bindingsFor(project.project_id).length === 0"
-              class="fd-project__bindings-empty"
-            >
-              尚未绑定设备
-            </p>
-            <p
-              v-for="binding in bindingsFor(project.project_id)"
-              :key="binding.binding_id"
-              class="fd-project__binding"
-            >
-              {{ binding.node_id }} → {{ binding.root_path }}
-            </p>
-          </div>
+          <dl class="fd-project__bindings fd-project__facts">
+            <div class="fd-project__fact">
+              <dt class="fd-project__fact-term">
+                核心目录
+              </dt>
+              <dd
+                v-if="bindingsFor(project.project_id).length === 0"
+                class="fd-project__fact-value fd-project__bindings-empty"
+              >
+                未绑定设备
+              </dd>
+              <dd
+                v-else
+                class="fd-project__fact-value fd-project__bindings-list"
+              >
+                <span
+                  v-for="binding in bindingsFor(project.project_id)"
+                  :key="binding.binding_id"
+                  data-field="binding-dir"
+                >设备 {{ binding.node_id }} · {{ binding.root_path }}</span>
+              </dd>
+            </div>
+          </dl>
           <button
             class="fd-button fd-button--quiet"
             type="button"
@@ -989,6 +1111,21 @@ function backToBoard(): void {
   justify-content: flex-end;
 }
 
+.fd-task-allowlist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.fd-task-allowlist__option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .fd-project__section {
   margin-top: 24px;
 }
@@ -1004,7 +1141,7 @@ function backToBoard(): void {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   margin-bottom: 8px;
 }
@@ -1022,8 +1159,7 @@ function backToBoard(): void {
 }
 
 .fd-project__meta,
-.fd-project__bindings-title,
-.fd-project__binding,
+.fd-project__fact-term,
 .fd-project__bindings-empty,
 .fd-project__archived {
   color: var(--fd-text-muted);
@@ -1035,15 +1171,43 @@ function backToBoard(): void {
   min-width: 0;
 }
 
-.fd-project__bindings-title {
-  display: block;
-  margin-bottom: 4px;
+.fd-project__facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 2px 0 0;
 }
 
-.fd-project__binding,
+.fd-project__fact {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.fd-project__fact-term {
+  white-space: nowrap;
+}
+
+.fd-project__fact-value {
+  margin: 0;
+  color: var(--fd-text-body);
+  font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .fd-project__bindings-empty,
 .fd-project__archived {
   margin: 2px 0;
+}
+
+.fd-project__bindings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
 }
 
 .fd-task-drawer-backdrop {
@@ -1059,7 +1223,7 @@ function backToBoard(): void {
   right: 0;
   z-index: 51;
   box-sizing: border-box;
-  width: min(520px, 100vw);
+  width: min(520px, 92vw);
   height: 100dvh;
   overflow-y: auto;
   padding: var(--fd-space-5);
@@ -1091,10 +1255,42 @@ function backToBoard(): void {
   outline-offset: 2px;
 }
 
+/* FD-12: while the detail drawer is open the project page reserves the
+   drawer's width on the right, so the board's trailing columns sit left of
+   the drawer and stay visible/reachable instead of being covered. The
+   padding targets the .fd-page box (max-width: var(--fd-content-max),
+   centered), so once the reserve exceeds (viewport - content-max) / 2 the
+   board would keep sliding under the drawer; the margin-inline reset
+   below re-anchors the page to the left edge in that case, extending the
+   reservation across the whole viewport width. On narrow screens the
+   drawer is near full-width, so the compensation drops to an inset shadow
+   only and the board keeps its own horizontal scroll (status quo). */
+.fd-project--drawer-open {
+  padding-right: min(520px, 92vw);
+  margin-inline: 0 auto;
+  transition: padding-right 180ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fd-project--drawer-open {
+    transition: none;
+  }
+}
+
+@media (max-width: 1200px) {
+  .fd-project--drawer-open {
+    padding-right: var(--fd-space-6);
+    transition: none;
+  }
+
+  .fd-task-drawer {
+    box-shadow: none;
+  }
+}
+
 @media (max-width: 640px) {
   .fd-task-drawer {
-    width: 100vw;
-    border-left: none;
+    width: min(520px, 92vw);
     padding: var(--fd-space-4, 16px);
   }
 }

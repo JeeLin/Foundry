@@ -9,6 +9,9 @@ import {
 /** Renders a missing field as `—`; the card never invents a value. */
 export const MISSING_VALUE = '—'
 
+/** Node version not yet reported (FD-19): distinct from a truly missing field. */
+export const VERSION_NOT_REPORTED = '未上报'
+
 export interface ToolCallCardModel {
   toolName: string
   input: string

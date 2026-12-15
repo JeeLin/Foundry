@@ -84,7 +84,7 @@ describe('App', () => {
     expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
 
     const search = wrapper.get('#fd-rail-search')
-    await search.trigger('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    await search.trigger('click')
     await flushPromises()
     expect(wrapper.get('#fd-nav-home').attributes('aria-current')).toBe('page')
     expect(document.activeElement?.id).toBe('fd-home-prompt')

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 import ConversationWorkspace from './ConversationWorkspace.vue'
 import ToolCallCard from './ToolCallCard.vue'
 import {
@@ -8,6 +8,7 @@ import {
   type ConversationEvent,
   type ToolCallState,
 } from '../api'
+import { AGENT_STATE_MISSING, AGENT_STATE_READY, type AgentState } from '../agent-state'
 
 const toolEvent = (seq: number, state: ToolCallState = TOOL_CALL_COMPLETED): ConversationEvent => ({
   seq,
@@ -27,12 +28,15 @@ const toolEvent = (seq: number, state: ToolCallState = TOOL_CALL_COMPLETED): Con
 type WorkspaceProps = {
   sessionId?: string
   sessionLabel?: string
+  sessionFullLabel?: string
   events: ConversationEvent[]
   loading: boolean
   error?: string
   sendable?: boolean
   draft?: string
   sendError?: string
+  agentStates?: AgentState[]
+  rescanNodeId?: string
 }
 
 function mountWorkspace(props: Partial<WorkspaceProps> = {}): ReturnType<typeof mount> {
@@ -48,13 +52,13 @@ const openSessionProps: WorkspaceProps = {
 }
 
 describe('ConversationWorkspace', () => {
-  it('guides to the device overview and hides the composer without a session', () => {
+  it('shows a compact guide without a dashed blank box and hides the composer without a session', () => {
     const wrapper = mountWorkspace()
     const empty = wrapper.get('[data-state="no-session"]')
     expect(empty.text()).toContain('还没有会话')
-    expect(empty.get('.fd-blank__body').text()).toBe('去设备概览接入 agent 后即可新建会话，并开始对话。')
+    expect(empty.classes()).toContain('fd-conversation__empty-guide')
+    expect(wrapper.find('.fd-blank').exists()).toBe(false)
     expect(empty.text()).not.toContain('回到这里')
-    expect(wrapper.find('.fd-blank__steps').exists()).toBe(false)
     expect(wrapper.find('.fd-conversation__composer').exists()).toBe(false)
     expect(wrapper.find('.fd-conversation__stream').exists()).toBe(false)
     expect(wrapper.get('.fd-state-line').text()).toBe('还没有选择会话')
@@ -62,8 +66,62 @@ describe('ConversationWorkspace', () => {
 
   it('asks the shell to open the device overview', async () => {
     const wrapper = mountWorkspace()
-    await wrapper.get('[data-state="no-session"] button').trigger('click')
+    await wrapper.get('[data-empty-browse]').trigger('click')
     expect(wrapper.emitted('browse-agents')).toHaveLength(1)
+  })
+
+  it('asks the shell to open the new-session panel from the compact guide', async () => {
+    const wrapper = mountWorkspace()
+    await wrapper.get('[data-action="new-session"]').trigger('click')
+    expect(wrapper.emitted('new-session')).toHaveLength(1)
+  })
+
+  it('blocks the empty guide and offers a rescan when no agent is usable', async () => {
+    const wrapper = mountWorkspace({
+      agentStates: [AGENT_STATE_MISSING],
+      rescanNodeId: 'mac-mini',
+    })
+    const empty = wrapper.get('[data-state="no-session"]')
+    expect(empty.get('[data-field="no-usable-agent"]').text()).toBe('当前设备无可用 agent')
+    expect(empty.get('[data-empty-browse]').attributes()).toHaveProperty('disabled', '')
+    expect(empty.get('[data-action="new-session"]').attributes()).toHaveProperty('disabled', '')
+    await empty.get('[data-action="rescan-agent"]').trigger('click')
+    expect(wrapper.emitted('rescan-agent')).toEqual([['mac-mini']])
+  })
+
+  it('emits nothing when requestRescan runs with a blank node id', () => {
+    // The template hides the rescan button when rescanNodeId is falsy, so
+    // the blank-id guard in requestRescan is only reachable by invoking
+    // the handler directly with the prop blanked.
+    const wrapper = mountWorkspace({
+      agentStates: [AGENT_STATE_MISSING],
+      rescanNodeId: '',
+    })
+    const vm = wrapper.vm as unknown as { requestRescan(): void }
+    vm.requestRescan()
+    expect(wrapper.emitted('rescan-agent') ?? []).toEqual([])
+  })
+
+  it('keeps the empty guide enabled when a ready agent is present', () => {
+    const wrapper = mountWorkspace({
+      agentStates: [AGENT_STATE_MISSING, AGENT_STATE_READY],
+      rescanNodeId: 'mac-mini',
+    })
+    const empty = wrapper.get('[data-state="no-session"]')
+    expect(empty.find('[data-field="no-usable-agent"]').exists()).toBe(false)
+    expect(empty.get('[data-empty-browse]').attributes()).not.toHaveProperty('disabled')
+    expect(empty.get('[data-action="new-session"]').attributes()).not.toHaveProperty('disabled')
+    expect(empty.find('[data-action="rescan-agent"]').exists()).toBe(false)
+  })
+
+  it('does not block the empty guide while agent states are not loaded yet', () => {
+    for (const props of [{}, { agentStates: [] }] as Partial<WorkspaceProps>[]) {
+      const wrapper = mountWorkspace(props)
+      const empty = wrapper.get('[data-state="no-session"]')
+      expect(empty.find('[data-field="no-usable-agent"]').exists()).toBe(false)
+      expect(empty.get('[data-empty-browse]').attributes()).not.toHaveProperty('disabled')
+      wrapper.unmount()
+    }
   })
 
   it('shows the session label when a session is open', () => {
@@ -74,6 +132,7 @@ describe('ConversationWorkspace', () => {
       loading: true,
     })
     expect(wrapper.get('[data-field="session-label"]').text()).toBe('dsh @ mac-mini')
+    expect(wrapper.get('[data-field="session-label"]').attributes()).not.toHaveProperty('title')
     expect(wrapper.get('[data-state="loading"]').text()).toBe('正在读取事件…')
     // Loading never shows the empty guide: the two states are exclusive.
     expect(wrapper.find('[data-state="empty-events"]').exists()).toBe(false)
@@ -127,13 +186,198 @@ describe('ConversationWorkspace', () => {
     expect(events[3]!.get('.fd-conversation__unknown').text()).toBe('内部思考')
     expect(events[3]!.attributes('data-kind')).toBe('plan')
     // An error event renders its reason in error styling, never as a bare kind.
-    expect(events[4]!.get('.fd-conversation__error').text()).toBe('上游连接已断开（transport）')
+    expect(events[4]!.get('.fd-conversation__error-text').text()).toBe('上游连接已断开（transport）')
     expect(events[4]!.attributes('data-kind')).toBe('error')
     // An unknown kind with no text falls back to naming the kind.
     expect(events[5]!.get('.fd-conversation__unknown').text()).toBe('未渲染事件（mystery）')
-    // An error with no text falls back the same way, in error styling.
-    expect(events[6]!.get('.fd-conversation__error').text()).toBe('未渲染事件（error）')
+    // An error with no text and no payload message falls back the same way.
+    expect(events[6]!.get('.fd-conversation__error-text').text()).toBe('未渲染事件（error）')
     expect(events[6]!.attributes('data-kind')).toBe('error')
+  })
+
+  it('renders the payload message of an error event instead of the placeholder', () => {
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      loading: false,
+      events: [
+        {
+          seq: 1,
+          kind: 'error',
+          text: '',
+          tool_call: null,
+          payload_json: JSON.stringify({ message: '上游连接已断开（transport）', code: 'transport_closed' }),
+        },
+      ],
+    })
+    const block = wrapper.get('[data-field="error-event"]')
+    expect(block.get('.fd-conversation__error-text').text()).toBe('上游连接已断开（transport）')
+    expect(block.text()).not.toContain('未渲染事件（error）')
+  })
+
+  it('renders an already-parsed payload object message of an error event', () => {
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      loading: false,
+      events: [
+        {
+          seq: 1,
+          kind: 'error',
+          text: '',
+          tool_call: null,
+          // Compat: some producers hand over the parsed object, not the JSON string.
+          payload_json: { message: '对象形态错误信息' } as unknown as string,
+        },
+      ],
+    })
+    expect(wrapper.get('.fd-conversation__error-text').text()).toBe('对象形态错误信息')
+    expect(wrapper.text()).not.toContain('未渲染事件（error）')
+  })
+
+  it('falls back to the placeholder when the payload carries no message', () => {
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      loading: false,
+      events: [
+        { seq: 1, kind: 'error', text: '', tool_call: null, payload_json: JSON.stringify({ code: 'x' }) },
+        { seq: 2, kind: 'error', text: '', tool_call: null, payload_json: '不是 JSON' },
+        { seq: 3, kind: 'error', text: '', tool_call: null, payload_json: '' },
+      ],
+    })
+    const errors = wrapper.findAll('.fd-conversation__error-text')
+    expect(errors).toHaveLength(3)
+    expect(errors[0]!.text()).toBe('未渲染事件（error）')
+    expect(errors[1]!.text()).toBe('未渲染事件（error）')
+    expect(errors[2]!.text()).toBe('未渲染事件（error）')
+  })
+
+  it('falls back to the placeholder when the payload message is unusable', () => {
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      loading: false,
+      events: [
+        { seq: 1, kind: 'error', text: '', tool_call: null, payload_json: JSON.stringify({ message: 42 }) },
+        { seq: 2, kind: 'error', text: '', tool_call: null, payload_json: JSON.stringify({ message: '' }) },
+        { seq: 3, kind: 'error', text: '', tool_call: null, payload_json: JSON.stringify(['a', 'b']) },
+        { seq: 4, kind: 'error', text: '', tool_call: null, payload_json: { code: 'x' } as unknown as string },
+      ],
+    })
+    const errors = wrapper.findAll('.fd-conversation__error-text')
+    expect(errors).toHaveLength(4)
+    for (const error of errors) {
+      expect(error.text()).toBe('未渲染事件（error）')
+    }
+  })
+
+  it('copies a plain-text diagnostic for an error event', async () => {
+    const writeText = vi.fn(async (_text: string) => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      loading: false,
+      events: [
+        {
+          seq: 7,
+          kind: 'error',
+          text: '',
+          tool_call: null,
+          payload_json: JSON.stringify({ message: '上游连接已断开（transport）' }),
+        },
+      ],
+    })
+    await wrapper.get('[data-action="copy-error-diagnostic"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledTimes(1)
+    const copied = String(writeText.mock.calls[0]?.[0])
+    expect(copied).toContain('上游连接已断开（transport）')
+    expect(copied).toContain('seq: 7')
+    expect(wrapper.get('[data-field="error-copied"]').text()).toBe('已复制')
+  })
+
+  it('keeps selected text and hints Ctrl+C when every copy path is refused', async () => {
+    // No clipboard API (insecure context) and execCommand refuses: copyText
+    // returns 'selected'; the diagnostic must stay selected for manual copy
+    // and the hint must show instead of a false "已复制".
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    })
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: vi.fn(() => false),
+    })
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      loading: false,
+      events: [
+        {
+          seq: 9,
+          kind: 'error',
+          text: '上游 429 额度耗尽',
+          tool_call: null,
+          // Object-shaped payload exercises the JSON.stringify branch of
+          // errorDiagnostic (normally a JSON string on the wire).
+          payload_json: { message: '上游 429 额度耗尽' } as unknown as string,
+        },
+      ],
+    })
+    await wrapper.get('[data-action="copy-error-diagnostic"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-field="error-copied"]').exists()).toBe(false)
+    expect(wrapper.get('[data-field="error-copy-hint"]').text()).toContain('已选中诊断文本')
+    // The 'selected' fallback textarea stays in the DOM with the diagnostic.
+    const selected = document.querySelector('textarea[aria-hidden="true"]')
+    expect(selected).not.toBeNull()
+    expect((selected as HTMLTextAreaElement).value).toContain('seq: 9')
+    expect((selected as HTMLTextAreaElement).value).toContain('message: 上游 429 额度耗尽')
+    selected?.remove()
+  })
+
+  it('copies a diagnostic without a message line when the error carries none', async () => {
+    const writeText = vi.fn(async (_text: string) => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      loading: false,
+      events: [
+        { seq: 1, kind: 'error', text: '', tool_call: null, payload_json: '' },
+      ],
+    })
+    await wrapper.get('[data-action="copy-error-diagnostic"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledTimes(1)
+    const copied = String(writeText.mock.calls[0]?.[0])
+    expect(copied).toContain('seq: 1')
+    expect(copied).toContain('kind: error')
+    expect(copied).not.toContain('message:')
+    expect(copied).not.toContain('payload_json:')
+  })
+
+  it('omits the payload line from a diagnostic when the event has none', async () => {
+    const writeText = vi.fn(async (_text: string) => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      loading: false,
+      events: [
+        { seq: 11, kind: 'error', text: '诊断文本故障', tool_call: null, payload_json: '' },
+      ],
+    })
+    await wrapper.get('[data-action="copy-error-diagnostic"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledTimes(1)
+    const copied = String(writeText.mock.calls[0]?.[0])
+    expect(copied).toContain('seq: 11')
+    expect(copied).toContain('message: 诊断文本故障')
+    expect(copied).not.toContain('payload_json:')
   })
 
   it('keeps the composer disabled and hinted when the session cannot send', () => {

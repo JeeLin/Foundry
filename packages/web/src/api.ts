@@ -54,13 +54,21 @@ export function isProjectArchived(project: Pick<ProjectView, 'status'>): boolean
   return project.status === PROJECT_STATUS_ARCHIVED
 }
 
-/** Stage 1 task row; acceptance is one human-readable description. */
+/**
+ * Stage 1 task row; acceptance is one human-readable description.
+ *
+ * `allowed_node_ids_json` / `allowed_agent_ids_json` mirror the hub's
+ * `TaskPayload` string fields verbatim (serialized JSON arrays, `"[]"` when
+ * no allow-list was set) rather than being parsed here.
+ */
 export interface TaskView {
   task_id: string
   project_id: string
   title: string
   prompt: string
   done_when_description: string
+  allowed_node_ids_json: string
+  allowed_agent_ids_json: string
   state: string
   failure_reason: string | null
   created_at: number
@@ -101,6 +109,24 @@ export interface CreateTaskRequest {
   title: string
   prompt: string
   done_when_description: string
+  /**
+   * Device allow-list for dispatch. Omit entirely to keep the hub default
+   * (empty list): scheduling then refuses the task with an explicit reason
+   * instead of guessing a target. Only send a non-empty selection.
+   */
+  allowed_node_ids?: string[]
+  /** Agent allow-list for dispatch; same omit-when-empty rule as nodes. */
+  allowed_agent_ids?: string[]
+}
+
+/**
+ * Request body for `PATCH /api/tasks/{id}` (pending tasks only).
+ * An absent key leaves that list unchanged; an explicit empty array clears
+ * it; a non-empty array replaces it.
+ */
+export interface UpdateTaskAllowListsRequest {
+  allowed_node_ids?: string[]
+  allowed_agent_ids?: string[]
 }
 
 /** Agent row projection shared by the transport layer and the panel view. */
@@ -745,6 +771,20 @@ export async function fetchTasks(projectId: string): Promise<TaskView[]> {
 export async function createTask(projectId: string, request: CreateTaskRequest): Promise<TaskView> {
   const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/tasks`, {
     method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  return writeStage1Response<TaskView>(response)
+}
+
+/** Retarget a pending task's device/agent allow-lists; the hub 409s other states. */
+export async function updateTaskAllowLists(
+  taskId: string,
+  request: UpdateTaskAllowListsRequest,
+): Promise<TaskView> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),

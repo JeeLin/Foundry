@@ -94,6 +94,7 @@ import HomePage from './components/HomePage.vue'
 import { useAppHome } from './use-app-home'
 import { useAppSettings } from './use-app-settings'
 import { syncFeedback } from './code-area'
+import { AGENT_STATE_PRESENTATION, hasUsableAgent, isAgentUsable } from './agent-state'
 
 const authenticated = ref(false)
 const externalAccess = ref(false)
@@ -122,6 +123,8 @@ const tasks = ref<TaskView[]>([])
 const executions = ref<ExecutionView[]>([])
 const tasksLoading = ref(false)
 const taskError = ref<string | undefined>(undefined)
+/** Assign/retry failures survive the post-action `loadTasks()` refresh (FD-02). */
+const taskActionError = ref<string | undefined>(undefined)
 /** Code area is project-scoped like tasks; diff additionally scopes to the open task. */
 const repo = ref<ProjectRepoView | null>(null)
 const remotes = ref<RemoteView[]>([])
@@ -184,6 +187,20 @@ const sessionEventsError = ref<string | undefined>(undefined)
 /** Draft lives here so a failed prompt leaves the text exactly where it was. */
 const sessionDraft = ref('')
 const sessionSendError = ref<string | undefined>(undefined)
+/**
+ * New-session creation lives in a collapsible panel in the session-list head
+ * (L181): it stays folded until the user asks for it, and folds again once a
+ * session is selected so the message stream owns the main column.
+ */
+const newSessionPanelOpen = ref(false)
+/**
+ * True only while the selected session carries a permission request event.
+ * The right rail renders only then (L179): without a request the chat shell
+ * drops its 240px column and the main column takes the full width.
+ */
+const hasPermissionRequest = computed(() =>
+  selectedSessionEvents.value.some((event) => event.kind.toLowerCase().includes('permission')),
+)
 /** New-session form: the node needs an agent identity, its node, and a working dir. */
 const newSessionAgentId = ref('')
 const newSessionNodeId = ref('')
@@ -204,6 +221,17 @@ const newSessionSelection = computed(() =>
     ? ''
     : JSON.stringify({ node_id: newSessionNodeId.value, agent_id: newSessionAgentId.value }),
 )
+/**
+ * No usable (`ready`) agent anywhere: every row is `missing`/`unavailable`/
+ * `unknown`, so the new-session form must not offer a creation. An empty
+ * list (nothing loaded yet) is not this state; the form stays hidden then.
+ */
+const noUsableAgent = computed(() => agents.value.length > 0 && !hasUsableAgent(agents.value))
+const agentStates = computed(() => agents.value.map((agent) => agent.state))
+const firstUnavailableNodeId = computed(() =>
+  agents.value.find((agent) => !isAgentUsable(agent.state))?.node_id,
+)
+const NO_USABLE_AGENT_MESSAGE = '当前设备无可用 agent'
 /** Increments on every session switch so late poll callbacks can be dropped. */
 let sessionEpoch = 0
 
@@ -279,6 +307,7 @@ function clearSessionState(): void {
   newSessionCwd.value = ''
   newSessionError.value = undefined
   newSessionBusy.value = false
+  newSessionPanelOpen.value = false
   resetImportState()
   sessionEpoch += 1
   resetSlot(deviceLoad)
@@ -304,6 +333,7 @@ function clearSessionState(): void {
   taskDiffError.value = undefined
   selectedProjectId.value = null
   selectedTaskId.value = null
+  taskActionError.value = undefined
   activePage.value = 'home'
   conversationOpen.value = false
   backToDevices()
@@ -518,6 +548,9 @@ async function loadTasks(): Promise<void> {
     selectedTaskId.value = null
     return
   }
+  // A fresh read supersedes a stale action failure; assign/retry set it
+  // again after this refresh when their own request failed.
+  taskActionError.value = undefined
   await withLoader(
     tasksLoading,
     taskError,
@@ -681,7 +714,14 @@ async function createNewProject(value: { name: string, has_code: boolean }): Pro
     async (created) => {
       projects.value = [created, ...projects.value]
       selectedProjectId.value = created.project_id
+      // A new project owns a fresh board: drop the previous project's rows
+      // before loading its bindings/tasks so stale tasks never flash (FD-06).
+      tasks.value = []
+      executions.value = []
+      selectedTaskId.value = null
+      taskActionError.value = undefined
       await loadBindings(created.project_id)
+      await loadTasks()
     },
   )
 }
@@ -690,17 +730,29 @@ async function createNewTask(value: {
   title: string
   prompt: string
   done_when_description: string
+  allowed_node_ids?: string[]
+  allowed_agent_ids?: string[]
 }): Promise<void> {
   const projectId = selectedProjectId.value
   if (projectId === null) {
     return
   }
+  // The hub's TaskRequest already accepts both allow-lists, so they ride
+  // along with createTask; an empty selection omits the key entirely and
+  // dispatch later refuses with the hub's explicit empty-list reason.
+  const request: Parameters<typeof createTask>[1] = {
+    title: value.title,
+    prompt: value.prompt,
+    done_when_description: value.done_when_description,
+  }
+  if (value.allowed_node_ids !== undefined && value.allowed_node_ids.length > 0) {
+    request.allowed_node_ids = value.allowed_node_ids
+  }
+  if (value.allowed_agent_ids !== undefined && value.allowed_agent_ids.length > 0) {
+    request.allowed_agent_ids = value.allowed_agent_ids
+  }
   await runAuthed(
-    () => createTask(projectId, {
-      title: value.title,
-      prompt: value.prompt,
-      done_when_description: value.done_when_description,
-    }),
+    () => createTask(projectId, request),
     (caught) => {
       taskError.value = message(caught)
     },
@@ -762,25 +814,39 @@ function closeTaskDetail(): void {
 }
 
 async function assign(taskId: string): Promise<void> {
+  taskActionError.value = undefined
+  let actionError: string | undefined
   await runAuthed(
     () => assignTask(taskId),
     (caught) => {
-      taskError.value = message(caught)
+      actionError = message(caught)
+      taskActionError.value = actionError
     },
     () => undefined,
   )
   await loadTasks()
+  // `loadTasks` clears the action error at refresh start; restore the
+  // failure captured above so a 409 is not silently swallowed.
+  if (actionError !== undefined) {
+    taskActionError.value = actionError
+  }
 }
 
 async function retry(taskId: string): Promise<void> {
+  taskActionError.value = undefined
+  let actionError: string | undefined
   await runAuthed(
     () => retryTask(taskId),
     (caught) => {
-      taskError.value = message(caught)
+      actionError = message(caught)
+      taskActionError.value = actionError
     },
     () => undefined,
   )
   await loadTasks()
+  if (actionError !== undefined) {
+    taskActionError.value = actionError
+  }
 }
 
 /**
@@ -861,16 +927,26 @@ async function loadSessionEvents(sessionId: string): Promise<void> {
   )
 }
 
-/** `agent @ device` per session; the conversation list and header share it. */
+/**
+ * `agent @ node` per session; the conversation list and header share it.
+ * `label` is the short form shown inline (agent + 8-char node prefix, L180);
+ * `fullLabel` keeps the whole `agent @ node_id` for the `title` tooltip so
+ * the full fingerprint stays reachable without crowding the narrow column.
+ */
 const sessionRows = computed(() =>
   sessions.value.map((session) => ({
     session_id: session.session_id,
-    label: `${session.agent_id} @ ${session.node_id}`,
+    label: `${session.agent_id} @ ${session.node_id.slice(0, 8)}`,
+    fullLabel: `${session.agent_id} @ ${session.node_id}`,
   })),
 )
 
 const selectedSessionLabel = computed<string | undefined>(() =>
   sessionRows.value.find((row) => row.session_id === selectedSessionId.value)?.label,
+)
+
+const selectedSessionFullLabel = computed<string | undefined>(() =>
+  sessionRows.value.find((row) => row.session_id === selectedSessionId.value)?.fullLabel,
 )
 
 async function retrySelectedSession(sessionId: string): Promise<void> {
@@ -891,6 +967,8 @@ async function openSession(sessionId: string): Promise<void> {
   sessionEventsError.value = undefined
   sessionDraft.value = ''
   sessionSendError.value = undefined
+  // A selected session owns the main column: fold the new-session panel (L181).
+  newSessionPanelOpen.value = false
   await loadSessionEvents(sessionId)
 }
 
@@ -980,6 +1058,10 @@ async function confirmSessionImport(sessionId: string): Promise<void> {
 
 /** Creates a session, refreshes the session list, and opens the conversation. */
 async function createNewSession(): Promise<void> {
+  if (noUsableAgent.value) {
+    newSessionError.value = NO_USABLE_AGENT_MESSAGE
+    return
+  }
   newSessionBusy.value = true
   newSessionError.value = undefined
   await runAuthed(
@@ -991,6 +1073,8 @@ async function createNewSession(): Promise<void> {
       newSessionAgentId.value = ''
       newSessionNodeId.value = ''
       newSessionCwd.value = ''
+      // openSession folds the panel; keep it folded even if that returns early.
+      newSessionPanelOpen.value = false
       await loadSessions()
       await openSession(created.session_id)
     },
@@ -1020,6 +1104,8 @@ async function newSessionFromAgent(): Promise<void> {
   newSessionAgentId.value = agent.agent_id
   newSessionError.value = undefined
   await openNewConversation()
+  // The detail-page entry preselects an agent, so land with the panel open.
+  newSessionPanelOpen.value = true
 }
 
 /** Successful sends keep the draft empty; failures keep it for one-click retry. */
@@ -1298,6 +1384,8 @@ async function focusHomePrompt(): Promise<void> {
 async function openNewConversation(): Promise<void> {
   selectedSessionId.value = ''
   conversationOpen.value = true
+  // Explicit "new session" entries (rail, home) land on the creation panel.
+  newSessionPanelOpen.value = true
   await loadSessions()
   await loadAgents()
   await nextTick()
@@ -1307,8 +1395,11 @@ async function openNewConversation(): Promise<void> {
 async function openHomeDraft(payload: { prompt: string, projectId: string, profileId?: string }): Promise<void> {
   submitDraft(payload)
   selectedSessionId.value = ''
-  newSessionCwd.value = payload.prompt
+  sessionDraft.value = payload.prompt
   newSessionProfileId.value = payload.profileId ?? ''
+  // FD-01: only the prompt draft + profile are seeded; newSessionCwd stays
+  // untouched. Open the panel so the seeded draft can actually be filed.
+  newSessionPanelOpen.value = true
   conversationOpen.value = true
   await loadSessions()
   await loadAgents()
@@ -1699,12 +1790,14 @@ onBeforeUnmount(() => {
             v-else-if="activePage === 'project'"
             :projects="projects"
             :bindings="bindings"
+            :devices="devices"
+            :agents="agents"
             :selected-project-id="projectPageSelectedId"
             :tasks="tasks"
             :executions="executions"
             :selected-task-id="selectedTaskId ?? undefined"
             :loading="selectedProjectId === null ? projectsLoading : tasksLoading || projectsLoading || codeAreaLoading"
-            :error="projectError ?? taskError ?? codeAreaError"
+            :error="taskActionError ?? projectError ?? taskError ?? codeAreaError"
             :repo="repo"
             :remotes="remotes"
             :credentials="credentials"
@@ -1737,7 +1830,7 @@ onBeforeUnmount(() => {
                 :task="selectedTask"
                 :executions="executions"
                 :loading="tasksLoading"
-                :error="taskError"
+                :error="taskActionError ?? taskError"
                 :remotes="remotes"
                 :credentials="credentials"
                 :diff="taskDiff"
@@ -1873,6 +1966,7 @@ onBeforeUnmount(() => {
         <div
           v-else
           class="fd-conversation-page fd-chat-shell"
+          :class="{ 'fd-chat-shell--with-permissions': hasPermissionRequest }"
         >
           <aside
             class="fd-chat-shell__sessions"
@@ -1880,6 +1974,16 @@ onBeforeUnmount(() => {
           >
             <div class="fd-chat-shell__sessions-head">
               <span>会话</span>
+              <button
+                class="fd-button fd-button--quiet"
+                type="button"
+                data-action="toggle-new-session"
+                :aria-expanded="newSessionPanelOpen ? 'true' : 'false'"
+                :disabled="newSessionBusy"
+                @click="newSessionPanelOpen = !newSessionPanelOpen"
+              >
+                ＋新建
+              </button>
               <button
                 v-if="canImportSessions"
                 class="fd-button fd-button--quiet"
@@ -1891,49 +1995,9 @@ onBeforeUnmount(() => {
                 导入
               </button>
             </div>
-            <p
-              v-if="sessionsLoading"
-              class="fd-state-line"
-              data-state="session-list-loading"
-            >
-              读取会话中…
-            </p>
-            <p
-              v-else-if="sessionError"
-              class="fd-error"
-              role="alert"
-              data-state="session-list-error"
-            >
-              {{ sessionError }}
-            </p>
-            <p
-              v-else-if="sessionRows.length === 0"
-              class="fd-state-line"
-              data-state="session-list-empty"
-            >
-              还没有会话
-            </p>
-            <ul
-              v-else
-              class="fd-chat-shell__session-list"
-            >
-              <li
-                v-for="row in sessionRows"
-                :key="row.session_id"
-              >
-                <a
-                  href="#"
-                  :data-session-id="row.session_id"
-                  :aria-current="row.session_id === selectedSessionId ? 'page' : undefined"
-                  @click.prevent="openSession(row.session_id)"
-                >{{ row.label }}</a>
-              </li>
-            </ul>
-          </aside>
-          <section class="fd-chat-shell__main">
             <form
-              v-if="agents.length > 0"
-              class="fd-card fd-conversation__new"
+              v-if="agents.length > 0 && newSessionPanelOpen"
+              class="fd-conversation__new-panel fd-conversation__new"
               data-field="new-session"
               @submit.prevent="createNewSession"
             >
@@ -1961,8 +2025,10 @@ onBeforeUnmount(() => {
                   v-for="agent in agents"
                   :key="`${agent.node_id}:${agent.agent_id}`"
                   :value="JSON.stringify({ node_id: agent.node_id, agent_id: agent.agent_id })"
+                  :disabled="!isAgentUsable(agent.state)"
+                  :data-agent-state="agent.state"
                 >
-                  {{ agent.agent_id }} @ {{ agent.node_id }}
+                  {{ isAgentUsable(agent.state) ? '●' : '○' }} {{ agent.agent_id }} @ {{ agent.node_id }}（{{ AGENT_STATE_PRESENTATION[agent.state].label }}）
                 </option>
               </select>
               <label
@@ -2006,14 +2072,40 @@ onBeforeUnmount(() => {
                 :disabled="newSessionBusy"
                 required
               >
+              <p
+                v-if="noUsableAgent"
+                class="fd-error"
+                role="alert"
+                data-field="no-usable-agent"
+              >
+                {{ NO_USABLE_AGENT_MESSAGE }}
+              </p>
+              <button
+                v-if="noUsableAgent && firstUnavailableNodeId"
+                class="fd-button fd-button--quiet"
+                type="button"
+                data-action="rescan-agent"
+                :disabled="rescanningNodeId === firstUnavailableNodeId"
+                @click="rescan(firstUnavailableNodeId)"
+              >
+                重新扫描
+              </button>
               <button
                 class="fd-button fd-button--primary"
                 type="submit"
                 :disabled="
-                  newSessionBusy || newSessionAgentId === '' || newSessionNodeId === '' || newSessionCwd === ''
+                  newSessionBusy || noUsableAgent || newSessionAgentId === '' || newSessionNodeId === '' || newSessionCwd === ''
                 "
               >
                 新建
+              </button>
+              <button
+                class="fd-button fd-button--quiet"
+                type="button"
+                data-action="close-new-session"
+                @click="newSessionPanelOpen = false"
+              >
+                收起
               </button>
               <p
                 v-if="newSessionError"
@@ -2024,21 +2116,67 @@ onBeforeUnmount(() => {
                 {{ newSessionError }}
               </p>
             </form>
+            <p
+              v-if="sessionsLoading"
+              class="fd-state-line"
+              data-state="session-list-loading"
+            >
+              读取会话中…
+            </p>
+            <p
+              v-else-if="sessionError"
+              class="fd-error"
+              role="alert"
+              data-state="session-list-error"
+            >
+              {{ sessionError }}
+            </p>
+            <p
+              v-else-if="sessionRows.length === 0"
+              class="fd-state-line"
+              data-state="session-list-empty"
+            >
+              还没有会话
+            </p>
+            <ul
+              v-else
+              class="fd-chat-shell__session-list"
+            >
+              <li
+                v-for="row in sessionRows"
+                :key="row.session_id"
+              >
+                <a
+                  href="#"
+                  :title="row.fullLabel"
+                  :data-session-id="row.session_id"
+                  :aria-current="row.session_id === selectedSessionId ? 'page' : undefined"
+                  @click.prevent="openSession(row.session_id)"
+                >{{ row.label }}</a>
+              </li>
+            </ul>
+          </aside>
+          <section class="fd-chat-shell__main">
             <ConversationWorkspace
               :session-id="selectedSessionId"
               :session-label="selectedSessionLabel"
+              :session-full-label="selectedSessionFullLabel"
               :events="selectedSessionEvents"
               :loading="sessionEventsLoading"
               :error="sessionEventsError"
               :sendable="selectedSessionId !== undefined"
               :draft="sessionDraft"
               :send-error="sessionSendError"
+              :agent-states="agentStates"
+              :rescan-node-id="firstUnavailableNodeId"
               @retry="retrySelectedSession($event)"
               @browse-agents="openSettingsAgent"
+              @rescan-agent="rescan($event)"
               @send="sendSessionPrompt"
               @cancel="cancelSessionPrompt"
               @update:draft="sessionDraft = $event"
               @promote="promoteOpen = true"
+              @new-session="newSessionPanelOpen = true"
             />
             <div
               v-if="promoteOpen"
@@ -2110,7 +2248,10 @@ onBeforeUnmount(() => {
               {{ promoteFeedback }}
             </p>
           </section>
-          <aside class="fd-chat-shell__permissions">
+          <aside
+            v-if="hasPermissionRequest"
+            class="fd-chat-shell__permissions"
+          >
             <PermissionPanel :events="selectedSessionEvents" />
           </aside>
         </div>

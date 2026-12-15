@@ -39,18 +39,6 @@ function isActive(page: PageKey): boolean {
   return props.active === page
 }
 
-/**
- * The rail search box is a placeholder jump target (DESIGN.md §2): Enter
- * leaves the rail and lands on the home prompt. App owns the navigation;
- * the shell only reports the intent, same as its other emits.
- */
-function onSearchKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Enter') {
-    event.preventDefault()
-    emit('focus-search')
-  }
-}
-
 function onHelpClick(): void {
   emit('open-help')
 }
@@ -67,16 +55,17 @@ function onThemeToggleClick(): void {
       data-testid="siderail"
     >
       <span class="fd-siderail__brand"><BrandMark />FOUNDRY</span>
-      <label class="fd-siderail__search">
-        <span class="fd-siderail__search-label">搜索（⌘K）</span>
-        <input
-          id="fd-rail-search"
-          data-testid="rail-search"
-          type="search"
-          placeholder="派活 / 跳转…  ⌘K"
-          @keydown="onSearchKeydown"
-        >
-      </label>
+      <button
+        id="fd-rail-search"
+        type="button"
+        class="fd-siderail__search"
+        data-testid="rail-search"
+        aria-label="跳到首页派活框（快捷键 ⌘K）"
+        @click="emit('focus-search')"
+      >
+        <span>跳到派活框</span>
+        <kbd class="fd-siderail__keyhint">⌘K</kbd>
+      </button>
       <nav
         class="fd-siderail__nav"
         aria-label="主导航"

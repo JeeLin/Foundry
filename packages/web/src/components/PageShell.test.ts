@@ -45,13 +45,20 @@ describe('PageShell', () => {
     expect(projectCurrent[0]?.attributes('id')).toBe('fd-nav-project')
   })
 
-  it('emits focus-search only when the rail search box is confirmed with Enter', async () => {
+  it('renders the rail jump as a button, not a search input, and emits focus-search on click', async () => {
     const shell = mountShell()
-    const search = shell.get('#fd-rail-search')
-    await search.setValue('派活')
-    await search.trigger('keydown', { key: 'a' })
+    const jump = shell.get('#fd-rail-search')
+    expect(jump.element.tagName).toBe('BUTTON')
+    expect(jump.attributes('type')).toBe('button')
+    expect(jump.attributes('aria-label')).toContain('⌘K')
+    expect(jump.text()).toContain('跳到派活框')
+    expect(jump.text()).toContain('⌘K')
+    expect(shell.find('input').exists()).toBe(false)
+    // A native button fires on Enter/Space keydown by browser default;
+    // the shell must not swallow keystrokes or carry a typed value.
+    await jump.trigger('keydown', { key: 'a' })
     expect(shell.emitted('focus-search')).toBeUndefined()
-    await search.trigger('keydown', { key: 'Enter' })
+    await jump.trigger('click')
     expect(shell.emitted('focus-search')).toHaveLength(1)
   })
 

@@ -50,6 +50,7 @@ import {
   isKnownMaterializationState,
   retryTask,
   restoreProject,
+  updateTaskAllowLists,
   formatDeviceTime,
   HTTP_CONFLICT,
   INITIALIZATION_MESSAGE,
@@ -1217,6 +1218,35 @@ describe('stage 1 transport', () => {
     expectPostRequest(fetchMock, '/api/projects/proj-1/tasks', JSON.stringify({
       title: '整理账单', prompt: '整理', done_when_description: '归档',
     }))
+
+    // FD-03: a non-empty allow-list rides along inside the create body; an
+    // omitted field stays absent (empty selection sends no key at all).
+    fetchMock.mockClear()
+    await expect(createTask('proj-1', {
+      title: '整理账单', prompt: '整理', done_when_description: '归档',
+      allowed_node_ids: ['node-a'], allowed_agent_ids: ['dsh'],
+    })).resolves.toEqual({ execution_id: 'exec-new' })
+    expectPostRequest(fetchMock, '/api/projects/proj-1/tasks', JSON.stringify({
+      title: '整理账单', prompt: '整理', done_when_description: '归档',
+      allowed_node_ids: ['node-a'], allowed_agent_ids: ['dsh'],
+    }))
+  })
+
+  it('patches a pending task allow-list with the Hub PATCH shape', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true, status: 200, json: async () => ({ task_id: 'task-1' }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(updateTaskAllowLists('task-1', {
+      allowed_node_ids: ['node-a'], allowed_agent_ids: ['dsh'],
+    })).resolves.toEqual({ task_id: 'task-1' })
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/tasks/task-1')
+    const request = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit
+    expect(request.method).toBe('PATCH')
+    expect(request.credentials).toBe('same-origin')
+    expect(request.headers).toEqual({ 'Content-Type': 'application/json' })
+    expect(request.body).toBe(JSON.stringify({ allowed_node_ids: ['node-a'], allowed_agent_ids: ['dsh'] }))
   })
 
   it('surfaces a 409 Hub reason verbatim instead of hiding it behind the status', async () => {

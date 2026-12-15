@@ -519,6 +519,10 @@ select.fd-input option:disabled {
 
 .fd-table {
   width: 100%;
+  /* FD-07: fixed layout keeps long nowrap cells (ids, bins, commands) from
+     blowing past the wrap; column widths below are the contract, and any
+     remainder is absorbed by the flexible middle columns. */
+  table-layout: fixed;
   border-collapse: collapse;
   text-align: left;
   font-size: var(--fd-font-md);
@@ -530,6 +534,8 @@ select.fd-input option:disabled {
   padding: var(--fd-space-2) var(--fd-space-3);
   border-bottom: var(--fd-border-width) solid var(--fd-border);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fd-table th {
@@ -543,6 +549,41 @@ select.fd-input option:disabled {
   background: var(--fd-surface-raised);
 }
 
+/* FD-07/FD-08 sticky edge columns: the identity column stays pinned left
+   while the table scrolls (inline rename must not scroll it away), and the
+   actions column stays pinned right so its buttons are never clipped.
+   Solid backgrounds stop scrolled-under text from bleeding through; hover
+   follows the row highlight. Header cells sit above body cells. */
+.fd-table th:first-child,
+.fd-table td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--fd-surface);
+}
+
+.fd-table th:last-child,
+.fd-table td:last-child {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background: var(--fd-surface);
+}
+
+.fd-table thead th:first-child,
+.fd-table thead th:last-child {
+  z-index: 2;
+}
+
+.fd-table thead th {
+  background: var(--fd-surface);
+}
+
+.fd-table tbody tr:hover td:first-child,
+.fd-table tbody tr:hover td:last-child {
+  background: var(--fd-surface-raised);
+}
+
 .fd-table tbody tr:last-child td {
   border-bottom: 0;
 }
@@ -550,6 +591,19 @@ select.fd-input option:disabled {
 .fd-table__id,
 .fd-table__time {
   font-variant-numeric: tabular-nums;
+}
+
+/* FD-08: the inline rename editor lives in the sticky first column; keep
+   the 100%-width input (and its save/cancel buttons) inside the cell so
+   focusing it can never widen the row or scroll the identity away. */
+.fd-device-table td:first-child .fd-input {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.fd-device-table td:first-child .fd-button {
+  margin-top: var(--fd-space-1);
+  margin-right: var(--fd-space-1);
 }
 
 /* Named devices show the label and internal id on separate lines; the id is
@@ -577,6 +631,69 @@ select.fd-input option:disabled {
   font-family: var(--fd-font-mono);
   font-size: var(--fd-font-sm);
   color: var(--fd-text-body);
+}
+
+/* FD-19: 版本未上报与真缺失值（—）可区分——弱化显示并提示需等心跳。 */
+.fd-version-tag--unreported {
+  color: var(--fd-text-muted);
+  cursor: help;
+}
+
+/* FD-07 column budgets (fixed layout reads widths from the first row, so
+   these th widths are the contract): identity / status / version / time
+   stay compact, the actions column reserves room for its buttons. */
+.fd-device-table th:first-child {
+  width: 15rem;
+}
+
+.fd-device-table th:nth-child(2) {
+  width: 6.5rem;
+}
+
+.fd-device-table th:nth-child(3) {
+  width: 7rem;
+}
+
+.fd-device-table th:nth-child(4) {
+  width: 10rem;
+}
+
+.fd-device-table th:last-child {
+  width: 13rem;
+}
+
+/* Agent table: owner / id / status / bin / note / capabilities / scanned-at
+   / actions. The bin is the only column allowed to give space up. */
+.fd-agent-table th:first-child {
+  width: 11rem;
+}
+
+.fd-agent-table th:nth-child(2) {
+  width: 10rem;
+}
+
+.fd-agent-table th:nth-child(3) {
+  width: 7rem;
+}
+
+.fd-agent-table th:nth-child(4) {
+  width: 14rem;
+}
+
+.fd-agent-table th:nth-child(5) {
+  width: 9rem;
+}
+
+.fd-agent-table th:nth-child(6) {
+  width: 10rem;
+}
+
+.fd-agent-table th:nth-child(7) {
+  width: 9.5rem;
+}
+
+.fd-agent-table th:last-child {
+  width: 5.5rem;
 }
 
 .fd-update-phase {
@@ -817,7 +934,7 @@ select.fd-input option:disabled {
   background: var(--fd-bg);
 }
 
-/* Shell: a fixed left rail owns brand, jump-to-page search, the three
+/* Shell: a fixed left rail owns brand, a jump-to-home-prompt button, the three
    product destinations and account actions (DESIGN.md §2). Page content
    fills the remaining column and keeps its own 1080px reading width. */
 .fd-app {
@@ -862,35 +979,27 @@ select.fd-input option:disabled {
 }
 
 .fd-siderail__search {
-  position: relative;
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fd-space-3);
   flex: none;
-}
-
-/* Visually hidden but still announced: the placeholder alone is not a label. */
-.fd-siderail__search-label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
-
-.fd-siderail__search input {
   width: 100%;
   padding: var(--fd-space-2) var(--fd-space-3);
   border: var(--fd-border-width) solid var(--fd-border);
   border-radius: var(--fd-radius);
   background: var(--fd-surface);
-  color: var(--fd-text-body);
+  color: var(--fd-text-muted);
   font: inherit;
   font-size: var(--fd-font-sm);
   line-height: var(--fd-line-sm);
+  text-align: left;
+  cursor: pointer;
 }
 
-.fd-siderail__search input::placeholder {
-  color: var(--fd-text-faint);
+.fd-siderail__search:hover {
+  background: var(--fd-surface);
+  color: var(--fd-text);
 }
 
 .fd-siderail__nav {
@@ -946,7 +1055,7 @@ select.fd-input option:disabled {
 .fd-siderail__chat:focus-visible,
 .fd-siderail__theme-toggle:focus-visible,
 .fd-siderail__help:focus-visible,
-.fd-siderail__search input:focus-visible,
+.fd-siderail__search:focus-visible,
 .fd-siderail__menu-trigger:focus-visible,
 .fd-siderail__menu-list button:focus-visible {
   outline: 2px solid var(--fd-focus-ring);
@@ -1238,11 +1347,16 @@ select.fd-input option:disabled {
 }
 
 .fd-chat-shell {
-  grid-template-columns: 260px minmax(0, 1fr) 240px;
+  grid-template-columns: 200px minmax(0, 1fr);
   gap: var(--fd-space-4);
   align-items: stretch;
   height: 100%;
   min-height: 0;
+}
+
+/* L179: the permission rail takes its 240px column only while a request is pending. */
+.fd-chat-shell--with-permissions {
+  grid-template-columns: 200px minmax(0, 1fr) 240px;
 }
 
 .fd-chat-shell__sessions,
@@ -1304,8 +1418,9 @@ select.fd-input option:disabled {
 }
 
 @media (max-width: 1100px) {
-  .fd-chat-shell {
-    grid-template-columns: 220px minmax(0, 1fr);
+  .fd-chat-shell,
+  .fd-chat-shell--with-permissions {
+    grid-template-columns: 180px minmax(0, 1fr);
   }
 
   .fd-chat-shell__permissions {
@@ -1334,8 +1449,36 @@ select.fd-input option:disabled {
   width: 100%;
 }
 
-.fd-conversation__new .fd-input {
-  min-width: 12rem;
+/* L181: creation panel inside the narrow left rail — stack, inputs full width. */
+.fd-conversation__new-panel {
+  flex-direction: column;
+  align-items: stretch;
+  margin-bottom: var(--fd-space-3);
+  padding: var(--fd-space-3);
+  border: var(--fd-border-width) solid var(--fd-border-strong);
+  border-radius: var(--fd-radius);
+  background: var(--fd-bg-sunken);
+}
+
+.fd-conversation__new-panel .fd-input {
+  width: 100%;
+  min-width: 0;
+}
+
+/* L181: compact no-session guide — one row, no dashed blank box. */
+.fd-conversation__empty-guide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fd-space-3);
+  color: var(--fd-text-muted);
+  font-size: var(--fd-font-sm);
+  line-height: var(--fd-line-sm);
+}
+
+.fd-conversation__empty-guide .fd-error {
+  width: 100%;
+  margin: 0;
 }
 
 .fd-page--conversation {
@@ -1697,12 +1840,26 @@ select.fd-input option:disabled {
   gap: var(--fd-space-2);
 }
 
+.fd-task__card-head {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
 .fd-task__card-head,
 .fd-task-detail__header {
   justify-content: space-between;
 }
 
-.fd-task__title,
+.fd-task__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fd-text);
+  font-size: var(--fd-font-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .fd-task-detail__title {
   color: var(--fd-text);
   font-size: var(--fd-font-sm);

@@ -15,6 +15,12 @@ export default tseslint.config(
     },
     rules: {
       '@typescript-eslint/consistent-type-imports': 'error',
+      // Test doubles ignore handler arguments; the assertion reads the
+      // recorded mock calls instead (mock.calls[0][0]).
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_' },
+      ],
     },
   },
   ...vue.configs['flat/recommended'],

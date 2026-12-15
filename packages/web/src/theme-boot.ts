@@ -4,7 +4,8 @@ import contract from './theme-contract.json' with { type: 'json' }
  * First-frame boot script text, generated from theme-contract.json.
  *
  * This is the single implementation shared by the Vite plugin (which
- * injects it into index.html) and theme.test.ts (which executes it).
+ * emits it as the external theme-boot.js loaded from <head>) and
+ * theme.test.ts (which executes it).
  * The test therefore guards the real artifact: deleting the
  * colorScheme line here turns the boot tests red (4b #26).
  */

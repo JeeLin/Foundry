@@ -8,6 +8,7 @@ import {
   mockedFetchSessions,
   mockedFetchTokens,
   mockedLogout,
+  mockedRescanAgents,
   mockedSendPrompt,
   showSettings,
   submitAuthCredentials,
@@ -29,12 +30,13 @@ import type { DeviceView as DeviceRecord } from './device-status'
 import {
   SESSION_EXPIRED_MESSAGE,
 } from './api'
+import { AGENT_STATE_MISSING, AGENT_STATE_UNAVAILABLE } from './agent-state'
 registerAppTestReset()
 
 describe('App', () => {
   it('lists sessions from the Hub and opens one on click', async () => {
     mockedFetchSessions.mockResolvedValue([
-      { session_id: 'sess-1', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+      { session_id: 'sess-1', node_id: '0123456789abcdef0123456789abcdef', agent_id: 'dsh', created_at: 1, updated_at: 2 },
     ])
     mockedFetchSessionEvents.mockResolvedValue([
       { seq: 1, kind: 'agent_message', text: '你好', tool_call: null },
@@ -42,16 +44,18 @@ describe('App', () => {
     const wrapper = await login()
     await showSessionList(wrapper)
 
-    // 会话列表已移入对话页：`agent @ device` 仍是唯一标签形状。
+    // L180: 行内只显示 agent + 短节点前缀，全量指纹只进 title。
     const row = wrapper.get('[data-session-id="sess-1"]')
-    expect(row.text()).toBe('dsh @ mac-mini')
+    expect(row.text()).toBe('dsh @ 01234567')
+    expect(row.attributes()).toHaveProperty('title', 'dsh @ 0123456789abcdef0123456789abcdef')
 
     await row.trigger('click')
     await flushPromises()
 
     expect(mockedFetchSessionEvents).toHaveBeenCalledWith('sess-1', 0)
     const workspace = wrapper.get('[data-page="conversation-workspace"]')
-    expect(workspace.text()).toContain('dsh @ mac-mini')
+    expect(workspace.text()).toContain('dsh @ 01234567')
+    expect(wrapper.get('[data-field="session-label"]').attributes()).toHaveProperty('title', 'dsh @ 0123456789abcdef0123456789abcdef')
     expect(workspace.text()).toContain('你好')
     wrapper.unmount()
   })
@@ -210,6 +214,56 @@ describe('App', () => {
     wrapper.unmount()
   })
 
+  it('rescans the first unavailable node from the no-usable-agent hint', async () => {
+    // Cover template handlers in the new-session form: with every agent
+    // unavailable the hint renders and its rescan button must dispatch
+    // rescanAgents for the first unavailable node.
+    const unavailableAgent: AgentView = {
+      ...readyAgent,
+      state: AGENT_STATE_UNAVAILABLE,
+    }
+    mockedFetchAgents.mockResolvedValue([unavailableAgent])
+    mockedFetchSessions.mockResolvedValue([])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    mockedRescanAgents.mockResolvedValue(undefined)
+    const wrapper = await login()
+    await (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents()
+    await showNewSession(wrapper)
+    await flushPromises()
+
+    const form = wrapper.get('[data-field="new-session"]')
+    expect(form.get('[data-field="no-usable-agent"]').text()).toBe('当前设备无可用 agent')
+    await form.get('[data-action="rescan-agent"]').trigger('click')
+    await flushPromises()
+    expect(mockedRescanAgents).toHaveBeenCalledWith('mac-mini', undefined)
+    wrapper.unmount()
+  })
+
+  it('rescans from the conversation workspace empty-state hint', async () => {
+    // Cover the ConversationWorkspace props callback in App.vue: with no
+    // session selected and every agent unavailable, the workspace renders
+    // its own rescan button; clicking it must emit rescan-agent, which
+    // App wires to rescanAgents for the first unavailable node.
+    const unavailableAgent: AgentView = {
+      ...readyAgent,
+      state: AGENT_STATE_UNAVAILABLE,
+    }
+    mockedFetchAgents.mockResolvedValue([unavailableAgent])
+    mockedFetchSessions.mockResolvedValue([])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    mockedRescanAgents.mockResolvedValue(undefined)
+    const wrapper = await login()
+    await (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents()
+    await showNewSession(wrapper)
+    await flushPromises()
+
+    const workspace = wrapper.get('[data-page="conversation-workspace"]')
+    await workspace.get('[data-action="rescan-agent"]').trigger('click')
+    await flushPromises()
+    expect(mockedRescanAgents).toHaveBeenCalledWith('mac-mini', undefined)
+    wrapper.unmount()
+  })
+
   it('creates a session from the agent list and opens it', async () => {
     mockedFetchAgents.mockResolvedValue([readyAgent])
     mockedFetchSessions.mockResolvedValue([
@@ -231,6 +285,9 @@ describe('App', () => {
     expect(mockedCreateSession).toHaveBeenCalledWith('dsh', 'mac-mini', '/work')
     expect(mockedFetchSessions).toHaveBeenCalled()
     expect(wrapper.get('[data-page="conversation-workspace"]').text()).toContain('dsh @ mac-mini')
+    expect(wrapper.get('[data-field="session-label"]').attributes()).toHaveProperty('title', 'dsh @ mac-mini')
+    // L181: a selected session folds the creation panel away.
+    expect(wrapper.find('[data-field="new-session"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -258,10 +315,13 @@ describe('App', () => {
     await form.trigger('submit')
     await flushPromises()
     expect(mockedCreateSession).toHaveBeenCalledWith('dsh', 'mac-studio', '/project')
-
-    // Restoring the placeholder must not leave a stale node id behind.
-    await select.setValue('')
-    expect((form.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true)
+    // L181: creation folds the panel; reopening starts unselected.
+    expect(wrapper.find('[data-field="new-session"]').exists()).toBe(false)
+    await wrapper.get('[data-action="toggle-new-session"]').trigger('click')
+    await flushPromises()
+    const reopened = wrapper.get('[data-field="new-session"]')
+    expect((reopened.get('#fd-new-session-agent').element as HTMLSelectElement).value).toBe('')
+    expect((reopened.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true)
     wrapper.unmount()
   })
 
@@ -275,6 +335,100 @@ describe('App', () => {
     // now lives only in ConversationWorkspace's empty state.
     expect(wrapper.find('[data-field="new-session-empty"]').exists()).toBe(false)
     expect(wrapper.find('[data-action="browse-devices"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the new-session panel folded by default inside the left rail (L181)', async () => {
+    mockedFetchAgents.mockResolvedValue([readyAgent])
+    const wrapper = await login()
+    // The shell starts folded: the explicit new-session entry opens it,
+    // and 收起 folds it back (aria-expanded tracks both transitions).
+    await showSessionList(wrapper)
+    await flushPromises()
+
+    const rail = wrapper.get('[data-field="session-list"]')
+    const toggle = rail.get('[data-action="toggle-new-session"]')
+    expect(toggle.attributes()).toHaveProperty('aria-expanded', 'true')
+    expect(rail.get('[data-field="new-session"]').text()).toContain('新建会话')
+    // No permission request pending: the right rail is not rendered (L179).
+    expect(wrapper.find('.fd-chat-shell__permissions').exists()).toBe(false)
+    expect(wrapper.get('.fd-chat-shell').classes()).not.toContain('fd-chat-shell--with-permissions')
+
+    await rail.get('[data-action="close-new-session"]').trigger('click')
+    await flushPromises()
+    expect(rail.find('[data-field="new-session"]').exists()).toBe(false)
+    expect(toggle.attributes()).toHaveProperty('aria-expanded', 'false')
+
+    // The empty-guide button reaches the same panel through the workspace
+    // (L181): it opens the form instead of navigating away.
+    await wrapper.get('[data-state="no-session"] [data-action="new-session"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-field="new-session"]').text()).toContain('新建会话')
+    wrapper.unmount()
+  })
+
+  it('renders the permission rail only while a request is pending (L179)', async () => {
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-1', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockResolvedValue([
+      { seq: 1, kind: 'permission_request', text: '允许执行？', tool_call: null },
+    ])
+    const wrapper = await login()
+    await showSessionList(wrapper)
+    await wrapper.get('[data-session-id="sess-1"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('.fd-chat-shell').classes()).toContain('fd-chat-shell--with-permissions')
+    expect(wrapper.find('.fd-chat-shell__permissions').exists()).toBe(true)
+    expect(wrapper.get('[data-field="permission-panel"]').text().length).toBeGreaterThan(0)
+    wrapper.unmount()
+  })
+
+  it('blocks new-session creation when every agent is missing', async () => {
+    const missingAgent: AgentView = { ...readyAgent, state: AGENT_STATE_MISSING }
+    mockedFetchAgents.mockResolvedValue([missingAgent])
+    const wrapper = await login()
+    await (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents()
+    await showNewSession(wrapper)
+    await flushPromises()
+
+    const form = wrapper.get('[data-field="new-session"]')
+    expect(form.get('[data-field="no-usable-agent"]').text()).toBe('当前设备无可用 agent')
+    expect((form.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true)
+    const option = form.get('#fd-new-session-agent option[data-agent-state="missing"]')
+    expect(option.attributes()).toHaveProperty('disabled')
+    await form.get('#fd-new-session-cwd').setValue('/work')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(mockedCreateSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps a ready agent selectable alongside a missing one', async () => {
+    const missingAgent: AgentView = { ...readyAgent, state: AGENT_STATE_MISSING, agent_id: 'gone', scan_id: 'scan-gone' }
+    mockedFetchAgents.mockResolvedValue([readyAgent, missingAgent])
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-new', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    const wrapper = await login()
+    await (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents()
+    await showNewSession(wrapper)
+    await flushPromises()
+
+    const form = wrapper.get('[data-field="new-session"]')
+    expect(form.find('[data-field="no-usable-agent"]').exists()).toBe(false)
+    const readyOption = form.get('#fd-new-session-agent option[data-agent-state="ready"]')
+    expect(readyOption.attributes()).not.toHaveProperty('disabled')
+    const missingOption = form.get('#fd-new-session-agent option[data-agent-state="missing"]')
+    expect(missingOption.attributes()).toHaveProperty('disabled')
+    await form.get('#fd-new-session-agent').setValue(JSON.stringify({ node_id: 'mac-mini', agent_id: 'dsh' }))
+    await form.get('#fd-new-session-cwd').setValue('/work')
+    expect((form.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(false)
+    await form.trigger('submit')
+    await flushPromises()
+    expect(mockedCreateSession).toHaveBeenCalledWith('dsh', 'mac-mini', '/work')
     wrapper.unmount()
   })
 

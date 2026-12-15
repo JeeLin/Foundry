@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { formatDeviceTime, type TokenView } from '../api'
 import { LOADING_TEXT } from '../text'
+import { copyText } from '../clipboard'
 
 interface Props {
   tokens: TokenView[]
@@ -70,12 +71,12 @@ const unusedCount = computed(() => props.tokens.filter((token) => token.used_at 
 const hasTokens = computed(() => props.tokens.length > 0)
 
 async function copy(text: string, target: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text)
+  const result = await copyText(text)
+  if (result === 'clipboard' || result === 'fallback') {
     copyError.value = undefined
     copiedTarget.value = target
-  } catch {
-    copyError.value = '复制失败，请手动选中'
+  } else {
+    copyError.value = result === 'selected' ? '已选中，请按 Ctrl+C 复制' : '复制失败，请手动选中'
     copiedTarget.value = undefined
   }
 }
@@ -157,54 +158,6 @@ function confirmRevoke(tokenId: string): void {
           <h3>一键安装 {{ CLI_BINARY }}</h3>
           <span class="fd-hint">复制命令到目标设备执行</span>
         </div>
-        <div class="fd-join__quick-grid">
-          <article class="fd-join__quick-card">
-            <h4>Unix / macOS</h4>
-            <pre
-              class="fd-code"
-              data-join-install-unix
-            >{{ unixInstallCommand }}</pre>
-            <button
-              type="button"
-              class="fd-button fd-button--quiet"
-              data-join-copy-install-unix
-              @click="copy(unixInstallCommand, 'install-unix')"
-            >
-              一键复制安装命令
-            </button>
-            <p
-              v-if="copiedTarget === 'install-unix'"
-              class="fd-hint"
-              role="status"
-              data-join-copied="install-unix"
-            >
-              已复制
-            </p>
-          </article>
-          <article class="fd-join__quick-card">
-            <h4>Windows</h4>
-            <pre
-              class="fd-code"
-              data-join-install-windows
-            >{{ windowsInstallCommand }}</pre>
-            <button
-              type="button"
-              class="fd-button fd-button--quiet"
-              data-join-copy-install-windows
-              @click="copy(windowsInstallCommand, 'install-windows')"
-            >
-              复制 Windows 命令
-            </button>
-            <p
-              v-if="copiedTarget === 'install-windows'"
-              class="fd-hint"
-              role="status"
-              data-join-copied="install-windows"
-            >
-              已复制
-            </p>
-          </article>
-        </div>
         <div
           class="fd-join__platforms"
           role="group"
@@ -229,7 +182,7 @@ function confirmRevoke(tokenId: string): void {
             Windows
           </button>
         </div>
-        <div class="fd-command">
+        <div class="fd-command fd-join__command">
           <code
             class="fd-command__code"
             data-join-install-command
@@ -273,7 +226,7 @@ function confirmRevoke(tokenId: string): void {
         >
           令牌已生成，只显示这一次：离开本页后明文不保留。
         </p>
-        <div class="fd-command">
+        <div class="fd-command fd-join__command">
           <code
             class="fd-command__code"
             data-join-command
@@ -435,12 +388,6 @@ function confirmRevoke(tokenId: string): void {
   font-weight: var(--fd-font-weight-strong);
 }
 
-.fd-join__quick-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--fd-space-3);
-}
-
 .fd-join__quick-card {
   display: flex;
   flex-direction: column;
@@ -464,9 +411,23 @@ function confirmRevoke(tokenId: string): void {
   word-break: break-word;
 }
 
+/* FD-09: .fd-command's global `flex: 1 1 32ch` reads the 32ch basis as a
+   height inside this column flex section (~244px tall). Pin the basis to
+   content height on this page only. */
+.fd-join__command {
+  flex: 0 0 auto;
+}
+
+.fd-join__platforms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--fd-space-2);
+}
+
 @media (max-width: 720px) {
-  .fd-join__quick-grid {
-    grid-template-columns: 1fr;
+  .fd-join__platforms {
+    flex-direction: column;
+    align-items: stretch;
   }
 }
 </style>

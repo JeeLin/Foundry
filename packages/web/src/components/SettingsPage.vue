@@ -660,14 +660,6 @@ async function onDeleteProfile(profile: ProfileView): Promise<void> {
                 >
                   + 新增资源
                 </button>
-                <button
-                  class="fd-button fd-button--quiet fd-settings__head-action"
-                  type="button"
-                  data-testid="settings-resources-retry"
-                  @click="retryResources"
-                >
-                  重试
-                </button>
               </div>
               <p
                 v-if="resourcesError"
@@ -822,14 +814,6 @@ async function onDeleteProfile(profile: ProfileView): Promise<void> {
                 >
                   + 新增环境档
                 </button>
-                <button
-                  class="fd-button fd-button--quiet fd-settings__head-action"
-                  type="button"
-                  data-testid="settings-profiles-retry"
-                  @click="retryProfiles"
-                >
-                  重试
-                </button>
               </div>
               <p
                 v-if="profilesError"
@@ -838,15 +822,6 @@ async function onDeleteProfile(profile: ProfileView): Promise<void> {
               >
                 读取环境档失败：{{ profilesError }}
               </p>
-              <button
-                v-if="profilesError"
-                class="fd-button fd-button--quiet"
-                type="button"
-                data-testid="settings-profiles-retry"
-                @click="retryProfiles"
-              >
-                重试
-              </button>
               <button
                 v-if="profilesError"
                 class="fd-button fd-button--quiet"

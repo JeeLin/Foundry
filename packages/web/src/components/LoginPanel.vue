@@ -3,7 +3,7 @@ export type AuthMode = 'login' | 'setup'
 </script>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { LOGIN_HINT, SETUP_TOKEN_FILE_HINT, SETUP_TOKEN_HINT } from '../api'
 import PasswordToggle from './PasswordToggle.vue'
 
@@ -30,10 +30,18 @@ const setupToken = ref('')
 const setupPassword = ref('')
 const showPassword = ref(false)
 const showSetupPassword = ref(false)
+const submitting = ref(false)
 
-const hasError = computed(() => props.error !== undefined && props.error.length > 0)
-const loginNotice = computed(() => (hasError.value ? undefined : LOGIN_HINT))
-const setupNotice = computed(() => (hasError.value ? undefined : SETUP_TOKEN_HINT))
+// A failed attempt comes back as the `error` prop; clearing the busy flag
+// then makes the form retryable. A successful attempt unmounts the panel.
+watch(
+  () => props.error,
+  (error) => {
+    if (error) {
+      submitting.value = false
+    }
+  },
+)
 const passwordInputType = computed(() => (showPassword.value ? 'text' : 'password'))
 const setupPasswordInputType = computed(() => (showSetupPassword.value ? 'text' : 'password'))
 
@@ -46,10 +54,18 @@ function toggleSetupPassword() {
 }
 
 function onSubmit() {
+  if (submitting.value) {
+    return
+  }
+  submitting.value = true
   emit('submit', password.value)
 }
 
 function onSetupSubmit() {
+  if (submitting.value) {
+    return
+  }
+  submitting.value = true
   emit('setup', setupToken.value, setupPassword.value)
 }
 </script>
@@ -61,16 +77,6 @@ function onSetupSubmit() {
     :data-active-mode="activeMode"
     :aria-label="activeMode === 'login' ? 'Foundry 登录' : 'Foundry 首次设置'"
   >
-    <p
-      v-if="props.error"
-      class="fd-error"
-      role="alert"
-      data-auth-error
-      data-testid="login-error"
-    >
-      {{ props.error }}
-    </p>
-
     <template v-if="activeMode === 'login'">
       <article
         class="fd-card fd-card--login fd-auth-card"
@@ -86,17 +92,22 @@ function onSetupSubmit() {
             登录
           </h2>
         </div>
-        <p class="fd-auth-card__intro">
-          输入密码进入 Foundry。
-        </p>
-        <p
-          v-if="loginNotice"
-          class="fd-hint"
+        <div
+          class="fd-auth-card__error-slot"
+          data-auth-error-slot
         >
-          {{ loginNotice }}
-        </p>
-        <p class="fd-auth-card__footnote">
-          密码在首次设置时写入，忘记后只能从服务端重置。
+          <p
+            v-if="props.error"
+            class="fd-error"
+            role="alert"
+            data-auth-error
+            data-testid="login-error"
+          >
+            {{ props.error }}
+          </p>
+        </div>
+        <p class="fd-hint">
+          {{ LOGIN_HINT }}
         </p>
 
         <form
@@ -127,8 +138,11 @@ function onSetupSubmit() {
           <button
             class="fd-button"
             type="submit"
+            data-testid="login-submit"
+            :disabled="submitting"
+            :aria-busy="submitting ? 'true' : undefined"
           >
-            登录
+            {{ submitting ? '登录中…' : '登录' }}
           </button>
         </form>
       </article>
@@ -149,17 +163,27 @@ function onSetupSubmit() {
             首次设置
           </h2>
         </div>
+        <div
+          class="fd-auth-card__error-slot"
+          data-auth-error-slot
+        >
+          <p
+            v-if="props.error"
+            class="fd-error"
+            role="alert"
+            data-auth-error
+            data-testid="login-error"
+          >
+            {{ props.error }}
+          </p>
+        </div>
         <p class="fd-auth-card__intro">
           用服务端生成的 setup token 创建密码。
         </p>
-        <p
-          v-if="setupNotice"
-          class="fd-hint"
-        >
-          {{ setupNotice }}
+        <p class="fd-hint">
+          {{ SETUP_TOKEN_HINT }}
         </p>
         <p
-          v-if="setupNotice"
           class="fd-hint"
           data-testid="setup-token-file-hint"
         >
@@ -209,16 +233,15 @@ function onSetupSubmit() {
           <button
             class="fd-button"
             type="submit"
+            data-testid="setup-submit"
+            :disabled="submitting"
+            :aria-busy="submitting ? 'true' : undefined"
           >
-            进入 Foundry
+            {{ submitting ? '提交中…' : '进入 Foundry' }}
           </button>
         </form>
       </article>
     </template>
-
-    <p class="fd-auth-footnote">
-      Foundry · 个人自托管项目平台：设备接入后，在一个页面里对话、按项目派任务、看进度。
-    </p>
   </section>
 </template>
 
@@ -229,12 +252,6 @@ function onSetupSubmit() {
   justify-items: center;
   gap: var(--fd-space-4);
   align-items: start;
-}
-
-.fd-auth-grid > .fd-error,
-.fd-auth-grid > .fd-auth-footnote {
-  grid-column: 1 / -1;
-  text-align: center;
 }
 
 .fd-auth-grid .fd-card--login {
@@ -255,13 +272,23 @@ function onSetupSubmit() {
   border-bottom: 1px solid var(--fd-border);
 }
 
-.fd-auth-card__intro,
-.fd-auth-card__footnote,
-.fd-auth-footnote {
+.fd-auth-card__intro {
   margin: 0;
   color: var(--fd-text-muted);
   font-size: var(--fd-font-sm);
   line-height: var(--fd-line-sm);
+}
+
+/* Fixed error slot: always reserving one alert line (text line + alert
+   padding + border) keeps the card top and every field below it in place
+   when an error appears; longer messages wrap inside the slot and grow
+   the card downward from its fixed top instead of pushing it down. */
+.fd-auth-card__error-slot {
+  min-height: calc(var(--fd-line-sm) + var(--fd-space-3) + var(--fd-space-3) + var(--fd-border-width) + var(--fd-border-width));
+}
+
+.fd-auth-card__error-slot .fd-error {
+  margin: 0;
 }
 
 .fd-auth-card form {

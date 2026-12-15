@@ -19,6 +19,7 @@ const task = {
   task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
   done_when_description: '账单归档', state: 'pending',
   failure_reason: null, created_at: 1, updated_at: 1,
+  allowed_node_ids_json: '[]', allowed_agent_ids_json: '["dsh"]',
 }
 const execution = {
   execution_id: 'exec-1', task_id: 'task-1', project_id: 'proj-1', node_id: 'node-a',
@@ -110,8 +111,14 @@ describe('ProjectPage', () => {
     const wrapper = mount(ProjectPage, {
       props: { projects: [project, archived], bindings: [binding] },
     })
-    expect(wrapper.get('[data-project-id="proj-1"]').text()).toContain('代码区未启用')
-    expect(wrapper.get('[data-project-id="proj-1"]').text()).toContain('node-a → /srv/project')
+    const card = wrapper.get('[data-project-id="proj-1"]')
+    const terms = card.findAll('dt').map((node) => node.text())
+    expect(terms).toContain('代码区')
+    expect(terms).toContain('项目 ID')
+    expect(terms).toContain('核心目录')
+    expect(card.get('[data-field="code-area-badge"]').text()).toBe('未启用')
+    expect(card.get('[data-field="binding-dir"]').text()).toContain('设备 node-a')
+    expect(card.get('[data-field="binding-dir"]').text()).toContain('/srv/project')
     expect(wrapper.get('[data-group="archived-projects"]').text()).toContain('旧项目')
   })
 
@@ -130,12 +137,17 @@ describe('ProjectPage', () => {
     const wrapper = mount(ProjectPage, {
       props: { projects: [{ ...project, has_code: true }] },
     })
-    expect(wrapper.get('[data-project-id="proj-1"]').text()).toContain('代码区已启用')
+    const card = wrapper.get('[data-project-id="proj-1"]')
+    expect(card.findAll('dt').map((node) => node.text())).toContain('代码区')
+    expect(card.get('[data-field="code-area-badge"]').text()).toBe('已启用')
   })
 
   it('shows unbound projects without a binding row', () => {
     const wrapper = mount(ProjectPage, { props: { projects: [project] } })
-    expect(wrapper.get('[data-project-id="proj-1"]').text()).toContain('尚未绑定设备')
+    const card = wrapper.get('[data-project-id="proj-1"]')
+    expect(card.findAll('dt').map((node) => node.text())).toContain('核心目录')
+    expect(card.text()).toContain('未绑定设备')
+    expect(card.find('[data-field="binding-dir"]').exists()).toBe(false)
   })
 
   it('opens the task board for the chosen project', async () => {
@@ -389,6 +401,69 @@ describe('ProjectPage', () => {
     expect(wrapper.emitted('create-task')).toBeUndefined()
   })
 
+  it('renders device/agent multi-selects and forwards checked allow-lists', async () => {
+    const device = {
+      node_id: 'node-a', fingerprint: 'sha256:aa', display_name: '书房机',
+      status: 'online' as const, last_heartbeat: '2026-12-15T00:00:00Z',
+      created_at: '2026-12-01T00:00:00Z',
+    }
+    const agent = {
+      scan_id: 'scan-1', node_id: 'node-a', agent_id: 'dsh', state: 'ready' as const,
+      capabilities: ['chat'], note: null, detected_bin: 'dsh', is_custom: false,
+      scanned_at: '2026-12-15T00:00:00Z',
+    }
+    const wrapper = mount(ProjectPage, {
+      props: {
+        projects: [project], selectedProjectId: 'proj-1',
+        bindings: [binding, { ...binding, binding_id: 'bind-2', node_id: 'node-b' }],
+        devices: [device],
+        agents: [agent],
+      },
+    })
+    await wrapper.get('[data-field="new-task"]').trigger('click')
+    // Bound devices render with name + online/offline marks; node-b has no
+    // live device row, so it reads as offline.
+    expect(wrapper.find('[data-field="task-node-node-a"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('书房机（在线）')
+    expect(wrapper.text()).toContain('node-b（离线）')
+    expect(wrapper.find('[data-field="task-agent-dsh"]').exists()).toBe(true)
+    // The empty-selection consequence is spelled out, never silent.
+    expect(wrapper.text()).toContain('不选设备或 agent 时不发送白名单，派发将按默认规则报错提示')
+
+    await wrapper.get('#fd-task-title').setValue('新任务')
+    await wrapper.get('#fd-task-prompt').setValue('归档本月账单')
+    await wrapper.get('#fd-task-acceptance').setValue('完成归档')
+    await wrapper.get('[data-field="task-node-node-a"]').setValue(true)
+    await wrapper.get('[data-field="task-agent-dsh"]').setValue(true)
+    await newTaskField(wrapper).trigger('submit')
+    expect(wrapper.emitted('create-task')).toEqual([[{
+      title: '新任务', prompt: '归档本月账单', done_when_description: '完成归档',
+      allowed_node_ids: ['node-a'], allowed_agent_ids: ['dsh'],
+    }]])
+  })
+
+  it('omits allow-lists entirely when nothing is checked', async () => {
+    const wrapper = mount(ProjectPage, {
+      props: {
+        projects: [project], selectedProjectId: 'proj-1',
+        bindings: [binding],
+      },
+    })
+    await wrapper.get('[data-field="new-task"]').trigger('click')
+    await wrapper.get('#fd-task-title').setValue('新任务')
+    await wrapper.get('#fd-task-prompt').setValue('归档本月账单')
+    await wrapper.get('#fd-task-acceptance').setValue('完成归档')
+    // No agents prop: the agent fieldset shows its empty hint.
+    expect(wrapper.text()).toContain('尚未扫描到 agent')
+    await newTaskField(wrapper).trigger('submit')
+    const payload = (wrapper.emitted('create-task')?.[0]?.[0] ?? {}) as Record<string, unknown>
+    expect(payload).toEqual({
+      title: '新任务', prompt: '归档本月账单', done_when_description: '完成归档',
+    })
+    expect('allowed_node_ids' in payload).toBe(false)
+    expect('allowed_agent_ids' in payload).toBe(false)
+  })
+
   it('forwards board assign, retry and task-detail actions without changing open-task semantics', async () => {
     const wrapper = mount(ProjectPage, {
       props: {
@@ -430,6 +505,35 @@ describe('ProjectPage', () => {
     await nextTick()
     expect(viaEscape.emitted('close-task-detail')).toEqual([[]])
     viaEscape.unmount()
+  })
+
+  it('reserves drawer width on the page only while the detail drawer is open (FD-12)', async () => {
+    const props = {
+      projects: [project],
+      selectedProjectId: 'proj-1',
+      tasks: [task],
+      selectedTaskId: 'task-1',
+    }
+    // Open: the root carries the compensation class, so the board's trailing
+    // columns are shifted left of the fixed drawer instead of covered by it.
+    const open = mount(ProjectPage, { props, slots: { detail: '<p>任务详情内容</p>' } })
+    expect(open.classes()).toContain('fd-project--drawer-open')
+    expect(open.get('[data-field="task-detail-region"]').classes()).toContain('fd-task-drawer-backdrop')
+    open.unmount()
+
+    // Closed: no reservation, and the drawer markup is gone.
+    const closed = mount(ProjectPage, {
+      props: { ...props, selectedTaskId: null },
+      slots: { detail: '<p>任务详情内容</p>' },
+    })
+    expect(closed.classes()).not.toContain('fd-project--drawer-open')
+    expect(closed.find('[data-field="task-detail-region"]').exists()).toBe(false)
+    closed.unmount()
+
+    // A slot without a selected task must not reserve space either.
+    const noSlot = mount(ProjectPage, { props })
+    expect(noSlot.classes()).not.toContain('fd-project--drawer-open')
+    noSlot.unmount()
   })
 
   it('switches to board mode when a project is selected from outside', async () => {

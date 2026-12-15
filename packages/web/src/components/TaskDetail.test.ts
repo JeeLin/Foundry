@@ -6,6 +6,7 @@ const task = {
   task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
   done_when_description: '账单归档', state: 'pending',
   failure_reason: null, created_at: 1, updated_at: 1,
+  allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
 }
 const execution = {
   execution_id: 'exec-1', task_id: 'task-1', project_id: 'proj-1', node_id: 'node-a',

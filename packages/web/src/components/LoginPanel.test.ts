@@ -45,20 +45,95 @@ describe('LoginPanel', () => {
     expect(panel.find('[role="tablist"]').exists()).toBe(false)
   })
 
-  it('renders one compact error alert inside the panel when the error prop is set', () => {
+  it('renders one compact error alert inside the login card when the error prop is set', () => {
     const panel = mount(LoginPanel, { props: { error: '密码错误' } })
-    const alert = panel.get('[data-auth-error][data-testid="login-error"]')
+    const card = panel.get('[data-card="login"]')
+    const alert = card.get('[data-auth-error][data-testid="login-error"]')
     expect(alert.classes()).toContain('fd-error')
     expect(alert.attributes('role')).toBe('alert')
     expect(alert.text()).toBe('密码错误')
     expect(panel.findAll('[data-testid="login-error"]')).toHaveLength(1)
-    expect(panel.find('.fd-hint').exists()).toBe(false)
+    expect(card.element.contains(alert.element)).toBe(true)
+    // The subtitle stays put: showing the error must not change the line
+    // count above the form.
+    expect(card.get('.fd-hint').text()).toBe(LOGIN_HINT_TEXT)
+    // The error slot sits inside the card, above the form it belongs to.
+    const slot = card.get('[data-auth-error-slot]')
+    const form = card.get('#fd-login-form')
+    expect(slot.element.compareDocumentPosition(form.element) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+    expect(alert.element.compareDocumentPosition(form.element) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
   })
 
   it('renders no error alert when no error is supplied', () => {
     const panel = mount(LoginPanel)
     expect(panel.find('[data-auth-error]').exists()).toBe(false)
     expect(panel.find('[data-testid="login-error"]').exists()).toBe(false)
+    expect(panel.get('.fd-hint').text()).toBe(LOGIN_HINT_TEXT)
+    // The slot is always rendered (empty here) so the card position and the
+    // fields below it do not move when an error later appears.
+    const slot = panel.get('[data-auth-error-slot]')
+    expect(slot.text()).toBe('')
+    expect(slot.find('[data-auth-error]').exists()).toBe(false)
+  })
+
+  it('keeps exactly one explanatory line on the login page', () => {
+    const panel = mount(LoginPanel)
+    expect(panel.findAll('.fd-hint')).toHaveLength(1)
+    expect(panel.get('.fd-hint').text()).toBe(LOGIN_HINT_TEXT)
+    expect(panel.text()).not.toContain('输入密码进入 Foundry')
+    expect(panel.text()).not.toContain('密码在首次设置时写入')
+    expect(panel.text()).not.toContain('个人自托管项目平台：设备接入后')
+    expect(panel.find('.fd-auth-footnote').exists()).toBe(false)
+    expect(panel.find('.fd-auth-card__footnote').exists()).toBe(false)
+  })
+
+  it('disables the login submit button while submitting and re-enables it when the error arrives', async () => {
+    const panel = mount(LoginPanel)
+    await panel.get('#fd-password').setValue('secret')
+    await panel.get('#fd-login-form').trigger('submit')
+    expect(panel.emitted('submit')).toEqual([['secret']])
+
+    const busyButton = panel.get('[data-testid="login-submit"]')
+    expect((busyButton.element as HTMLButtonElement).disabled).toBe(true)
+    expect(busyButton.attributes('aria-busy')).toBe('true')
+    expect(busyButton.text()).toBe('登录中…')
+
+    // A second submit while busy is ignored instead of double-emitting.
+    await panel.get('#fd-login-form').trigger('submit')
+    expect(panel.emitted('submit')).toEqual([['secret']])
+    expect((panel.get('[data-testid="login-submit"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // The failure lands in the card slot and the form becomes retryable.
+    await panel.setProps({ error: '密码错误' })
+    const retryButton = panel.get('[data-testid="login-submit"]')
+    expect((retryButton.element as HTMLButtonElement).disabled).toBe(false)
+    expect(retryButton.attributes('aria-busy')).toBeUndefined()
+    expect(retryButton.text()).toBe('登录')
+    expect(panel.get('[data-card="login"] [data-testid="login-error"]').text()).toBe('密码错误')
+  })
+
+  it('disables the setup submit button while submitting', async () => {
+    const panel = mount(LoginPanel, { props: { initialMode: 'setup' } })
+    await panel.get('#fd-setup-token').setValue('tok')
+    await panel.get('#fd-setup-password').setValue('new-pw')
+    await panel.get('#fd-setup-form').trigger('submit')
+    expect(panel.emitted('setup')).toEqual([['tok', 'new-pw']])
+    const busyButton = panel.get('[data-testid="setup-submit"]')
+    expect((busyButton.element as HTMLButtonElement).disabled).toBe(true)
+    expect(busyButton.text()).toBe('提交中…')
+    await panel.get('#fd-setup-form').trigger('submit')
+    expect(panel.emitted('setup')).toEqual([['tok', 'new-pw']])
+    await panel.setProps({ error: '密码错误' })
+    expect((panel.get('[data-testid="setup-submit"]').element as HTMLButtonElement).disabled).toBe(false)
+    expect(panel.get('[data-card="setup"]').element.contains(panel.get('[data-testid="login-error"]').element)).toBe(true)
+  })
+
+  it('keeps the empty error slot in place when the error clears', async () => {
+    const panel = mount(LoginPanel, { props: { error: '密码错误' } })
+    expect(panel.get('[data-testid="login-error"]').text()).toBe('密码错误')
+    await panel.setProps({ error: undefined })
+    expect(panel.find('[data-testid="login-error"]').exists()).toBe(false)
+    expect(panel.find('[data-auth-error-slot]').exists()).toBe(true)
     expect(panel.get('.fd-hint').text()).toBe(LOGIN_HINT_TEXT)
   })
 
@@ -167,19 +242,23 @@ describe('LoginPanel (moved from App.test)', () => {
     expect(wrapper.emitted('setup')).toEqual([['printed-token', 'new-secret']])
   })
 
-  it('hides the hints when an error is shown in either single-card mode', async () => {
+  it('keeps the guidance lines and shows the error inside the card in either single-card mode', () => {
     const login = mount(LoginPanel, { props: { error: '密码错误' } })
     expect(login.find('#fd-login-form').exists()).toBe(true)
     expect(login.find('#fd-setup-form').exists()).toBe(false)
-    expect(login.find('.fd-hint').exists()).toBe(false)
-    expect(login.find('[data-testid="setup-token-file-hint"]').exists()).toBe(false)
+    expect(login.get('[data-card="login"] .fd-hint').text()).toBe(LOGIN_HINT_TEXT)
+    expect(login.get('[data-card="login"]').element.contains(login.get('[data-testid="login-error"]').element)).toBe(true)
     expect(login.get('[data-testid="login-error"]').text()).toBe('密码错误')
 
     const setup = mount(LoginPanel, { props: { initialMode: 'setup', error: '密码错误' } })
     expect(setup.find('#fd-setup-form').exists()).toBe(true)
     expect(setup.find('#fd-login-form').exists()).toBe(false)
-    expect(setup.findAll('.fd-hint')).toHaveLength(0)
-    expect(setup.find('[data-testid="setup-token-file-hint"]').exists()).toBe(false)
+    expect(setup.findAll('.fd-hint').map((hint) => hint.text())).toEqual([
+      SETUP_TOKEN_HINT_TEXT,
+      SETUP_TOKEN_FILE_HINT_TEXT,
+    ])
+    expect(setup.get('[data-testid="setup-token-file-hint"]').text()).toBe(SETUP_TOKEN_FILE_HINT_TEXT)
+    expect(setup.get('[data-card="setup"]').element.contains(setup.get('[data-testid="login-error"]').element)).toBe(true)
     expect(setup.get('[data-testid="login-error"]').text()).toBe('密码错误')
   })
 

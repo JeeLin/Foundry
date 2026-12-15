@@ -48,6 +48,7 @@ function task(id: string, title: string, state: string = TASK_STATE_PENDING): Ta
     done_when_description: `${title} description`,
     state,
     failure_reason: null,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
     created_at: 1764988800000,
     updated_at: 1764988800000,
   }

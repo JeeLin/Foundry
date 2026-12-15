@@ -189,6 +189,8 @@ describe('App', () => {
   it('files a home draft and opens a fresh conversation seeded with the prompt', async () => {
     const wrapper = await login()
     mockedFetchSessions.mockClear()
+    // Pre-seed cwd so the assertion proves the home prompt does not overwrite it.
+    ;(wrapper.vm as unknown as { newSessionCwd: string }).newSessionCwd = '/work'
     await wrapper.get('#fd-home-prompt').setValue('写周报')
     await wrapper.get('[data-testid="home-composer"]').trigger('submit')
     await flushPromises()
@@ -196,11 +198,13 @@ describe('App', () => {
       conversationOpen: boolean
       selectedSessionId: string | undefined
       newSessionCwd: string
+      sessionDraft: string
       homeFeedback: string | undefined
     }
     expect(vm.conversationOpen).toBe(true)
     expect(vm.selectedSessionId).toBe('')
-    expect(vm.newSessionCwd).toBe('写周报')
+    expect(vm.newSessionCwd).toBe('/work')
+    expect(vm.sessionDraft).toBe('写周报')
     expect(mockedFetchSessions).toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -361,6 +365,7 @@ describe('App', () => {
         done_when_description: '交付齐备',
         state: 'pending',
         failure_reason: null,
+        allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
         created_at: 1,
         updated_at: 1,
       },
@@ -602,6 +607,7 @@ describe('App', () => {
         done_when_description: '交付齐备',
         state: 'pending',
         failure_reason: null,
+        allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
         created_at: 1,
         updated_at: 1,
       },
@@ -669,6 +675,7 @@ describe('App', () => {
         done_when_description: '交付齐备',
         state: 'pending',
         failure_reason: null,
+        allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
         created_at: 1,
         updated_at: 1,
       },
@@ -748,6 +755,7 @@ describe('App', () => {
         done_when_description: '交付齐备',
         state: 'pending',
         failure_reason: null,
+        allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
         created_at: 1,
         updated_at: 1,
       },

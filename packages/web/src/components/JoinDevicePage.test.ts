@@ -26,12 +26,14 @@ describe('JoinDevicePage', () => {
     expect(wrapper.get('[data-join-command]').text()).toBe(
       'fdnode join --hub wss://hub.example:8443 --token <token>',
     )
-    expect(wrapper.get('[data-join-install-unix]').text()).toBe(
+    // FD-09: one install command per platform, behind the platform switch;
+    // the duplicated quick cards are gone from the DOM.
+    expect(wrapper.findAll('[data-join-install-command]')).toHaveLength(1)
+    expect(wrapper.get('[data-join-install-command]').text()).toBe(
       'curl -fsSL "https://hub.example:8443/install.sh" | bash -s -- --hub "https://hub.example:8443"',
     )
-    expect(wrapper.get('[data-join-install-windows]').text()).toBe(
-      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443"',
-    )
+    expect(wrapper.find('[data-join-install-unix]').exists()).toBe(false)
+    expect(wrapper.find('[data-join-install-windows]').exists()).toBe(false)
   })
 
   it('renders the one-time token into the join command exactly once while feedback is present', async () => {
@@ -63,7 +65,7 @@ describe('JoinDevicePage', () => {
     expect(unixCommand).not.toContain('plain-token')
     expect(unixCommand).not.toContain('--token')
     expect(unixCommand).not.toContain('wss://')
-    expect(wrapper.get('[data-join-install-unix]').text()).not.toContain('plain-token')
+    expect(wrapper.find('[data-join-install-unix]').exists()).toBe(false)
     expect(wrapper.get('[data-join-command]').text()).toContain('plain-token')
 
     const fresh = mount(JoinDevicePage, {
@@ -140,46 +142,106 @@ describe('JoinDevicePage', () => {
     const writeText = withClipboard(async () => {})
     const wrapper = mount(JoinDevicePage, { props: baseProps })
     const expectedUnix = 'curl -fsSL "http://127.0.0.1:8080/install.sh" | bash -s -- --hub "http://127.0.0.1:8080"'
-    expect(wrapper.get('[data-join-install-unix]').text()).toBe(expectedUnix)
+    expect(wrapper.get('[data-join-install-command]').text()).toBe(expectedUnix)
 
-    await wrapper.get('[data-join-copy-install-unix]').trigger('click')
+    await wrapper.get('[data-join-copy-install]').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith(expectedUnix)
-    expect(wrapper.get('[data-join-copied="install-unix"]').text()).toBe('已复制')
+    expect(wrapper.get('[data-join-copied="install"]').text()).toBe('已复制')
     expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
 
     await wrapper.get('[data-join-copy-join]').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith('fdnode join --hub ws://127.0.0.1:8080 --token <token>')
     expect(wrapper.get('[data-join-copied="join"]').text()).toBe('已复制')
-    expect(wrapper.find('[data-join-copied="install-unix"]').exists()).toBe(false)
+    expect(wrapper.find('[data-join-copied="install"]').exists()).toBe(false)
   })
 
-  it('copies the Windows installer command from its own quick card', async () => {
+  it('copies the Windows installer command after switching platform', async () => {
     const writeText = withClipboard(async () => {})
     const wrapper = mount(JoinDevicePage, {
       props: { ...baseProps, hubUrl: 'wss://hub.example:8443' },
     })
     const expectedWindows = 'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443"'
-    expect(wrapper.get('[data-join-install-windows]').text()).toBe(expectedWindows)
+    await wrapper.get('[data-install-platform-windows]').trigger('click')
+    expect(wrapper.get('[data-join-install-command]').text()).toBe(expectedWindows)
 
-    await wrapper.get('[data-join-copy-install-windows]').trigger('click')
+    await wrapper.get('[data-join-copy-install]').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith(expectedWindows)
-    expect(wrapper.get('[data-join-copied="install-windows"]').text()).toBe('已复制')
+    expect(wrapper.get('[data-join-copied="install"]').text()).toBe('已复制')
+    expect(wrapper.find('[data-join-copied="install-windows"]').exists()).toBe(false)
     expect(wrapper.find('[data-join-copied="install-unix"]').exists()).toBe(false)
   })
 
-  it('reports a clipboard failure instead of pretending it worked', async () => {
+  it('keeps the command selected for a manual copy when the clipboard write is rejected and execCommand refuses', async () => {
     withClipboard(async () => {
       throw new Error('denied')
     })
+    // Refused everywhere the APIs can be refused: the text stays selected
+    // for a manual Ctrl+C instead of a silent no-op.
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: vi.fn(() => false) })
     const wrapper = mount(JoinDevicePage, { props: baseProps })
     await wrapper.get('[data-join-copy-join]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.get('[data-join-copy-error]').text()).toBe('复制失败，请手动选中')
+    expect(wrapper.get('[data-join-copy-error]').text()).toBe('已选中，请按 Ctrl+C 复制')
     expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
+    const textarea = document.body.querySelector('textarea')
+    expect((textarea as HTMLTextAreaElement | null)?.value).toContain('fdnode join --hub ws://127.0.0.1:8080')
+    document.body.innerHTML = ''
+  })
+
+  it('copies through execCommand when the clipboard API is absent (HTTP)', async () => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+    const execCommand = vi.fn((command: string) => command === 'copy')
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand })
+    const wrapper = mount(JoinDevicePage, { props: baseProps })
+
+    await wrapper.get('[data-join-copy-join]').trigger('click')
+    await flushPromises()
+
+    expect(execCommand).toHaveBeenCalledWith('copy')
+    expect(wrapper.get('[data-join-copied="join"]').text()).toBe('已复制')
+    expect(wrapper.find('[data-join-copy-error]').exists()).toBe(false)
+  })
+
+  it('leaves the command selected with a Ctrl+C hint when no copy API works', async () => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: undefined })
+    const wrapper = mount(JoinDevicePage, { props: baseProps })
+
+    await expect(wrapper.get('[data-join-copy-join]').trigger('click')).resolves.toBeUndefined()
+    await flushPromises()
+
+    expect(wrapper.get('[data-join-copy-error]').text()).toBe('已选中，请按 Ctrl+C 复制')
+    expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
+    const textarea = document.body.querySelector('textarea')
+    expect(textarea).not.toBeNull()
+    expect((textarea as HTMLTextAreaElement | null)?.value).toContain('fdnode join --hub ws://127.0.0.1:8080')
+    document.body.innerHTML = ''
+  })
+
+  it('reports a manual-copy error when creating the fallback textarea fails', async () => {
+    // copyText returns 'failed' only when document.createElement throws;
+    // the page must surface the manual-copy wording instead of a silent
+    // no-op or a false copied state.
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+    const original = document.createElement.bind(document)
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation(((tag: string, ...rest: unknown[]) => {
+      if (tag === 'textarea') throw new Error('createElement refused')
+      return (original as (t: string, ...r: unknown[]) => HTMLElement)(tag, ...rest)
+    }) as typeof document.createElement)
+    try {
+      const wrapper = mount(JoinDevicePage, { props: baseProps })
+      await wrapper.get('[data-join-copy-join]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-join-copy-error]').text()).toBe('复制失败，请手动选中')
+      expect(wrapper.find('[data-join-copied="join"]').exists()).toBe(false)
+      wrapper.unmount()
+    } finally {
+      createSpy.mockRestore()
+    }
   })
 
   it('asks before revoking and only then calls back', async () => {

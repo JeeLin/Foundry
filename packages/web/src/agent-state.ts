@@ -24,3 +24,17 @@ export const AGENT_STATE_PRESENTATION: Readonly<Record<AgentState, AgentStatePre
   [AGENT_STATE_READY]: { label: '可用', className: 'fd-agent-status--ready' },
   [AGENT_STATE_UNKNOWN]: { label: '未知状态', className: 'fd-agent-status--unknown' },
 }
+
+/**
+ * Only a `ready` agent can actually run a session. `missing` (not found),
+ * `unavailable` (started but unusable) and `unknown` (unrecognized state,
+ * presented offline-like) all count as not usable.
+ */
+export function isAgentUsable(state: AgentState): boolean {
+  return state === AGENT_STATE_READY
+}
+
+/** True when the list holds at least one agent a session can be created on. */
+export function hasUsableAgent(agents: readonly { state: AgentState }[]): boolean {
+  return agents.some((agent) => isAgentUsable(agent.state))
+}

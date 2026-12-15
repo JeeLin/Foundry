@@ -101,7 +101,7 @@ afterEach(() => {
 })
 
 describe('DeviceTable node metadata', () => {
-  it('renders the node version as read-only text and a dash when absent', () => {
+  it('renders the node version as read-only text and 未上报 when absent', () => {
     const wrapper = mountTable([
       { ...baseDevice, node_id: 'node-versioned', node_version: '0.9.0' },
       { ...baseDevice, node_id: 'node-old' },
@@ -109,10 +109,32 @@ describe('DeviceTable node metadata', () => {
 
     expect(wrapper.findAll('[data-device-version]').map((node) => node.text())).toEqual([
       '0.9.0 · 建议升级',
-      '—',
+      '未上报',
     ])
     expect(wrapper.findAll('[data-device-version]').every((node) => node.element.tagName === 'CODE'))
       .toBe(true)
+  })
+
+  it('shows 未上报 with a non-empty hint for empty and missing versions (FD-19)', () => {
+    const wrapper = mountTable([
+      { ...baseDevice, node_id: 'node-missing' },
+      { ...baseDevice, node_id: 'node-empty', node_version: '' },
+    ], { expandedNodeId: 'node-missing' })
+
+    expect(wrapper.findAll('[data-device-version]').map((node) => node.text())).toEqual([
+      '未上报',
+      '未上报',
+    ])
+    for (const node of wrapper.findAll('[data-device-version]')) {
+      expect(node.classes()).toContain('fd-version-tag--unreported')
+      expect(node.attributes('title')).toBeTruthy()
+      expect(node.attributes('title')).toContain('尚未上报')
+      expect(node.text()).not.toContain('建议升级')
+    }
+    // Expanded row shares the same presentation as the table column.
+    const expanded = wrapper.get('[data-expanded-version]')
+    expect(expanded.text()).toBe('未上报')
+    expect(expanded.attributes('title')).toBeTruthy()
   })
 
   it.each([
@@ -217,7 +239,7 @@ describe('DeviceTable outdated node version', () => {
     expect(wrapper.findAll('[data-device-version]').map((node) => node.text())).toEqual([
       '0.9.2 · 建议升级',
       '0.10.0',
-      '—',
+      '未上报',
     ])
     const old = wrapper.get('[data-device-version]')
     expect(old.classes()).toContain('fd-version-tag--outdated')
@@ -378,7 +400,8 @@ describe('DeviceTable settings rows', () => {
       agents: [agent()],
     })
     expect(wrapper.get('[data-device-agents]').text()).toBe('dsh · 可用')
-    expect(wrapper.get('[data-expanded-version]').text()).toBe('—')
+    expect(wrapper.get('[data-expanded-version]').text()).toBe('未上报')
+    expect(wrapper.get('[data-expanded-version]').attributes('title')).toBeTruthy()
     expect(wrapper.text()).toContain('读取 agent 失败：读取失败')
 
     // The agent retry is disabled while agentsLoading is true.

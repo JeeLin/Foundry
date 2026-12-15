@@ -4,7 +4,7 @@ import AgentTable from './AgentTable.vue'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
 import type { AgentView } from '../api'
 import { AGENT_STATE_PRESENTATION } from '../agent-state'
-import { MISSING_VALUE } from '../tool-call'
+import { MISSING_VALUE, VERSION_NOT_REPORTED } from '../tool-call'
 import { LOADING_TEXT } from '../text'
 
 const STATUS_PRESENTATION = {
@@ -39,7 +39,7 @@ function compareVersion(left: string, right: string): number {
 
 function versionPresentation(version?: string): { label: string, className: string, hint: string } {
   if (version === undefined || version === '') {
-    return { label: MISSING_VALUE, className: '', hint: '' }
+    return { label: VERSION_NOT_REPORTED, className: 'fd-version-tag--unreported', hint: '设备尚未上报版本：等待下次心跳携带版本后显示' }
   }
   if (compareVersion(version, '0.10.0') < 0) {
     return { label: `${version} · 建议升级`, className: 'fd-version-tag--outdated', hint: '旧版 fdnode：建议升级到当前 Hub 配套版本' }
@@ -248,7 +248,7 @@ const tagsByNode = computed(() => {
       v-if="!error && !loading && devices.length > 0"
       class="fd-table-wrap"
     >
-      <table class="fd-table">
+      <table class="fd-table fd-device-table">
         <thead>
           <tr>
             <th scope="col">

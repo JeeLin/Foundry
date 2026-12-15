@@ -68,9 +68,9 @@
   font-size: var(--fd-font-xl);
 }
 
-.fd-settings__table {
-  min-width: 44rem;
-}
+/* FD-07: the fixed-layout library tables fit their panel; no min-width
+   floor, so the page never gains a horizontal scrollbar from them.
+   Column widths are budgeted below (th:nth-child) and in components.css. */
 
 .fd-settings__resource-card,
 .fd-settings__profile-card {
@@ -166,6 +166,52 @@
   display: none;
 }
 
+/* FD-07: library tables ship six nowrap columns; give each a budget so the
+   fixed layout can ellipsize instead of overflowing its wrap. */
+.fd-settings__table th:first-child {
+  width: 20%;
+}
+
+.fd-settings__table th:nth-child(2) {
+  width: 16%;
+}
+
+.fd-settings__table th:nth-child(3) {
+  width: 10%;
+}
+
+.fd-settings__table th:nth-child(4) {
+  width: 24%;
+}
+
+.fd-settings__table th:nth-child(5) {
+  width: 14%;
+}
+
+.fd-settings__table th:last-child {
+  width: 16%;
+}
+
+/* FD-07 narrow screens (≤1280px): hide secondary columns by CSS only — the
+   DOM keeps the information, it just leaves the narrow layout. Agent table:
+   capabilities (6) and scanned-at (7); device table: version (3) and
+   last-heartbeat (4). The sticky first/last columns always stay. */
+@media (max-width: 1280px) {
+  .fd-settings .fd-agent-table th:nth-child(6),
+  .fd-settings .fd-agent-table td:nth-child(6),
+  .fd-settings .fd-agent-table th:nth-child(7),
+  .fd-settings .fd-agent-table td:nth-child(7) {
+    display: none;
+  }
+
+  .fd-settings .fd-device-table th:nth-child(3),
+  .fd-settings .fd-device-table td:nth-child(3),
+  .fd-settings .fd-device-table th:nth-child(4),
+  .fd-settings .fd-device-table td:nth-child(4) {
+    display: none;
+  }
+}
+
 @media (max-width: 72ch) {
   .fd-settings__layout {
     grid-template-columns: minmax(0, 1fr);
@@ -181,10 +227,6 @@
   .fd-settings__panel .fd-table-wrap {
     max-width: 100%;
     overflow-x: auto;
-  }
-
-  .fd-settings__panel .fd-table {
-    min-width: 48rem;
   }
 
   .fd-settings__metrics {

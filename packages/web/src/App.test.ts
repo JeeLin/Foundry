@@ -106,7 +106,9 @@ describe('App', () => {
     // The empty-state guide moves management into the settings page. That
     // entry now opens the agent section of settings ("去设备概览" = agent list),
     // so return to the device section through the settings tab, as a user would.
-    await wrapper.get('[data-state="no-session"] button').trigger('click')
+    // The guide also has a "新建会话" button first; pick the browse entry by
+    // its data attribute so the click target stays the settings entry.
+    await wrapper.get('[data-state="no-session"] [data-empty-browse]').trigger('click')
     await flushPromises()
     expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
     await wrapper.get('#fd-settings-device').trigger('click')

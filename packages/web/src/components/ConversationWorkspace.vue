@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { ConversationEvent } from '../api'
+import { AGENT_STATE_READY, type AgentState } from '../agent-state'
+import { copyText } from '../clipboard'
 import ToolCallCard from './ToolCallCard.vue'
 import TracePanel from './TracePanel.vue'
 
@@ -9,6 +11,11 @@ interface Props {
   sessionId?: string
   /** `agent @ device` label for the session header. */
   sessionLabel?: string
+  /**
+   * Full `agent @ node_id` behind the short header label, shown as its
+   * `title` so the complete fingerprint stays reachable (L180).
+   */
+  sessionFullLabel?: string
   events: ConversationEvent[]
   loading: boolean
   error?: string
@@ -17,15 +24,26 @@ interface Props {
   /** Draft lives in the shell so a failed prompt can leave the text untouched. */
   draft?: string
   sendError?: string
+  /**
+   * Agent states on the current device, when known. An absent list means
+   * "not loaded yet" and never blocks; a non-empty list with no usable
+   * (`ready`) agent blocks the empty-guide call to action below.
+   */
+  agentStates?: AgentState[]
+  /** Node to re-scan from the empty guide; the shell owns the node list. */
+  rescanNodeId?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   sessionId: undefined,
   sessionLabel: undefined,
+  sessionFullLabel: undefined,
   error: undefined,
   sendable: false,
   draft: '',
   sendError: undefined,
+  agentStates: undefined,
+  rescanNodeId: undefined,
 })
 
 const emit = defineEmits<{
@@ -36,6 +54,9 @@ const emit = defineEmits<{
   (event: 'cancel'): void
   (event: 'update:draft', text: string): void
   (event: 'promote'): void
+  (event: 'rescan-agent', nodeId: string): void
+  /** Ask the shell to open its new-session panel from the empty guide (L181). */
+  (event: 'new-session'): void
 }>()
 
 const composing = ref(false)
@@ -65,6 +86,81 @@ function onKeydown(event: KeyboardEvent): void {
   event.preventDefault()
   submit()
 }
+
+/**
+ * Message carried by an error event. `text` is '' on the wire for errors:
+ * the reason travels in `payload_json` ({ message, ... }), which the API
+ * layer projects verbatim as a JSON string. Older shapes may arrive already
+ * parsed, so accept both; anything unparsable yields undefined.
+ */
+function errorMessage(event: ConversationEvent): string | undefined {
+  if (event.text !== '') {
+    return event.text
+  }
+  const payload: unknown = event.payload_json
+  let parsed: unknown = payload
+  if (typeof payload === 'string') {
+    if (payload === '') {
+      return undefined
+    }
+    try {
+      parsed = JSON.parse(payload) as unknown
+    } catch {
+      return undefined
+    }
+  }
+  if (typeof parsed === 'object' && parsed !== null && 'message' in parsed) {
+    const message = (parsed as { message: unknown }).message
+    return typeof message === 'string' && message !== '' ? message : undefined
+  }
+  return undefined
+}
+
+/** Plain-text diagnostic for one error event, for pasting into a bug report. */
+function errorDiagnostic(event: ConversationEvent): string {
+  const lines = [`seq: ${event.seq}`, `kind: ${event.kind}`]
+  const message = errorMessage(event)
+  if (message !== undefined) {
+    lines.push(`message: ${message}`)
+  }
+  if (event.payload_json) {
+    lines.push(`payload_json: ${typeof event.payload_json === 'string' ? event.payload_json : JSON.stringify(event.payload_json)}`)
+  }
+  return lines.join('\n')
+}
+
+/** seq of the error whose diagnostic was just copied; feedback stays per-event. */
+const copiedErrorSeq = ref<number | undefined>(undefined)
+const copyErrorSeq = ref<number | undefined>(undefined)
+
+async function copyErrorDiagnostic(event: ConversationEvent): Promise<void> {
+  const result = await copyText(errorDiagnostic(event))
+  if (result === 'clipboard' || result === 'fallback') {
+    copiedErrorSeq.value = event.seq
+    copyErrorSeq.value = undefined
+  } else {
+    // 'selected' (text left selected for Ctrl+C) or 'failed': never silent.
+    copyErrorSeq.value = event.seq
+    copiedErrorSeq.value = undefined
+  }
+}
+
+/**
+ * True only when the shell reported agent states and none of them is
+ * usable (`ready`): `missing`/`unavailable`/`unknown` cannot run a session.
+ * An absent or empty list means "nothing loaded yet" and never blocks.
+ */
+const noUsableAgent = computed(() =>
+  props.agentStates !== undefined
+  && props.agentStates.length > 0
+  && !props.agentStates.some((state) => state === AGENT_STATE_READY),
+)
+
+function requestRescan(): void {
+  if (props.rescanNodeId !== undefined && props.rescanNodeId !== '') {
+    emit('rescan-agent', props.rescanNodeId)
+  }
+}
 </script>
 
 <template>
@@ -80,6 +176,7 @@ function onKeydown(event: KeyboardEvent): void {
         v-if="props.sessionId"
         class="fd-conversation__session"
         data-field="session-label"
+        :title="props.sessionFullLabel"
       >
         {{ props.sessionLabel ?? props.sessionId }}
       </p>
@@ -182,12 +279,39 @@ function onKeydown(event: KeyboardEvent): void {
             >
               {{ event.text }}
             </p>
-            <p
+            <div
               v-else-if="event.kind === 'error'"
               class="fd-conversation__error"
+              data-field="error-event"
             >
-              {{ event.text ? event.text : `未渲染事件（${event.kind}）` }}
-            </p>
+              <p class="fd-conversation__error-text">
+                {{ errorMessage(event) ?? `未渲染事件（${event.kind}）` }}
+              </p>
+              <button
+                class="fd-button fd-button--quiet"
+                type="button"
+                data-action="copy-error-diagnostic"
+                @click="copyErrorDiagnostic(event)"
+              >
+                复制诊断文本
+              </button>
+              <p
+                v-if="copiedErrorSeq === event.seq"
+                class="fd-hint"
+                role="status"
+                data-field="error-copied"
+              >
+                已复制
+              </p>
+              <p
+                v-else-if="copyErrorSeq === event.seq"
+                class="fd-error"
+                role="alert"
+                data-field="error-copy-hint"
+              >
+                已选中诊断文本，请按 Ctrl+C 复制
+              </p>
+            </div>
             <p
               v-else
               class="fd-conversation__unknown"
@@ -263,37 +387,44 @@ function onKeydown(event: KeyboardEvent): void {
 
     <div
       v-else
-      class="fd-blank"
+      class="fd-conversation__empty-guide"
       data-state="no-session"
     >
-      <div
-        class="fd-blank__mark"
-        aria-hidden="true"
+      <span class="fd-conversation__empty-guide-text">还没有会话。选择左侧会话，或新建一个开始对话。</span>
+      <p
+        v-if="noUsableAgent"
+        class="fd-error"
+        role="alert"
+        data-field="no-usable-agent"
       >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <path d="M4 5h16v11H9l-5 4V5Z" />
-        </svg>
-      </div>
-      <h3 class="fd-blank__title">
-        还没有会话
-      </h3>
-      <p class="fd-blank__body">
-        去设备概览接入 agent 后即可新建会话，并开始对话。
+        当前设备无可用 agent
       </p>
       <button
         class="fd-button fd-button--primary"
         type="button"
+        data-action="new-session"
+        :disabled="noUsableAgent"
+        @click="emit('new-session')"
+      >
+        新建会话
+      </button>
+      <button
+        class="fd-button fd-button--quiet"
+        type="button"
         data-empty-browse
+        :disabled="noUsableAgent"
         @click="emit('browse-agents')"
       >
         去设备概览
+      </button>
+      <button
+        v-if="noUsableAgent && props.rescanNodeId"
+        class="fd-button fd-button--quiet"
+        type="button"
+        data-action="rescan-agent"
+        @click="requestRescan"
+      >
+        重新扫描
       </button>
     </div>
   </section>

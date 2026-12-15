@@ -102,14 +102,6 @@ function executionCount(taskId: string): number {
     class="fd-project-board"
     data-page="task-board"
   >
-    <header
-      v-if="props.projectName !== ''"
-      class="fd-project-board__header"
-    >
-      <h3 class="fd-project-board__title">
-        {{ props.projectName }} · 任务看板
-      </h3>
-    </header>
     <p
       v-if="props.error !== undefined"
       class="fd-error"
@@ -236,17 +228,6 @@ function executionCount(taskId: string): number {
 .fd-project-board {
   min-width: 0;
   width: 100%;
-}
-
-.fd-project-board__header {
-  margin: 0 0 8px;
-}
-
-.fd-project-board__title {
-  margin: 0;
-  font-size: 13px;
-  font-weight: var(--fd-font-weight-strong);
-  color: var(--fd-text);
 }
 
 .fd-project-board__columns {

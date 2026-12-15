@@ -23,6 +23,7 @@ import {
   showSettings,
   appVm,
   submitAuthCredentials,
+  readyAgent,
   resetSelectedAgent,
   login,
   showProjectTasks,
@@ -1154,6 +1155,46 @@ it('creates a project from the project page and selects it', async () => {
   expect(wrapper.get('#fd-project-switch').text()).toContain('新项目')
 })
 
+it('loads the new project tasks after creating a project instead of keeping the previous board', async () => {
+  mockedFetchProjects.mockResolvedValue([
+    { project_id: 'proj-1', name: '旧项目', has_code: false, status: 'active', created_at: 1, archived_at: null },
+  ])
+  mockedFetchTasks.mockImplementation(async (projectId: string) => {
+    if (projectId === 'proj-new') {
+      return []
+    }
+    return [{
+      task_id: 'task-old', project_id: 'proj-1', title: '旧项目任务', prompt: '整理',
+      done_when_description: '账单归档', state: 'pending',
+      failure_reason: null, created_at: 1, updated_at: 2,
+      allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
+    }]
+  })
+  mockedCreateProject.mockResolvedValue({
+    project_id: 'proj-new', name: '新项目', has_code: false, status: 'active', created_at: 2, archived_at: null,
+  })
+  const wrapper = await login()
+  await showProjectTasks(wrapper)
+  await flushPromises()
+  expect(wrapper.text()).toContain('旧项目任务')
+
+  await wrapper.get('[data-field="new-project"]').trigger('click')
+  await flushPromises()
+  const name = wrapper.get('#fd-project-name')
+  ;(name.element as HTMLInputElement).value = '新项目'
+  await name.trigger('input')
+  await wrapper.get('[data-field="create-project"]').trigger('submit')
+  await flushPromises()
+
+  expect(mockedFetchTasks).toHaveBeenCalledWith('proj-new')
+  const vm = wrapper.vm as unknown as { tasks: { task_id: string }[], selectedProjectId: string | null }
+  expect(vm.selectedProjectId).toBe('proj-new')
+  expect(vm.tasks.map((task) => task.task_id)).not.toContain('task-old')
+  expect(vm.tasks).toEqual([])
+  expect(wrapper.text()).not.toContain('旧项目任务')
+  wrapper.unmount()
+})
+
 it('loads tasks with executions and refreshes both after assign', async () => {
   mockedFetchProjects.mockResolvedValue([
     { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
@@ -1162,6 +1203,7 @@ it('loads tasks with executions and refreshes both after assign', async () => {
     task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
     done_when_description: '账单归档', state: 'pending',
     failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
   }])
   mockedFetchExecutions.mockResolvedValue([])
   const wrapper = await login()
@@ -1182,6 +1224,54 @@ it('loads tasks with executions and refreshes both after assign', async () => {
   expect(mockedFetchTasks).toHaveBeenCalledTimes(beforeAssign + 1)
   expect(mockedFetchExecutions).toHaveBeenCalledWith('task-1')
   expect(mockedFetchExecutions).toHaveBeenCalledTimes(beforeExecutions + 1)
+})
+
+it('keeps the assign 409 reason visible after the board refresh', async () => {
+  mockedFetchProjects.mockResolvedValue([
+    { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
+  ])
+  mockedFetchTasks.mockResolvedValue([{
+    task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
+    done_when_description: '账单归档', state: 'pending',
+    failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
+  }])
+  mockedFetchExecutions.mockResolvedValue([])
+  mockedAssignTask.mockRejectedValueOnce(new Error('任务没有可执行的设备白名单'))
+  const wrapper = await login()
+  await showProjectTasks(wrapper)
+  await flushPromises()
+  await wrapper.get('[data-task-id="task-1"] [data-assign="task-1"]').trigger('click')
+  await flushPromises()
+  expect(mockedAssignTask).toHaveBeenCalledWith('task-1')
+  const vm = wrapper.vm as unknown as { taskActionError: string | undefined }
+  expect(vm.taskActionError).toContain('任务没有可执行的设备白名单')
+  expect(wrapper.get('[data-field="task-error"]').text()).toContain('任务没有可执行的设备白名单')
+  wrapper.unmount()
+})
+
+it('keeps the retry failure reason visible after the board refresh', async () => {
+  mockedFetchProjects.mockResolvedValue([
+    { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
+  ])
+  mockedFetchTasks.mockResolvedValue([{
+    task_id: 'task-failed', project_id: 'proj-1', title: '失败任务', prompt: '整理',
+    done_when_description: '账单归档', state: 'failed',
+    failure_reason: '执行失败', created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
+  }])
+  mockedFetchExecutions.mockResolvedValue([])
+  mockedRetryTask.mockRejectedValueOnce(new Error('重试被拒：缺少前置条件'))
+  const wrapper = await login()
+  await showProjectTasks(wrapper)
+  await flushPromises()
+  await wrapper.get('[data-task-id="task-failed"] [data-retry="task-failed"]').trigger('click')
+  await flushPromises()
+  expect(mockedRetryTask).toHaveBeenCalledWith('task-failed')
+  const vm = wrapper.vm as unknown as { taskActionError: string | undefined }
+  expect(vm.taskActionError).toContain('重试被拒：缺少前置条件')
+  expect(wrapper.get('[data-field="task-error"]').text()).toContain('重试被拒：缺少前置条件')
+  wrapper.unmount()
 })
 
 it('reloads projects and tasks when refreshing an open project board', async () => {
@@ -1263,6 +1353,7 @@ it('restores an archived project, selects it and clears tasks', async () => {
     task_id: 'task-restored', project_id: 'proj-old', title: '恢复后任务', prompt: '整理',
     done_when_description: '账单归档', state: 'pending',
     failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
   }])
   const wrapper = await login()
   await flushPromises()
@@ -1328,6 +1419,7 @@ it('closes the task detail drawer from its close control', async () => {
     task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
     done_when_description: '账单归档', state: 'pending',
     failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
   }])
   const wrapper = await login()
   await showProjectTasks(wrapper)
@@ -1349,6 +1441,7 @@ it('closes the task detail drawer on Escape', async () => {
     task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
     done_when_description: '账单归档', state: 'pending',
     failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
   }])
   const wrapper = await login()
   await showProjectTasks(wrapper)
@@ -1389,6 +1482,86 @@ it('creates a task from the single acceptance description and surfaces the Hub r
     done_when_description: '完成归档',
   })
   expect(wrapper.get('[data-field="task-error"]').text()).toBe('任务放置冲突，请先重试失败任务')
+})
+
+it('passes checked device and agent allow-lists through App to createTask', async () => {
+  mockedFetchProjects.mockResolvedValue([
+    { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
+  ])
+  mockedFetchBindings.mockResolvedValue([
+    { binding_id: 'bind-1', project_id: 'proj-1', node_id: 'node-a', root_path: '/repo', created_at: 1 },
+  ])
+  mockedFetch.mockResolvedValue([
+    {
+      node_id: 'node-a', fingerprint: 'node-a', display_name: '书房机',
+      status: 'online', last_heartbeat: '2026-12-15T00:00:00Z', created_at: '2026-12-01T00:00:00Z',
+    },
+  ] as never)
+  mockedFetchAgents.mockResolvedValue([readyAgent])
+  const wrapper = await login()
+  await showProjectTasks(wrapper)
+  await flushPromises()
+  // Agents load on device/agent entry, not project entry; drive the App
+  // loader directly so the stubbed rows reach the ProjectPage props.
+  const vm = wrapper.vm as unknown as { loadAgents(force?: boolean): Promise<void> }
+  await vm.loadAgents(true)
+  await flushPromises()
+  expect(mockedFetchAgents).toHaveBeenCalled()
+  await wrapper.get('[data-field="new-task"]').trigger('click')
+  expect(wrapper.text()).toContain('书房机（在线）')
+  await wrapper.get('[data-field="task-node-node-a"]').setValue(true)
+  await wrapper.get('[data-field="task-agent-dsh"]').setValue(true)
+  const title = wrapper.get('#fd-task-title')
+  ;(title.element as HTMLInputElement).value = '新任务'
+  await title.trigger('input')
+  const description = wrapper.get('#fd-task-acceptance')
+  ;(description.element as HTMLInputElement).value = '完成归档'
+  await description.trigger('input')
+  const prompt = wrapper.get('#fd-task-prompt')
+  ;(prompt.element as HTMLTextAreaElement).value = '执行归档'
+  await prompt.trigger('input')
+  await wrapper.get('[data-field="create-task"]').trigger('submit')
+  await flushPromises()
+  expect(mockedCreateTask).toHaveBeenCalledWith('proj-1', {
+    title: '新任务',
+    prompt: '执行归档',
+    done_when_description: '完成归档',
+    allowed_node_ids: ['node-a'],
+    allowed_agent_ids: ['dsh'],
+  })
+})
+
+it('omits allow-list keys at App level when nothing is checked', async () => {
+  mockedFetchProjects.mockResolvedValue([
+    { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
+  ])
+  mockedFetchBindings.mockResolvedValue([
+    { binding_id: 'bind-1', project_id: 'proj-1', node_id: 'node-a', root_path: '/repo', created_at: 1 },
+  ])
+  const wrapper = await login()
+  await showProjectTasks(wrapper)
+  await flushPromises()
+  await wrapper.get('[data-field="new-task"]').trigger('click')
+  expect(wrapper.text()).toContain('不选设备或 agent 时不发送白名单，派发将按默认规则报错提示')
+  const title = wrapper.get('#fd-task-title')
+  ;(title.element as HTMLInputElement).value = '新任务'
+  await title.trigger('input')
+  const description = wrapper.get('#fd-task-acceptance')
+  ;(description.element as HTMLInputElement).value = '完成归档'
+  await description.trigger('input')
+  const prompt = wrapper.get('#fd-task-prompt')
+  ;(prompt.element as HTMLTextAreaElement).value = '执行归档'
+  await prompt.trigger('input')
+  await wrapper.get('[data-field="create-task"]').trigger('submit')
+  await flushPromises()
+  const payload = (mockedCreateTask.mock.calls.at(0)?.at(1) ?? {}) as Record<string, unknown>
+  expect(payload).toEqual({
+    title: '新任务',
+    prompt: '执行归档',
+    done_when_description: '完成归档',
+  })
+  expect('allowed_node_ids' in payload).toBe(false)
+  expect('allowed_agent_ids' in payload).toBe(false)
 })
 
 it('retries a failed task and refreshes the board', async () => {
@@ -1461,6 +1634,7 @@ it('switches projects and opens a task detail from the board', async () => {
     task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
     done_when_description: '账单归档', state: 'pending',
     failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
   }])
   const wrapper = await login()
   await showProjectTasks(wrapper)
@@ -1483,6 +1657,7 @@ it('creates a task with one acceptance description and reports create and action
     task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
     done_when_description: '账单归档', state: 'pending',
     failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
   }])
   const wrapper = await login()
   // Sign-in lands on the home page and reads projects/tasks itself.
@@ -1564,6 +1739,7 @@ it('opens task detail with the single acceptance description and execution histo
     task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
     done_when_description: '测试通过', state: 'running',
     failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: '[]', allowed_agent_ids_json: '[]',
   }])
   mockedFetchExecutions.mockResolvedValue([{
     execution_id: 'exec-1', task_id: 'task-1', project_id: 'proj-1', node_id: 'node-a',
