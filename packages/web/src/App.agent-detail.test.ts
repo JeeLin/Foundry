@@ -15,6 +15,7 @@ import {
   mockedFetchTasks,
   mockedFetchTokens,
   mockedLogout,
+  mockedUpdateTaskAllowLists,
   mockedRenameDevice,
   mockedRescanAgents,
   mockedRestoreProject,
@@ -46,7 +47,7 @@ import PasswordForm from './components/PasswordForm.vue'
 import type { AgentView } from './api'
 import type { DeviceView as DeviceRecord } from './device-status'
 import { SESSION_EXPIRED_MESSAGE } from './api'
-import { DEVICE_STATUS_ONLINE } from './device-status'
+import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
 import { AGENT_STATE_READY, AGENT_STATE_MISSING, AGENT_STATE_UNAVAILABLE } from './agent-state'
 
 registerAppTestReset()
@@ -1757,4 +1758,176 @@ it('opens task detail with the single acceptance description and execution histo
   expect(detail.find('[data-field="done-when-description"]').exists()).toBe(false)
   expect(detail.find('[data-field="done-when-criteria"]').exists()).toBe(false)
   expect(detail.text()).toContain('agent 退出')
+})
+
+describe('task detail allow-list editing (FD-03)', () => {
+  const pendingTask = {
+    task_id: 'task-1', project_id: 'proj-1', title: '整理账单', prompt: '整理',
+    done_when_description: '账单归档', state: 'pending',
+    failure_reason: null, created_at: 1, updated_at: 2,
+    allowed_node_ids_json: JSON.stringify(['node-a']),
+    allowed_agent_ids_json: JSON.stringify(['dsh']),
+  }
+  const savedClaudeTask = {
+    ...pendingTask,
+    allowed_node_ids_json: JSON.stringify(['node-a', 'node-b']),
+    allowed_agent_ids_json: JSON.stringify(['claude']),
+  }
+
+  async function openPendingTaskWithAllowListOptions(): Promise<VueWrapper> {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedFetchBindings.mockResolvedValue([
+      { binding_id: 'bind-1', project_id: 'proj-1', node_id: 'node-a', root_path: '/repo', created_at: 1 },
+      { binding_id: 'bind-2', project_id: 'proj-1', node_id: 'node-b', root_path: '/repo', created_at: 1 },
+    ])
+    mockedFetch.mockResolvedValue([
+      {
+        node_id: 'node-a', fingerprint: 'aa', display_name: '书房机',
+        status: DEVICE_STATUS_ONLINE, last_heartbeat: '2026-12-15T00:00:00Z', created_at: '2026-12-01T00:00:00Z',
+      },
+      {
+        node_id: 'node-b', fingerprint: 'bb', display_name: '',
+        status: DEVICE_STATUS_OFFLINE, last_heartbeat: '2026-12-15T00:00:00Z', created_at: '2026-12-01T00:00:00Z',
+      },
+    ] as never)
+    mockedFetchAgents.mockResolvedValue([
+      { ...readyAgent, node_id: 'node-a', agent_id: 'dsh' },
+      { ...readyAgent, scan_id: 'scan-2', node_id: 'node-b', agent_id: 'claude' },
+    ])
+    mockedFetchTasks.mockResolvedValue([pendingTask])
+    const wrapper = await login()
+    await showProjectTasks(wrapper)
+    await flushPromises()
+    // The App envelope loads agents lazily on device/agent entry; drive the
+    // loader directly so the stubbed rows reach the TaskDetail props before
+    // opening the task detail.
+    const vm = wrapper.vm as unknown as { loadAgents(force?: boolean): Promise<void> }
+    await vm.loadAgents(true)
+    await flushPromises()
+    await wrapper.get('[data-task-id="task-1"] [data-open-task="task-1"]').trigger('click')
+    await flushPromises()
+    return wrapper
+  }
+
+  it('re-edits a created task allow-list from detail and writes the server row back in place', async () => {
+    const wrapper = await openPendingTaskWithAllowListOptions()
+    const detail = wrapper.getComponent(TaskDetail)
+    expect(detail.find('[data-group="task-allowlist"]').exists()).toBe(true)
+    expect(detail.find('[data-field="allow-node-node-a"]').element.parentElement?.textContent).toContain('书房机（在线）')
+    expect((detail.get('[data-field="allow-node-node-a"]').element as HTMLInputElement).checked).toBe(true)
+    expect((detail.get('[data-field="allow-agent-dsh"]').element as HTMLInputElement).checked).toBe(true)
+
+    // The refreshed task list after the PATCH echoes the server row saved by
+    // `updateTaskAllowLists`; reopening detail must show that same selection.
+    const tasksBeforeSave = mockedFetchTasks.mock.calls.length
+    mockedFetchTasks.mockResolvedValue([savedClaudeTask])
+    await detail.get('[data-field="allow-node-node-b"]').setValue(true)
+    await detail.get('[data-field="allow-agent-dsh"]').setValue(false)
+    await detail.get('[data-field="allow-agent-claude"]').setValue(true)
+    await detail.get('[data-action="save-allow-lists"]').trigger('click')
+    await flushPromises()
+    expect(mockedUpdateTaskAllowLists).toHaveBeenCalledWith('task-1', {
+      allowed_node_ids: ['node-a', 'node-b'],
+      allowed_agent_ids: ['claude'],
+    })
+    expect(mockedFetchTasks.mock.calls.length).toBeGreaterThan(tasksBeforeSave)
+    const refreshedDetail = wrapper.getComponent(TaskDetail)
+    expect((refreshedDetail.get('[data-field="allow-node-node-a"]').element as HTMLInputElement).checked).toBe(true)
+    expect((refreshedDetail.get('[data-field="allow-node-node-b"]').element as HTMLInputElement).checked).toBe(true)
+    expect((refreshedDetail.get('[data-field="allow-agent-dsh"]').element as HTMLInputElement).checked).toBe(false)
+    expect((refreshedDetail.get('[data-field="allow-agent-claude"]').element as HTMLInputElement).checked).toBe(true)
+    expect((refreshedDetail.get('[data-action="save-allow-lists"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('surfaces Hub 409 as a direct hint after the post-save refresh', async () => {
+    const wrapper = await openPendingTaskWithAllowListOptions()
+    mockedFetchTasks.mockResolvedValue([pendingTask])
+    mockedUpdateTaskAllowLists.mockRejectedValueOnce(new Error('非法任务状态迁移'))
+    const detail = wrapper.getComponent(TaskDetail)
+    await detail.get('[data-field="allow-node-node-b"]').setValue(true)
+    await detail.get('[data-action="save-allow-lists"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(TaskDetail).get('[data-field="detail-error"]').text())
+      .toBe('任务已不是待派发状态，无法修改白名单，请刷新后重试')
+  })
+
+  it('surfaces a bare HTTP 409 fallback as the same direct hint', async () => {
+    const wrapper = await openPendingTaskWithAllowListOptions()
+    mockedFetchTasks.mockResolvedValue([pendingTask])
+    mockedUpdateTaskAllowLists.mockRejectedValueOnce(new Error('HTTP 409'))
+    const detail = wrapper.getComponent(TaskDetail)
+    await detail.get('[data-field="allow-node-node-b"]').setValue(true)
+    await detail.get('[data-action="save-allow-lists"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(TaskDetail).get('[data-field="detail-error"]').text())
+      .toBe('任务已不是待派发状态，无法修改白名单，请刷新后重试')
+  })
+
+  it('keeps a non-conflict save failure readable in the drawer', async () => {
+    const wrapper = await openPendingTaskWithAllowListOptions()
+    mockedFetchTasks.mockResolvedValue([pendingTask])
+    mockedUpdateTaskAllowLists.mockRejectedValueOnce(new Error('网络不通'))
+    const detail = wrapper.getComponent(TaskDetail)
+    await detail.get('[data-field="allow-node-node-b"]').setValue(true)
+    await detail.get('[data-action="save-allow-lists"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(TaskDetail).get('[data-field="detail-error"]').text())
+      .toBe('保存白名单失败：网络不通')
+  })
+
+  it('keeps the drawer usable when the PATCH row is missing from the refreshed list, and no-ops without a selection', async () => {
+    const wrapper = await openPendingTaskWithAllowListOptions()
+    // PATCH row absent from the refreshed board: the findIndex !== -1 guard
+    // must skip the in-place write-back without throwing, then loadTasks
+    // re-syncs the drawer from the server list.
+    mockedFetchTasks.mockResolvedValue([savedClaudeTask])
+    mockedUpdateTaskAllowLists.mockResolvedValueOnce({
+      ...pendingTask,
+      task_id: 'task-missing',
+    })
+    const detail = wrapper.getComponent(TaskDetail)
+    await detail.get('[data-field="allow-node-node-b"]').setValue(true)
+    await detail.get('[data-field="allow-agent-dsh"]').setValue(false)
+    await detail.get('[data-field="allow-agent-claude"]').setValue(true)
+    await detail.get('[data-action="save-allow-lists"]').trigger('click')
+    await flushPromises()
+    expect(mockedUpdateTaskAllowLists).toHaveBeenCalledWith('task-1', {
+      allowed_node_ids: ['node-a', 'node-b'],
+      allowed_agent_ids: ['claude'],
+    })
+    expect(wrapper.getComponent(TaskDetail)
+      .get('[data-field="allow-node-node-b"]').element.parentElement?.textContent).toContain('node-b（离线）')
+
+    // No selected task: the update handler must no-op instead of PATCHing.
+    const vm = wrapper.vm as unknown as {
+      selectedTaskId: string | null
+      updateSelectedTaskAllowLists(value: { allowed_node_ids: string[], allowed_agent_ids: string[] }): Promise<void>
+      taskAllowListSaving: boolean
+    }
+    vm.selectedTaskId = null
+    const callsBefore = mockedUpdateTaskAllowLists.mock.calls.length
+    await vm.updateSelectedTaskAllowLists({ allowed_node_ids: [], allowed_agent_ids: [] })
+    expect(mockedUpdateTaskAllowLists.mock.calls.length).toBe(callsBefore)
+    expect(vm.taskAllowListSaving).toBe(false)
+  })
+
+  it('shows non-pending tasks read-only in the App drawer', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedFetchTasks.mockResolvedValue([{ ...pendingTask, state: 'running' }])
+    const wrapper = await login()
+    await showProjectTasks(wrapper)
+    await flushPromises()
+    await wrapper.get('[data-task-id="task-1"] [data-open-task="task-1"]').trigger('click')
+    await flushPromises()
+    const detail = wrapper.getComponent(TaskDetail)
+    expect(detail.find('[data-group="task-allowlist"]').exists()).toBe(false)
+    expect(detail.get('[data-field="allowed-node-readonly"]').text()).toBe('node-a')
+    expect(detail.get('[data-field="allowed-agent-readonly"]').text()).toBe('dsh')
+    expect(detail.find('[data-action="save-allow-lists"]').exists()).toBe(false)
+    expect(mockedUpdateTaskAllowLists).not.toHaveBeenCalled()
+  })
 })

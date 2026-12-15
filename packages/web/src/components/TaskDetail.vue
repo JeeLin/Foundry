@@ -1,15 +1,18 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   isKnownMaterializationState,
   parseMaterialization,
+  type AgentView,
+  type BindingView,
   type DiffView,
   type ExecutionView,
   type RemoteView,
   type RepoCredentialView,
   type TaskView,
 } from '../api'
-import { executionStateLabel, taskStateLabel } from '../stage1-state'
+import { executionStateLabel, TASK_STATE_PENDING, taskStateLabel } from '../stage1-state'
+import { DEVICE_STATUS_ONLINE, type DeviceView } from '../device-status'
 import {
   canPushRemote,
   DIVERGENCE_DIVERGED,
@@ -27,6 +30,10 @@ interface Props {
   executions?: ExecutionView[]
   loading?: boolean
   error?: string
+  devices?: DeviceView[]
+  bindings?: BindingView[]
+  agents?: AgentView[]
+  allowListSaving?: boolean
   remotes?: RemoteView[]
   credentials?: RepoCredentialView[]
   diff?: DiffView | null
@@ -39,6 +46,10 @@ const props = withDefaults(defineProps<Props>(), {
   executions: () => [],
   loading: false,
   error: undefined,
+  devices: () => [],
+  bindings: () => [],
+  agents: () => [],
+  allowListSaving: false,
   remotes: () => [],
   credentials: () => [],
   diff: null,
@@ -49,12 +60,101 @@ const props = withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<{
   (event: 'push', remoteId: string): void
+  (event: 'update-allow-lists', value: { allowed_node_ids: string[], allowed_agent_ids: string[] }): void
 }>()
 
 /** The drawer shows a code block only once a branch diff exists (or errors). */
 const showBranchBlock = computed(
   () => props.diff !== null || props.diffLoading || props.diffError !== undefined,
 )
+
+/** The Hub only accepts allow-list edits while the task is still pending. */
+const isPending = computed(() => props.task.state === TASK_STATE_PENDING)
+
+function parseStringList(json: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(json)
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+const savedNodeIds = computed(() => parseStringList(props.task.allowed_node_ids_json))
+const savedAgentIds = computed(() => parseStringList(props.task.allowed_agent_ids_json))
+
+/** Draft selection mirrors the server row; a fresh prop (open / save / poll)
+ *  always wins over an unsaved local edit, matching the create-task form. */
+const draftNodeIds = ref<string[]>([])
+const draftAgentIds = ref<string[]>([])
+
+watch(
+  () => [props.task.task_id, props.task.allowed_node_ids_json, props.task.allowed_agent_ids_json] as const,
+  () => {
+    draftNodeIds.value = [...parseStringList(props.task.allowed_node_ids_json)]
+    draftAgentIds.value = [...parseStringList(props.task.allowed_agent_ids_json)]
+  },
+  { immediate: true },
+)
+
+/** Options reuse the create-task scope: only devices bound to this project,
+ *  with the online mark, and every scanned agent id once. */
+const allowNodeOptions = computed(() => {
+  const boundNodeIds = new Set(
+    props.bindings
+      .filter((binding) => binding.project_id === props.task.project_id)
+      .map((binding) => binding.node_id),
+  )
+  const devicesByNodeId = new Map(props.devices.map((device) => [device.node_id, device]))
+  const optionIds = new Set([...boundNodeIds, ...savedNodeIds.value])
+  return [...optionIds].map((nodeId) => {
+    const device = devicesByNodeId.get(nodeId)
+    return {
+      nodeId,
+      label: `${device?.display_name || nodeId}（${device?.status === DEVICE_STATUS_ONLINE ? '在线' : '离线'}）`,
+    }
+  })
+})
+
+const allowAgentOptions = computed(() => {
+  const agentIds = [...new Set([
+    ...props.agents.map((agent) => agent.agent_id),
+    ...savedAgentIds.value,
+  ])]
+  return agentIds.map((agentId) => ({ agentId, label: agentId }))
+})
+
+function sameIdSet(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) {
+    return false
+  }
+  const rightSet = new Set(right)
+  return left.every((id) => rightSet.has(id))
+}
+
+const allowListsDirty = computed(
+  () => !sameIdSet(draftNodeIds.value, savedNodeIds.value)
+    || !sameIdSet(draftAgentIds.value, savedAgentIds.value),
+)
+
+function allowListText(ids: string[]): string {
+  return ids.length > 0 ? ids.join('、') : '（未设置）'
+}
+
+function submitAllowLists(): void {
+  // isPending is unreachable here by construction (the save button only
+  // renders in the pending group, and a disabled button cannot fire), so the
+  // non-pending guard is intentionally omitted; dirty/saving guards remain.
+  if (!allowListsDirty.value || props.allowListSaving) {
+    return
+  }
+  emit('update-allow-lists', {
+    allowed_node_ids: [...draftNodeIds.value],
+    allowed_agent_ids: [...draftAgentIds.value],
+  })
+}
 
 function pushAction(remote: RemoteView): RemoteHeadAction {
   return remoteHeadAction(remote, props.credentials.length)
@@ -122,6 +222,99 @@ function materializationClass(execution: ExecutionView): string {
           data-field="task-failure-reason"
         >
           {{ props.task.failure_reason }}
+        </dd>
+      </div>
+    </dl>
+    <h3 class="fd-task-detail__section-title">
+      可执行范围（设备 / agent 白名单）
+    </h3>
+    <section
+      v-if="isPending"
+      class="fd-task-detail__allowlist-group"
+      data-group="task-allowlist"
+    >
+      <fieldset class="fd-field fd-task-detail__allowlist">
+        <legend class="fd-label">
+          可执行设备（可多选）
+        </legend>
+        <label
+          v-for="option in allowNodeOptions"
+          :key="option.nodeId"
+          class="fd-task-detail__allowlist-option"
+        >
+          <input
+            v-model="draftNodeIds"
+            type="checkbox"
+            :value="option.nodeId"
+            :data-field="`allow-node-${option.nodeId}`"
+          >
+          {{ option.label }}
+        </label>
+        <p
+          v-if="allowNodeOptions.length === 0"
+          class="fd-empty"
+        >
+          本项目尚未绑定设备
+        </p>
+      </fieldset>
+      <fieldset class="fd-field fd-task-detail__allowlist">
+        <legend class="fd-label">
+          可执行 agent（可多选）
+        </legend>
+        <label
+          v-for="option in allowAgentOptions"
+          :key="option.agentId"
+          class="fd-task-detail__allowlist-option"
+        >
+          <input
+            v-model="draftAgentIds"
+            type="checkbox"
+            :value="option.agentId"
+            :data-field="`allow-agent-${option.agentId}`"
+          >
+          {{ option.label }}
+        </label>
+        <p
+          v-if="allowAgentOptions.length === 0"
+          class="fd-empty"
+        >
+          尚未扫描到 agent
+        </p>
+      </fieldset>
+      <div class="fd-task-detail__allowlist-actions">
+        <button
+          class="fd-button fd-button--primary"
+          type="button"
+          data-action="save-allow-lists"
+          :disabled="!allowListsDirty || props.allowListSaving"
+          @click="submitAllowLists"
+        >
+          保存白名单
+        </button>
+      </div>
+      <p
+        v-if="props.allowListSaving"
+        class="fd-state-line"
+        data-field="allowlist-saving"
+      >
+        正在保存白名单…
+      </p>
+    </section>
+    <dl
+      v-else
+      class="fd-task-detail__facts"
+      data-group="task-allowlist-readonly"
+    >
+      <div>
+        <dt>可执行设备</dt>
+        <dd data-field="allowed-node-readonly">
+          {{ allowListText(savedNodeIds) }}
+        </dd>
+      </div>
+      <div>
+        <dt>可执行 agent</dt>
+        <dd data-field="allowed-agent-readonly">
+          {{ allowListText(savedAgentIds) }}
         </dd>
       </div>
     </dl>
@@ -339,6 +532,32 @@ function materializationClass(execution: ExecutionView): string {
   font-size: 13px;
   font-weight: var(--fd-font-weight-strong);
   color: var(--fd-text);
+}
+
+.fd-task-detail__allowlist-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.fd-task-detail__allowlist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.fd-task-detail__allowlist-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fd-task-detail__allowlist-actions {
+  margin: 4px 0 0;
 }
 
 .fd-task-detail__execution-head,

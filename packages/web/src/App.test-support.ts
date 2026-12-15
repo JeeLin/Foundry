@@ -61,6 +61,7 @@ vi.mock('./api', async () => {
     createTask: vi.fn(),
     assignTask: vi.fn(),
     retryTask: vi.fn(),
+    updateTaskAllowLists: vi.fn(),
     fetchExecutions: vi.fn(),
     fetchSessions: vi.fn(),
     fetchSessionEvents: vi.fn(),
@@ -98,6 +99,7 @@ export const mockedFetchTasks = vi.mocked(api.fetchTasks)
 export const mockedCreateTask = vi.mocked(api.createTask)
 export const mockedAssignTask = vi.mocked(api.assignTask)
 export const mockedRetryTask = vi.mocked(api.retryTask)
+export const mockedUpdateTaskAllowLists = vi.mocked(api.updateTaskAllowLists)
 export const mockedFetchExecutions = vi.mocked(api.fetchExecutions)
 export const mockedFetchSessions = vi.mocked(api.fetchSessions)
 export const mockedFetchSessionEvents = vi.mocked(api.fetchSessionEvents)
@@ -335,6 +337,19 @@ export function resetApiStubs(): void {
   })
   mockedAssignTask.mockResolvedValue('exec-new')
   mockedRetryTask.mockResolvedValue('exec-retry')
+  mockedUpdateTaskAllowLists.mockImplementation(async (taskId, request) => ({
+    task_id: taskId,
+    project_id: 'proj-1',
+    title: '新任务',
+    prompt: '执行',
+    done_when_description: '完成',
+    state: 'pending',
+    failure_reason: null,
+    allowed_node_ids_json: JSON.stringify(request.allowed_node_ids ?? []),
+    allowed_agent_ids_json: JSON.stringify(request.allowed_agent_ids ?? []),
+    created_at: 1,
+    updated_at: 2,
+  }))
   mockedFetchExecutions.mockResolvedValue([])
   mockedFetchSessions.mockResolvedValue([])
   mockedFetchSessionEvents.mockResolvedValue([])
@@ -434,6 +449,7 @@ export function registerAppTestReset(): void {
     mockedCreateTask.mockReset()
     mockedAssignTask.mockReset()
     mockedRetryTask.mockReset()
+    mockedUpdateTaskAllowLists.mockReset()
     mockedFetchExecutions.mockReset()
     mockedFetchSessions.mockReset()
     mockedFetchSessionEvents.mockReset()

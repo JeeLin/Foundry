@@ -201,3 +201,166 @@ describe('TaskDetail materialization', () => {
     expect(missing.find('[data-field="materialization"]').text()).toContain('无物化信息')
   })
 })
+
+describe('TaskDetail allow-lists (FD-03)', () => {
+  const pendingTask = {
+    ...task,
+    allowed_node_ids_json: JSON.stringify(['node-a']),
+    allowed_agent_ids_json: JSON.stringify(['dsh']),
+  }
+  const allowBindings = [
+    { binding_id: 'bind-1', project_id: 'proj-1', node_id: 'node-a', root_path: '/repo', created_at: 1 },
+    { binding_id: 'bind-2', project_id: 'proj-1', node_id: 'node-b', root_path: '/repo', created_at: 1 },
+    { binding_id: 'bind-3', project_id: 'proj-other', node_id: 'node-c', root_path: '/repo', created_at: 1 },
+  ]
+  const allowDevices = [
+    { node_id: 'node-a', fingerprint: 'aa', display_name: '书房机', status: 'online' as const, last_heartbeat: '刚刚', created_at: '2026-11-27' },
+    { node_id: 'node-b', fingerprint: 'bb', display_name: '', status: 'offline' as const, last_heartbeat: '1小时前', created_at: '2026-11-27' },
+  ]
+  const allowAgents = [
+    { scan_id: 'scan-1', node_id: 'node-a', agent_id: 'dsh', state: 'ready' as never, capabilities: [], note: null, detected_bin: null, is_custom: false, scanned_at: '2026-12-03T00:00:00Z' },
+    { scan_id: 'scan-2', node_id: 'node-b', agent_id: 'dsh', state: 'ready' as never, capabilities: [], note: null, detected_bin: null, is_custom: false, scanned_at: '2026-12-03T00:00:00Z' },
+    { scan_id: 'scan-3', node_id: 'node-b', agent_id: 'claude', state: 'ready' as never, capabilities: [], note: null, detected_bin: null, is_custom: false, scanned_at: '2026-12-03T00:00:00Z' },
+  ]
+
+  it('renders both multi-selects in pending, pre-checks the saved lists, and scopes nodes to bound devices', () => {
+    const wrapper = mount(TaskDetail, {
+      props: { task: pendingTask, bindings: allowBindings, devices: allowDevices, agents: allowAgents },
+    })
+    expect(wrapper.find('[data-group="task-allowlist"]').exists()).toBe(true)
+    expect(wrapper.find('[data-group="task-allowlist-readonly"]').exists()).toBe(false)
+    // Only this project's bound devices are offered (node-c belongs elsewhere).
+    expect(wrapper.find('[data-field="allow-node-node-a"]').exists()).toBe(true)
+    expect(wrapper.find('[data-field="allow-node-node-b"]').exists()).toBe(true)
+    expect(wrapper.find('[data-field="allow-node-node-c"]').exists()).toBe(false)
+    expect(wrapper.find('[data-field="allow-node-node-a"]').element.parentElement?.textContent).toContain('书房机（在线）')
+    expect(wrapper.find('[data-field="allow-node-node-b"]').element.parentElement?.textContent).toContain('node-b（离线）')
+    // Agent ids are de-duplicated across scanned rows.
+    expect(wrapper.findAll('[data-field="allow-agent-dsh"]')).toHaveLength(1)
+    expect(wrapper.find('[data-field="allow-agent-claude"]').exists()).toBe(true)
+    // Saved selection is pre-checked from the task row.
+    expect((wrapper.get('[data-field="allow-node-node-a"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.get('[data-field="allow-node-node-b"]').element as HTMLInputElement).checked).toBe(false)
+    expect((wrapper.get('[data-field="allow-agent-dsh"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.get('[data-field="allow-agent-claude"]').element as HTMLInputElement).checked).toBe(false)
+    // No change yet: the save button stays disabled.
+    expect((wrapper.get('[data-action="save-allow-lists"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('emits update-allow-lists with the edited lists on save', async () => {
+    const wrapper = mount(TaskDetail, {
+      props: { task: pendingTask, bindings: allowBindings, devices: allowDevices, agents: allowAgents },
+    })
+    await wrapper.get('[data-field="allow-node-node-b"]').setValue(true)
+    await wrapper.get('[data-field="allow-agent-dsh"]').setValue(false)
+    await wrapper.get('[data-field="allow-agent-claude"]').setValue(true)
+    expect((wrapper.get('[data-action="save-allow-lists"]').element as HTMLButtonElement).disabled).toBe(false)
+    await wrapper.get('[data-action="save-allow-lists"]').trigger('click')
+    expect(wrapper.emitted('update-allow-lists')).toEqual([[
+      { allowed_node_ids: ['node-a', 'node-b'], allowed_agent_ids: ['claude'] },
+    ]])
+  })
+
+  it('guards the save: clean lists and an in-flight save never emit', async () => {
+    const saving = mount(TaskDetail, {
+      props: { task: pendingTask, bindings: allowBindings, devices: allowDevices, agents: allowAgents, allowListSaving: true },
+    })
+    expect(saving.get('[data-field="allowlist-saving"]').text()).toContain('正在保存白名单')
+    expect((saving.get('[data-action="save-allow-lists"]').element as HTMLButtonElement).disabled).toBe(true)
+    // Dispatch on the DOM directly: Vue Test Utils skips `trigger` on a
+    // disabled element, so force-enable first to prove the function guard,
+    // not the template.
+    ;(saving.get('[data-action="save-allow-lists"]').element as HTMLButtonElement).disabled = false
+    await saving.get('[data-field="allow-node-node-b"]').setValue(true)
+    await saving.get('[data-action="save-allow-lists"]').trigger('click')
+    expect(saving.emitted('update-allow-lists')).toBeUndefined()
+
+    // Disabled-button guard: a clean (non-dirty) pending form's button is
+    // disabled; even a forced click must not emit (submit guard).
+    const clean = mount(TaskDetail, {
+      props: { task: pendingTask, bindings: allowBindings, devices: allowDevices, agents: allowAgents },
+    })
+    expect((clean.get('[data-action="save-allow-lists"]').element as HTMLButtonElement).disabled).toBe(true)
+    ;(clean.get('[data-action="save-allow-lists"]').element as HTMLButtonElement).disabled = false
+    await clean.get('[data-action="save-allow-lists"]').trigger('click')
+    expect(clean.emitted('update-allow-lists')).toBeUndefined()
+  })
+
+  it('syncs the draft back when the task prop is refreshed from the server', async () => {
+    const wrapper = mount(TaskDetail, {
+      props: { task: pendingTask, bindings: allowBindings, devices: allowDevices, agents: allowAgents },
+    })
+    await wrapper.get('[data-field="allow-node-node-b"]').setValue(true)
+    expect((wrapper.get('[data-field="allow-node-node-b"]').element as HTMLInputElement).checked).toBe(true)
+    await wrapper.setProps({
+      task: {
+        ...pendingTask,
+        allowed_node_ids_json: JSON.stringify(['node-b']),
+        allowed_agent_ids_json: JSON.stringify([]),
+      },
+    })
+    expect((wrapper.get('[data-field="allow-node-node-a"]').element as HTMLInputElement).checked).toBe(false)
+    expect((wrapper.get('[data-field="allow-node-node-b"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.get('[data-field="allow-agent-dsh"]').element as HTMLInputElement).checked).toBe(false)
+    expect((wrapper.get('[data-action="save-allow-lists"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('shows the saved lists read-only outside pending and offers no editing entry', () => {
+    const wrapper = mount(TaskDetail, {
+      props: {
+        task: { ...pendingTask, state: 'running' },
+        bindings: allowBindings, devices: allowDevices, agents: allowAgents,
+      },
+    })
+    expect(wrapper.find('[data-group="task-allowlist"]').exists()).toBe(false)
+    expect(wrapper.find('[data-group="task-allowlist-readonly"]').exists()).toBe(true)
+    expect(wrapper.get('[data-field="allowed-node-readonly"]').text()).toBe('node-a')
+    expect(wrapper.get('[data-field="allowed-agent-readonly"]').text()).toBe('dsh')
+    expect(wrapper.find('[data-action="save-allow-lists"]').exists()).toBe(false)
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(0)
+
+    const empty = mount(TaskDetail, {
+      props: { task: { ...task, state: 'done' }, bindings: [], devices: [], agents: [] },
+    })
+    expect(empty.get('[data-field="allowed-node-readonly"]').text()).toBe('（未设置）')
+    expect(empty.get('[data-field="allowed-agent-readonly"]').text()).toBe('（未设置）')
+  })
+
+  it('treats malformed allow-list JSON as empty and drops non-string entries', () => {
+    const bad = mount(TaskDetail, {
+      props: {
+        task: {
+          ...task, state: 'running',
+          allowed_node_ids_json: 'not-json',
+          allowed_agent_ids_json: JSON.stringify(['dsh', 42, null]),
+        },
+        bindings: allowBindings, devices: allowDevices, agents: allowAgents,
+      },
+    })
+    expect(bad.get('[data-field="allowed-node-readonly"]').text()).toBe('（未设置）')
+    expect(bad.get('[data-field="allowed-agent-readonly"]').text()).toBe('dsh')
+
+    const mismatch = mount(TaskDetail, {
+      props: {
+        task: {
+          ...task,
+          allowed_node_ids_json: JSON.stringify({ node: 'node-a' }),
+          allowed_agent_ids_json: '"dsh"',
+        },
+        bindings: allowBindings, devices: allowDevices, agents: allowAgents,
+      },
+    })
+    expect((mismatch.get('[data-field="allow-node-node-a"]').element as HTMLInputElement).checked).toBe(false)
+    expect((mismatch.get('[data-field="allow-agent-dsh"]').element as HTMLInputElement).checked).toBe(false)
+  })
+
+  it('surfaces a save failure (409 hint) through the detail error slot', () => {
+    const wrapper = mount(TaskDetail, {
+      props: {
+        task: pendingTask, bindings: allowBindings, devices: allowDevices, agents: allowAgents,
+        error: '任务已不是待派发状态，无法修改白名单，请刷新后重试',
+      },
+    })
+    expect(wrapper.get('[data-field="detail-error"]').text()).toBe('任务已不是待派发状态，无法修改白名单，请刷新后重试')
+  })
+})

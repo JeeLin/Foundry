@@ -47,6 +47,8 @@ import {
   sendPrompt,
   setup,
   importSession,
+  TASK_STATE_INVALID_MESSAGE,
+  HTTP_CONFLICT,
   type AgentView,
   type AgentSessionView,
   type BindingView,
@@ -62,8 +64,10 @@ import {
   type RemoteView,
   type RepoCredentialView,
   type SessionView,
+  type TaskDraft,
   type TaskView,
   type TokenView,
+  updateTaskAllowLists,
 } from './api'
 import JoinDevicePage from './components/JoinDevicePage.vue'
 import DeviceOverview from './components/DeviceOverview.vue'
@@ -94,7 +98,7 @@ import HomePage from './components/HomePage.vue'
 import { useAppHome } from './use-app-home'
 import { useAppSettings } from './use-app-settings'
 import { syncFeedback } from './code-area'
-import { AGENT_STATE_PRESENTATION, hasUsableAgent, isAgentUsable } from './agent-state'
+import { AGENT_STATE_PRESENTATION, hasUsableAgent, isAgentUsable, NO_USABLE_AGENT_MESSAGE } from './agent-state'
 
 const authenticated = ref(false)
 const externalAccess = ref(false)
@@ -125,6 +129,10 @@ const tasksLoading = ref(false)
 const taskError = ref<string | undefined>(undefined)
 /** Assign/retry failures survive the post-action `loadTasks()` refresh (FD-02). */
 const taskActionError = ref<string | undefined>(undefined)
+/** Detail-drawer allow-list edit: in-flight flag plus its own error slot so a
+ *  failed save (409 included) stays visible in the drawer that raised it. */
+const taskAllowListSaving = ref(false)
+const taskAllowListError = ref<string | undefined>(undefined)
 /** Code area is project-scoped like tasks; diff additionally scopes to the open task. */
 const repo = ref<ProjectRepoView | null>(null)
 const remotes = ref<RemoteView[]>([])
@@ -227,11 +235,9 @@ const newSessionSelection = computed(() =>
  * list (nothing loaded yet) is not this state; the form stays hidden then.
  */
 const noUsableAgent = computed(() => agents.value.length > 0 && !hasUsableAgent(agents.value))
-const agentStates = computed(() => agents.value.map((agent) => agent.state))
 const firstUnavailableNodeId = computed(() =>
   agents.value.find((agent) => !isAgentUsable(agent.state))?.node_id,
 )
-const NO_USABLE_AGENT_MESSAGE = '当前设备无可用 agent'
 /** Increments on every session switch so late poll callbacks can be dropped. */
 let sessionEpoch = 0
 
@@ -726,13 +732,7 @@ async function createNewProject(value: { name: string, has_code: boolean }): Pro
   )
 }
 
-async function createNewTask(value: {
-  title: string
-  prompt: string
-  done_when_description: string
-  allowed_node_ids?: string[]
-  allowed_agent_ids?: string[]
-}): Promise<void> {
+async function createNewTask(value: TaskDraft): Promise<void> {
   const projectId = selectedProjectId.value
   if (projectId === null) {
     return
@@ -811,6 +811,54 @@ function closeTaskDetail(): void {
   taskDiff.value = null
   taskDiffLoading.value = false
   taskDiffError.value = undefined
+  taskAllowListSaving.value = false
+  taskAllowListError.value = undefined
+}
+
+/** The hub 409s a non-pending task (`非法任务状态迁移`); when its error body
+ *  is absent the bare `HTTP 409` fallback still needs the conflict wording. */
+function allowListConflictText(caught: unknown): string {
+  const text = message(caught)
+  return text === TASK_STATE_INVALID_MESSAGE || text === `HTTP ${HTTP_CONFLICT}`
+    ? '任务已不是待派发状态，无法修改白名单，请刷新后重试'
+    : `保存白名单失败：${text}`
+}
+
+async function updateSelectedTaskAllowLists(value: {
+  allowed_node_ids: string[]
+  allowed_agent_ids: string[]
+}): Promise<void> {
+  const taskId = selectedTaskId.value
+  if (taskId === null) {
+    return
+  }
+  taskAllowListSaving.value = true
+  taskAllowListError.value = undefined
+  let actionError: string | undefined
+  await runAuthed(
+    () => updateTaskAllowLists(taskId, value),
+    (caught) => {
+      actionError = allowListConflictText(caught)
+      taskAllowListError.value = actionError
+    },
+    async (updated) => {
+      // The PATCH answer is the server row: write it back at once, then
+      // refresh so the board and the open drawer agree with the hub.
+      const index = tasks.value.findIndex((task) => task.task_id === updated.task_id)
+      if (index !== -1) {
+        const next = tasks.value.slice()
+        next[index] = updated
+        tasks.value = next
+      }
+      await loadTasks()
+    },
+  )
+  taskAllowListSaving.value = false
+  // `loadTasks` above cleared the action error at refresh start; surface the
+  // save failure again so a 409 is not silently swallowed (see `assign`).
+  if (actionError !== undefined) {
+    taskAllowListError.value = actionError
+  }
 }
 
 async function assign(taskId: string): Promise<void> {
@@ -1830,7 +1878,11 @@ onBeforeUnmount(() => {
                 :task="selectedTask"
                 :executions="executions"
                 :loading="tasksLoading"
-                :error="taskActionError ?? taskError"
+                :error="taskAllowListError ?? taskActionError ?? taskError"
+                :devices="devices"
+                :bindings="bindings"
+                :agents="agents"
+                :allow-list-saving="taskAllowListSaving"
                 :remotes="remotes"
                 :credentials="credentials"
                 :diff="taskDiff"
@@ -1838,6 +1890,7 @@ onBeforeUnmount(() => {
                 :diff-error="taskDiffError"
                 :feedback="codeAreaFeedback"
                 @push="(remoteId) => void pushSelectedTaskBranch(remoteId)"
+                @update-allow-lists="(value) => void updateSelectedTaskAllowLists(value)"
               />
             </template>
           </ProjectPage>
@@ -2167,7 +2220,7 @@ onBeforeUnmount(() => {
               :sendable="selectedSessionId !== undefined"
               :draft="sessionDraft"
               :send-error="sessionSendError"
-              :agent-states="agentStates"
+              :no-usable-agent="noUsableAgent"
               :rescan-node-id="firstUnavailableNodeId"
               @retry="retrySelectedSession($event)"
               @browse-agents="openSettingsAgent"

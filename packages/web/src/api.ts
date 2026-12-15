@@ -120,6 +120,14 @@ export interface CreateTaskRequest {
 }
 
 /**
+ * Task draft emitted by the project page (`components/ProjectPage.vue`) and
+ * consumed by the shell (`App.vue` `createNewTask`). The draft is exactly the
+ * create request — the shell only omits empty allow-lists before sending —
+ * so it aliases `CreateTaskRequest` instead of restating its five fields.
+ */
+export type TaskDraft = CreateTaskRequest
+
+/**
  * Request body for `PATCH /api/tasks/{id}` (pending tasks only).
  * An absent key leaves that list unchanged; an explicit empty array clears
  * it; a non-empty array replaces it.
@@ -176,6 +184,13 @@ export const TASK_NO_BRANCH_MESSAGE = '任务没有代码分支'
 
 /** A session id that the Hub no longer knows about. */
 export const SESSION_NOT_FOUND_MESSAGE = '未找到该会话'
+
+/**
+ * Mirrors the Hub's `TASK_STATE_INVALID` (`crates/hub/src/http.rs`): the 409
+ * body when a non-pending task is re-targeted. This is the one comparison
+ * point the UI uses to turn that conflict into a direct hint.
+ */
+export const TASK_STATE_INVALID_MESSAGE = '非法任务状态迁移'
 
 /** `/api/agents/rescan` 409: the node is not eligible to scan right now. */
 export const RESCAN_CONFLICT_MESSAGE = '该节点当前不能重扫，请确认设备在线后重试'
