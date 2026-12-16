@@ -379,6 +379,12 @@ fn inbound_step(
 
 /// Handle one inbound frame from the Hub. Unknown commands are ignored; a
 /// scan request runs synchronously and returns one signed report per agent.
+///
+/// This entry point only decodes the frame and dispatches: each command
+/// family delegates to a focused handler below (`handle_session_command`,
+/// `handle_scan_agents`, `handle_update_request`, `handle_task_assign`), so
+/// adding a new command means adding a branch here plus one handler, not
+/// growing this function.
 async fn handle_inbound_command<S, E>(
     stream: &mut WebSocketStream<S>,
     frame: Message,
@@ -404,16 +410,52 @@ where
         Err(error) => return Err(NodeError::Protocol(error.to_string())),
     };
     match command {
-        Command::ScanAgents(request) => {
-            for report in scan_agents(request, key_pair)? {
-                let frame = protocol::encode(&Command::AgentScanReport(report))?;
-                stream
-                    .send(Message::Text(frame.into()))
-                    .await
-                    .map_err(scan_report_send_error)?;
-            }
-            Ok(())
+        Command::ScanAgents(request) => handle_scan_agents(stream, request, key_pair).await,
+        Command::SessionNew { .. }
+        | Command::SessionPrompt { .. }
+        | Command::SessionCancel { .. }
+        | Command::SessionClose { .. }
+        | Command::SessionList { .. }
+        | Command::SessionResume { .. } => handle_session_command(sessions, command),
+        Command::UpdateRequest {
+            version,
+            download_url,
+            sha256,
+        } => handle_update_request(&version, &download_url, &sha256, current_exe, hub_base).await,
+        Command::TaskAssign(request) => {
+            handle_task_assign(stream, key_pair, sessions, tasks, request).await
         }
+        _ => Ok(()),
+    }
+}
+
+/// Run one scan request synchronously and return one signed report per agent.
+async fn handle_scan_agents<S>(
+    stream: &mut WebSocketStream<S>,
+    request: protocol::ScanAgentsRequest,
+    key_pair: &KeyPair,
+) -> Result<(), NodeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    for report in scan_agents(request, key_pair)? {
+        let frame = protocol::encode(&Command::AgentScanReport(report))?;
+        stream
+            .send(Message::Text(frame.into()))
+            .await
+            .map_err(scan_report_send_error)?;
+    }
+    Ok(())
+}
+
+/// Apply one session-lifecycle command to the local `SessionManager`. These
+/// commands never write to the Hub socket directly: outcomes reach the Hub
+/// as state frames drained by `flush_sessions`.
+fn handle_session_command(
+    sessions: &mut session::SessionManager,
+    command: Command,
+) -> Result<(), NodeError> {
+    match command {
         Command::SessionNew {
             session_id,
             agent_bin,
@@ -469,53 +511,65 @@ where
             }
             Ok(())
         }
-        Command::UpdateRequest {
-            version,
-            download_url,
-            sha256,
-        } => {
-            // The Hub sends an opaque path such as `/api/node-binary`; resolve
-            // it against the connected Hub base before the worker validates
-            // the scheme. `run_worker_update` owns the rest of the download
-            // pipeline and never exits the process itself.
-            update::run_worker_update(&version, &download_url, &sha256, current_exe, hub_base)
-                .await?;
-            // A successful stage is an intentional worker→supervisor handoff,
-            // not a transport error. The main process maps this signal to
-            // NODE_UPDATE_EXIT_CODE and exits so the supervisor can replace
-            // the binary. `main.rs` owns that process exit side effect.
-            Err(NodeError::UpdateStaged)
-        }
-        Command::TaskAssign(request) => {
-            let trusted_node_id = identity::node_id(&key_pair.public_key());
-            let (report, bundle) =
-                match task::run_assigned_with_bundle(tasks, sessions, &request, &trusted_node_id) {
-                    Ok(pair) => pair,
-                    Err(error) => (
-                        task::failure_report(&request, &trusted_node_id, &error.to_string())?,
-                        None,
-                    ),
-                };
-            if let Some(bundle) = bundle {
-                let frame = protocol::encode(&Command::TaskBranchBundle(bundle))?;
-                stream
-                    .send(Message::Text(frame.into()))
-                    .await
-                    .map_err(|error| {
-                        NodeError::Transport(format!("task branch bundle send failed: {error}"))
-                    })?;
-            }
-            let report_frame = protocol::encode(&Command::TaskStateReport(report))?;
-            stream
-                .send(Message::Text(report_frame.into()))
-                .await
-                .map_err(|error| {
-                    NodeError::Transport(format!("task report send failed: {error}"))
-                })?;
-            Ok(())
-        }
         _ => Ok(()),
     }
+}
+
+/// Stage one worker self-update. A successful stage reports
+/// [`NodeError::UpdateStaged`] (an intentional worker→supervisor handoff, not
+/// a transport error); `main.rs` owns that process exit side effect.
+async fn handle_update_request(
+    version: &str,
+    download_url: &str,
+    sha256: &str,
+    current_exe: &Path,
+    hub_base: &str,
+) -> Result<(), NodeError> {
+    // The Hub sends an opaque path such as `/api/node-binary`; resolve it
+    // against the connected Hub base before the worker validates the scheme.
+    // `run_worker_update` owns the rest of the download pipeline and never
+    // exits the process itself.
+    update::run_worker_update(version, download_url, sha256, current_exe, hub_base).await?;
+    Err(NodeError::UpdateStaged)
+}
+
+/// Run one assigned task and stream its branch bundle (if any) followed by
+/// the final state report onto the Hub socket.
+async fn handle_task_assign<S, E>(
+    stream: &mut WebSocketStream<S>,
+    key_pair: &KeyPair,
+    sessions: &mut session::SessionManager,
+    tasks: &mut task::TaskRunner<E>,
+    request: protocol::TaskAssignRequest,
+) -> Result<(), NodeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    E: task::TaskExecutor,
+{
+    let trusted_node_id = identity::node_id(&key_pair.public_key());
+    let (report, bundle) =
+        match task::run_assigned_with_bundle(tasks, sessions, &request, &trusted_node_id) {
+            Ok(pair) => pair,
+            Err(error) => (
+                task::failure_report(&request, &trusted_node_id, &error.to_string())?,
+                None,
+            ),
+        };
+    if let Some(bundle) = bundle {
+        let frame = protocol::encode(&Command::TaskBranchBundle(bundle))?;
+        stream
+            .send(Message::Text(frame.into()))
+            .await
+            .map_err(|error| {
+                NodeError::Transport(format!("task branch bundle send failed: {error}"))
+            })?;
+    }
+    let report_frame = protocol::encode(&Command::TaskStateReport(report))?;
+    stream
+        .send(Message::Text(report_frame.into()))
+        .await
+        .map_err(|error| NodeError::Transport(format!("task report send failed: {error}")))?;
+    Ok(())
 }
 
 /// Drain queued session frames onto the Hub socket.
@@ -613,45 +667,11 @@ mod tests {
     }
     #[test]
     fn cmd_fixture_body_translates_posix_fixtures() {
-        // ready response: drop the one-line stdin read and the single quotes
-        assert_eq!(
-            cmd_fixture_body("head -n 1 >/dev/null; echo '{\"ok\":true}'"),
-            "echo {\"ok\":true}"
-        );
-        // nonzero exit: `;` becomes a real command separator
-        assert_eq!(
-            cmd_fixture_body("head -n 1 >/dev/null; echo '{\"ok\":true}'; exit 7"),
-            "echo {\"ok\":true}\r\nexit 7"
-        );
-        // malformed json fixture
-        assert_eq!(
-            cmd_fixture_body("head -n 1 >/dev/null; echo 'not json'"),
-            "echo not json"
-        );
-        // exit-only fixture: nothing to translate but the drain
-        assert_eq!(cmd_fixture_body("head -n 1 >/dev/null; exit 0"), "exit 0");
-        // hung/timeout fixtures: sleep has a portable replacement
-        assert_eq!(
-            cmd_fixture_body("head -n 1 >/dev/null; sleep 30"),
-            "ping -n 31 127.0.0.1 >nul"
-        );
-        // stdin-closed fixture: passes through unchanged
-        assert_eq!(cmd_fixture_body("echo never-runs"), "echo never-runs");
+        assert_cmd_fixture_body_translates_posix_fixtures();
     }
     #[test]
     fn windows_script_body_leaves_stdin_unconsumed() {
-        let body = windows_script_body("head -n 1 >/dev/null; echo '{\"ok\":true}'");
-        // No stdin drain: the probe holds stdin open until the response, so
-        // a drain-to-EOF wrapper would deadlock the fixture (fc0e4fd).
-        assert!(body.starts_with("@echo off\r\n"));
-        assert!(
-            !body.contains("find /v"),
-            "stdin drain-to-EOF deadlocks the probe"
-        );
-        assert!(body.contains("echo {\"ok\":true}"));
-        // Regression: `type con` reads the console and hangs under a pipe/null
-        // stdin on windows-latest; it must never appear in a fixture.
-        assert!(!body.contains("type con"), "console device drain hangs");
+        assert_windows_script_body_leaves_stdin_unconsumed();
     }
     #[test]
     fn join_frame_uses_exact_wire_shape() {

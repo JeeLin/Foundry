@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-16
+
+### Changed
+
+- 内部解耦：`crates/hub/src/git.rs`（2653 行）拆为 `engine`/`outbox`/`http` 三模块，`git.rs` 退化为模块声明与再导出层；`crates/node/src/lib.rs` 拆为 `probe`（扫描探针）与 `wire`（WS 会话与心跳）两模块；`crates/hub/src/http.rs` 测试外移为同目录独立测试文件（`#[cfg(test)] mod tests` 6697 行外移），路由注册与业务逻辑零改动；另窗口测试助手收敛为共享 `testsupport`（probe/wire 各 1 行调用，变异双红可证伪）。
+- 版本升到 0.11.1；Rust 工作区与 Web 包版本一致，`Cargo.lock` 同步。
+
+### Fixed
+
+- 凭证 ID 秒级碰撞：`fd-credential-{now}` 秒级粒度使同秒双 POST 撞主键并误删首个秘密文件，改 `fd-credential-{now}-{seq}`（原子计数器后缀），前端契约不变。
+- 导入残留：多轮审查发现的双份字面（lock poison 文案 7 处、Claude ACP URL 尾串 3 处、decode 信封校验双路）、根宽导出 `INITIALIZE_TIMEOUT` 及 `wire.rs` map_err 格式化单点均已收敛并经 rustfmt 与覆盖率门禁复核。
+
+
 ## [0.11.0] - 2026-12-14
 
 ### Added

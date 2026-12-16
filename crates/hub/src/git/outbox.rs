@@ -8,26 +8,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use super::engine::{GitEngine, MAX_BUNDLE_B64_LEN, OUTBOX_RETRY_DELAY_MS, TASK_BRANCH_PREFIX};
-use storage;
-
-/// "passes validation, rejected by SQL".
-pub const POLICY_PULL: &str = storage::REMOTE_POLICIES[0];
-/// Repository policy: push only; see [`POLICY_PULL`] for why the value lives
-/// in storage.
-pub const POLICY_PUSH: &str = storage::REMOTE_POLICIES[1];
-/// Repository policy: push after pull; see [`POLICY_PULL`].
-pub const POLICY_PUSH_PULL: &str = storage::REMOTE_POLICIES[2];
-
-/// Divergence verdict recorded on a remote after a non-fast-forward fetch.
-pub const DIVERGENCE_DIVERGED: &str = "diverged";
-
-/// Credential kinds, taken from [`storage::CREDENTIAL_KINDS`]; see
-/// [`POLICY_PULL`] for why the values live in storage.
-pub const KIND_BASIC: &str = storage::CREDENTIAL_KINDS[0];
-/// Credential kind for an HTTPS access token; see [`POLICY_PULL`].
-pub const KIND_ACCESS_TOKEN: &str = storage::CREDENTIAL_KINDS[1];
-/// Credential kind for an SSH private key; see [`POLICY_PULL`].
-pub const KIND_SSH_KEY: &str = storage::CREDENTIAL_KINDS[2];
+use super::{DIVERGENCE_DIVERGED, POLICY_PULL, POLICY_PUSH, POLICY_PUSH_PULL};
 
 /// Outbox kind: land a node bundle into the bare repository.
 pub const OUTBOX_PUSH_BRANCH: &str = "push_branch";
@@ -432,6 +413,7 @@ pub fn record_task_branch(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY};
     use super::*;
 
     #[test]

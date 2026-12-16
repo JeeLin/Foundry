@@ -10,7 +10,7 @@ use std::process::Command as ProcessCommand;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
-use super::outbox::{KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY, POLICY_PULL};
+use super::{KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY, POLICY_PULL};
 use storage;
 
 /// Maximum accepted size of one node bundle (base64 text), checked at the

@@ -24,6 +24,25 @@ pub mod engine;
 pub mod http;
 pub mod outbox;
 
+/// "passes validation, rejected by SQL".
+pub const POLICY_PULL: &str = storage::REMOTE_POLICIES[0];
+/// Repository policy: push only; see [`POLICY_PULL`] for why the value lives
+/// in storage.
+pub const POLICY_PUSH: &str = storage::REMOTE_POLICIES[1];
+/// Repository policy: push after pull; see [`POLICY_PULL`].
+pub const POLICY_PUSH_PULL: &str = storage::REMOTE_POLICIES[2];
+
+/// Divergence verdict recorded on a remote after a non-fast-forward fetch.
+pub const DIVERGENCE_DIVERGED: &str = "diverged";
+
+/// Credential kinds, taken from [`storage::CREDENTIAL_KINDS`]; see
+/// [`POLICY_PULL`] for why the values live in storage.
+pub const KIND_BASIC: &str = storage::CREDENTIAL_KINDS[0];
+/// Credential kind for an HTTPS access token; see [`POLICY_PULL`].
+pub const KIND_ACCESS_TOKEN: &str = storage::CREDENTIAL_KINDS[1];
+/// Credential kind for an SSH private key; see [`POLICY_PULL`].
+pub const KIND_SSH_KEY: &str = storage::CREDENTIAL_KINDS[2];
+
 pub use self::engine::{
     CappedGitOutput, GitCommandOutput, GitEngine, GitExecutor, GitInvocation, ProcessGitExecutor,
 };
@@ -32,6 +51,5 @@ pub use self::http::routes;
 pub(crate) use self::outbox::OUTBOX_POLL_SECS;
 pub use self::outbox::{
     enqueue_push_branch, record_task_branch, run_outbox_pass, run_outbox_pass_all,
-    PushBranchBundle, DIVERGENCE_DIVERGED, KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY,
-    OUTBOX_PUSH_BRANCH, OUTBOX_SYNC_REMOTE, POLICY_PULL, POLICY_PUSH, POLICY_PUSH_PULL,
+    PushBranchBundle, OUTBOX_PUSH_BRANCH, OUTBOX_SYNC_REMOTE,
 };

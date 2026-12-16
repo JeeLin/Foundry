@@ -30,7 +30,7 @@ import type { DeviceView as DeviceRecord } from './device-status'
 import {
   SESSION_EXPIRED_MESSAGE,
 } from './api'
-import { AGENT_STATE_MISSING, AGENT_STATE_UNAVAILABLE } from './agent-state'
+import { AGENT_STATE_MISSING, AGENT_STATE_UNAVAILABLE, NO_USABLE_AGENT_MESSAGE } from './agent-state'
 registerAppTestReset()
 
 describe('App', () => {
@@ -232,7 +232,7 @@ describe('App', () => {
     await flushPromises()
 
     const form = wrapper.get('[data-field="new-session"]')
-    expect(form.get('[data-field="no-usable-agent"]').text()).toBe('当前设备无可用 agent')
+    expect(form.get('[data-field="no-usable-agent"]').text()).toBe(NO_USABLE_AGENT_MESSAGE)
     await form.get('[data-action="rescan-agent"]').trigger('click')
     await flushPromises()
     expect(mockedRescanAgents).toHaveBeenCalledWith('mac-mini', undefined)
@@ -394,7 +394,7 @@ describe('App', () => {
     await flushPromises()
 
     const form = wrapper.get('[data-field="new-session"]')
-    expect(form.get('[data-field="no-usable-agent"]').text()).toBe('当前设备无可用 agent')
+    expect(form.get('[data-field="no-usable-agent"]').text()).toBe(NO_USABLE_AGENT_MESSAGE)
     expect((form.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true)
     const option = form.get('#fd-new-session-agent option[data-agent-state="missing"]')
     expect(option.attributes()).toHaveProperty('disabled')

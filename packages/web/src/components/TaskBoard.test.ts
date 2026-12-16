@@ -29,7 +29,6 @@ describe('TaskBoard', () => {
     const wrapper = mount(TaskBoard, {
       props: {
         tasks: [task, { ...task, task_id: 'task-2', state: 'queued' }],
-        projectName: '资料整理',
       },
     })
     expect(wrapper.findAll('[data-state-column]').map((column) => column.attributes('data-state-column')))

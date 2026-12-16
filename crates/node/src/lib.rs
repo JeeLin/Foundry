@@ -64,7 +64,6 @@ impl From<acp::AcpError> for NodeError {
     }
 }
 
-pub use self::probe::INITIALIZE_TIMEOUT;
 pub use self::probe::{
     acp_support_list, agent_support_manifest, find_bin, launch_args_for_bin, scan_agents,
     workspace_config_for_bin, AgentSupport, ProbeResult,

@@ -133,6 +133,10 @@ pub fn launch_args_for_bin(bin: &std::path::Path) -> &'static [&'static str] {
         .unwrap_or(&[])
 }
 
+/// Canonical URL of the Claude ACP adapter project, referenced by the
+/// missing-`claude`/missing-adapter notes and pinned by their tests.
+const CLAUDE_ACP_URL: &str = "https://github.com/agentclientprotocol/claude-agent-acp";
+
 /// Timeout applied to every ACP initialize handshake.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -224,8 +228,9 @@ fn probe_by_path(bin: &str, path: &str, timeout: Duration) -> ProbeResult {
             state: AgentState::Missing,
             capabilities: Vec::new(),
             note: Some(
-                "native claude CLI is not an ACP server; install claude-agent-acp instead. See https://github.com/agentclientprotocol/claude-agent-acp"
-                    .to_owned(),
+                format!(
+                    "native claude CLI is not an ACP server; install claude-agent-acp instead. See {CLAUDE_ACP_URL}"
+                ),
             ),
         };
     }
@@ -235,7 +240,7 @@ fn probe_by_path(bin: &str, path: &str, timeout: Duration) -> ProbeResult {
             state: AgentState::Missing,
             capabilities: Vec::new(),
             note: Some(if bin == "claude-agent-acp" {
-                "claude-agent-acp not found; Claude Code needs the ACP adapter installed. See https://github.com/agentclientprotocol/claude-agent-acp".to_owned()
+                format!("claude-agent-acp not found; Claude Code needs the ACP adapter installed. See {CLAUDE_ACP_URL}")
             } else {
                 format!("{bin} not found on PATH")
             }),
@@ -646,45 +651,11 @@ mod tests {
 
     #[test]
     fn cmd_fixture_body_translates_posix_fixtures() {
-        // ready response: drop the one-line stdin read and the single quotes
-        assert_eq!(
-            cmd_fixture_body("head -n 1 >/dev/null; echo '{\"ok\":true}'"),
-            "echo {\"ok\":true}"
-        );
-        // nonzero exit: `;` becomes a real command separator
-        assert_eq!(
-            cmd_fixture_body("head -n 1 >/dev/null; echo '{\"ok\":true}'; exit 7"),
-            "echo {\"ok\":true}\r\nexit 7"
-        );
-        // malformed json fixture
-        assert_eq!(
-            cmd_fixture_body("head -n 1 >/dev/null; echo 'not json'"),
-            "echo not json"
-        );
-        // exit-only fixture: nothing to translate but the drain
-        assert_eq!(cmd_fixture_body("head -n 1 >/dev/null; exit 0"), "exit 0");
-        // hung/timeout fixtures: sleep has a portable replacement
-        assert_eq!(
-            cmd_fixture_body("head -n 1 >/dev/null; sleep 30"),
-            "ping -n 31 127.0.0.1 >nul"
-        );
-        // stdin-closed fixture: passes through unchanged
-        assert_eq!(cmd_fixture_body("echo never-runs"), "echo never-runs");
+        assert_cmd_fixture_body_translates_posix_fixtures();
     }
     #[test]
     fn windows_script_body_leaves_stdin_unconsumed() {
-        let body = windows_script_body("head -n 1 >/dev/null; echo '{\"ok\":true}'");
-        // No stdin drain: the probe holds stdin open until the response, so
-        // a drain-to-EOF wrapper would deadlock the fixture (fc0e4fd).
-        assert!(body.starts_with("@echo off\r\n"));
-        assert!(
-            !body.contains("find /v"),
-            "stdin drain-to-EOF deadlocks the probe"
-        );
-        assert!(body.contains("echo {\"ok\":true}"));
-        // Regression: `type con` reads the console and hangs under a pipe/null
-        // stdin on windows-latest; it must never appear in a fixture.
-        assert!(!body.contains("type con"), "console device drain hangs");
+        assert_windows_script_body_leaves_stdin_unconsumed();
     }
     #[test]
     fn probe_path_result_reports_write_failure_and_reaps_child() {
@@ -822,7 +793,10 @@ mod tests {
         assert_eq!(result.state, AgentState::Missing);
         assert_eq!(
             result.note.as_deref(),
-            Some("native claude CLI is not an ACP server; install claude-agent-acp instead. See https://github.com/agentclientprotocol/claude-agent-acp")
+            Some(
+                format!("native claude CLI is not an ACP server; install claude-agent-acp instead. See {CLAUDE_ACP_URL}")
+                    .as_str()
+            )
         );
     }
     #[test]

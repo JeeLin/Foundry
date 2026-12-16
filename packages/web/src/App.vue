@@ -67,6 +67,7 @@ import {
   type TaskDraft,
   type TaskView,
   type TokenView,
+  type UpdateTaskAllowListsRequest,
   updateTaskAllowLists,
 } from './api'
 import JoinDevicePage from './components/JoinDevicePage.vue'
@@ -824,10 +825,9 @@ function allowListConflictText(caught: unknown): string {
     : `保存白名单失败：${text}`
 }
 
-async function updateSelectedTaskAllowLists(value: {
-  allowed_node_ids: string[]
-  allowed_agent_ids: string[]
-}): Promise<void> {
+async function updateSelectedTaskAllowLists(
+  value: UpdateTaskAllowListsRequest,
+): Promise<void> {
   const taskId = selectedTaskId.value
   if (taskId === null) {
     return

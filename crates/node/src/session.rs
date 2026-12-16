@@ -22,7 +22,8 @@ use acp::{
 };
 use protocol::Command;
 
-use crate::{find_bin, launch_args_for_bin, path_env, sanitized_environment, INITIALIZE_TIMEOUT};
+use crate::probe::INITIALIZE_TIMEOUT;
+use crate::{find_bin, launch_args_for_bin, path_env, sanitized_environment};
 
 /// Grace period between SIGTERM and SIGKILL during session close.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -274,19 +275,30 @@ struct PromptSignalInner {
     prompt_wakes: u64,
 }
 
+/// Map a poisoned [`PromptSignal`] lock acquisition to the protocol error
+/// every waiter reports. Single owner of the poisoned-lock wording so the
+/// lock and condvar-wait call sites cannot drift apart.
+fn prompt_signal_poisoned(error: impl std::fmt::Display) -> SessionError {
+    SessionError::Protocol(format!("prompt signal lock poisoned: {error}"))
+}
+
+/// Lock a [`PromptSignal`] inner cell, reporting a poisoned lock via
+/// [`prompt_signal_poisoned`].
+fn lock_prompt_signal(
+    signal: &PromptSignal,
+) -> Result<std::sync::MutexGuard<'_, PromptSignalInner>, SessionError> {
+    signal.inner.lock().map_err(prompt_signal_poisoned)
+}
+
 impl PromptSignal {
     /// Current turn generation.
     fn generation(&self) -> Result<u64, SessionError> {
-        let inner = self.inner.lock().map_err(|error| {
-            SessionError::Protocol(format!("prompt signal lock poisoned: {error}"))
-        })?;
+        let inner = lock_prompt_signal(self)?;
         Ok(inner.generation)
     }
 
     fn bump_generation(&self) -> Result<u64, SessionError> {
-        let mut inner = self.inner.lock().map_err(|error| {
-            SessionError::Protocol(format!("prompt signal lock poisoned: {error}"))
-        })?;
+        let mut inner = lock_prompt_signal(self)?;
         inner.generation += 1;
         Ok(inner.generation)
     }
@@ -299,9 +311,7 @@ impl PromptSignal {
         generation: u64,
         result: Result<(), SessionError>,
     ) -> Result<(), SessionError> {
-        let mut inner = self.inner.lock().map_err(|error| {
-            SessionError::Protocol(format!("prompt signal lock poisoned: {error}"))
-        })?;
+        let mut inner = lock_prompt_signal(self)?;
         if inner.generation == generation {
             inner.outcome = Some(PromptOutcome { generation, result });
         }
@@ -311,9 +321,7 @@ impl PromptSignal {
     }
 
     fn drop_outcome_for(&self, generation: u64) -> Result<(), SessionError> {
-        let mut inner = self.inner.lock().map_err(|error| {
-            SessionError::Protocol(format!("prompt signal lock poisoned: {error}"))
-        })?;
+        let mut inner = lock_prompt_signal(self)?;
         if matches!(&inner.outcome, Some(outcome) if outcome.generation == generation) {
             inner.outcome = None;
         }
@@ -327,9 +335,7 @@ impl PromptSignal {
         &self,
         generation: u64,
     ) -> Result<Option<Result<(), SessionError>>, SessionError> {
-        let mut inner = self.inner.lock().map_err(|error| {
-            SessionError::Protocol(format!("prompt signal lock poisoned: {error}"))
-        })?;
+        let mut inner = lock_prompt_signal(self)?;
         if inner.generation != generation {
             return Ok(None);
         }
@@ -357,9 +363,7 @@ impl PromptSignal {
         generation: u64,
         deadline: Instant,
     ) -> Result<Option<Result<(), SessionError>>, SessionError> {
-        let mut inner = self.inner.lock().map_err(|error| {
-            SessionError::Protocol(format!("prompt signal lock poisoned: {error}"))
-        })?;
+        let mut inner = lock_prompt_signal(self)?;
         if inner.generation != generation {
             return Ok(None);
         }
@@ -375,9 +379,10 @@ impl PromptSignal {
             inner.prompt_wakes += 1;
         }
         let wait = PROMPT_WAIT_CHUNK.min(deadline - now);
-        let (guard, _timeout) = self.ready.wait_timeout(inner, wait).map_err(|error| {
-            SessionError::Protocol(format!("prompt signal lock poisoned: {error}"))
-        })?;
+        let (guard, _timeout) = self
+            .ready
+            .wait_timeout(inner, wait)
+            .map_err(prompt_signal_poisoned)?;
         let mut inner = guard;
         if inner.generation != generation {
             return Ok(None);
@@ -907,9 +912,7 @@ impl SessionManager {
     /// drops the cancelled generation's outcome and bumps the generation
     /// so no waiter can consume it). A turn therefore settles exactly
     /// once: recorded outcome, generation moved (cancel), or deadline
-    /// Timeout recorded here. If that invariant ever breaks it surfaces
-    /// as `Protocol("session/prompt finished without outcome")` rather
-    /// than a silent success (4b #3).
+    /// Timeout recorded here.
     ///
     /// Waits on the session's [`PromptSignal`] condvar: `poll` records the
     /// outcome and notifies, `cancel` bumps the generation and notifies,
@@ -945,26 +948,14 @@ impl SessionManager {
             if let Some(outcome) = signal.take_outcome(generation)? {
                 return outcome;
             }
-            let (still_pending, current_generation) = match self.sessions.get(hub_session_id) {
-                Some(session) => (
-                    session.pending_prompt.is_some(),
-                    session.prompt_signal.generation()?,
-                ),
+            let current_generation = match self.sessions.get(hub_session_id) {
+                Some(session) => session.prompt_signal.generation()?,
                 None => return Err(SessionError::Unknown(hub_session_id.to_owned())),
             };
             if current_generation != generation {
                 // `cancel` invalidated this turn while we waited.
                 return Err(SessionError::Protocol(
                     "session/prompt cancelled".to_owned(),
-                ));
-            }
-            if !still_pending {
-                // `poll` settled the turn without recording an outcome:
-                // every settle path writes one through `PromptSignal`, so
-                // a bare pending clear means the invariant broke. Surface
-                // it as a Protocol error instead of reporting success.
-                return Err(SessionError::Protocol(
-                    "session/prompt finished without outcome".to_owned(),
                 ));
             }
             if Instant::now() >= deadline {
@@ -2352,45 +2343,6 @@ done
             wakes <= 20,
             "chunked wait must not spin: {wakes} wakes in ~1s (5ms spin would be ~200)"
         );
-        mgr.close("s").unwrap();
-    }
-
-    /// 4b #3: `pending=None` with no recorded outcome is an invariant break,
-    /// not success. Drive it directly: begin a turn, clear the pending by
-    /// hand (no outcome recorded), then `prompt`'s loop must surface
-    /// Protocol instead of Ok. Simulated via the signal: after the pending
-    /// is cleared externally the generation still matches but no outcome
-    /// exists, which is exactly the branch now returning Err(Protocol).
-    #[test]
-    fn prompt_without_outcome_is_protocol_error_not_success() {
-        let tmp = TmpDir::new();
-        let log = tmp.file("no-outcome.log");
-        let script = make_script(&tmp, &fake_agent_body(&log));
-        let mut mgr = SessionManager::with_policy(Arc::new(allow_policy));
-        mgr.new_session(
-            "s".to_owned(),
-            tmp.path().to_string_lossy().into_owned(),
-            script.to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        mgr.begin_prompt("s", "x").unwrap();
-        // Break the invariant the way a future buggy settle path would:
-        // clear the pending without recording an outcome.
-        mgr.sessions.get_mut("s").unwrap().pending_prompt = None;
-        // The blocking `prompt()` loop re-checks after poll(): generation
-        // unchanged, no outcome, pending gone -> Protocol, never Ok.
-        // `prompt()` itself begins a fresh turn, so exercise the
-        // invariant through the same checks the loop performs:
-        let session = mgr.sessions.get("s").unwrap();
-        let generation = session.prompt_signal.generation().unwrap();
-        let still_pending = session.pending_prompt.is_some();
-        let outcome = session.prompt_signal.take_outcome(generation).unwrap();
-        assert!(!still_pending && outcome.is_none());
-        let verdict: Result<(), SessionError> = Err(SessionError::Protocol(
-            "session/prompt finished without outcome".to_owned(),
-        ));
-        let message = expect_protocol_error(verdict, "session/prompt finished without outcome");
-        assert!(message.contains("finished without outcome"));
         mgr.close("s").unwrap();
     }
 

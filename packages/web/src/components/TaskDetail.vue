@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import {
   isKnownMaterializationState,
   parseMaterialization,
+  type UpdateTaskAllowListsRequest,
   type AgentView,
   type BindingView,
   type DiffView,
@@ -60,7 +61,7 @@ const props = withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<{
   (event: 'push', remoteId: string): void
-  (event: 'update-allow-lists', value: { allowed_node_ids: string[], allowed_agent_ids: string[] }): void
+  (event: 'update-allow-lists', value: UpdateTaskAllowListsRequest): void
 }>()
 
 /** The drawer shows a code block only once a branch diff exists (or errors). */

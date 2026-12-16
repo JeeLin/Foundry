@@ -573,7 +573,6 @@ function backToBoard(): void {
       <TaskBoard
         :tasks="props.tasks"
         :executions="props.executions"
-        :project-name="selectedProject?.name ?? ''"
         :loading="props.loading"
         :error="props.error"
         :selected-task-id="props.selectedTaskId"

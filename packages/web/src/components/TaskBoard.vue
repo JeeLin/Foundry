@@ -14,7 +14,6 @@ import {
 interface Props {
   tasks?: TaskView[]
   executions?: ExecutionView[]
-  projectName?: string
   loading?: boolean
   error?: string
   selectedTaskId?: string | null
@@ -23,7 +22,6 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), {
   tasks: () => [],
   executions: () => [],
-  projectName: '',
   loading: false,
   error: undefined,
   selectedTaskId: null,

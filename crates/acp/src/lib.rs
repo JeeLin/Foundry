@@ -388,6 +388,39 @@ pub fn agent_supports_session_resume(capabilities: &AgentCapabilities) -> bool {
     agent_supports_session(capabilities, "resume")
 }
 
+/// Validate one JSON-RPC response envelope (`jsonrpc: "2.0"`, matching
+/// `id`, no non-null `error`, present `result`) and return its `result`
+/// value. Shared by the initialize and generic response decoders so the
+/// envelope checks cannot drift apart; callers keep their projection
+/// error mapping (invalid-result vs decode-result) on the returned value.
+fn validate_envelope(
+    value: &serde_json::Value,
+    expected_id: i64,
+) -> Result<&serde_json::Value, AcpError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| AcpError::InvalidEnvelope("response is not an object".to_owned()))?;
+    if object.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Err(AcpError::InvalidEnvelope(
+            "missing or invalid jsonrpc version".to_owned(),
+        ));
+    }
+    let id = object
+        .get("id")
+        .ok_or_else(|| AcpError::InvalidEnvelope("missing id".to_owned()))?;
+    if id != &serde_json::json!(expected_id) {
+        return Err(AcpError::UnexpectedId);
+    }
+    if let Some(error) = object.get("error") {
+        if !error.is_null() {
+            return Err(AcpError::RpcError(error.to_string()));
+        }
+    }
+    object
+        .get("result")
+        .ok_or_else(|| AcpError::InvalidEnvelope("missing result".to_owned()))
+}
+
 /// Decode one JSON-RPC response line into the initialize result projection.
 ///
 /// The input is validated against the real ACP schema types first, then
@@ -409,29 +442,7 @@ pub fn decode_initialize_value_for_id(
     value: serde_json::Value,
     expected_id: i64,
 ) -> Result<InitializeResult, AcpError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| AcpError::InvalidEnvelope("response is not an object".to_owned()))?;
-    if object.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
-        return Err(AcpError::InvalidEnvelope(
-            "missing or invalid jsonrpc version".to_owned(),
-        ));
-    }
-    let id = object
-        .get("id")
-        .ok_or_else(|| AcpError::InvalidEnvelope("missing id".to_owned()))?;
-    let expected_id = serde_json::json!(expected_id);
-    if id != &expected_id {
-        return Err(AcpError::UnexpectedId);
-    }
-    if let Some(error) = object.get("error") {
-        if !error.is_null() {
-            return Err(AcpError::RpcError(error.to_string()));
-        }
-    }
-    let result = object
-        .get("result")
-        .ok_or_else(|| AcpError::InvalidEnvelope("missing result".to_owned()))?;
+    let result = validate_envelope(&value, expected_id)?;
     let schema_result: InitializeResponse = serde_json::from_value(result.clone())
         .map_err(|error| AcpError::InvalidResult(error.to_string()))?;
     Ok(project_result(&schema_result))
@@ -530,28 +541,7 @@ fn decode_response_value_with_id<T: DeserializeOwned>(
     value: serde_json::Value,
     expected_id: i64,
 ) -> Result<T, AcpError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| AcpError::InvalidEnvelope("response is not an object".to_owned()))?;
-    if object.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
-        return Err(AcpError::InvalidEnvelope(
-            "missing or invalid jsonrpc version".to_owned(),
-        ));
-    }
-    let id = object
-        .get("id")
-        .ok_or_else(|| AcpError::InvalidEnvelope("missing id".to_owned()))?;
-    if id != &serde_json::json!(expected_id) {
-        return Err(AcpError::UnexpectedId);
-    }
-    if let Some(error) = object.get("error") {
-        if !error.is_null() {
-            return Err(AcpError::RpcError(error.to_string()));
-        }
-    }
-    let result = object
-        .get("result")
-        .ok_or_else(|| AcpError::InvalidEnvelope("missing result".to_owned()))?;
+    let result = validate_envelope(&value, expected_id)?;
     serde_json::from_value(result.clone())
         .map_err(|error| AcpError::DecodeResult(error.to_string()))
 }

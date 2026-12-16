@@ -2,6 +2,8 @@
 //! from the old monolithic `git.rs` (v0.11.1 internal decoupling);
 //! behavior is unchanged.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,10 +19,16 @@ use storage;
 
 use super::engine::{credential_fingerprint, TASK_BRANCH_PREFIX};
 use super::outbox::{
-    divergence_suggestion, invalid_branch_reason, valid_policy, DIVERGENCE_DIVERGED,
-    KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY, OUTBOX_DONE, OUTBOX_PENDING, OUTBOX_SYNC_REMOTE,
-    POLICY_PULL,
+    divergence_suggestion, invalid_branch_reason, valid_policy, OUTBOX_DONE, OUTBOX_PENDING,
+    OUTBOX_SYNC_REMOTE,
 };
+use super::{DIVERGENCE_DIVERGED, KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY, POLICY_PULL};
+
+/// Monotonic disambiguator for credential ids minted within the same second:
+/// `now` alone is second-granular, so two quick creates would collide on the
+/// `credential_id` primary key (and the shared secret file) and the second
+/// create would fail with a spurious 409.
+static CREDENTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // HTTP handlers
@@ -922,7 +930,10 @@ fn create_credential_impl(
         .get_project_repo(project_id)
         .map_err(storage_error)?
         .ok_or_else(|| not_found(PROJECT_NOT_FOUND))?;
-    let credential_id = format!("fd-credential-{now}");
+    let credential_id = format!(
+        "fd-credential-{now}-{}",
+        CREDENTIAL_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let credential = storage::RepoCredential {
         credential_id: credential_id.clone(),
         repo_id: repo.repo_id.clone(),
