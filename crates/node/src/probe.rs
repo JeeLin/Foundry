@@ -10,7 +10,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-#[cfg(unix)]
 use identity::KeyPair;
 use protocol::{AgentScanReportPacket, AgentState, ScanAgentsRequest};
 
