@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-17
+
+### Added
+
+- Browser E2E now records the full authenticated page flow, including the resource-library entry through the bottom "More" menu and explicit handling of environment gaps as SKIP instead of false PASS.
+
+### Changed
+
+- The alignment baseline is pinned to the accepted v0.11.2 design boundary and acceptance report because both prototype directories were deliberately removed after v0.11.2.
+- Product and development documents mark the interface-closure milestone complete; the release version is bumped to 0.11.3 across the Rust workspace and web package.
+
+### Fixed
+
+- Frontend route handling keeps legacy management hashes on the conversation page while requiring the resource-library UI to be reached through the real navigation control, preventing hash-only false positives in E2E checks.
+
+
 ## [0.11.2] - 2026-12-17
 
 ### Added
