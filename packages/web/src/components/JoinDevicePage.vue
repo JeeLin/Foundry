@@ -44,7 +44,9 @@ const installPlatform = ref<InstallPlatform>('unix')
 /** The page carries ws(s)://; installers need the corresponding http(s):// origin. */
 const hubHttpUrl = computed(() =>
   props.hubUrl
+    .trim()
     .replace(/\/$/, '')
+    .replace(/\/ws$/, '')
     .replace(/^ws:\/\//, 'http://')
     .replace(/^wss:\/\//, 'https://'),
 )
@@ -52,18 +54,44 @@ const unixInstallCommand = computed(
   () => `curl -fsSL "${hubHttpUrl.value}/install.sh" | bash -s -- --hub "${hubHttpUrl.value}"`,
 )
 const windowsInstallCommand = computed(
-  () => `irm "${hubHttpUrl.value}/install.ps1" | iex; Install-Fdnode -Hub "${hubHttpUrl.value}"`,
+  () => `irm "${hubHttpUrl.value}/install.ps1" | iex; Install-Fdnode -Hub "${hubHttpUrl.value}" -Token ${hasOneTimeToken.value ? props.feedback : tokenPlaceholder}`,
+)
+
+const unixUninstallCommand = computed(
+  () => `curl -fsSL "${hubHttpUrl.value}/uninstall.sh" | bash -s`,
+)
+const windowsUninstallCommand = computed(
+  () => `irm "${hubHttpUrl.value}/uninstall.ps1" | iex; Uninstall-Fdnode`,
+)
+const uninstallCommand = computed(() =>
+  installPlatform.value === 'windows' ? windowsUninstallCommand.value : unixUninstallCommand.value,
 )
 const installCommand = computed(() =>
   installPlatform.value === 'windows' ? windowsInstallCommand.value : unixInstallCommand.value,
 )
-const agentPrompt = computed(
-  () =>
-    `请在当前设备执行以下命令完成 Foundry 接入：\n`
-    + `1. ${unixInstallCommand.value}\n`
+const agentPrompt = computed(() => {
+  // The prompt follows the selected platform; without a one-time token the
+  // literal `<token>` placeholder must never be dressed up as a runnable
+  // command, so the join step degrades to instructions only.
+  if (!hasOneTimeToken.value) {
+    // No-token prompts must not reuse installCommand: the Windows form
+    // embeds `-Token <token>`, which the agent would run verbatim.
+    const installStep = installPlatform.value === 'windows'
+      ? `irm "${hubHttpUrl.value}/install.ps1" | iex`
+      : unixInstallCommand.value
+    const joinStep = installPlatform.value === 'windows'
+      ? '（页面生成一次性令牌后，再执行页面上的 Windows 一键命令（install.ps1）；当前没有可直接执行的令牌）'
+      : '（页面生成一次性令牌后，再执行 join；当前没有可直接执行的令牌）'
+    return `请在当前设备执行以下命令完成 Foundry 接入：\n`
+      + `1. ${installStep}\n`
+      + `2. ${joinStep}\n`
+      + `完成后只回报：设备 ID、是否在线、是否发现 agent。不要保存令牌。`
+  }
+  return `请在当前设备执行以下命令完成 Foundry 接入：\n`
+    + `1. ${installCommand.value}\n`
     + `2. ${joinCommand.value}\n`
-    + `完成后只回报：设备 ID、是否在线、是否发现 agent。不要保存令牌。`,
-)
+    + `完成后只回报：设备 ID、是否在线、是否发现 agent。不要保存令牌。`
+})
 function selectInstallPlatform(platform: InstallPlatform): void {
   installPlatform.value = platform
 }
@@ -281,6 +309,35 @@ function confirmRevoke(tokenId: string): void {
             已复制
           </p>
         </article>
+      </section>
+
+      <section class="fd-join__section">
+        <div class="fd-join__section-head">
+          <h3>卸载本机 fdnode</h3>
+          <span class="fd-hint">复制命令到目标设备执行；只清本机文件，不删 Hub 设备记录（设备记录仍在页面上）</span>
+        </div>
+        <div class="fd-command fd-join__command">
+          <code
+            class="fd-command__code"
+            data-join-uninstall-command
+          >{{ uninstallCommand }}</code>
+          <button
+            type="button"
+            class="fd-button fd-button--quiet fd-command__copy"
+            data-join-copy-uninstall
+            @click="copy(uninstallCommand, 'uninstall')"
+          >
+            复制
+          </button>
+        </div>
+        <p
+          v-if="copiedTarget === 'uninstall'"
+          class="fd-hint"
+          role="status"
+          data-join-copied="uninstall"
+        >
+          已复制
+        </p>
       </section>
 
       <p

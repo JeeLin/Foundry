@@ -33,12 +33,11 @@ import {
 
 import { flushPromises, type VueWrapper } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import AgentTable from './components/AgentTable.vue'
+import DeviceOverview from './components/DeviceOverview.vue'
 import AgentDetail from './components/AgentDetail.vue'
 import JoinDevicePage from './components/JoinDevicePage.vue'
-import DeviceTable from './components/DeviceTable.vue'
+import ConversationWorkspace from './components/ConversationWorkspace.vue'
 import ProjectPage from './components/ProjectPage.vue'
-import HomePage from './components/HomePage.vue'
 import SessionImportDialog from './components/SessionImportDialog.vue'
 import TaskBoard from './components/TaskBoard.vue'
 import TaskDetail from './components/TaskDetail.vue'
@@ -48,6 +47,7 @@ import type { AgentView } from './api'
 import type { DeviceView as DeviceRecord } from './device-status'
 import { SESSION_EXPIRED_MESSAGE } from './api'
 import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE } from './device-status'
+import { agentFixture } from './fixtures.test-helper'
 import { AGENT_STATE_READY, AGENT_STATE_MISSING, AGENT_STATE_UNAVAILABLE } from './agent-state'
 
 registerAppTestReset()
@@ -80,9 +80,9 @@ describe('agent detail page', () => {
     mockedFetchAgents.mockResolvedValue([oneAgent])
     const wrapper = await login()
     await showSettings(wrapper)
-    await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+    await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
     await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
-    await wrapper.get('[data-agent-id="agent-a"]').trigger('click')
+    await wrapper.get('[data-agent-detail-button][data-agent-id="agent-a"]').trigger('click')
     await flushPromises()
     return wrapper
   }
@@ -223,9 +223,9 @@ describe('agent detail page', () => {
 
     const wrapper = await login()
     await showSettings(wrapper)
-    await wrapper.get('button[aria-controls="fd-agents-node-b"]').trigger('click')
+    await wrapper.get('[data-device-node="node-b"] [data-device-agents-toggle]').trigger('click')
     await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
-    await wrapper.get('[data-agent-id="shared-agent"]').trigger('click')
+    await wrapper.get('[data-agent-detail-button][data-agent-id="shared-agent"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('[data-field="node-id"]').text()).toBe('node-b')
@@ -280,9 +280,9 @@ describe('agent detail page', () => {
     mockedFetchAgents.mockResolvedValue([{ ...oneAgent, detected_bin: null }])
     const wrapper = await login()
     await showSettings(wrapper)
-    await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+    await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
     await vi.waitFor(() => expect(wrapper.find('[data-agent-strip]').exists()).toBe(true))
-    await wrapper.get('[data-agent-id="agent-a"]').trigger('click')
+    await wrapper.get('[data-agent-detail-button][data-agent-id="agent-a"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('[data-field="detected-bin"]').text()).toBe('—')
@@ -374,14 +374,14 @@ describe('agent detail page', () => {
       selectedAgent: AgentView | null
       agentNoteEditingNodeId: string | null
       importSessionsFromAgent(): Promise<void>
-      newSessionFromAgent(): Promise<void>
+      openAgentChat(agent: AgentView | null): Promise<void>
       submitAgentNote(): Promise<void>
       editAgentNote(): void
     }
     vm.selectedAgent = null
     vm.agentNoteEditingNodeId = null
     await vm.importSessionsFromAgent()
-    await vm.newSessionFromAgent()
+    await vm.openAgentChat(null)
     await vm.submitAgentNote()
     vm.editAgentNote()
     expect(wrapper.find('[data-field="new-session"]').exists()).toBe(false)
@@ -401,6 +401,14 @@ describe('agent detail page', () => {
 })
 
 it('rescans from the all-agents page, whose rows have no default bin', async () => {
+  mockedFetch.mockResolvedValue([{
+    node_id: 'node-a',
+    fingerprint: 'aa:bb',
+    display_name: '',
+    status: DEVICE_STATUS_ONLINE,
+    last_heartbeat: '刚刚',
+    created_at: '2026-11-27',
+  }])
   mockedFetchAgents.mockResolvedValue([
     {
       scan_id: 'scan-a',
@@ -417,10 +425,12 @@ it('rescans from the all-agents page, whose rows have no default bin', async () 
   const wrapper = await login()
   await (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents()
   await flushPromises()
-  await showSettings(wrapper, 'agent')
+  await showSettings(wrapper)
+  await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
   await vi.waitFor(() => expect(mockedFetchAgents).toHaveBeenCalledTimes(1))
 
-  await wrapper.get('[data-agent-row-rescan]').trigger('click')
+  await wrapper.get('[data-device-node="node-a"] [data-agent-bin-editor]').trigger('click')
+  await wrapper.get('form[data-field="device-bin-form"] button[data-agent-rescan-button]').trigger('click')
   await flushPromises()
   // A blank bin means "use the compiled-in scan", and the row supplies its own node.
   expect(mockedRescanAgents).toHaveBeenCalledWith('node-a', undefined)
@@ -437,6 +447,7 @@ it('submits a manual bin rescan, refreshes agents, and surfaces visible success'
       created_at: '2026-11-27',
     },
   ])
+  mockedFetchAgents.mockResolvedValue([agentFixture()])
   let resolveRescan: (() => void) | undefined
   mockedRescanAgents.mockImplementation(
     () =>
@@ -446,30 +457,31 @@ it('submits a manual bin rescan, refreshes agents, and surfaces visible success'
   )
   const wrapper = await login()
   await showSettings(wrapper)
-  // Sign-in already read agents; count the expansion's read from here on.
-  const beforeExpand = mockedFetchAgents.mock.calls.length
-  await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
-  await vi.waitFor(() => expect(mockedFetchAgents.mock.calls.length).toBe(beforeExpand + 1))
+  const afterExpand = mockedFetchAgents.mock.calls.length
+  await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').attributes('aria-expanded')).toBe('true')
+  expect(wrapper.find('[data-device-node="node-a"] [data-agent-bin-editor]').exists()).toBe(true)
 
-  const panel = wrapper.getComponent(AgentTable)
-  const input = panel.get('[data-agent-bin-input]')
+  await wrapper.get('[data-device-node="node-a"] [data-agent-bin-editor]').trigger('click')
+  const input = wrapper.get('[data-agent-bin-input]')
   ;(input.element as HTMLInputElement).value = '/opt/bin/custom'
   await input.trigger('input')
-  await panel.get('[data-agent-rescan-button]').trigger('click')
+  await wrapper.get('form[data-field="device-bin-form"] button[data-agent-rescan-button]').trigger('click')
   await vi.waitFor(() => expect(mockedRescanAgents).toHaveBeenCalledWith('node-a', '/opt/bin/custom'))
 
-  const button = wrapper.get('[data-agent-rescan-button]')
+  const button = wrapper.get('form[data-field="device-bin-form"] button[data-agent-rescan-button]')
   expect((button.element as HTMLButtonElement).disabled).toBe(true)
   expect(button.attributes('aria-busy')).toBe('true')
-  expect(wrapper.get('[data-agent-rescan-feedback]').text()).toBe('重扫提交中…')
+  expect(wrapper.get('[data-device-rescan-feedback]').text()).toBe('重扫提交中…')
   // An in-flight rescan adds no read; only the success refreshes the list.
-  expect(mockedFetchAgents.mock.calls.length).toBe(beforeExpand + 1)
+  expect(mockedFetchAgents.mock.calls.length).toBe(afterExpand)
 
   resolveRescan?.()
   await flushPromises()
-  expect(wrapper.get('[data-agent-rescan-feedback]').text()).toBe('已提交重扫')
-  expect((wrapper.get('[data-agent-rescan-button]').element as HTMLButtonElement).disabled).toBe(false)
-  expect(mockedFetchAgents.mock.calls.length).toBe(beforeExpand + 2)
+  expect(wrapper.get('[data-device-rescan-feedback]').text()).toBe('已提交重扫')
+  expect(wrapper.get('[data-device-rescan-all]').attributes('disabled')).toBeUndefined()
+  expect(mockedFetchAgents.mock.calls.length).toBe(afterExpand + 1)
 })
 
 it('shows a rescan failure as visible feedback without disabling the controls permanently', async () => {
@@ -483,19 +495,21 @@ it('shows a rescan failure as visible feedback without disabling the controls pe
       created_at: '2026-11-27',
     },
   ])
+  mockedFetchAgents.mockResolvedValue([agentFixture()])
   mockedRescanAgents.mockRejectedValue(new Error('该节点当前不能重扫，请确认设备在线后重试'))
   const wrapper = await login()
   await showSettings(wrapper)
-  await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+  await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
   await flushPromises()
   const beforeRescan = mockedFetchAgents.mock.calls.length
-  await wrapper.get('[data-agent-rescan-button]').trigger('click')
+  await wrapper.get('[data-device-node="node-a"] [data-agent-bin-editor]').trigger('click')
+  await wrapper.get('form[data-field="device-bin-form"] button[data-agent-rescan-button]').trigger('click')
   await vi.waitFor(() =>
-    expect(wrapper.get('[data-agent-rescan-feedback]').text()).toBe(
+    expect(wrapper.get('[data-device-rescan-feedback]').text()).toBe(
       '重扫失败：该节点当前不能重扫，请确认设备在线后重试',
     ),
   )
-  expect((wrapper.get('[data-agent-rescan-button]').element as HTMLButtonElement).disabled).toBe(false)
+  expect(wrapper.get('[data-device-rescan-all]').attributes('disabled')).toBeUndefined()
   // A rejected rescan must not refresh the list as if it had succeeded.
   expect(mockedFetchAgents.mock.calls.length).toBe(beforeRescan)
 })
@@ -520,19 +534,16 @@ it('ignores rename invocations while another rename holds the guard', async () =
   )
   const wrapper = await login()
   await showSettings(wrapper)
-  const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
-  if (!renameButton) {
-    throw new Error('rename button missing')
-  }
+  const renameButton = wrapper.get('[data-device-rename]')
   await renameButton.trigger('click')
-  await wrapper.get('input.fd-input').setValue('工作台')
-  await wrapper.findAll('button').find((b) => b.text() === '保存')?.trigger('click')
+  await wrapper.get('[data-device-rename-input]').setValue('工作台')
+  await wrapper.get('form.fd-device-rename button[data-device-rename-save]').trigger('click')
   await vi.waitFor(() => expect(mockedRenameDevice).toHaveBeenCalledTimes(1))
 
-  // While the first rename is in flight, directly call the same handler via a
-  // synthetic emit on DeviceTable. The App guard must short-circuit it.
-  const table = wrapper.getComponent(DeviceTable)
-  table.vm.$emit('rename', { nodeId: 'node-a', displayName: '第二次' })
+  // While the first rename is in flight, another rename submission must be
+  // ignored by the App guard.
+  const overview = wrapper.getComponent(DeviceOverview)
+  overview.vm.$emit('rename', { nodeId: 'node-a', displayName: '第二次' })
   await flushPromises()
   expect(mockedRenameDevice).toHaveBeenCalledTimes(1)
 
@@ -554,19 +565,15 @@ it('renames a device and refreshes the list with visible success feedback', asyn
   const wrapper = await login()
   await showSettings(wrapper)
   const callCountBeforeRename = mockedFetch.mock.calls.length
-  const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
-  expect(renameButton).toBeDefined()
-  if (!renameButton) {
-    throw new Error('rename button missing')
-  }
+  const renameButton = wrapper.get('[data-device-rename]')
   await renameButton.trigger('click')
-  await wrapper.get('input.fd-input').setValue('工作台')
-  await wrapper.findAll('button').find((b) => b.text() === '保存')?.trigger('click')
+  await wrapper.get('[data-device-rename-input]').setValue('工作台')
+  await wrapper.get('form.fd-device-rename button[data-device-rename-save]').trigger('click')
 
   await vi.waitFor(() => expect(mockedRenameDevice).toHaveBeenCalledWith('node-a', '工作台'))
   expect(mockedFetch.mock.calls.length).toBe(callCountBeforeRename + 1)
   await vi.waitFor(() => expect(wrapper.get('[role="status"]').text()).toBe('设备改名成功'))
-  expect(wrapper.findComponent(DeviceTable).find('table').exists()).toBe(true)
+  expect(wrapper.find('[data-device-cards]').exists()).toBe(true)
 })
 
 it('shows a rename failure as visible feedback without returning to login', async () => {
@@ -583,13 +590,10 @@ it('shows a rename failure as visible feedback without returning to login', asyn
   mockedRenameDevice.mockRejectedValue(new Error('改名失败：HTTP 500'))
   const wrapper = await login()
   await showSettings(wrapper)
-  const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
-  if (!renameButton) {
-    throw new Error('rename button missing')
-  }
+  const renameButton = wrapper.get('[data-device-rename]')
   await renameButton.trigger('click')
-  await wrapper.get('input.fd-input').setValue('工作台')
-  await wrapper.findAll('button').find((b) => b.text() === '保存')?.trigger('click')
+  await wrapper.get('[data-device-rename-input]').setValue('工作台')
+  await wrapper.get('form.fd-device-rename button[data-device-rename-save]').trigger('click')
 
   await vi.waitFor(() => expect(wrapper.get('[role="status"]').text()).toBe('改名失败：改名失败：HTTP 500'))
   expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
@@ -609,13 +613,10 @@ it('returns to the login panel when the session expires while renaming', async (
   mockedRenameDevice.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
   const wrapper = await login()
   await showSettings(wrapper)
-  const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
-  if (!renameButton) {
-    throw new Error('rename button missing')
-  }
+  const renameButton = wrapper.get('[data-device-rename]')
   await renameButton.trigger('click')
-  await wrapper.get('input.fd-input').setValue('工作台')
-  await wrapper.findAll('button').find((b) => b.text() === '保存')?.trigger('click')
+  await wrapper.get('[data-device-rename-input]').setValue('工作台')
+  await wrapper.get('form.fd-device-rename button[data-device-rename-save]').trigger('click')
 
   await vi.waitFor(() => expect(wrapper.findComponent(LoginPanel).exists()).toBe(true))
   expect(wrapper.get('[data-testid="login-error"]').text()).toContain(SESSION_EXPIRED_MESSAGE)
@@ -641,17 +642,14 @@ it('ignores a second rename while one is in flight', async () => {
   )
   const wrapper = await login()
   await showSettings(wrapper)
-  const renameButton = wrapper.findAll('button').find((b) => b.text() === '改名')
-  if (!renameButton) {
-    throw new Error('rename button missing')
-  }
+  const renameButton = wrapper.get('[data-device-rename]')
   await renameButton.trigger('click')
-  await wrapper.get('input.fd-input').setValue('工作台')
-  await wrapper.findAll('button').find((b) => b.text() === '保存')?.trigger('click')
+  await wrapper.get('[data-device-rename-input]').setValue('工作台')
+  await wrapper.get('form.fd-device-rename button[data-device-rename-save]').trigger('click')
 
   // While in flight the App disables the rename button; a second submit is ignored.
-  const secondButton = wrapper.findAll('button').find((b) => b.text() === '改名')
-  expect((secondButton?.element as HTMLButtonElement | undefined)?.disabled).toBe(true)
+  const secondButton = wrapper.get('[data-device-rename]')
+  expect((secondButton.element as HTMLButtonElement).disabled).toBe(true)
 
   resolveRename?.()
   await flushPromises()
@@ -676,10 +674,10 @@ it('offers a functional retry for agent load failures', async () => {
   mockedFetchAgents.mockResolvedValue([])
   mockedFetchAgents.mockRejectedValueOnce(new Error('HTTP 500'))
   const beforeExpand = mockedFetchAgents.mock.calls.length
-  await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+  await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
   // AgentTable renders the failure inside the expanded device row.
   await vi.waitFor(() =>
-    expect(wrapper.get('[data-agent-panel] .fd-error').text()).toContain('读取 agent 失败：HTTP 500'),
+    expect(wrapper.get('[data-agent-panel] .fd-error').text()).toContain('HTTP 500'),
   )
   // The inline retry re-reads the agents for the expanded device.
   await wrapper.get('[data-agent-retry-button]').trigger('click')
@@ -699,13 +697,14 @@ it('returns to the login panel when the session expires while loading agents', a
       created_at: '2026-11-27',
     },
   ])
-  mockedFetchAgents.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
+  mockedFetchAgents.mockResolvedValue([])
   const wrapper = await login()
   await showSettings(wrapper)
-  await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+  mockedFetchAgents.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
+  await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
   await vi.waitFor(() => expect(wrapper.findComponent(LoginPanel).exists()).toBe(true))
   expect(wrapper.find('#fd-refresh').exists()).toBe(false)
-  expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+  expect(wrapper.find('[data-device-cards]').exists()).toBe(false)
   expect(wrapper.get('[role="alert"]').text()).toBe(SESSION_EXPIRED_MESSAGE)
   // Same shared helper as devices: the agent loader must also clear its flag
   // on expiry. A helper that special-cased only devices would fail here.
@@ -714,30 +713,21 @@ it('returns to the login panel when the session expires while loading agents', a
 
 it('coalesces overlapping agent loads into a single Hub request', async () => {
   let resolveAgents: ((agents: AgentView[]) => void) | undefined
+  const wrapper = await login()
+  await flushPromises()
+  mockedFetchAgents.mockReset()
   mockedFetchAgents.mockImplementation(
     () =>
       new Promise<AgentView[]>((resolve) => {
         resolveAgents = resolve
       }),
   )
-  mockedFetch.mockResolvedValue([
-    {
-      node_id: 'node-a',
-      fingerprint: 'aa:bb',
-      display_name: '',
-      status: DEVICE_STATUS_ONLINE,
-      last_heartbeat: '刚刚',
-      created_at: '2026-11-27',
-    },
-  ])
-  const wrapper = await login()
-  const refreshAgents = (wrapper.vm as unknown as { loadAgents(): Promise<void> }).loadAgents
-  void refreshAgents.call(wrapper.vm)
-  await vi.waitFor(() => expect(mockedFetchAgents).toHaveBeenCalledTimes(1))
+  const refreshAgents = (wrapper.vm as unknown as { loadAgents(force?: boolean): Promise<void> }).loadAgents
+  const first = refreshAgents.call(wrapper.vm, true)
   const duplicate = refreshAgents.call(wrapper.vm)
   expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
   resolveAgents?.([])
-  await Promise.all([duplicate])
+  await Promise.all([first, duplicate])
   expect(mockedFetchAgents).toHaveBeenCalledTimes(1)
 })
 
@@ -761,9 +751,9 @@ it('coalesces overlapping refreshes and rescan submissions', async () => {
   )
   const wrapper = await login()
   await showSettings(wrapper)
-  await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+  await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
   await flushPromises()
-  const table = wrapper.getComponent(DeviceTable)
+  const table = wrapper.getComponent(DeviceOverview)
 
   table.vm.$emit('rescan', { nodeId: 'node-a' })
   table.vm.$emit('rescan', { nodeId: 'node-a' })
@@ -784,12 +774,14 @@ it('returns to the login panel when the session expires during a rescan', async 
       created_at: '2026-11-27',
     },
   ])
+  mockedFetchAgents.mockResolvedValue([agentFixture()])
   mockedRescanAgents.mockRejectedValue(new Error(SESSION_EXPIRED_MESSAGE))
   const wrapper = await login()
   await showSettings(wrapper)
-  await wrapper.get('button[aria-controls="fd-agents-node-a"]').trigger('click')
+  await wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]').trigger('click')
   await flushPromises()
-  await wrapper.get('[data-agent-rescan-button]').trigger('click')
+  await wrapper.get('[data-device-node="node-a"] [data-agent-bin-editor]').trigger('click')
+  await wrapper.get('form[data-field="device-bin-form"] button[data-agent-rescan-button]').trigger('click')
   await vi.waitFor(() => expect(wrapper.findComponent(LoginPanel).exists()).toBe(true))
   expect(wrapper.get('[data-testid="login-error"]').text()).toBe(SESSION_EXPIRED_MESSAGE)
 })
@@ -801,7 +793,7 @@ it('shows a failed logout without a duplicate device error', async () => {
   await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
   expect(wrapper.findAll('[role="alert"]')).toHaveLength(1)
   expect(wrapper.get('.fd-app .fd-error').text()).toBe('退出登录失败：HTTP 500')
-  expect(wrapper.findComponent(HomePage).exists()).toBe(true)
+  expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
 })
 
 it('closes the password form from its cancel button without calling the API', async () => {
@@ -867,7 +859,7 @@ it('reads tokens on login and shows them on the join page, not the device page',
   expect(mockedFetchTokens).toHaveBeenCalledTimes(1)
   // Join and device pages are settings views, not top-level destinations.
   expect(wrapper.find('[data-page="join-device"]').exists()).toBe(false)
-  expect(wrapper.findComponent(HomePage).exists()).toBe(true)
+  expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
 
   await showSettings(wrapper, 'device', 'join')
   await flushPromises()
@@ -878,7 +870,7 @@ it('reads tokens on login and shows them on the join page, not the device page',
   expect(page.props('loading')).toBe(false)
   expect(page.props('error')).toBeUndefined()
   expect(page.props('feedback')).toBeUndefined()
-  expect(page.props('hubUrl')).toBe(`ws://${window.location.host}`)
+  expect(page.props('hubUrl')).toBe(`ws://${window.location.host}/ws`)
   expect(wrapper.text()).toContain('接入一台设备')
   expect(wrapper.text()).toContain('abcdefgh')
   expect(wrapper.text()).toContain('未使用的令牌 1 个')
@@ -1071,17 +1063,17 @@ it('clears token state on logout', async () => {
 it('builds the hub URL from a secure page origin', async () => {
   await withPageOrigin('https:', 'hub.example:8443', async (wrapper) => {
     const page = await openJoinPage(wrapper)
-    expect(page.props('hubUrl')).toBe('wss://hub.example:8443')
+    expect(page.props('hubUrl')).toBe('wss://hub.example:8443/ws')
     // The command text is derived, not stored: a different origin must show through.
-    expect(page.get('[data-join-command]').text()).toContain('--hub wss://hub.example:8443')
+    expect(page.get('[data-join-command]').text()).toContain('--hub wss://hub.example:8443/ws')
   })
 })
 
 it('builds the hub URL from a plain page origin', async () => {
   await withPageOrigin('http:', 'hub.example:8080', async (wrapper) => {
     const page = await openJoinPage(wrapper)
-    expect(page.props('hubUrl')).toBe('ws://hub.example:8080')
-    expect(page.get('[data-join-command]').text()).toContain('--hub ws://hub.example:8080')
+    expect(page.props('hubUrl')).toBe('ws://hub.example:8080/ws')
+    expect(page.get('[data-join-command]').text()).toContain('--hub ws://hub.example:8080/ws')
   })
 })
 
@@ -1090,7 +1082,7 @@ it('does not select the first project on the initial project-page load', async (
     { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
   ])
   const wrapper = await login()
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
   // Landing on the project page lists projects without opening one: the
   // board (and its bindings read) waits for an explicit pick.
@@ -1103,7 +1095,7 @@ it('does not select the first project on the initial project-page load', async (
 it('does not select a project when the initial project list is empty', async () => {
   mockedFetchProjects.mockResolvedValue([])
   const wrapper = await login()
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
   expect(wrapper.findComponent(ProjectPage).text()).toContain('还没有项目')
 })
@@ -1118,7 +1110,7 @@ it('loads projects and bindings when the project page opens', async () => {
   const wrapper = await login()
   await flushPromises()
   // Login lands on home; opening the project page is the first load under test.
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
   expect(wrapper.findComponent(ProjectPage).exists()).toBe(true)
   expect(mockedFetchProjects).toHaveBeenCalledWith()
@@ -1143,7 +1135,7 @@ it('creates a project from the project page and selects it', async () => {
   // Login already lands on the home page; the form only exists after the
   // page-level new-project action opens it.
   // Login lands on home; the new-project form lives on the project page.
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
   await wrapper.get('[data-field="new-project"]').trigger('click')
   await flushPromises()
@@ -1359,7 +1351,7 @@ it('restores an archived project, selects it and clears tasks', async () => {
   const wrapper = await login()
   await flushPromises()
   // Login lands on home and consumes the first archived read; navigate to the project page for the restore entry.
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   // An app instance leaked by an earlier case (not every case unmounts)
   // answers the same hashchange and re-reads projects, consuming the
   // archived-read budget before this instance paints the list. Wait for
@@ -1384,7 +1376,7 @@ it('shows the Hub reason when restoring a project fails', async () => {
   const wrapper = await login()
   await flushPromises()
   // Login lands on home; the restore entry lives on the project page.
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
 
   await wrapper.get('[data-field="restore-project"]').trigger('click')
@@ -1597,7 +1589,7 @@ it('keeps the project page mounted while switching between project and task view
   await showProjectTasks(wrapper)
   await flushPromises()
   const projectsBefore = mockedFetchProjects.mock.calls.length
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
   expect(wrapper.findComponent(ProjectPage).exists()).toBe(true)
   expect(mockedFetchProjects).toHaveBeenCalledTimes(projectsBefore + 1)
@@ -1606,7 +1598,7 @@ it('keeps the project page mounted while switching between project and task view
 it('handles empty and already-selected project/task load paths', async () => {
   mockedFetchProjects.mockResolvedValue([])
   const wrapper = await login()
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
   const bindingsBefore = mockedFetchBindings.mock.calls.length
   expect(wrapper.findComponent(ProjectPage).text()).toContain('还没有项目')
@@ -1702,7 +1694,7 @@ it('reports a project creation failure without leaving the project page', async 
   mockedCreateProject.mockRejectedValueOnce(new Error('项目创建失败'))
   const wrapper = await login()
   // Login lands on home; the new-project form lives on the project page.
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
   await wrapper.get('[data-field="new-project"]').trigger('click')
   await flushPromises()
@@ -1716,7 +1708,7 @@ it('ignores a task submission when no project is selected', async () => {
   const wrapper = await login()
   await showProjectTasks(wrapper)
   await flushPromises()
-  await wrapper.get('#fd-nav-project').trigger('click')
+  await wrapper.get('#fd-nav-projects').trigger('click')
   await flushPromises()
   const vm = wrapper.vm as unknown as {
     createNewTask(value: { title: string, prompt: string, done_when_description: string }): Promise<void>

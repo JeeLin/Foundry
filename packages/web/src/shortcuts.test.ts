@@ -43,28 +43,32 @@ describe('isTypingTarget', () => {
 
 describe('nextShortcut', () => {
   it('navigates for each remaining g-prefixed page key', () => {
-    // The home page is gone; only project and settings still have shortcuts.
+    // The three destinations own `g c` / `g d` / `g p`.
     const { actions, state } = feed([
       ['g', 100],
-      ['p', 150],
+      ['c', 150],
       ['g', 200],
-      ['s', 250],
+      ['d', 250],
+      ['g', 300],
+      ['p', 350],
     ])
     expect(actions).toEqual([
       'none',
-      'navigate:project',
+      'navigate:chat',
       'none',
-      'navigate:settings',
+      'navigate:devices',
+      'none',
+      'navigate:projects',
     ])
     // Every completed sequence forgets the prefix, so `g` never sticks.
     expect(state).toEqual(initialShortcutState())
   })
 
   it('forgets the prefix after the timeout instead of firing late', () => {
-    const inside = feed([['g', 0], ['s', SHORTCUT_SEQUENCE_TIMEOUT_MS - 1]])
-    expect(inside.actions).toEqual(['none', 'navigate:settings'])
+    const inside = feed([['g', 0], ['p', SHORTCUT_SEQUENCE_TIMEOUT_MS - 1]])
+    expect(inside.actions).toEqual(['none', 'navigate:projects'])
 
-    const stale = feed([['g', 0], ['s', SHORTCUT_SEQUENCE_TIMEOUT_MS]])
+    const stale = feed([['g', 0], ['p', SHORTCUT_SEQUENCE_TIMEOUT_MS]])
     expect(stale.actions).toEqual(['none', 'none'])
     expect(stale.state).toEqual(initialShortcutState())
   })
@@ -73,8 +77,8 @@ describe('nextShortcut', () => {
     const { actions, state } = feed([['g', 0], ['z', 10]])
     expect(actions).toEqual(['none', 'none'])
     expect(state).toEqual(initialShortcutState())
-    // Removed top-level pages must not regain shortcuts by accident.
-    for (const key of ['t', 'c', 'd', 'a', 'j']) {
+    // Non-page keys must not gain shortcuts by accident.
+    for (const key of ['t', 'a', 'j', 's', 'h']) {
       expect(feed([['g', 0], [key, 10]]).actions).toEqual(['none', 'none'])
     }
     // A stray `d` with no prefix must not navigate, otherwise typing anywhere
@@ -86,6 +90,6 @@ describe('nextShortcut', () => {
     expect(feed([['?', 0]]).actions).toEqual(['help'])
     expect(feed([['?', 0]], false).actions).toEqual(['none'])
     // `g` is inert before authentication too: there are no pages to navigate.
-    expect(feed([['g', 0], ['s', 10]], false).actions).toEqual(['none', 'none'])
+    expect(feed([['g', 0], ['p', 10]], false).actions).toEqual(['none', 'none'])
   })
 })

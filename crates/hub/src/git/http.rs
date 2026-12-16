@@ -19,8 +19,7 @@ use storage;
 
 use super::engine::{credential_fingerprint, TASK_BRANCH_PREFIX};
 use super::outbox::{
-    divergence_suggestion, invalid_branch_reason, valid_policy, OUTBOX_DONE, OUTBOX_PENDING,
-    OUTBOX_SYNC_REMOTE,
+    divergence_suggestion, invalid_branch_reason, valid_policy, OUTBOX_PENDING, OUTBOX_SYNC_REMOTE,
 };
 use super::{DIVERGENCE_DIVERGED, KIND_ACCESS_TOKEN, KIND_BASIC, KIND_SSH_KEY, POLICY_PULL};
 
@@ -40,7 +39,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/api/projects/{project_id}/repo",
-            get(get_repo).post(create_repo).delete(delete_repo),
+            get(get_repo).post(create_repo),
         )
         .route(
             "/api/projects/{project_id}/remotes",
@@ -53,14 +52,6 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/projects/{project_id}/credentials/{credential_id}",
             axum::routing::delete(delete_credential),
-        )
-        .route(
-            "/api/remotes/{remote_id}",
-            axum::routing::patch(patch_remote).delete(delete_remote),
-        )
-        .route(
-            "/api/remotes/{remote_id}/fetch",
-            axum::routing::post(fetch_remote_handler),
         )
         .route(
             "/api/remotes/{remote_id}/push",
@@ -95,22 +86,6 @@ struct RemoteCreateRequest {
     is_pull_default: bool,
     #[serde(default)]
     credential_ids: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RemotePatchRequest {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    policy: Option<String>,
-    #[serde(default)]
-    is_push_default: Option<bool>,
-    #[serde(default)]
-    is_pull_default: Option<bool>,
-    #[serde(default)]
-    credential_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -418,61 +393,6 @@ fn server_git_error(message: &str) -> HttpError {
     ))
 }
 
-async fn delete_repo(
-    State(state): State<AppState>,
-    cookies: tower_cookies::Cookies,
-    AxumPath(project_id): AxumPath<String>,
-) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    http_try!(delete_repo_impl(&state, &project_id));
-    json(&json!({ "ok": true }))
-}
-
-fn delete_repo_impl(state: &AppState, project_id: &str) -> Result<(), HttpError> {
-    let engine = state.git_engine();
-    let (repo_id, owned) = {
-        let storage = state.storage_guard().map_err(|e| *e)?;
-        let repo = match storage
-            .get_project_repo(project_id)
-            .map_err(storage_error)?
-        {
-            Some(repo) => repo,
-            None => return Err(not_found(PROJECT_NOT_FOUND)),
-        };
-        let outbox = storage.list_git_outbox(project_id).map_err(storage_error)?;
-        if outbox.iter().any(|entry| entry.state != OUTBOX_DONE) {
-            return Err(conflict("repository has unfinished git actions"));
-        }
-        // Capture owned credentials before the cascade delete removes the
-        // rows they are read from; secret files are removed afterwards.
-        let owned = storage
-            .repo_credential_ids(&repo.repo_id)
-            .map_err(storage_error)?;
-        let removed = storage
-            .delete_project_repo(project_id)
-            .map_err(storage_error)?;
-        if !removed {
-            return Err(not_found(PROJECT_NOT_FOUND));
-        }
-        (repo.repo_id, owned)
-    };
-    engine
-        .remove_bare_repo(&repo_id)
-        .map_err(|error| server_git_error(&error))?;
-    for credential_id in owned {
-        if let Err(error) = engine.remove_secret(&credential_id) {
-            eprintln!(
-                "hub: removing credential {} after repo delete failed: {error}",
-                credential_id
-            );
-        }
-    }
-    Ok(())
-}
-
 async fn list_remotes(
     State(state): State<AppState>,
     cookies: tower_cookies::Cookies,
@@ -618,131 +538,6 @@ fn clear_default_flags(
     Ok(())
 }
 
-async fn patch_remote(
-    State(state): State<AppState>,
-    cookies: tower_cookies::Cookies,
-    AxumPath(remote_id): AxumPath<String>,
-    Json(request): Json<RemotePatchRequest>,
-) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    let remote = http_try!(patch_remote_impl(&state, &remote_id, request, now));
-    json(&RemotePayload::from(remote))
-}
-
-fn patch_remote_impl(
-    state: &AppState,
-    remote_id: &str,
-    request: RemotePatchRequest,
-    now: i64,
-) -> Result<storage::RepoRemote, HttpError> {
-    if let Some(policy) = request.policy.as_deref() {
-        if !valid_policy(policy) {
-            return Err(bad_request("policy must be pull, push or push_pull"));
-        }
-    }
-    let storage = state.storage_guard().map_err(|e| *e)?;
-    let mut remote = storage
-        .get_repo_remote(remote_id)
-        .map_err(storage_error)?
-        .ok_or_else(|| not_found("remote not found"))?;
-    if let Some(name) = request.name {
-        if name.trim().is_empty() {
-            return Err(bad_request("remote name must not be empty"));
-        }
-        remote.name = name;
-    }
-    if let Some(url) = request.url {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return Err(bad_request("remote url must not be empty"));
-        }
-        if !valid_remote_url(trimmed) {
-            return Err(bad_request(&format!("invalid remote url {trimmed}")));
-        }
-        remote.url = trimmed.to_owned();
-    }
-    if let Some(policy) = request.policy {
-        remote.policy = policy;
-    }
-    if let Some(value) = request.is_push_default {
-        remote.is_push_default = value;
-    }
-    if let Some(value) = request.is_pull_default {
-        remote.is_pull_default = value;
-    }
-    remote.updated_at = now;
-    storage.update_repo_remote(&remote).map_err(storage_error)?;
-    if let Some(wanted) = request.credential_ids {
-        reconcile_remote_credentials(&storage, &remote, &wanted)?;
-    }
-    clear_default_flags(
-        &storage,
-        &remote.repo_id,
-        &remote.remote_id,
-        remote.is_push_default,
-        remote.is_pull_default,
-        now,
-    )?;
-    Ok(remote)
-}
-
-/// Make the remote's credential links exactly the requested set: unlink
-/// what is no longer listed and link what is new. Every requested id must
-/// exist and belong to the remote's repository. Duplicate ids in the
-/// request collapse to one link each.
-fn reconcile_remote_credentials(
-    storage: &storage::Storage,
-    remote: &storage::RepoRemote,
-    wanted: &[String],
-) -> Result<(), HttpError> {
-    let mut wanted_set: Vec<&str> = Vec::new();
-    for credential_id in wanted {
-        let credential = storage
-            .get_repo_credential(credential_id)
-            .map_err(storage_error)?
-            .ok_or_else(|| {
-                bad_request(&format!(
-                    "credential {credential_id} does not exist in this repository"
-                ))
-            })?;
-        if credential.repo_id != remote.repo_id {
-            return Err(bad_request(&format!(
-                "credential {credential_id} does not exist in this repository"
-            )));
-        }
-        if !wanted_set.contains(&credential_id.as_str()) {
-            wanted_set.push(credential_id.as_str());
-        }
-    }
-    let current = storage
-        .list_remote_credentials(&remote.remote_id)
-        .map_err(storage_error)?;
-    for link in &current {
-        if !wanted_set.contains(&link.credential_id.as_str()) {
-            storage
-                .delete_remote_credential(link)
-                .map_err(storage_error)?;
-        }
-    }
-    for credential_id in &wanted_set {
-        if !current
-            .iter()
-            .any(|link| link.credential_id == *credential_id)
-        {
-            storage
-                .insert_remote_credential(&storage::RemoteCredential {
-                    remote_id: remote.remote_id.clone(),
-                    credential_id: (*credential_id).to_owned(),
-                })
-                .map_err(storage_error)?;
-        }
-    }
-    Ok(())
-}
-
 async fn delete_credential(
     State(state): State<AppState>,
     cookies: tower_cookies::Cookies,
@@ -840,30 +635,6 @@ fn retry_outbox_impl(
     Ok(refreshed)
 }
 
-async fn delete_remote(
-    State(state): State<AppState>,
-    cookies: tower_cookies::Cookies,
-    AxumPath(remote_id): AxumPath<String>,
-) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    http_try!(delete_remote_impl(&state, &remote_id));
-    json(&json!({ "ok": true }))
-}
-
-fn delete_remote_impl(state: &AppState, remote_id: &str) -> Result<(), HttpError> {
-    let storage = state.storage_guard().map_err(|e| *e)?;
-    let removed = storage
-        .delete_repo_remote(remote_id)
-        .map_err(storage_error)?;
-    if !removed {
-        return Err(not_found("remote not found"));
-    }
-    Ok(())
-}
-
 async fn list_credentials(
     State(state): State<AppState>,
     cookies: tower_cookies::Cookies,
@@ -958,54 +729,6 @@ fn create_credential_impl(
         return Err(storage_client_error(&error));
     }
     Ok(credential)
-}
-
-async fn fetch_remote_handler(
-    State(state): State<AppState>,
-    cookies: tower_cookies::Cookies,
-    AxumPath(remote_id): AxumPath<String>,
-) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    let entry = http_try!(enqueue_fetch(&state, &remote_id, now));
-    json(&json!({ "outbox_id": entry.outbox_id, "state": entry.state }))
-}
-
-fn enqueue_fetch(
-    state: &AppState,
-    remote_id: &str,
-    now: i64,
-) -> Result<storage::GitOutbox, HttpError> {
-    let storage = state.storage_guard().map_err(|e| *e)?;
-    let remote = storage
-        .get_repo_remote(remote_id)
-        .map_err(storage_error)?
-        .ok_or_else(|| not_found("remote not found"))?;
-    let repo = storage
-        .get_project_repo_by_id(&remote.repo_id)
-        .map_err(storage_error)?
-        .ok_or_else(|| not_found(PROJECT_NOT_FOUND))?;
-    // One fetch per request: the key carries the request timestamp so a
-    // fetch issued after the previous row reached `done` still enqueues
-    // new work. The outbox idempotency key is UNIQUE across all rows, so a
-    // remote-only key would turn every later fetch into a silent no-op.
-    let key = format!("{OUTBOX_SYNC_REMOTE}:fetch:{remote_id}:{now}");
-    let entry = storage::GitOutbox {
-        outbox_id: format!("fd-outbox-{now}"),
-        kind: OUTBOX_SYNC_REMOTE.to_owned(),
-        project_id: repo.project_id.clone(),
-        session_id: None,
-        execution_id: None,
-        payload_json: json!({ "remote_id": remote_id }).to_string(),
-        idempotency_key: key,
-        state: OUTBOX_PENDING.to_owned(),
-        attempts: 0,
-        last_error: None,
-        next_attempt_at: None,
-    };
-    storage.insert_git_outbox(&entry).map_err(storage_error)
 }
 
 async fn push_remote_handler(

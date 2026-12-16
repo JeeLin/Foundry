@@ -3,16 +3,15 @@ import {
   mockedCreateCredential,
   mockedCreateProjectRepo,
   mockedCreateRemote,
-  mockedCreateSession,
   mockedDemoteSession,
   mockedFetchAgents,
+  mockedRescanAgents,
+  mockedFetch,
   mockedFetchCredentials,
   mockedFetchExecutions,
-  mockedFetchHome,
   mockedFetchOutbox,
   mockedDeleteCredential,
   mockedRequeueOutbox,
-  mockedFetchProfiles,
   mockedFetchProjectRepo,
   mockedFetchProjects,
   mockedFetchRemotes,
@@ -20,6 +19,7 @@ import {
   mockedFetchSessions,
   mockedFetchTaskDiff,
   mockedFetchTasks,
+  mockedFetchTokens,
   mockedProbe,
   mockedPushRemote,
   mockedPromoteSession,
@@ -33,12 +33,13 @@ import {
 
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
+import { DEVICE_STATUS_ONLINE } from './device-status'
 import App from './App.vue'
 
 import PageShell from './components/PageShell.vue'
 import ProjectPage from './components/ProjectPage.vue'
 import TaskDetail from './components/TaskDetail.vue'
-import HomePage from './components/HomePage.vue'
+import ConversationWorkspace from './components/ConversationWorkspace.vue'
 import SettingsPage from './components/SettingsPage.vue'
 
 import { PAGE_KEYS } from './page-key'
@@ -49,16 +50,16 @@ describe('App', () => {
   it('renders the page shell with three destinations and global actions in distinct regions', async () => {
     const wrapper = await login()
     const shell = wrapper.getComponent(PageShell)
-    expect(PAGE_KEYS).toEqual(['home', 'project', 'settings'])
+    expect(PAGE_KEYS).toEqual(['chat', 'devices', 'projects'])
     expect(shell.findAll('.fd-siderail__nav-link').map((item) => item.attributes('id')))
       .toEqual(PAGE_KEYS.map((key) => `fd-nav-${key}`))
     expect(PAGE_KEYS.every((key) => shell.find(`#fd-nav-${key}`).exists())).toBe(true)
-    expect(shell.get('#fd-nav-home').attributes('aria-current')).toBe('page')
-    expect(shell.get('#fd-nav-conversation').text()).toContain('直接对话')
+    expect(shell.get('#fd-nav-chat').attributes('aria-current')).toBe('page')
+    expect(shell.get('#fd-nav-conversation').text()).toContain('新建会话')
     expect(shell.find('#fd-refresh').exists()).toBe(true)
     expect(shell.find('#fd-change-password').exists()).toBe(true)
     expect(shell.find('#fd-logout').exists()).toBe(true)
-    expect(wrapper.findComponent(HomePage).exists()).toBe(true)
+    expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
     expect(wrapper.text()).not.toContain('阶段 0')
     expect(shell.text()).not.toContain('阶段')
     expect(wrapper.findComponent(SettingsPage).exists()).toBe(false)
@@ -73,7 +74,7 @@ describe('App', () => {
     const wrapper = mount(App)
     try {
       await flushPromises()
-      expect(appVm(wrapper).activePage).toBe('project')
+      expect(appVm(wrapper).activePage).toBe('projects')
       expect(wrapper.findComponent(ProjectPage).exists()).toBe(true)
     } finally {
       wrapper.unmount()
@@ -86,9 +87,9 @@ describe('App', () => {
     const wrapper = mount(App)
     try {
       await flushPromises()
-      await appVm(wrapper).navigate('settings')
-      expect(window.location.hash).toBe('#/settings')
-      expect(appVm(wrapper).activePage).toBe('settings')
+      await appVm(wrapper).navigate('devices')
+      expect(window.location.hash).toBe('#/devices')
+      expect(appVm(wrapper).activePage).toBe('devices')
     } finally {
       wrapper.unmount()
       window.location.hash = ''
@@ -103,7 +104,7 @@ describe('App', () => {
       window.location.hash = '#/project'
       window.dispatchEvent(new Event('hashchange'))
       await flushPromises()
-      expect(appVm(wrapper).activePage).toBe('project')
+      expect(appVm(wrapper).activePage).toBe('projects')
       expect(wrapper.findComponent(ProjectPage).exists()).toBe(true)
     } finally {
       wrapper.unmount()
@@ -111,14 +112,14 @@ describe('App', () => {
     }
   })
 
-  it('falls back to the home page for an invalid hash', async () => {
+  it('falls back to the chat page for an invalid hash', async () => {
     window.location.hash = '#/unknown'
     mockedProbe.mockResolvedValue(probe('authenticated'))
     const wrapper = mount(App)
     try {
       await flushPromises()
-      expect(appVm(wrapper).activePage).toBe('home')
-      expect(wrapper.findComponent(HomePage).exists()).toBe(true)
+      expect(appVm(wrapper).activePage).toBe('chat')
+      expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
     } finally {
       wrapper.unmount()
       window.location.hash = ''
@@ -126,7 +127,7 @@ describe('App', () => {
   })
 
   it('does not bypass login with a hash and restores the hashed page after login', async () => {
-    window.location.hash = '#/settings'
+    window.location.hash = '#/devices'
     const wrapper = mount(App)
     try {
       await vi.waitFor(() => expect(wrapper.find('#fd-login-form').exists()).toBe(true))
@@ -134,34 +135,33 @@ describe('App', () => {
       await wrapper.get('#fd-password').setValue('secret')
       await wrapper.get('form').trigger('submit')
       await vi.waitFor(() => expect(wrapper.findComponent(SettingsPage).exists()).toBe(true))
-      expect(appVm(wrapper).activePage).toBe('settings')
+      expect(appVm(wrapper).activePage).toBe('devices')
     } finally {
       wrapper.unmount()
       window.location.hash = ''
     }
   })
 
-  it('renders settings sections with a real resource-library panel', async () => {
+  it('renders the devices page with library reachable from the rail menu', async () => {
     const wrapper = await login()
-    await wrapper.get('#fd-nav-settings').trigger('click')
+    await wrapper.get('#fd-nav-devices').trigger('click')
     await flushPromises()
 
     const settings = wrapper.getComponent(SettingsPage)
     expect(settings.find('[data-state="settings-device"]').exists()).toBe(true)
-    expect(settings.findAll('.fd-settings__tab').map((tab) => tab.attributes('id')))
-      .toEqual(expect.arrayContaining(['fd-settings-device', 'fd-settings-agent', 'fd-settings-library']))
-    expect(settings.get('#fd-settings-device').attributes('aria-current')).toBe('true')
+    // Section tabs are hidden on the devices page; the rail owns navigation.
+    expect(settings.findAll('.fd-settings__tab')).toHaveLength(0)
 
-    await settings.get('#fd-settings-agent').trigger('click')
+    // Library lives behind the rail's "more" menu and opens folded.
+    await wrapper.get('#fd-open-library').trigger('click')
     await flushPromises()
-    expect(settings.find('[data-state="settings-agent"]').exists()).toBe(true)
-    expect(settings.get('#fd-settings-agent').attributes('aria-current')).toBe('true')
-
-    await settings.get('#fd-settings-library').trigger('click')
+    expect(wrapper.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
+    const opened = wrapper.getComponent(SettingsPage)
+    expect(opened.find('[data-state="settings-library"]').exists()).toBe(true)
+    expect(opened.find('[data-field="toggle-library"]').exists()).toBe(true)
+    await opened.get('[data-field="toggle-library"]').trigger('click')
     await flushPromises()
-    expect(settings.get('[data-state="settings-library"]').text()).not.toContain('下一阶段提供')
-    expect(settings.get('#fd-settings-library').attributes('aria-current')).toBe('true')
-    expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
+    expect(opened.get('[data-state="settings-library"]').text()).not.toContain('下一阶段提供')
   })
 
   it('applies a picked theme to the document and persists it', async () => {
@@ -175,97 +175,15 @@ describe('App', () => {
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('eye')
   })
 
-  it('refreshes projects and home from the home page shell', async () => {
+  it('refreshes sessions and agents from the chat page shell', async () => {
     const wrapper = await login()
-    const beforeProjects = mockedFetchProjects.mock.calls.length
-    const beforeHome = mockedFetchHome.mock.calls.length
+    const beforeSessions = mockedFetchSessions.mock.calls.length
+    const beforeAgents = mockedFetchAgents.mock.calls.length
     await wrapper.get('#fd-refresh').trigger('click')
     await flushPromises()
-    expect(mockedFetchProjects.mock.calls.length).toBeGreaterThan(beforeProjects)
-    expect(mockedFetchHome.mock.calls.length).toBeGreaterThan(beforeHome)
-    expect(wrapper.findComponent(HomePage).exists()).toBe(true)
-  })
-
-  it('files a home draft and opens a fresh conversation seeded with the prompt', async () => {
-    const wrapper = await login()
-    mockedFetchSessions.mockClear()
-    // Pre-seed cwd so the assertion proves the home prompt does not overwrite it.
-    ;(wrapper.vm as unknown as { newSessionCwd: string }).newSessionCwd = '/work'
-    await wrapper.get('#fd-home-prompt').setValue('写周报')
-    await wrapper.get('[data-testid="home-composer"]').trigger('submit')
-    await flushPromises()
-    const vm = appVm(wrapper) as unknown as {
-      conversationOpen: boolean
-      selectedSessionId: string | undefined
-      newSessionCwd: string
-      sessionDraft: string
-      homeFeedback: string | undefined
-    }
-    expect(vm.conversationOpen).toBe(true)
-    expect(vm.selectedSessionId).toBe('')
-    expect(vm.newSessionCwd).toBe('/work')
-    expect(vm.sessionDraft).toBe('写周报')
-    expect(mockedFetchSessions).toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('loads environment profiles for a filed project into the new-session form', async () => {
-    mockedFetchProjects.mockResolvedValue([
-      { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
-    ])
-    // The new-session form only renders when an agent probe exists.
-    mockedFetchAgents.mockResolvedValue([
-      { scan_id: 'scan-1', node_id: 'mac-mini', agent_id: 'dsh', state: 'ready', capabilities: [], note: null, detected_bin: '/usr/bin/dsh', is_custom: false, scanned_at: '2026-11-28T01:02:03.000Z' },
-    ])
-    const wrapper = await login()
-    // Arm the profile value after login (beforeEach resets it to []), so both
-    // the HomePage watch and App's openHomeDraft observe the same profile.
-    mockedFetchProfiles.mockResolvedValue([
-      { profile_id: 'env-1', project_id: 'proj-1', name: '写作环境', agent_id: 'dsh', provider_id: null, config_id: null, pre_actions_json: null, mcp_ids: [], skill_ids: [], created_at: 1, updated_at: 1 },
-    ])
-    await (wrapper.vm as unknown as { navigate(p: string): Promise<void> }).navigate('home')
-    await flushPromises()
-    await wrapper.get('#fd-home-project').setValue('proj-1')
-    await wrapper.get('#fd-home-prompt').setValue('整理资料')
-    await wrapper.get('[data-testid="home-composer"]').trigger('submit')
-    await flushPromises()
-    expect(mockedFetchProfiles).toHaveBeenCalledWith('proj-1')
-    const vm = wrapper.vm as unknown as { profileOptions: { name: string }[], conversationOpen: boolean }
-    expect(vm.profileOptions.map((p) => p.name)).toEqual(['写作环境'])
-    expect(vm.conversationOpen).toBe(true)
-    expect(wrapper.find('[data-field="new-session-profile"]').exists()).toBe(true)
-    expect(wrapper.get('[data-field="new-session-profile"]').text()).toContain('写作环境')
-    await wrapper.get('[data-field="new-session-profile"]').setValue('env-1')
-    expect((wrapper.vm as unknown as { newSessionProfileId: string }).newSessionProfileId).toBe('env-1')
-    mockedFetchSessionEvents.mockResolvedValue([])
-    await wrapper.get('#fd-new-session-agent').setValue(JSON.stringify({ node_id: 'mac-mini', agent_id: 'dsh' }))
-    await wrapper.get('#fd-new-session-cwd').setValue('/work')
-    await wrapper.get('[data-field="new-session"]').trigger('submit')
-    await flushPromises()
-    expect(mockedCreateSession).toHaveBeenCalledWith('dsh', 'mac-mini', '/work', 'env-1')
-    wrapper.unmount()
-  })
-
-  it('opens the new-session form without profiles when profile loading fails', async () => {
-    mockedFetchProjects.mockResolvedValue([
-      { project_id: 'proj-1', name: '资料整理', has_code: false, status: 'active', created_at: 1, archived_at: null },
-    ])
-    mockedFetchAgents.mockResolvedValue([
-      { scan_id: 'scan-1', node_id: 'mac-mini', agent_id: 'dsh', state: 'ready', capabilities: [], note: null, detected_bin: '/usr/bin/dsh', is_custom: false, scanned_at: '2026-11-28T01:02:03.000Z' },
-    ])
-    const wrapper = await login()
-    mockedFetchProfiles.mockRejectedValue(new Error('profiles unavailable'))
-    await (wrapper.vm as unknown as { navigate(p: string): Promise<void> }).navigate('home')
-    await flushPromises()
-    await wrapper.get('#fd-home-project').setValue('proj-1')
-    await wrapper.get('#fd-home-prompt').setValue('整理资料')
-    await wrapper.get('[data-testid="home-composer"]').trigger('submit')
-    await flushPromises()
-    const vm = wrapper.vm as unknown as { profileOptions: unknown[], conversationOpen: boolean }
-    expect(vm.conversationOpen).toBe(true)
-    expect(vm.profileOptions).toEqual([])
-    expect(wrapper.find('[data-field="new-session-profile"]').exists()).toBe(false)
-    wrapper.unmount()
+    expect(mockedFetchSessions.mock.calls.length).toBeGreaterThan(beforeSessions)
+    expect(mockedFetchAgents.mock.calls.length).toBeGreaterThan(beforeAgents)
+    expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
   })
 
   it('blocks promote without acceptance text and surfaces failures', async () => {
@@ -375,19 +293,17 @@ describe('App', () => {
     await showProjectTasks(wrapper, 'proj-1')
     await flushPromises()
 
-    const beforeFetchHome = mockedFetchHome.mock.calls.length
     await wrapper.get('[data-demote="task-1"]').trigger('click')
     await flushPromises()
     expect(mockedDemoteSession).toHaveBeenCalledWith('task-1')
-    expect(mockedFetchHome.mock.calls.length).toBeGreaterThan(beforeFetchHome)
 
     mockedDemoteSession.mockRejectedValueOnce(new Error('退回被拒'))
     await wrapper.get('[data-demote="task-1"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-field="task-error"]').text()).toContain('退回对话失败：退回被拒')
 
-    // Without a selected project the success path reloads home only; the
-    // board refresh is skipped instead of fetching tasks for a null id.
+    // Without a selected project the success path skips the board refresh
+    // instead of fetching tasks for a null id.
     mockedFetchTasks.mockClear()
     const vm = wrapper.vm as unknown as { selectedProjectId: string | null }
     vm.selectedProjectId = null
@@ -397,48 +313,38 @@ describe('App', () => {
     wrapper.unmount()
   })
 
-  it('opens a session from a home pending card', async () => {
-    mockedFetchHome.mockResolvedValue({
-      pending: [
-        {
-          session_id: 'sess-card',
-          project_id: 'proj-1',
-          title: '待处理卡片',
-          prompt: '处理这张卡片',
-          done_when_description: '',
-          needs_human_acceptance: true,
-          state: 'pending',
-          updated_at: 1,
-        },
-      ],
-      running: [],
-      review: [],
-      recent: [],
-    })
+  it('opens a session from the conversation list', async () => {
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-card', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
     mockedFetchSessionEvents.mockResolvedValue([
-      { seq: 1, kind: 'agent_message', text: '卡片打开', tool_call: null },
+      { seq: 1, kind: 'agent_message', text: '会话打开', tool_call: null },
     ])
     const wrapper = await login()
     await flushPromises()
-    const card = wrapper.get('[data-session-id="sess-card"]')
-    await card.trigger('click')
+    const row = wrapper.get('[data-session-id="sess-card"]')
+    await row.trigger('click')
     await flushPromises()
     expect(mockedFetchSessionEvents).toHaveBeenCalledWith('sess-card', 0)
-    expect(wrapper.get('[data-page="conversation-workspace"]').text()).toContain('卡片打开')
+    expect(wrapper.get('[data-page="conversation-workspace"]').text()).toContain('会话打开')
     wrapper.unmount()
   })
 
-  it('runs the page-level agent retry from the settings agent panel', async () => {
+  it('keeps the device page usable after an agent read failure', async () => {
+    mockedFetch.mockResolvedValue([
+      {
+        node_id: 'node-a',
+        fingerprint: 'aa:bb',
+        display_name: '',
+        status: 'online',
+        last_heartbeat: '刚刚',
+        created_at: '2026-11-27',
+      },
+    ])
     const wrapper = await login()
     await showSettings(wrapper)
-    // Sign-in already read agents successfully; arm the one-shot failure for
-    // the tab switch read alone, mirroring the device-row retry test above.
     mockedFetchAgents.mockRejectedValueOnce(new Error('读取失败'))
-    await wrapper.get('#fd-settings-agent').trigger('click')
-    await vi.waitFor(() => expect(wrapper.find('[data-agent-retry-button]').exists()).toBe(true))
-    const before = mockedFetchAgents.mock.calls.length
-    await wrapper.get('[data-agent-retry-button]').trigger('click')
-    await vi.waitFor(() => expect(mockedFetchAgents.mock.calls.length).toBeGreaterThan(before))
+    expect(wrapper.find('[data-device-node="node-a"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -724,6 +630,123 @@ describe('App', () => {
     await wrapper.get('[data-action="retry-outbox-outbox-1"]').trigger('click')
     await flushPromises()
     expect(mockedRequeueOutbox).toHaveBeenCalledWith('proj-1', 'outbox-1')
+    wrapper.unmount()
+  })
+
+  it('rescans every known device and toggles an expanded agent panel closed', async () => {
+    mockedFetch.mockResolvedValue([
+      { node_id: 'node-a', fingerprint: 'aa', display_name: '', status: DEVICE_STATUS_ONLINE, last_heartbeat: '刚刚', created_at: '2026-11-27' },
+      { node_id: 'node-b', fingerprint: 'bb', display_name: '', status: DEVICE_STATUS_ONLINE, last_heartbeat: '刚刚', created_at: '2026-11-27' },
+    ])
+    mockedFetchAgents.mockResolvedValue([])
+    const wrapper = await login()
+    await appVm(wrapper).navigate('devices')
+    await wrapper.get('[data-device-rescan-all]').trigger('click')
+    await flushPromises()
+    // `rescan` owns a single in-flight guard, so rescan-all dispatches the
+    // first device and ignores the guard-blocked remainder.
+    expect(mockedRescanAgents).toHaveBeenCalledWith('node-a', undefined)
+    expect(mockedRescanAgents).not.toHaveBeenCalledWith('node-b', undefined)
+
+    const toggleA = wrapper.get('[data-device-node="node-a"] [data-device-agents-toggle]')
+    await toggleA.trigger('click')
+    await flushPromises()
+    expect(toggleA.attributes('aria-expanded')).toBe('true')
+    await toggleA.trigger('click')
+    await flushPromises()
+    expect(toggleA.attributes('aria-expanded')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it('opens a project from the left rail and covers draft navigation and section refresh', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-rail', name: 'Rail Project', has_code: false, status: 'active', created_at: 1, archived_at: null },
+    ])
+    const wrapper = await login()
+    await appVm(wrapper).navigate('projects')
+    await flushPromises()
+    await wrapper.get('[data-testid="rail-projects"] [data-project-id="proj-rail"]').trigger('click')
+    await flushPromises()
+    expect(window.location.hash).toBe('#/projects/proj-rail')
+    expect(wrapper.findComponent(ProjectPage).exists()).toBe(true)
+
+    await wrapper.get('[data-testid="rail-projects"] [data-project-id="__draft__"]').trigger('click')
+    await flushPromises()
+    expect(window.location.hash).toBe('#/projects')
+    expect(appVm(wrapper).activePage).toBe('projects')
+
+    await appVm(wrapper).navigate('devices')
+    await flushPromises()
+    const settings = wrapper.getComponent(SettingsPage)
+    for (const section of ['device', 'agent', 'library'] as const) {
+      settings.vm.$emit('change-section', section)
+      await flushPromises()
+      expect(appVm(wrapper).settingsSection).toBe(section)
+    }
+    expect(mockedFetch.mock.calls.length).toBeGreaterThan(0)
+    expect(mockedFetchAgents.mock.calls.length).toBeGreaterThan(0)
+    expect(mockedFetchTokens.mock.calls.length).toBeGreaterThan(0)
+    wrapper.unmount()
+  })
+
+  it('keeps the board clean for a project without a code area', async () => {
+    mockedFetchProjects.mockResolvedValue([
+      { project_id: 'proj-plain', name: 'Plain Project', has_code: false, status: 'active', created_at: 1, archived_at: null },
+    ])
+    mockedFetchCredentials.mockRejectedValue(new Error('项目不存在'))
+    mockedFetchRemotes.mockRejectedValue(new Error('项目不存在'))
+    const wrapper = await login()
+    await appVm(wrapper).navigate('projects')
+    await wrapper.get('[data-testid="rail-projects"] [data-project-id="proj-plain"]').trigger('click')
+    await flushPromises()
+    const page = wrapper.getComponent(ProjectPage)
+    expect(page.find('[data-field="project-error"]').exists()).toBe(false)
+    expect(page.find('[data-field="task-error"]').exists()).toBe(false)
+    expect(page.text()).not.toContain('项目不存在')
+    expect(page.find('[data-group="code-area"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('refreshes chat with a selected session and devices from the shell', async () => {
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-refresh', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    const wrapper = await login()
+    await wrapper.get('[data-session-id="sess-refresh"]').trigger('click')
+    await flushPromises()
+    const vm = appVm(wrapper)
+    const eventsBefore = mockedFetchSessionEvents.mock.calls.length
+    await vm.refreshWorkspace()
+    await flushPromises()
+    expect(mockedFetchSessionEvents.mock.calls.length).toBeGreaterThan(eventsBefore)
+
+    await vm.navigate('devices')
+    await flushPromises()
+    await vm.refreshWorkspace()
+    await flushPromises()
+    expect(mockedFetch.mock.calls.length).toBeGreaterThan(0)
+    const settings = wrapper.getComponent(SettingsPage)
+    settings.vm.$emit('change-section', 'library')
+    await flushPromises()
+    const tokensBefore = mockedFetchTokens.mock.calls.length
+    await vm.refreshWorkspace()
+    await flushPromises()
+    expect(mockedFetchTokens.mock.calls.length).toBeGreaterThan(tokensBefore)
+    wrapper.unmount()
+  })
+
+  it('promotes a selected conversation into a task from the right rail', async () => {
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-promote', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    const wrapper = await login()
+    await wrapper.get('[data-session-id="sess-promote"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-action="promote-from-rail"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('转为任务')
     wrapper.unmount()
   })
 

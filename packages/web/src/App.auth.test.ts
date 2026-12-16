@@ -17,9 +17,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 
-import DeviceTable from './components/DeviceTable.vue'
 import PageShell from './components/PageShell.vue'
-import HomePage from './components/HomePage.vue'
+import ConversationWorkspace from './components/ConversationWorkspace.vue'
 import LoginPanel from './components/LoginPanel.vue'
 
 import type { SessionState } from './api'
@@ -53,7 +52,7 @@ describe('App', () => {
     mockedFetch.mockResolvedValue([])
     await wrapper.get('#fd-password').setValue('secret')
     await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.findComponent(HomePage).exists()).toBe(true))
+    await vi.waitFor(() => expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true))
     expect(wrapper.find('[data-testid="external-access-warning"]').exists()).toBe(false)
   })
 
@@ -62,8 +61,8 @@ describe('App', () => {
     const wrapper = mount(App)
     await flushPromises()
     expect(wrapper.find('[data-testid="external-access-warning"]').exists()).toBe(false)
-    expect(wrapper.findComponent(HomePage).exists()).toBe(true)
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
+    expect(wrapper.find('[data-device-cards]').exists()).toBe(false)
   })
 
   it('renders the external warning as an alert before the shell', async () => {
@@ -93,7 +92,7 @@ describe('App', () => {
     expect(wrapper.find('#fd-nav-project').exists()).toBe(false)
     expect(wrapper.find('#fd-nav-conversation').exists()).toBe(false)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    expect(wrapper.find('[data-device-cards]').exists()).toBe(false)
     expect(wrapper.get('h2').text()).toBe('登录')
     expect(wrapper.get('.fd-hint').text()).toBe(LOGIN_HINT)
     expect(wrapper.text()).not.toContain('setup token')
@@ -156,10 +155,11 @@ describe('App', () => {
     expect(mockedFetch).toHaveBeenCalledTimes(1)
     expect(mockedFetchTokens).toHaveBeenCalledTimes(1)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
-    // Authenticated cold start now hydrates the home page directly.
-    expect(wrapper.findComponent(HomePage).exists()).toBe(true)
-    expect(mockedFetchProjects).toHaveBeenCalledTimes(1)
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    // Authenticated cold start now hydrates the chat page directly.
+    expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
+    // Chat cold start no longer hydrates the project list until its page opens.
+    expect(mockedFetchProjects).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-device-cards]').exists()).toBe(false)
   })
 
   it('keeps the safe login card when the session probe fails', async () => {
@@ -177,7 +177,7 @@ describe('App', () => {
     const wrapper = await login('', '密码不能为空')
     expect(mockedLogin).not.toHaveBeenCalled()
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    expect(wrapper.find('[data-device-cards]').exists()).toBe(false)
   })
 
   it('shows the API error and stays on the login panel when login fails', async () => {
@@ -188,13 +188,13 @@ describe('App', () => {
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
   })
 
-  it('switches from login to the home page and fetches devices on submit', async () => {
+  it('switches from login to the chat page and fetches devices on submit', async () => {
     const wrapper = await login()
     expect(mockedLogin).toHaveBeenCalledWith('secret')
     expect(mockedFetch).toHaveBeenCalledTimes(1)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
-    expect(wrapper.findComponent(HomePage).exists()).toBe(true)
-    expect(wrapper.get('#fd-nav-home').attributes('aria-current')).toBe('page')
+    expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
+    expect(wrapper.get('#fd-nav-chat').attributes('aria-current')).toBe('page')
     expect(wrapper.get('.fd-siderail__brand').text()).toBe('FOUNDRY')
   })
 
@@ -220,21 +220,11 @@ describe('App', () => {
     mockedFetch.mockResolvedValue(devices)
     const wrapper = await login()
     await showSettings(wrapper)
-    const headers = wrapper.findAll('th').map((header) => header.text())
-    expect(headers).toEqual([
-      '设备',
-      '状态',
-      '版本',
-      '上次心跳',
-      '操作',
-    ])
-    // The id cell holds the name label plus the agent-tag placeholder
-    // ("—" when the device exposes no agents), so match the node id itself.
-    expect(wrapper.get('tbody tr:first-child .fd-device-name__label').text()).toBe('node-01')
-    expect(wrapper.get('tbody tr:first-child .fd-table__id').text()).toContain('node-01')
-    expect(wrapper.get('tbody tr:first-child .fd-table__time').text()).toBe('2026-11-28T01:02:03.000Z')
-    expect(wrapper.findAll('.fd-status--online').length).toBe(1)
-    expect(wrapper.findAll('.fd-status--offline').length).toBe(1)
+    expect(wrapper.get('.fd-page__title').text()).toBe('设备')
+    expect(wrapper.get('[data-device-status-chip]').text()).toBe('1 在线 · 1 离线')
+    expect(wrapper.findAll('[data-device-node]').map((node) => node.attributes('data-device-node'))).toEqual(['node-01', 'node-02'])
+    expect(wrapper.get('[data-device-node="node-01"]').text()).toContain('2026-11-28T01:02:03.000Z')
+    expect(wrapper.get('[data-device-node="node-02"]').text()).toContain('离线')
   })
 
   it('renders a renamed device as a name line plus a separate dimmed id line', async () => {
@@ -259,17 +249,11 @@ describe('App', () => {
     ])
     const wrapper = await login()
     await showSettings(wrapper)
-    const rows = wrapper.findAll('tbody tr')
-    // Named device: the chosen name and the internal id are distinct elements,
-    // never concatenated into one text node that reads as a garbled string.
-    const named = rows[0]!.get('.fd-device-name')
-    expect(named.get('.fd-device-name__label').text()).toBe('self-1')
-    expect(named.get('.fd-device-name__id').text()).toBe(longId)
-    expect(named.get('.fd-device-name__label').text()).not.toContain(longId)
-    // Unnamed device (control): no separate id line; the id is the label itself.
-    const unnamed = rows[1]!.get('.fd-device-name')
-    expect(unnamed.get('.fd-device-name__label').text()).toBe('node-unknown')
-    expect(unnamed.find('.fd-device-name__id').exists()).toBe(false)
+    const named = wrapper.get(`[data-device-node="${longId}"]`)
+    expect(named.text()).toContain('self-1')
+    expect(named.text()).toContain(longId.slice(0, 8))
+    const unnamed = wrapper.get('[data-device-node="node-unknown"]')
+    expect(unnamed.text()).toContain('node-unknown')
   })
 
   it('shows the device read error after a successful login', async () => {
@@ -285,7 +269,7 @@ describe('App', () => {
     // The authenticated shell (refresh/logout/device table) is gone; the
     // login panel is back with the expiry reason as its alert.
     expect(wrapper.find('#fd-refresh').exists()).toBe(false)
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    expect(wrapper.find('[data-device-cards]').exists()).toBe(false)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
     expect(wrapper.get('[data-testid="login-error"]').text()).toBe(SESSION_EXPIRED_MESSAGE)
     // Both loaders share one withInFlight helper; its finally must reset this
@@ -299,13 +283,13 @@ describe('App', () => {
     expect(wrapper.get('.fd-error').text()).toBe('plain login failure')
   })
 
-  it('sets the initial password from a setup token and lands on the home page', async () => {
+  it('sets the initial password from a setup token and lands on the chat page', async () => {
     mockedProbe.mockResolvedValue(probe('uninitialized'))
     const wrapper = await setup()
     expect(mockedSetup).toHaveBeenCalledWith('printed-token', 'initial-secret')
     expect(mockedFetch).toHaveBeenCalledTimes(1)
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(false)
-    expect(wrapper.findComponent(HomePage).exists()).toBe(true)
+    expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
   })
 
   it('shows setup validation errors without calling the API', async () => {
@@ -377,10 +361,8 @@ describe('App', () => {
     await vi.waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(1))
     await showSettings(wrapper)
     expect(resolveFetch).toBeTypeOf('function')
-    const table = wrapper.findComponent(DeviceTable)
-    expect(table.props('loading')).toBe(true)
-    expect(table.text()).toContain('加载中')
-    expect(table.text()).not.toContain('还没有设备接入')
+    expect(wrapper.get('[data-page="device-overview"]').text()).toContain('加载中')
+    expect(wrapper.text()).not.toContain('还没有设备接入')
     // The siderail refresh button mirrors the same loading flag: busy and
     // disabled while the read is in flight.
     const refresh = wrapper.get('#fd-refresh')
@@ -388,7 +370,6 @@ describe('App', () => {
     expect(refresh.attributes('aria-busy')).toBe('true')
     resolveFetch?.([])
     await flushPromises()
-    expect(table.props('loading')).toBe(true)
   })
 
   it('re-fetches devices when the refresh button is clicked after loading', async () => {

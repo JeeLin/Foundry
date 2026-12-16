@@ -37,6 +37,19 @@ type WorkspaceProps = {
   sendError?: string
   noUsableAgent?: boolean
   rescanNodeId?: string
+  sessionMeta?: {
+    sessionId: string
+    agentId: string
+    nodeId: string
+    createdAt: number
+    updatedAt: number
+    durationLabel: string
+    stateLabel: string
+  }
+  sessionCwd?: string
+  sessionModel?: string
+  imageCapable?: boolean
+  changedFiles?: string[]
 }
 
 function mountWorkspace(props: Partial<WorkspaceProps> = {}): ReturnType<typeof mount> {
@@ -52,16 +65,16 @@ const openSessionProps: WorkspaceProps = {
 }
 
 describe('ConversationWorkspace', () => {
-  it('shows a compact guide without a dashed blank box and hides the composer without a session', () => {
+  it('keeps the prototype three-column workspace with a persistent composer when no session is selected', () => {
     const wrapper = mountWorkspace()
     const empty = wrapper.get('[data-state="no-session"]')
     expect(empty.text()).toContain('还没有会话')
-    expect(empty.classes()).toContain('fd-conversation__empty-guide')
+    expect(empty.classes()).toContain('fd-conversation__empty-workspace')
     expect(wrapper.find('.fd-blank').exists()).toBe(false)
     expect(empty.text()).not.toContain('回到这里')
-    expect(wrapper.find('.fd-conversation__composer').exists()).toBe(false)
+    expect(wrapper.find('.fd-conversation__composer').exists()).toBe(true)
     expect(wrapper.find('.fd-conversation__stream').exists()).toBe(false)
-    expect(wrapper.get('.fd-state-line').text()).toBe('还没有选择会话')
+    expect(wrapper.get('.fd-state-line').text()).toBe('请先选择一个会话')
   })
 
   it('asks the shell to open the device overview', async () => {
@@ -141,6 +154,59 @@ describe('ConversationWorkspace', () => {
   it('falls back to the raw session id when no label is given', () => {
     const wrapper = mountWorkspace({ sessionId: 'sess-1', events: [], loading: false })
     expect(wrapper.get('[data-field="session-label"]').text()).toBe('sess-1')
+  })
+
+  it('arms the close confirmation before emitting close', async () => {
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      sessionLabel: 'dsh @ 01234567',
+      sessionFullLabel: 'dsh @ 0123456789abcdef',
+      sendable: true,
+      draft: '',
+    })
+    const closeButton = wrapper.get('[data-action="close-session"]')
+    expect(closeButton.text()).toBe('释放')
+
+    await closeButton.trigger('click')
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(wrapper.get('[data-action="close-session"]').text()).toBe('确认释放？')
+    expect(wrapper.get('[data-action="close-session"]').attributes()['data-confirming']).toBe('true')
+
+    await wrapper.get('[data-action="close-session"]').trigger('click')
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('omits optional session header fields that are absent', () => {
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      sessionLabel: 'dsh @ 01234567',
+      sendable: true,
+      draft: '',
+    })
+    expect(wrapper.find('[data-field="session-meta"]').exists()).toBe(false)
+    expect(wrapper.find('[data-field="session-model"]').exists()).toBe(false)
+  })
+
+  it('renders header meta and gates the image entry on capability', () => {
+    const wrapper = mountWorkspace({
+      sessionId: 'sess-1',
+      sessionLabel: 'dsh @ 01234567',
+      sessionMeta: { sessionId: 'sess-1', agentId: 'dsh', nodeId: 'mac-mini', createdAt: 1, updatedAt: 2, durationLabel: '3 分钟', stateLabel: '进行中' },
+      sessionCwd: '/work/proj',
+      sessionModel: 'gpt-test',
+      imageCapable: true,
+      changedFiles: ['src/a.ts'],
+      sendable: true,
+      draft: '',
+    })
+    const meta = wrapper.get('[data-field="session-meta"]')
+    expect(meta.text()).toContain('进行中')
+    expect(meta.text()).toContain('dsh @ mac-mini')
+    expect(meta.text()).toContain('cwd /work/proj')
+    expect(meta.text()).toContain('已运行 3 分钟')
+    expect(meta.text()).toContain('模型 gpt-test')
+    expect(wrapper.find('[data-action="attach-image"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('src/a.ts')
   })
 
   it('renders the error with a retry that re-requests the history', async () => {

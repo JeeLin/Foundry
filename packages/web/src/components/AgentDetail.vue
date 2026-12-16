@@ -75,7 +75,7 @@ function submit(): void {
         data-action="new-session"
         @click="emit('new-session')"
       >
-        直接对话
+        在此对话
       </button>
       <button
         class="fd-button fd-button--quiet"

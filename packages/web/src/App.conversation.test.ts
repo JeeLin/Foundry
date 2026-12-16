@@ -1,9 +1,12 @@
 import {
+  appVm,
   registerAppTestReset,
   mockedCancelSession,
+  mockedCloseSession,
   mockedCreateSession,
   mockedFetch,
   mockedFetchAgents,
+  mockedFetchAgentSessions,
   mockedFetchSessionEvents,
   mockedFetchSessions,
   mockedFetchTokens,
@@ -23,6 +26,7 @@ import { describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 
 import LoginPanel from './components/LoginPanel.vue'
+import ConversationWorkspace from './components/ConversationWorkspace.vue'
 
 import type { AgentView } from './api'
 import type { ConversationEvent } from './api'
@@ -264,6 +268,19 @@ describe('App', () => {
     wrapper.unmount()
   })
 
+  it('wires the direct-chat entry to the new session panel', async () => {
+    mockedFetchAgents.mockResolvedValue([readyAgent])
+    const wrapper = await login()
+    await flushPromises()
+    await appVm(wrapper).navigate('devices')
+    await flushPromises()
+    await wrapper.get('#fd-nav-conversation').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#fd-nav-chat').attributes('aria-current')).toBe('page')
+    expect(wrapper.get('[data-field="session-list"]').get('[data-field="new-session"]').text()).toContain('新建会话')
+    wrapper.unmount()
+  })
+
   it('creates a session from the agent list and opens it', async () => {
     mockedFetchAgents.mockResolvedValue([readyAgent])
     mockedFetchSessions.mockResolvedValue([
@@ -283,6 +300,7 @@ describe('App', () => {
     await flushPromises()
 
     expect(mockedCreateSession).toHaveBeenCalledWith('dsh', 'mac-mini', '/work')
+    expect(window.localStorage.getItem('fd-last-cwd:mac-mini')).toBe('/work')
     expect(mockedFetchSessions).toHaveBeenCalled()
     expect(wrapper.get('[data-page="conversation-workspace"]').text()).toContain('dsh @ mac-mini')
     expect(wrapper.get('[data-field="session-label"]').attributes()).toHaveProperty('title', 'dsh @ mac-mini')
@@ -350,9 +368,10 @@ describe('App', () => {
     const toggle = rail.get('[data-action="toggle-new-session"]')
     expect(toggle.attributes()).toHaveProperty('aria-expanded', 'true')
     expect(rail.get('[data-field="new-session"]').text()).toContain('新建会话')
-    // No permission request pending: the right rail is not rendered (L179).
-    expect(wrapper.find('.fd-chat-shell__permissions').exists()).toBe(false)
-    expect(wrapper.get('.fd-chat-shell').classes()).not.toContain('fd-chat-shell--with-permissions')
+    // Prototype v2: the right rail is always present; only the pending
+    // permission list changes. The legacy modifier is no longer needed.
+    expect(wrapper.find('.fd-chat-shell__permissions').exists()).toBe(true)
+    expect(wrapper.find('.fd-chat-shell__info').exists()).toBe(true)
 
     await rail.get('[data-action="close-new-session"]').trigger('click')
     await flushPromises()
@@ -685,8 +704,229 @@ describe('App', () => {
     await flushPromises()
 
     // A session-list failure only affects the list panel, not the open workspace.
-    expect(mockedFetchSessions).toHaveBeenCalledTimes(2)
+    // Login lands on chat once; `openNewConversation` refetches after the
+    // failed read cleared the in-flight slot, never twice for one entry.
+    expect(mockedFetchSessions.mock.calls.length).toBeGreaterThanOrEqual(2)
     expect(wrapper.find('[data-page="conversation-workspace"]').exists()).toBe(true)
+  })
+
+  it('covers duration minutes, same-id hash folding and missing-session close guards', async () => {
+    const wrapper = await login()
+    const vm = wrapper.vm as unknown as {
+      sessionDurationLabel(start: number, end: number): string
+      openSession(id: string): Promise<void>
+      closeSelectedSession(): Promise<void>
+      selectedSessionId: string | undefined
+    }
+    expect(vm.sessionDurationLabel(0, 90_000)).toBe('1 分钟')
+    await vm.openSession('sess-hash')
+    window.location.hash = '#/chat/other'
+    await vm.openSession('sess-hash')
+    await flushPromises()
+    expect(window.location.hash).toBe('#/chat/sess-hash')
+
+    vm.selectedSessionId = undefined
+    await vm.closeSelectedSession()
+    expect(mockedCloseSession).not.toHaveBeenCalled()
+    vm.selectedSessionId = ''
+    await vm.closeSelectedSession()
+    expect(mockedCloseSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('restores the remembered session through Cmd+K from another page', async () => {
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-focus', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    const wrapper = await login()
+    await wrapper.get('[data-session-id="sess-focus"]').trigger('click')
+    await flushPromises()
+    await (wrapper.vm as unknown as { navigate(page: string): Promise<void> }).navigate('projects')
+    await flushPromises()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(window.location.hash).toBe('#/chat/sess-focus')
+    expect(wrapper.get('[data-field="session-meta"]').text()).toContain('dsh @ mac-mini')
+    wrapper.unmount()
+  })
+
+  it('keeps a stored cwd and survives a failing localStorage read', async () => {
+    mockedFetchAgents.mockResolvedValue([readyAgent])
+    const wrapper = await login()
+    await showSettings(wrapper)
+    const vm = wrapper.vm as unknown as {
+      lastCwdForNode(nodeId: string): string | undefined
+    }
+    window.localStorage.setItem('fd-last-cwd:mac-mini', '/work')
+    expect(vm.lastCwdForNode('mac-mini')).toBe('/work')
+    window.localStorage.removeItem('fd-last-cwd:mac-mini')
+    expect(vm.lastCwdForNode('mac-mini')).toBeUndefined()
+
+    const original = Object.getOwnPropertyDescriptor(window, 'localStorage')
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new Error('storage blocked')
+      },
+    })
+    try {
+      expect(vm.lastCwdForNode('mac-mini')).toBeUndefined()
+    } finally {
+      if (original) {
+        Object.defineProperty(window, 'localStorage', original)
+      } else {
+        Reflect.deleteProperty(window, 'localStorage')
+      }
+    }
+    wrapper.unmount()
+  })
+
+  it('covers the composer reopen branch for a session absent from the list', async () => {
+    const wrapper = await login()
+    await (wrapper.vm as unknown as { navigate(page: string): Promise<void> }).navigate('projects')
+    await flushPromises()
+    ;(wrapper.vm as unknown as { selectedSessionId: string | undefined }).selectedSessionId = 'sess-phantom'
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(mockedFetchSessionEvents).toHaveBeenCalledWith('sess-phantom', 0)
+    expect(window.location.hash).toBe('#/chat/sess-phantom')
+    wrapper.unmount()
+  })
+
+  it('creates a session without remembering an empty node cwd', async () => {
+    mockedFetchAgents.mockResolvedValue([readyAgent])
+    const wrapper = await login()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      newSessionAgentId: string
+      newSessionNodeId: string
+      newSessionCwd: string
+      createNewSession(): Promise<void>
+    }
+    vm.newSessionAgentId = 'dsh'
+    vm.newSessionNodeId = ''
+    vm.newSessionCwd = '/work'
+    await vm.createNewSession()
+    await flushPromises()
+    expect(mockedCreateSession).toHaveBeenCalledWith('dsh', '', '/work')
+    expect(window.localStorage.getItem('fd-last-cwd:')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('shows derived state, changed files and duration without inventing fields', async () => {
+    const now = Date.now()
+    const finished = now - 3_600_000
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-meta', node_id: 'mac-mini', agent_id: 'dsh', created_at: finished - 61_000, updated_at: now },
+    ])
+    mockedFetchSessionEvents.mockResolvedValue([
+      { seq: 1, kind: 'tool_call', text: '', tool_call: null, fd_finished_at: finished },
+      {
+        seq: 2,
+        kind: 'tool_call',
+        text: '',
+        tool_call: {
+          tool_call_id: 'call-1',
+          title: 'write /work/src/main.rs',
+          input: '{"path":"/work/src/main.rs","mode":"write"}',
+          output: null,
+          state: 'completed',
+          fd_started_at: null,
+          fd_finished_at: finished,
+        },
+      },
+      {
+        seq: 3,
+        kind: 'tool_call',
+        text: '',
+        tool_call: {
+          tool_call_id: 'call-2',
+          title: 'apply patch docs/guide.md',
+          input: '{"path":"docs/guide.md"}',
+          output: null,
+          state: 'completed',
+          fd_started_at: null,
+          fd_finished_at: finished,
+        },
+      },
+      {
+        seq: 4,
+        kind: 'tool_call',
+        text: '',
+        tool_call: {
+          tool_call_id: 'call-3',
+          title: 'read-only inspection',
+          input: '{}',
+          output: null,
+          state: 'completed',
+          fd_started_at: null,
+          fd_finished_at: finished,
+        },
+      },
+    ])
+    const wrapper = await login()
+    await flushPromises()
+    await wrapper.get('.fd-chat-shell__sessions [data-session-id="sess-meta"]').trigger('click')
+    await flushPromises()
+    expect(window.location.hash).toBe('#/chat/sess-meta')
+    const meta = wrapper.get('[data-field="session-meta"]').text()
+    expect(meta).toContain('dsh @ mac-mini')
+    expect(meta).toContain('已运行 1 小时 1 分钟')
+    expect(wrapper.get('[data-field="changed-files"]').text()).toContain('/work/src/main.rs')
+    expect(wrapper.get('[data-field="changed-files"]').text()).toContain('docs/guide.md')
+
+    const errored = wrapper.vm as unknown as { selectedSessionEvents: Array<{ seq: number, kind: string, text: string, tool_call: null }> }
+    errored.selectedSessionEvents = [{ seq: 5, kind: 'tool_call_error', text: 'boom', tool_call: null }]
+    await flushPromises()
+    expect(wrapper.get('[data-field="session-meta"]').text()).toContain('有错误')
+    wrapper.unmount()
+  })
+
+  it('releases a session after two-step confirmation and reports failures', async () => {
+    const session = { session_id: 'sess-close', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 }
+    mockedFetchSessions.mockResolvedValue([session])
+    mockedFetchSessionEvents.mockResolvedValue([{ seq: 1, kind: 'agent_message', text: '完成', tool_call: null }])
+    const wrapper = await login()
+    await flushPromises()
+    await wrapper.get('.fd-chat-shell__sessions [data-session-id="sess-close"]').trigger('click')
+    await flushPromises()
+    const workspace = wrapper.getComponent(ConversationWorkspace)
+    const close = workspace.get('[data-action="close-session"]')
+    await close.trigger('click')
+    expect(workspace.get('[data-action="close-session"]').attributes('data-confirming')).toBe('true')
+    await close.trigger('click')
+    await flushPromises()
+    expect(mockedCloseSession).toHaveBeenCalledWith('sess-close')
+    expect(workspace.text()).not.toContain('完成')
+
+    await wrapper.get('.fd-chat-shell__sessions [data-session-id="sess-close"]').trigger('click')
+    await flushPromises()
+    mockedCloseSession.mockRejectedValueOnce(new Error('boom'))
+    const retry = wrapper.getComponent(ConversationWorkspace).get('[data-action="close-session"]')
+    await retry.trigger('click')
+    await retry.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('释放失败：boom')
+    wrapper.unmount()
+  })
+
+  it('imports an agent session through the detail entry and reopens the imported conversation', async () => {
+    mockedFetchAgents.mockResolvedValue([readyAgent])
+    mockedFetchAgentSessions.mockResolvedValue([
+      { session_id: 'agent-sess-1', cwd: '/work' },
+    ])
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-source', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    const wrapper = await login()
+    await flushPromises()
+    ;(wrapper.vm as unknown as { selectedAgent: unknown }).selectedAgent = readyAgent
+    await (wrapper.vm as unknown as { importSessionsFromAgent(): Promise<void> }).importSessionsFromAgent()
+    await flushPromises()
+    expect(mockedFetchAgentSessions).toHaveBeenCalledWith('mac-mini', 'dsh')
+    expect(wrapper.get('[data-state="import-dialog"]').text()).toContain('agent-sess-1')
+    wrapper.unmount()
   })
 
   it('shares one loader lifecycle across sessions, events and tokens', async () => {

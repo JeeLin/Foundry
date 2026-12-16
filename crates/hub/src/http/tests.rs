@@ -407,12 +407,11 @@ async fn body_json(response: Response) -> serde_json::Value {
     serde_json::from_str(&body_text(response).await).expect("json response body")
 }
 
-/// 4d yellow3: the four prescribed HTTP-layer tests for subtask 3.
+/// 4d yellow3: the prescribed HTTP-layer tests for subtask 3.
 /// Old shape endpoints are gone (404), demote of a done task conflicts,
-/// promote without a project conflicts, and /api/home aggregates the
-/// four columns with `recent` holding the newest conversations.
+/// and promote without a project conflicts.
 #[tokio::test]
-async fn http_old_shape_endpoints_404_and_home_promote_demote_contracts() {
+async fn http_old_shape_endpoints_404_and_promote_demote_contracts() {
     let (fixture, session) = signed_in_fixture().await;
     let agent_id = "dsh";
     insert_agent_scan(&fixture, "node-http", agent_id);
@@ -422,6 +421,7 @@ async fn http_old_shape_endpoints_404_and_home_promote_demote_contracts() {
         "/api/projects/shape",
         "/api/projects/migrate-shape",
         "/api/projects/p1/shape",
+        "/api/home",
     ] {
         let response = with_cookie(&fixture.app, Method::GET, uri, &session).await;
         assert_eq!(
@@ -525,58 +525,6 @@ async fn http_old_shape_endpoints_404_and_home_promote_demote_contracts() {
         response.status(),
         StatusCode::CONFLICT,
         "demote done must 409"
-    );
-
-    // /api/home aggregate: keys present; recent lists the newest
-    // conversations (insert two more, ordered by created_at).
-    for (id, created) in [("chat-old", 10_i64), ("chat-new", 20_i64)] {
-        let guard = fixture.state.storage.lock().expect("storage lock");
-        guard
-            .create_session(&Session {
-                session_id: id.to_owned(),
-                node_id: "node-http".to_owned(),
-                agent_id: "dsh".to_owned(),
-                origin: "fd_created".to_owned(),
-                title: Some(id.to_owned()),
-                cwd: "/workspace".to_owned(),
-                state: None,
-                created_at: created,
-                last_seq: 0,
-                project_id: Some("p-http".to_owned()),
-                prompt: None,
-                done_when_criteria: None,
-                done_when_description: None,
-                needs_human_acceptance: false,
-                failure_reason: None,
-                allowed_node_ids_json: None,
-                allowed_agent_ids_json: None,
-                profile_id: None,
-                current_execution_id: None,
-                updated_at: None,
-            })
-            .expect("insert home session");
-    }
-    let response = with_cookie(&fixture.app, Method::GET, "/api/home", &session).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let value = body_json(response).await;
-    for key in ["pending", "running", "review", "recent"] {
-        assert!(
-            value.get(key).is_some(),
-            "home payload missing {key}: {value}"
-        );
-    }
-    let recent = value["recent"].as_array().expect("recent array");
-    let ids: Vec<&str> = recent
-        .iter()
-        .filter_map(|row| row["session_id"].as_str())
-        .collect();
-    assert!(
-        ids.contains(&"chat-new"),
-        "recent must include newest: {ids:?}"
-    );
-    assert!(
-        ids.iter().position(|id| *id == "chat-new") > ids.iter().position(|id| *id == "chat-old"),
-        "recent must order newest last (ASC within window): {ids:?}"
     );
 }
 
@@ -6371,6 +6319,51 @@ async fn install_sh_is_served_as_plain_text() {
     assert!(!body.contains("github.com/"));
 }
 
+#[tokio::test]
+async fn uninstall_sh_is_served_as_plain_text() {
+    let fixture = fixture();
+    let response = fixture
+        .request(Method::GET, "/uninstall.sh", "", None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .expect("content type"),
+        CONTENT_TYPE_PLAIN
+    );
+    let body = body_text(response).await;
+    assert_eq!(body, UNINSTALL_SH_SCRIPT);
+    assert!(body.contains("#!/usr/bin/env bash"));
+    assert!(body.contains("fdnode.service"));
+    assert!(body.contains("com.foundry.fdnode"));
+    assert!(body.contains(".fdnode"));
+    assert!(!body.contains("github.com/"));
+}
+
+#[tokio::test]
+async fn uninstall_ps1_is_served_as_plain_text() {
+    let fixture = fixture();
+    let response = fixture
+        .request(Method::GET, "/uninstall.ps1", "", None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .expect("content type"),
+        CONTENT_TYPE_PLAIN
+    );
+    let body = body_text(response).await;
+    assert_eq!(body, UNINSTALL_PS1_SCRIPT);
+    assert!(body.contains("function Uninstall-Fdnode"));
+    assert!(body.contains("schtasks"));
+    assert!(body.contains(".fdnode"));
+    assert!(!body.contains("github.com/"));
+}
+
 fn write_bare_repo_fixture(
     root: &std::path::Path,
     head: Option<&str>,
@@ -6627,12 +6620,11 @@ fn dispatch_baseline_without_bare_head_dispatches_without_code() {
     drop(bare);
 }
 
-/// Storage trio wiring (round-2 step 3): credential delete consumes
-/// `delete_repo_credential`, PATCH credential_ids reconcile consumes
-/// `delete_remote_credential` (+insert), and outbox retry consumes
-/// `requeue_git_outbox`. Each path is driven through the real router.
+/// Storage wiring: credential delete consumes `delete_repo_credential`
+/// and outbox retry consumes `requeue_git_outbox`. Each path is driven
+/// through the real router.
 #[tokio::test]
-async fn git_credential_delete_patch_reconcile_and_outbox_retry_are_wired() {
+async fn git_credential_delete_and_outbox_retry_are_wired() {
     let (fixture, session) = signed_in_fixture().await;
 
     // Code project + bare repo (real git via the fixture engine).
@@ -6659,7 +6651,9 @@ async fn git_credential_delete_patch_reconcile_and_outbox_retry_are_wired() {
         .await;
     assert_eq!(repo.status(), StatusCode::CREATED);
 
-    // Two credentials in the shared pool.
+    // Two credentials in the shared pool; only the second is linked to the
+    // remote. Reconcile-by-PATCH was removed with the unused remote API, so
+    // the first credential stays unlinked and is deleted below.
     let mut created_ids: Vec<String> = Vec::new();
     for secret in ["s1", "s2"] {
         let response = fixture
@@ -6684,7 +6678,7 @@ async fn git_credential_delete_patch_reconcile_and_outbox_retry_are_wired() {
     }
     let (cred_a, cred_b) = (created_ids[0].clone(), created_ids[1].clone());
 
-    // Remote linked to both credentials.
+    // Remote linked to only one credential.
     let remote_response = fixture
         .request(
             Method::POST,
@@ -6695,7 +6689,7 @@ async fn git_credential_delete_patch_reconcile_and_outbox_retry_are_wired() {
                 "policy": "pull",
                 "is_push_default": false,
                 "is_pull_default": true,
-                "credential_ids": [cred_a, cred_b],
+                "credential_ids": [cred_b],
             })
             .to_string(),
             Some(&session),
@@ -6706,41 +6700,19 @@ async fn git_credential_delete_patch_reconcile_and_outbox_retry_are_wired() {
         .as_str()
         .expect("remote id")
         .to_owned();
-
-    // PATCH reconcile: drop cred_a, keep cred_b.
-    let patched = fixture
-        .request(
-            Method::PATCH,
-            &format!("/api/remotes/{remote_id}"),
-            &serde_json::json!({ "credential_ids": [cred_b] }).to_string(),
-            Some(&session),
-        )
-        .await;
-    assert_eq!(patched.status(), StatusCode::OK);
     {
         let storage = fixture.state.storage.lock().expect("storage lock");
         let links = storage
             .list_remote_credentials(&remote_id)
             .expect("list links");
-        assert_eq!(links.len(), 1, "links after reconcile: {links:?}");
+        assert_eq!(links.len(), 1, "links: {links:?}");
         assert_eq!(links[0].credential_id, cred_b);
-        // cred_a is unlinked but still exists in the pool.
+        // cred_a is not linked and still exists in the pool.
         assert!(storage
             .get_repo_credential(&cred_a)
             .expect("get cred_a")
             .is_some());
     }
-
-    // PATCH reconcile rejects an unknown credential id.
-    let bad = fixture
-        .request(
-            Method::PATCH,
-            &format!("/api/remotes/{remote_id}"),
-            &serde_json::json!({ "credential_ids": ["missing"] }).to_string(),
-            Some(&session),
-        )
-        .await;
-    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
     // DELETE the unlinked credential: row and secret file go away.
     let deleted = fixture

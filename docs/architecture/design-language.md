@@ -135,10 +135,9 @@ bg / surface / raised 之间只差一到两个亮度点，靠分层而非重边�
 - 登录面板 `.fd-card--login`：单列、宽 `min(380px, 100%)`；
   标签在输入上方（`.fd-label`），提交按钮紧随输入下方（`.fd-field` 下外边距
   `--fd-space-4`）。
-- 首页 `.fd-home`（`HomePage.vue`，数据来自 `GET /api/home`）：页面标题之下先是派活
-  输入框 `.fd-home__composer`（项目下拉含「未归入项目 / 草稿」+ 一句话输入），
-  其下是 pending / running / review 三栏（`.fd-home__columns`：待办 / 在跑 / 待验收），
-  再下是「最近对话」折叠区 `.fd-home__recent`。首页只回答「现在在做什么」，不堆设备 / agent 信息。
+- 对话页（`ConversationWorkspace.vue`）：默认着陆的任务工作面，布局为会话列表、
+  事件流与右常驻信息栏；会话头显示状态、agent@device、cwd、时长和模型（缺字段省略），
+  右栏承载改动文件、权限说明与转为任务。旧首页派活框和三列空看板已在 v0.11.2 删除。
 - 项目页 `.fd-project`：顶部是项目切换 `#fd-project-switch` 与「新建任务」等动作，
   主体是 `.fd-project-board` 五列任务板（待办 / 在跑 / 待验收 / 失败 / 已完成折叠），
   窄屏下 `.fd-board` 横向滚动 + `scroll-snap-type: x proximity`，列保持最小宽度。
@@ -285,7 +284,7 @@ disabled 一律用原生伪类 `:focus-visible` / `:hover` / `:active` / `:disab
 | 状态 | `.fd-status`，`.fd-status-dot`，`.fd-status--online`，`.fd-status--offline` | `aria-hidden` 圆点 + 相邻状态文字 | 随 `fd-status--online/offline` 变化；不改变 Tab 顺序 |
 | 左栏操作区 | `.fd-siderail__footer`，`details.fd-siderail__menu` | 左栏底部「直接对话」与「快捷键」常驻，页脚上方留空；「更多」折叠菜单包住刷新 / 修改密码 / 退出登录 / 主题，向上弹出 | 按钮 hover / focus-visible；刷新进行中文案「刷新中…」 |
 
-`LoginPanel`、`HomePage`、`ProjectPage`、`TaskBoard`、`SettingsPage`、`DeviceTable`、`AgentTable`、`PasswordForm`、`PageShell`、`ConversationWorkspace`、`PermissionPanel`、`JoinDevicePage` 与 `.fd-siderail__footer` / `details.fd-siderail__menu` 是上述最小集的组合，不引入额外视觉语言。
+`LoginPanel`、`ProjectPage`、`TaskBoard`、`SettingsPage`、`DeviceTable`、`AgentTable`、`PasswordForm`、`PageShell`、`ConversationWorkspace`、`PermissionPanel`、`JoinDevicePage` 与 `.fd-siderail__footer` / `details.fd-siderail__menu` 是上述最小集的组合，不引入额外视觉语言。
 `.fd-table__fingerprint` **不存在**：设备表只有「设备」列（显示名优先，缺省为 node_id）。
 
 ## 8. 原型（结构示意）
@@ -370,7 +369,7 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
   登录分支的标签为 `密码`。两个提交按钮都在各自表单末尾。
 - 时间列原样显示服务端毫秒时间戳转成的 ISO 字符串，空心跳显示 `—`（`packages/web/src/api.ts`）。
 - 首页从 `App.vue` 的已登录模板渲染，DOM 顺序为：
-  `PageShell` 全宽左栏 → `.fd-page.fd-home`（`HomePage.vue`：composer 输入框 → pending / running / review 三栏 → 最近对话）→ 改密表单 `PasswordForm`
+  `PageShell` 全宽左栏 → 对话页 `ConversationWorkspace`（会话列表 → 事件流 → 右常驻信息栏）→ 设备页行内展开 → 改密表单 `PasswordForm`
   → 快捷键面板 `data-testid="shortcut-help"`。点左栏「项目」切到 `.fd-project` 任务板，
   点「设置」切到 `.fd-settings` 分区页。
 - 接入页是独立场景页 `data-page="join-device"`（`JoinDevicePage.vue`），**不再嵌在设备页里**；
@@ -446,7 +445,7 @@ tab 标签「登录」选中时显示下面这张的输入与按钮）：
     的分区，环境档是资源库分区内的 `.fd-settings__profile-card`。
 14. **首页是输入框 + 三栏 + 最近对话、项目页是五列任务板**：首页
     `.fd-home__composer` / `.fd-home__columns` / `.fd-home__recent`
-    （`HomePage.vue`，数据来自 `GET /api/home`）取代旧的设备工作台与项目表；项目页 `.fd-project-board` 五列（待办 / 在跑 / 待验收 / 失败 /
+    （旧 `HomePage.vue`，历史阶段曾由 `GET /api/home` 驱动）已在 v0.11.2 删除，现行默认页为对话页；项目页 `.fd-project-board` 五列（待办 / 在跑 / 待验收 / 失败 /
     已完成折叠），窄屏横向滚动、列保持最小宽度。
 
 ## 10. 状态

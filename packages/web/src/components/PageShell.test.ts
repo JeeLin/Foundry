@@ -7,7 +7,7 @@ import { nextTheme, type Theme } from '../theme'
 function mountShell(overrides: { active?: PageKey, theme?: Theme, refreshDisabled?: boolean, refreshBusy?: boolean } = {}): ReturnType<typeof mount> {
   return mount(PageShell, {
     props: {
-      active: overrides.active ?? 'project',
+      active: overrides.active ?? 'projects',
       authenticated: true,
       theme: overrides.theme ?? 'dark',
       refreshDisabled: overrides.refreshDisabled,
@@ -24,9 +24,9 @@ describe('PageShell', () => {
       shell.findAll('.fd-siderail__nav-link').map((item) => item.attributes('id')),
     ).toEqual(PAGE_KEYS.map((key) => `fd-nav-${key}`))
     expect(shell.findAll('.fd-siderail__nav-link').map((item) => item.text())).toEqual([
-      '首页g h',
+      '对话g c',
+      '设备g d',
       '项目g p',
-      '设置g s',
     ])
   })
 
@@ -35,14 +35,14 @@ describe('PageShell', () => {
       (item) => item.attributes('aria-current') === 'page',
     )
     expect(current).toHaveLength(1)
-    expect(current[0]?.attributes('id')).toBe('fd-nav-project')
+    expect(current[0]?.attributes('id')).toBe('fd-nav-projects')
 
-    const project = mountShell({ active: 'project' })
+    const project = mountShell({ active: 'projects' })
     const projectCurrent = project.findAll('.fd-siderail__nav-link').filter(
       (item) => item.attributes('aria-current') === 'page',
     )
     expect(projectCurrent).toHaveLength(1)
-    expect(projectCurrent[0]?.attributes('id')).toBe('fd-nav-project')
+    expect(projectCurrent[0]?.attributes('id')).toBe('fd-nav-projects')
   })
 
   it('renders the rail jump as a button, not a search input, and emits focus-search on click', async () => {
@@ -51,7 +51,7 @@ describe('PageShell', () => {
     expect(jump.element.tagName).toBe('BUTTON')
     expect(jump.attributes('type')).toBe('button')
     expect(jump.attributes('aria-label')).toContain('⌘K')
-    expect(jump.text()).toContain('跳到派活框')
+    expect(jump.text()).toContain('新建会话')
     expect(jump.text()).toContain('⌘K')
     expect(shell.find('input').exists()).toBe(false)
     // A native button fires on Enter/Space keydown by browser default;
@@ -71,14 +71,14 @@ describe('PageShell', () => {
 
   it('emits navigate with the page key when a nav link is clicked', async () => {
     const shell = mountShell()
-    await shell.get('#fd-nav-settings').trigger('click')
-    await shell.get('#fd-nav-project').trigger('click')
-    expect(shell.emitted('navigate')).toEqual([['settings'], ['project']])
+    await shell.get('#fd-nav-devices').trigger('click')
+    await shell.get('#fd-nav-projects').trigger('click')
+    expect(shell.emitted('navigate')).toEqual([['devices'], ['projects']])
   })
 
   it('keeps the direct-chat action in the siderail', async () => {
     const shell = mountShell()
-    expect(shell.get('#fd-nav-conversation').text()).toBe('直接对话')
+    expect(shell.get('#fd-nav-conversation').text()).toBe('新建会话')
     await shell.get('#fd-nav-conversation').trigger('click')
     expect(shell.emitted('open-new-session')).toHaveLength(1)
   })
@@ -102,7 +102,9 @@ describe('PageShell', () => {
     const shell = mountShell()
     const menu = shell.get('[data-testid="siderail-menu"]')
     expect(menu.findAll('button').map((item) => item.attributes('id'))).toEqual([
+      'fd-theme-toggle',
       'fd-refresh',
+      'fd-open-library',
       'fd-change-password',
       'fd-logout',
     ])
@@ -114,7 +116,9 @@ describe('PageShell', () => {
     expect(shell.emitted('logout')).toHaveLength(1)
 
     expect(shell.findAll('.fd-siderail__menu-list button').map((item) => item.text())).toEqual([
+      '切换主题',
       '刷新数据',
+      '资源库（折叠）',
       '修改密码',
       '退出登录',
     ])
@@ -147,9 +151,37 @@ describe('PageShell', () => {
     expect(shell.find('.fd-siderail').attributes('data-testid')).toBe('siderail')
   })
 
+  it('emits project selection, draft entry and recent session opening from the left rail', async () => {
+    const shell = mount(PageShell, {
+      props: {
+        active: 'projects',
+        authenticated: true,
+        theme: 'dark',
+        projects: [
+          { project_id: 'proj-1', name: 'Alpha', has_code: false, status: 'active', created_at: 1, archived_at: null },
+        ],
+        selectedProjectId: 'proj-1',
+        draftSessions: [{ sessionId: 'sess-1', label: '草稿会话' }],
+        railSessions: [{ sessionId: 'sess-2', label: '最近会话', title: 'dsh @ node' }],
+        selectedSessionId: 'sess-2',
+      },
+    })
+    const projectRow = shell.get('[data-testid="rail-projects"] [data-project-id="proj-1"]')
+    expect(projectRow.attributes('aria-current')).toBe('page')
+    await projectRow.trigger('click')
+    const draftRow = shell.get('[data-testid="rail-projects"] [data-project-id="__draft__"]')
+    await draftRow.trigger('click')
+    const recentRow = shell.get('[data-testid="rail-recent-sessions"] [data-session-id="sess-2"]')
+    expect(recentRow.attributes('aria-current')).toBe('page')
+    await recentRow.trigger('click')
+    expect(shell.emitted('select-project')).toEqual([['proj-1']])
+    expect(shell.emitted('open-draft-project')).toHaveLength(1)
+    expect(shell.emitted('open-session')).toEqual([['sess-2']])
+  })
+
   it('hides account controls before authentication but still renders the slot', () => {
     const anonymous = mount(PageShell, {
-      props: { active: 'project', authenticated: false, theme: 'dark' },
+      props: { active: 'projects', authenticated: false, theme: 'dark' },
       slots: { default: '<p data-testid="slot-body">页面内容</p>' },
     })
     expect(anonymous.find('#fd-refresh').exists()).toBe(false)

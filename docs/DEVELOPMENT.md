@@ -131,6 +131,16 @@
 - **范围外**：任何协议帧、wire 形状、阶段 0 裁定（节点外联/Hub 不 spawn/权限本机/两套身份）的变更；新功能一概不进本里程碑。
 - **前置风险**：① 纯文件移动会带出大批无意义 diff，提交按拆出文件分组、逐组验门禁；② 100% 覆盖率下搬运不能丢测试，拆完先跑 cov-gate 再谈收尾。
 
+### v0.11.2 前端原型对齐与 E2E 流程测试 ✅ 已完成
+- **核心功能**：把原型2（新信息架构，已落码后删除）落到 Vue——左栏「对话（默认）/ 设备 / 项目」+ 底部「更多」（主题/改密/资源库折叠/退出），删首页假派活框；对话页三列（会话列表/事件流/右常驻信息栏含 diff）、会话头补全（状态·agent@device·cwd·时长·模型只读·停止/释放，`#/chat/<sessionId>` 定位）；设备页合并双列表为行内展开；项目列表常驻左栏、点选直达看板全幅、未归入项目显待归档对话；并用 `browse`（`@opencode/browser`）真实浏览器跑六条 E2E 流程（登录落对话、项目直选、设备展开、新建会话+停止/释放、hash 直达、空状态接入）；对齐验收后删除两版原型并停 8004 静态服务。
+- **子任务预估**：8 个（壳与导航重构、对话页对齐、设备页合并、项目左栏直选+看板全幅、设置降级、browse E2E、缺陷池 P3 卸载路径、删原型收尾）
+- **依赖**：v0.11.1 内部解耦；原型单文件（落码后删除）
+- **版本类型**：patch
+- **版本号**：v0.11.2
+- **缺陷池 bug**：1 个（node 缺卸载路径：无 uninstall.sh/ps1、页面无卸载入口、Hub 无删除设备接口（P3）——已由 planner 逐条写入 `.mdflow/milestones/v0.11.2-前端原型对齐与E2E.md` 的 `## Bugs` 表，并在规划时从缺陷池删行）
+- **范围外**：后端接口/协议、阶段 0 裁定变更；任务模板、插件扩展点、阶段 2/3/4 能力，全部留后续里程碑。
+- **前置风险**：① `App.vue` 被多子任务认领，依赖顺序见里程碑文档「设计核对点」文件认领自查；② `browse status` 当前 `not installed`，E2E 子任务须先 `browse install` 并冒烟本地页；③ 流④（新建会话真对话）需真 ACP agent 在线，无环境时诚实 SKIP，不编造 PASS。
+
 ## 发布流程
 
 - **唯一 workflow**：`.github/workflows/release.yml` 从 `origin/main` 复制后按当前
@@ -165,6 +175,11 @@
    与 user 级服务注册（Linux systemd user / macOS LaunchAgent / Windows
    `schtasks /sc onlogon`）。`FDNODE_HOME` 可覆盖安装目录。Hub 不提供任何
    入站端口，设备全程主动外联；脚本不直连 GitHub。
+- **一键卸载脚本**：与安装镜像，Hub 以 `GET /uninstall.sh` / `GET /uninstall.ps1`
+   提供（编译期嵌入 `scripts/uninstall.*`），接入页按平台显示可复制命令。
+   先停服务（Linux systemd user / macOS LaunchAgent / Windows 登录任务）再删
+   `~/.fdnode`（或 `FDNODE_HOME` 的父目录）；只清本机文件，不删 Hub 设备记录。
+   根目录守卫拒绝 `/`、盘符根、用户主目录本身与相对路径。
 - **范围裁剪**：安装脚本是 Hub 提供的小段文本，不作为 Release 附件单独上传，
    不从 `origin/main` 继承对应附件。容器镜像由唯一 workflow 构建并推送到 GHCR，
   供自托管部署直接拉取。

@@ -697,6 +697,15 @@ export async function cancelSession(sessionId: string): Promise<void> {
   ensureAuthedResponse(response, { notFoundMessage: SESSION_NOT_FOUND_MESSAGE })
 }
 
+/** Release a session on the Hub; the conversation row closes server-side. */
+export async function closeSession(sessionId: string): Promise<void> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/close`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  ensureAuthedResponse(response, { notFoundMessage: SESSION_NOT_FOUND_MESSAGE })
+}
+
 /**
  * Stage 1 reads and writes. Every failure carries the Hub's `error` body when
  * present, so a 409 reason reaches the page verbatim instead of `HTTP 409`.
@@ -721,40 +730,10 @@ async function writeStage1Response<T>(response: Response): Promise<T> {
   return (await response.json()) as T
 }
 
-/**
- * One home row, exactly as the Hub aggregates it (`GET /api/home`):
- * `project_id` is the stored project id (never null on the wire) and there is
- * no last-action/wait/failure derivation server-side yet — the home page
- * renders only fields the Hub actually sends.
- */
-export interface HomeCardView {
-  session_id: string
-  project_id: string
-  title: string
-  prompt: string
-  done_when_description: string
-  needs_human_acceptance: boolean
-  state: string
-  updated_at: number
-}
-
-/** One aggregated read for the home page; the server owns the state filter. */
-export interface HomeView {
-  pending: HomeCardView[]
-  running: HomeCardView[]
-  review: HomeCardView[]
-  recent: HomeCardView[]
-}
-
 export async function fetchProjects(): Promise<ProjectView[]> {
   const response = await fetch('/api/projects', { credentials: 'same-origin' })
   const payload = await readStage1Response<{ projects: ProjectView[] }>(response, '未找到项目')
   return payload.projects
-}
-
-export async function fetchHome(): Promise<HomeView> {
-  const response = await fetch('/api/home', { credentials: 'same-origin' })
-  return readStage1Response<HomeView>(response, '未找到首页数据')
 }
 
 export async function fetchBindings(projectId: string): Promise<BindingView[]> {
@@ -1412,14 +1391,6 @@ export async function createProjectRepo(projectId: string): Promise<ProjectRepoV
   return writeStage1Response<ProjectRepoView>(response)
 }
 
-export async function deleteProjectRepo(projectId: string): Promise<void> {
-  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/repo`, {
-    method: 'DELETE',
-    credentials: 'same-origin',
-  })
-  await requireDeleteSuccess(response, '仓库尚未创建')
-}
-
 export async function fetchCredentials(projectId: string): Promise<RepoCredentialView[]> {
   const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/credentials`, {
     credentials: 'same-origin',
@@ -1463,22 +1434,6 @@ export async function createRemote(projectId: string, request: CreateRemoteReque
     body: JSON.stringify(request),
   })
   return writeStage1Response<RemoteView>(response)
-}
-
-export async function deleteRemote(remoteId: string): Promise<void> {
-  const response = await fetch(`/api/remotes/${encodeURIComponent(remoteId)}`, {
-    method: 'DELETE',
-    credentials: 'same-origin',
-  })
-  await requireDeleteSuccess(response, '远程不存在')
-}
-
-export async function fetchRemote(remoteId: string): Promise<SyncResultView> {
-  const response = await fetch(`/api/remotes/${encodeURIComponent(remoteId)}/fetch`, {
-    method: 'POST',
-    credentials: 'same-origin',
-  })
-  return writeStage1Response<SyncResultView>(response)
 }
 
 export async function pushRemote(remoteId: string, branchName: string, headSha: string): Promise<SyncResultView> {

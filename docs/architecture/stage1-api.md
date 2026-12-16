@@ -22,13 +22,10 @@ Shared task fields: `done_when_criteria` (machine-checkable track), `done_when_d
 | POST | `/api/sessions` | `{"agent_id","project_id"?,"node_id"?,"cwd"?,"profile_id"?}` | `200` `{"session_id","accepted":true}` | `401`, `404` no matching agent scan / closed live socket, `500` |
 | POST | `/api/sessions/{session_id}/promote` | `{"done_when_criteria"?:[string],"done_when_description":string,"needs_human_acceptance"?}` | `200` | `400` blank description, `401`, `404`, `409` no project, `500` |
 | POST | `/api/sessions/{session_id}/demote` | - | `200` | `401`, `404`, `409` state not `pending`/`review`, `500` |
-| GET | `/api/home` | - | `200` `HomePayload` | `401`, `500` |
 
 `ProjectPayload`: `project_id`, `name`, `has_code`, `status`, `created_at`, `archived_at`.
 `TaskPayload`: `task_id`, `project_id`, `title`, `prompt`, `done_when_criteria`, `done_when_description`, `allowed_node_ids_json`, `allowed_agent_ids_json`, `needs_human_acceptance`, `state`, `failure_reason`, `created_at`, `updated_at`.
 `ExecutionPayload`: `execution_id`, `task_id`, `project_id`, `node_id`, `agent_id`, `state`, `reason`, `output_json`, `created_at`, `started_at`, `finished_at`.
-`HomePayload`: `pending`, `running`, `review`, `recent`, each an array of `HomeTaskView` (`session_id`, `project_id`, `title`, `prompt`, `done_when_description`, `needs_human_acceptance`, `state`, `updated_at`). `pending` lists `pending` sessions, `running` lists `queued`/`running`, `review` lists `review`, and `recent` holds at most 20 sessions whose `state` is `NULL`; empty groups are `[]`.
-
 `POST /api/sessions` selects an agent scan by `agent_id` (and optional `node_id`), falls back to the scan's `cwd` when the request `cwd` is absent or blank, stores the optional `project_id`, creates the session with `state = NULL`, and queues `SessionNew` to the selected node's live socket. If the frame cannot be queued the new row is deleted; a cleanup failure is reported as `500`, so a failed create never leaves an orphan session in the list.
 
 `POST /api/sessions/{session_id}/promote` requires a non-blank `done_when_description` and a session already filed into a project (otherwise `409`). It writes `done_when_criteria` (JSON array text), `done_when_description`, `needs_human_acceptance` (requested value or `true` when no criteria are supplied) and `state = pending` in one storage statement.

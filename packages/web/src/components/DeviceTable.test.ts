@@ -347,6 +347,13 @@ describe('DeviceTable settings rows', () => {
     expect(wrapper.find('input.fd-input').exists()).toBe(false)
   })
 
+  it('seeds the rename draft with the node id when no display name exists', async () => {
+    const wrapper = mountTable([{ ...baseDevice, node_id: 'node-unnamed', display_name: '' }])
+    const rename = wrapper.findAll('tbody tr button').find((button) => button.text() === '改名')
+    await rename?.trigger('click')
+    expect(wrapper.get<HTMLInputElement>('input.fd-input').element.value).toBe('node-unnamed')
+  })
+
   it('disables editing while another rename is in flight and shows rename feedback', () => {
     const wrapper = mountTable([baseDevice], {
       renamingNodeId: 'node-a',

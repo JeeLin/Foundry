@@ -25,9 +25,19 @@ import { LOADING_TEXT } from '../text'
 
 interface Props {
   section?: SettingsSection
+  /** Devices page hides the section tabs; the rail owns navigation now. */
+  hideSectionNav?: boolean
 }
 
-const props = withDefaults(defineProps<Props>(), { section: 'device' })
+const props = withDefaults(defineProps<Props>(), { section: 'device', hideSectionNav: false })
+
+/** Resource library folds only on the devices page (v0.11.2); direct mounts stay expanded. */
+const libraryOpen = ref(props.section !== 'library' || !props.hideSectionNav)
+watch(() => props.section, (section) => {
+  if (props.hideSectionNav && section === 'library') {
+    libraryOpen.value = false
+  }
+})
 
 const emit = defineEmits<{
   (event: 'change-section', section: SettingsSection): void
@@ -608,6 +618,7 @@ async function onDeleteProfile(profile: ProfileView): Promise<void> {
   >
     <div class="fd-settings__layout">
       <nav
+        v-if="!props.hideSectionNav"
         class="fd-settings__nav"
         aria-label="设置分区"
       >
@@ -643,6 +654,16 @@ async function onDeleteProfile(profile: ProfileView): Promise<void> {
           class="fd-settings__content"
           data-state="settings-library"
         >
+          <button
+            class="fd-button fd-button--quiet"
+            type="button"
+            data-field="toggle-library"
+            :aria-expanded="libraryOpen ? 'true' : 'false'"
+            @click="libraryOpen = !libraryOpen"
+          >
+            {{ libraryOpen ? '收起资源库' : '展开资源库' }}
+          </button>
+          <div v-if="libraryOpen">
           <slot name="library">
             <section class="fd-card fd-settings__resource-card">
               <div class="fd-card__head fd-settings__card-head">
@@ -927,6 +948,7 @@ async function onDeleteProfile(profile: ProfileView): Promise<void> {
               </div>
             </section>
           </slot>
+          </div>
         </section>
       </div>
     </div>

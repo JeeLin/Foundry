@@ -71,6 +71,6 @@ pub use self::probe::{
 pub(crate) use self::probe::{path_env, sanitized_environment};
 pub use self::wire::{
     build_hello, connect, heartbeat_frame, hub_config_path, hub_url, hub_url_from, join_frame,
-    load_hub_config, parse_hello_ack, parse_join_ack, perform_join, run_node_session,
-    save_hub_config, send_heartbeat_loop, wait_for_hello_ack, HubConfig,
+    load_hub_config, normalize_hub_ws_url, parse_hello_ack, parse_join_ack, perform_join,
+    run_node_session, save_hub_config, send_heartbeat_loop, wait_for_hello_ack, HubConfig,
 };

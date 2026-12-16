@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-17
+
+### Added
+
+- Browser-driven E2E checks (`bun scripts/e2e-browse/run.mjs --base <URL>`) cover login landing, left-rail project navigation, inline device/agent inspection, conversation controls, and hash deep links. Flows report PASS/SKIP/FAIL honestly and never bake an IP or port into the script.
+- Node uninstall scripts (`scripts/uninstall.sh`, `scripts/uninstall.ps1`) and Hub-served `/uninstall.sh` / `/uninstall.ps1` routes mirror the install paths; the join page explains that local uninstall does not delete the Hub device record.
+
+### Changed
+
+- Frontend information architecture now follows the approved prototype v2: persistent conversation/device/project navigation, three-column conversation workspace with a persistent right rail, inline device cards with agent states, and left-rail project selection opening a full-width five-state board.
+- `fdnode join` normalizes page-origin URLs to the `/ws` endpoint and emits readable progress logs through connect, join acknowledgement, handshake, and device ID.
+- Removed unused backend endpoints (`/api/home`, repo delete, remote delete/patch/fetch) and the obsolete home-page frontend implementation.
+- Version bumped to 0.11.2; Rust workspace and web package versions match.
+
+### Fixed
+
+- Join no longer hangs when a page URL without `/ws` is copied into `fdnode join`, and it reports a concrete device ID on success.
+- Projects without a code area no longer leak code-area 404 errors ("project not found") into the task board.
+- Node version comparison no longer treats `0.10.x` as outdated by using floating-point semantics.
+- Restored 100% line, branch, function, and statement coverage on the frontend after prototype alignment.
+
+### Removed
+
+- Both prototype directories (`docs/design-prototype/`, `docs/design-prototype-v2/`) after alignment acceptance; the temporary static server on port 8004 is stopped.
+
 ## [0.11.1] - 2026-12-16
 
 ### Changed

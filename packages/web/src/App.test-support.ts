@@ -1,7 +1,7 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, expect, vi } from 'vitest'
 import App from './App.vue'
-import HomePage from './components/HomePage.vue'
+import ConversationWorkspace from './components/ConversationWorkspace.vue'
 import SettingsPage from './components/SettingsPage.vue'
 import type { AgentView, SessionState } from './api'
 import { REPO_NOT_CREATED_MESSAGE, TASK_NO_BRANCH_MESSAGE } from './api'
@@ -35,9 +35,9 @@ vi.mock('./api', async () => {
     logout: vi.fn(),
     changePassword: vi.fn(),
     fetchDevices: vi.fn(),
-    fetchHome: vi.fn(),
     promoteSession: vi.fn(),
     demoteSession: vi.fn(),
+    closeSession: vi.fn(),
     fetchAgents: vi.fn(),
     fetchTokens: vi.fn(),
     fetchProjectRepo: vi.fn(),
@@ -84,9 +84,9 @@ export const mockedSetup = vi.mocked(api.setup)
 export const mockedLogout = vi.mocked(api.logout)
 export const mockedChangePassword = vi.mocked(api.changePassword)
 export const mockedFetch = vi.mocked(api.fetchDevices)
-export const mockedFetchHome = vi.mocked(api.fetchHome)
 export const mockedPromoteSession = vi.mocked(api.promoteSession)
 export const mockedDemoteSession = vi.mocked(api.demoteSession)
+export const mockedCloseSession = vi.mocked(api.closeSession)
 export const mockedFetchAgents = vi.mocked(api.fetchAgents)
 export const mockedFetchTokens = vi.mocked(api.fetchTokens)
 export const mockedFetchProjects = vi.mocked(api.fetchProjects)
@@ -167,7 +167,7 @@ export async function submitAuthCredentials(options: SubmitOptions): Promise<Vue
   if (options.expectedAlert !== undefined) {
     await vi.waitFor(() => expect(wrapper.get('[data-testid="login-error"]').text()).toBe(options.expectedAlert))
   } else {
-    await vi.waitFor(() => expect(wrapper.findComponent(HomePage).exists()).toBe(true))
+    await vi.waitFor(() => expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true))
   }
   // The project page paints before the session list lands; assertions on
   // conversation sessions need the trailing read to settle.
@@ -199,10 +199,10 @@ export async function showSettings(
   view: SettingsView = 'panel',
 ): Promise<void> {
   const vm = appVm(wrapper)
-  vm.activePage = 'settings'
+  vm.activePage = 'devices'
   vm.settingsSection = section
   vm.settingsView = view
-  window.location.hash = '#/settings'
+  window.location.hash = '#/devices'
   // Wait for the actual render target, not just for the state mutation to be
   // assigned: a leaked project hash must fail here instead of later.
   await vi.waitFor(() => expect(wrapper.findComponent(SettingsPage).exists()).toBe(true))
@@ -293,7 +293,6 @@ export function resetApiStubs(): void {
   mockedLogout.mockResolvedValue(undefined)
   mockedChangePassword.mockResolvedValue(undefined)
   mockedFetch.mockResolvedValue([])
-  mockedFetchHome.mockResolvedValue({ pending: [], running: [], review: [], recent: [] })
   mockedFetchAgents.mockResolvedValue([])
   mockedFetchTokens.mockResolvedValue([])
   mockedFetchProjects.mockResolvedValue([])
@@ -430,12 +429,12 @@ export function registerAppTestReset(): void {
     mockedLogout.mockReset()
     mockedChangePassword.mockReset()
     mockedFetch.mockReset()
-    mockedFetchHome.mockReset()
-    mockedFetchHome.mockResolvedValue({ pending: [], running: [], review: [], recent: [] })
     mockedPromoteSession.mockReset()
     mockedPromoteSession.mockResolvedValue(undefined)
     mockedDemoteSession.mockReset()
     mockedDemoteSession.mockResolvedValue(undefined)
+    mockedCloseSession.mockReset()
+    mockedCloseSession.mockResolvedValue(undefined)
     mockedFetchAgents.mockReset()
     mockedFetchTokens.mockReset()
     mockedFetchProjects.mockReset()

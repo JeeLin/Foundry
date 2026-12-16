@@ -4,6 +4,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import {
   assignTask,
   cancelSession,
+  closeSession,
   changePassword,
   createProject,
   createSession,
@@ -14,7 +15,6 @@ import {
   fetchAgents,
   fetchBindings,
   fetchDevices,
-  fetchHome,
   fetchExecutions,
   fetchProfiles,
   fetchProjects,
@@ -34,15 +34,12 @@ import {
   demoteSession,
   fetchProjectRepo,
   createProjectRepo,
-  deleteProjectRepo,
   fetchCredentials,
   createCredential,
   deleteCredential,
   requeueOutbox,
   fetchRemotes,
   createRemote,
-  deleteRemote,
-  fetchRemote,
   pushRemote,
   fetchOutbox,
   fetchTaskDiff,
@@ -410,55 +407,6 @@ describe('fetchDevices', () => {
   it('throws a readable error on server failure', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })))
     await expect(fetchDevices()).rejects.toThrow('HTTP 500')
-  })
-})
-
-describe('fetchHome', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
-  it('returns the home buckets from /api/home', async () => {
-    // Fields mirror http.rs HomeTaskView / api.ts HomeCardView exactly:
-    // session_id, project_id, title, prompt, done_when_description,
-    // needs_human_acceptance, state, updated_at — no invented fields.
-    const home = {
-      pending: [{
-        session_id: 'sess-1', project_id: 'proj-1', title: '整理账单',
-        prompt: '整理本月账单并归档', done_when_description: '账单已归档',
-        needs_human_acceptance: true, state: 'pending',
-        updated_at: 1_800_000_000_000,
-      }],
-      running: [],
-      review: [],
-      recent: [{
-        session_id: 'sess-2', project_id: 'proj-1', title: '旧会话',
-        prompt: '回顾上月账单', done_when_description: '已汇总',
-        needs_human_acceptance: false, state: 'done',
-        updated_at: 1_800_000_000_000,
-      }],
-    }
-    const fetchMock = vi.fn(async () => ({
-      ok: true, status: 200, json: async () => home,
-    }))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(fetchHome()).resolves.toEqual(home)
-    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/home')
-    expect((fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit).toEqual({
-      credentials: 'same-origin',
-    })
-  })
-
-  it('maps home read failures to readable errors', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 401 })))
-    await expect(fetchHome()).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
-
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404 })))
-    await expect(fetchHome()).rejects.toThrow('未找到首页数据')
-
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })))
-    await expect(fetchHome()).rejects.toThrow('HTTP 500')
   })
 })
 
@@ -1127,7 +1075,22 @@ describe('session transport', () => {
     expect(request.body).toBeUndefined()
   })
 
+  it('closes a session without a body', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ closed: true }) }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(closeSession('sess/1')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls.at(0)?.at(0)).toBe('/api/sessions/sess%2F1/close')
+    const request = (fetchMock.mock.calls.at(0)?.at(1) ?? {}) as RequestInit
+    expect(request.method).toBe('POST')
+    expect(request.credentials).toBe('same-origin')
+    expect(request.body).toBeUndefined()
+  })
+
   it.each([
+    { name: 'close 401', call: () => closeSession('sess-1'), message: SESSION_EXPIRED_MESSAGE, status: 401 },
+    { name: 'close 404', call: () => closeSession('sess-1'), message: SESSION_NOT_FOUND_MESSAGE, status: 404 },
+    { name: 'close 5xx', call: () => closeSession('sess-1'), message: 'HTTP 500', status: 500 },
     { name: 'create 401', call: () => createSession('agent-a', 'node-1', '/work'), message: SESSION_EXPIRED_MESSAGE, status: 401 },
     { name: 'create 404', call: () => createSession('agent-a', 'node-1', '/work'), message: '未找到该 agent', status: 404 },
     { name: 'create 5xx', call: () => createSession('agent-a', 'node-1', '/work'), message: 'HTTP 500', status: 500 },
@@ -1361,21 +1324,6 @@ describe('code area transport', () => {
     expectPostRequest(fetchMock, '/api/projects/proj-1/repo', JSON.stringify({}))
   })
 
-  it('deletes the repo and a remote with same-origin DELETE requests', async () => {
-    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(deleteProjectRepo('proj-1')).resolves.toBeUndefined()
-    await expect(deleteRemote('remote-1')).resolves.toBeUndefined()
-    expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
-      '/api/projects/proj-1/repo',
-      '/api/remotes/remote-1',
-    ])
-    for (const call of fetchMock.mock.calls) {
-      expect((call.at(1) ?? {}) as RequestInit).toEqual({ method: 'DELETE', credentials: 'same-origin' })
-    }
-  })
-
   it('deletes a credential with a same-origin DELETE request', async () => {
     const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
@@ -1405,13 +1353,6 @@ describe('code area transport', () => {
     })
   })
 
-  it('maps a delete 401 to session expiry', async () => {
-    const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
-    vi.stubGlobal('fetch', fetchMock)
-    await expect(deleteProjectRepo('proj-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
-    await expect(deleteRemote('remote-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
-  })
-
   it('posts a credential and returns its metadata row', async () => {
     const fetchMock = vi.fn(async () => ({ ok: true, status: 201, json: async () => credentialRow }))
     vi.stubGlobal('fetch', fetchMock)
@@ -1432,15 +1373,13 @@ describe('code area transport', () => {
     expectPostRequest(fetchMock, '/api/projects/proj-1/remotes', JSON.stringify(request))
   })
 
-  it('posts fetch without a body and push with branch and head', async () => {
+  it('posts push with branch and head', async () => {
     const queued = { outbox_id: 'outbox-9', state: 'pending' }
     const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => queued }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(fetchRemote('remote-1')).resolves.toEqual(queued)
     await expect(pushRemote('remote-1', 'fd/task-1', 'head1')).resolves.toEqual(queued)
-    expectNoBodyPostRequest(fetchMock, '/api/remotes/remote-1/fetch')
-    const pushCall = fetchMock.mock.calls.at(1)
+    const pushCall = fetchMock.mock.calls.at(0)
     expect(pushCall?.at(0)).toBe('/api/remotes/remote-1/push')
     expect((pushCall?.at(1) ?? {}) as RequestInit).toEqual({
       method: 'POST',
@@ -1454,7 +1393,6 @@ describe('code area transport', () => {
     const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }))
     vi.stubGlobal('fetch', fetchMock)
     await expect(createProjectRepo('proj-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
-    await expect(deleteProjectRepo('proj-1')).rejects.toThrow(SESSION_EXPIRED_MESSAGE)
   })
 
   it('encodes ids in every code-area path', async () => {
@@ -1463,11 +1401,9 @@ describe('code area transport', () => {
 
     await fetchProjectRepo('proj/a')
     await fetchTaskDiff('proj/a', 'task/a')
-    await fetchRemote('remote/a')
     expect(fetchMock.mock.calls.map((call) => call.at(0))).toEqual([
       '/api/projects/proj%2Fa/repo',
       '/api/projects/proj%2Fa/tasks/task%2Fa/diff',
-      '/api/remotes/remote%2Fa/fetch',
     ])
   })
 })

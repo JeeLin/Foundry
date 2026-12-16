@@ -2,7 +2,7 @@
 
 use futures_util::SinkExt;
 use identity::KeyPair;
-use node::{build_hello, hub_url_from, wait_for_hello_ack, NodeError};
+use node::{build_hello, hub_url_from, normalize_hub_ws_url, wait_for_hello_ack, NodeError};
 use protocol::Command;
 use std::path::Path;
 use std::path::PathBuf;
@@ -109,15 +109,24 @@ async fn run_key_join(
     token: &str,
 ) -> Result<(), NodeError> {
     let capabilities = node_capabilities();
-    let mut stream = connect(hub).await?;
+    let hub_ws = normalize_hub_ws_url(hub)?;
+    eprintln!("fdnode: 正在连接 Hub {hub_ws}");
+    let mut stream = connect(&hub_ws).await?;
+    eprintln!("fdnode: Hub 已连接，正在发送 join 请求");
     perform_join(&mut stream, token, Duration::from_secs(5)).await?;
+    eprintln!("fdnode: join 已确认，正在完成设备握手");
     send_hello_and_wait_ack(&mut stream, key_pair, &capabilities).await?;
     save_hub_config(
         path,
         &HubConfig {
-            hub_url: hub.to_owned(),
+            hub_url: hub_ws.clone(),
         },
-    )
+    )?;
+    eprintln!(
+        "fdnode: 接入成功，设备 ID {}",
+        identity::node_id(&key_pair.public_key())
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -546,8 +555,9 @@ mod tests {
         let url = listener_url(&listener).await;
         let hub = tokio::spawn(fake_hub_join(listener));
         let token = "join-token";
+        let page_url = url.strip_suffix("/ws").unwrap_or(&url).to_owned();
 
-        run_key_join(&key_pair, &tmp.key_path(), &url, token)
+        run_key_join(&key_pair, &tmp.key_path(), &page_url, token)
             .await
             .expect("join and hello complete");
 
@@ -563,7 +573,7 @@ mod tests {
         assert_eq!(
             load_hub_config(&tmp.key_path()).expect("saved config"),
             Some(HubConfig {
-                hub_url: url.clone()
+                hub_url: format!("{url}/ws")
             })
         );
     }
@@ -640,6 +650,28 @@ mod tests {
         assert_eq!(protocol::CAPABILITY_ACP, "acp");
         assert_eq!(protocol::CAPABILITY_UPDATE, "update");
         assert_eq!(protocol::CAPABILITY_TASK, "task");
+    }
+
+    #[test]
+    fn normalize_hub_ws_url_accepts_page_origins_and_adds_ws_path() {
+        assert_eq!(
+            normalize_hub_ws_url("http://43.143.25.7:3002").expect("http origin"),
+            "ws://43.143.25.7:3002/ws"
+        );
+        assert_eq!(
+            normalize_hub_ws_url("https://hub.example:8443/").expect("https origin"),
+            "wss://hub.example:8443/ws"
+        );
+        assert_eq!(
+            normalize_hub_ws_url("ws://hub.example:8080/ws").expect("ws url"),
+            "ws://hub.example:8080/ws"
+        );
+        assert_eq!(
+            normalize_hub_ws_url(" wss://hub.example/ws ").expect("trimmed wss url"),
+            "wss://hub.example/ws"
+        );
+        assert!(normalize_hub_ws_url("").is_err());
+        assert!(normalize_hub_ws_url("ftp://hub.example").is_err());
     }
 
     #[test]

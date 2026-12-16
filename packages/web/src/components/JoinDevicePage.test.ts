@@ -36,6 +36,20 @@ describe('JoinDevicePage', () => {
     expect(wrapper.find('[data-join-install-windows]').exists()).toBe(false)
   })
 
+  it('keeps installer URLs on the HTTP origin when the Hub URL carries the /ws path', () => {
+    const wrapper = mount(JoinDevicePage, {
+      props: { ...baseProps, hubUrl: 'ws://43.143.25.7:3002/ws', feedback: 'plain-token' },
+    })
+    expect(wrapper.get('[data-join-command]').text()).toBe(
+      'fdnode join --hub ws://43.143.25.7:3002/ws --token plain-token',
+    )
+    expect(wrapper.get('[data-join-install-command]').text()).toBe(
+      'curl -fsSL "http://43.143.25.7:3002/install.sh" | bash -s -- --hub "http://43.143.25.7:3002"',
+    )
+    expect(wrapper.get('[data-join-prompt]').text()).toContain('ws://43.143.25.7:3002/ws')
+    expect(wrapper.get('[data-join-prompt]').text()).toContain('http://43.143.25.7:3002/install.sh')
+  })
+
   it('renders the one-time token into the join command exactly once while feedback is present', async () => {
     const wrapper = mount(JoinDevicePage, { props: baseProps })
     expect(wrapper.find('[data-join-token-generated]').exists()).toBe(false)
@@ -87,9 +101,8 @@ describe('JoinDevicePage', () => {
     expect(wrapper.get('[data-install-platform-windows]').attributes('aria-pressed')).toBe('true')
     expect(wrapper.get('[data-install-platform-unix]').attributes('aria-pressed')).toBe('false')
     expect(wrapper.get('[data-join-install-command]').text()).toBe(
-      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443"',
+      'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443" -Token plain-token',
     )
-    expect(wrapper.get('[data-join-install-command]').text()).not.toContain('plain-token')
 
     await wrapper.get('[data-install-platform-unix]').trigger('click')
     expect(wrapper.get('[data-join-install-command]').text()).toContain('/install.sh')
@@ -115,6 +128,44 @@ describe('JoinDevicePage', () => {
       + '完成后只回报：设备 ID、是否在线、是否发现 agent。不要保存令牌。',
     )
     expect(wrapper.get('[data-join-copied="prompt"]').text()).toBe('已复制')
+  })
+
+  it('follows the platform toggle in the agent prompt and never fabricates a token', async () => {
+    const wrapper = mount(JoinDevicePage, {
+      props: { ...baseProps, hubUrl: 'wss://hub.example:8443' },
+    })
+    // No one-time token yet: the join step must not present `<token>` as runnable.
+    let prompt = wrapper.get('[data-join-prompt]').text()
+    expect(prompt).toContain('install.sh')
+    expect(prompt).not.toContain('--token <token>')
+    expect(prompt).toContain('页面生成一次性令牌后')
+
+    await wrapper.get('[data-install-platform-windows]').trigger('click')
+    prompt = wrapper.get('[data-join-prompt]').text()
+    expect(prompt).toContain('install.ps1')
+    expect(prompt).not.toContain('<token>')
+    expect(prompt).toContain('页面生成一次性令牌后')
+    expect(prompt).not.toContain('install.sh')
+    expect(prompt).toContain('不要保存令牌')
+  })
+
+  it('shows an uninstall command that only clears local files', async () => {
+    const writeText = withClipboard(async () => {})
+    const wrapper = mount(JoinDevicePage, {
+      props: { ...baseProps, hubUrl: 'wss://hub.example:8443' },
+    })
+    const card = wrapper.get('[data-join-uninstall-command]')
+    expect(card.text()).toContain('/uninstall.sh')
+    expect(wrapper.text()).toContain('不删 Hub 设备记录')
+
+    await wrapper.get('[data-join-copy-uninstall]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('curl -fsSL "https://hub.example:8443/uninstall.sh" | bash -s')
+    expect(wrapper.get('[data-join-copied="uninstall"]').text()).toBe('已复制')
+
+    await wrapper.get('[data-install-platform-windows]').trigger('click')
+    expect(wrapper.get('[data-join-uninstall-command]').text()).toContain('/uninstall.ps1')
+    expect(wrapper.get('[data-join-uninstall-command]').text()).toContain('Uninstall-Fdnode')
   })
 
   it('tracks the installer copy independently from the join command', async () => {
@@ -162,7 +213,7 @@ describe('JoinDevicePage', () => {
     const wrapper = mount(JoinDevicePage, {
       props: { ...baseProps, hubUrl: 'wss://hub.example:8443' },
     })
-    const expectedWindows = 'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443"'
+    const expectedWindows = 'irm "https://hub.example:8443/install.ps1" | iex; Install-Fdnode -Hub "https://hub.example:8443" -Token <token>'
     await wrapper.get('[data-install-platform-windows]').trigger('click')
     expect(wrapper.get('[data-join-install-command]').text()).toBe(expectedWindows)
 

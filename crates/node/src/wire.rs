@@ -46,6 +46,34 @@ pub fn build_hello(
     })
 }
 
+/// Normalise a Hub URL supplied by the page or an installer to a WebSocket
+/// endpoint. Page origins may be `http(s)://...` or already `ws(s)://...`,
+/// and may or may not carry `/ws`; the Hub only serves `/ws` (Vite proxies
+/// the same path in dev). Keeping the rewrite here makes `join` work from a
+/// copied page URL instead of hanging on a plain origin.
+pub fn normalize_hub_ws_url(input: &str) -> Result<String, NodeError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(NodeError::Address("hub URL must not be empty".to_owned()));
+    }
+    let without_path = trimmed
+        .strip_prefix("ws://")
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| NodeError::Address(format!("invalid hub URL {trimmed}")))?;
+    let authority = without_path.split('/').next().unwrap_or(without_path);
+    if authority.is_empty() {
+        return Err(NodeError::Address(format!("invalid hub URL {trimmed}")));
+    }
+    let scheme = if trimmed.starts_with("https://") || trimmed.starts_with("wss://") {
+        "wss"
+    } else {
+        "ws"
+    };
+    Ok(format!("{scheme}://{authority}/ws"))
+}
+
 /// Build a WebSocket URL from a `host:port` bind address.
 pub fn hub_url(bind: &str) -> Result<String, NodeError> {
     let addr: std::net::SocketAddr = bind
@@ -56,11 +84,11 @@ pub fn hub_url(bind: &str) -> Result<String, NodeError> {
         // address. From this host, the Hub is reachable on its loopback
         // equivalent; keep the port unchanged.
         if addr.is_ipv4() {
-            return Ok(format!("ws://127.0.0.1:{}", addr.port()));
+            return normalize_hub_ws_url(&format!("ws://127.0.0.1:{}", addr.port()));
         }
-        return Ok(format!("ws://[::1]:{}", addr.port()));
+        return normalize_hub_ws_url(&format!("ws://[::1]:{}", addr.port()));
     }
-    Ok(format!("ws://{bind}"))
+    normalize_hub_ws_url(&format!("ws://{bind}"))
 }
 
 /// Resolve the hub URL from a `FDHUB_BIND`-style lookup, falling back to the
@@ -826,15 +854,18 @@ mod tests {
     #[test]
     fn hub_url_validates_bind_address() {
         let url = hub_url("127.0.0.1:8080").expect("valid url");
-        assert_eq!(url, "ws://127.0.0.1:8080");
-        assert_eq!(hub_url("[::1]:9000").expect("ipv6 url"), "ws://[::1]:9000");
+        assert_eq!(url, "ws://127.0.0.1:8080/ws");
+        assert_eq!(
+            hub_url("[::1]:9000").expect("ipv6 url"),
+            "ws://[::1]:9000/ws"
+        );
         assert_eq!(
             hub_url("0.0.0.0:8080").expect("ipv4 wildcard"),
-            "ws://127.0.0.1:8080"
+            "ws://127.0.0.1:8080/ws"
         );
         assert_eq!(
             hub_url("[::]:8080").expect("ipv6 wildcard"),
-            "ws://[::1]:8080"
+            "ws://[::1]:8080/ws"
         );
         let error = hub_url("not-an-address").expect_err("invalid bind");
         assert!(error.to_string().contains("invalid hub bind"));
@@ -842,14 +873,14 @@ mod tests {
     #[test]
     fn hub_url_from_uses_env_bind() {
         let url = hub_url_from(|_| Ok("127.0.0.1:9001".to_owned())).expect("env bind url");
-        assert_eq!(url, "ws://127.0.0.1:9001");
+        assert_eq!(url, "ws://127.0.0.1:9001/ws");
         let url = hub_url_from(|_| Ok("0.0.0.0:9001".to_owned())).expect("wildcard env bind url");
-        assert_eq!(url, "ws://127.0.0.1:9001");
+        assert_eq!(url, "ws://127.0.0.1:9001/ws");
     }
     #[test]
     fn hub_url_from_defaults_when_env_is_absent() {
         let url = hub_url_from(|_| Err(std::env::VarError::NotPresent)).expect("default url");
-        assert_eq!(url, "ws://127.0.0.1:8080");
+        assert_eq!(url, "ws://127.0.0.1:8080/ws");
     }
     #[test]
     fn hub_url_from_reports_non_unicode_env_value() {
@@ -859,6 +890,20 @@ mod tests {
             .to_string()
             .contains("invalid FDHUB_BIND environment value"));
     }
+    #[test]
+    fn normalize_hub_ws_url_rejects_empty_and_unknown_schemes() {
+        assert_eq!(
+            normalize_hub_ws_url("http://127.0.0.1:8080").expect("http origin"),
+            "ws://127.0.0.1:8080/ws"
+        );
+        assert_eq!(
+            normalize_hub_ws_url("wss://hub.example:8443/ws").expect("wss url"),
+            "wss://hub.example:8443/ws"
+        );
+        assert!(normalize_hub_ws_url("").is_err());
+        assert!(normalize_hub_ws_url("ftp://hub.example").is_err());
+    }
+
     #[test]
     fn heartbeat_frame_round_trips_as_signed_command() {
         let key_pair = KeyPair::generate();

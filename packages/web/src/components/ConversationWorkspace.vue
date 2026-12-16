@@ -6,6 +6,16 @@ import { copyText } from '../clipboard'
 import ToolCallCard from './ToolCallCard.vue'
 import TracePanel from './TracePanel.vue'
 
+export interface SessionMeta {
+  sessionId: string
+  agentId: string
+  nodeId: string
+  createdAt: number
+  updatedAt: number
+  durationLabel: string
+  stateLabel: string
+}
+
 interface Props {
   /** Absent = no session picked yet, so the workspace shows the empty guide. */
   sessionId?: string
@@ -16,6 +26,12 @@ interface Props {
    * `title` so the complete fingerprint stays reachable (L180).
    */
   sessionFullLabel?: string
+  /** Header metadata from the shell; absent fields render as `—`/omitted, never invented. */
+  sessionMeta?: SessionMeta
+  sessionCwd?: string
+  sessionModel?: string
+  imageCapable?: boolean
+  changedFiles?: string[]
   events: ConversationEvent[]
   loading: boolean
   error?: string
@@ -39,6 +55,11 @@ const props = withDefaults(defineProps<Props>(), {
   sessionId: undefined,
   sessionLabel: undefined,
   sessionFullLabel: undefined,
+  sessionMeta: undefined,
+  sessionCwd: undefined,
+  sessionModel: undefined,
+  imageCapable: false,
+  changedFiles: () => [],
   error: undefined,
   sendable: false,
   draft: '',
@@ -53,6 +74,7 @@ const emit = defineEmits<{
   (event: 'browse-agents'): void
   (event: 'send', text: string): void
   (event: 'cancel'): void
+  (event: 'close'): void
   (event: 'update:draft', text: string): void
   (event: 'promote'): void
   (event: 'rescan-agent', nodeId: string): void
@@ -61,6 +83,20 @@ const emit = defineEmits<{
 }>()
 
 const composing = ref(false)
+/** Two-step close confirmation: the first click arms, the second emits. */
+const closeConfirming = ref(false)
+watch(() => props.sessionId, () => {
+  closeConfirming.value = false
+})
+
+function onCloseClick(): void {
+  if (!closeConfirming.value) {
+    closeConfirming.value = true
+    return
+  }
+  closeConfirming.value = false
+  emit('close')
+}
 const canSend = computed(() => props.sendable && props.draft.trim() !== '')
 const view = ref<'conversation' | 'trace'>('conversation')
 
@@ -171,10 +207,31 @@ function requestRescan(): void {
         {{ props.sessionLabel ?? props.sessionId }}
       </p>
       <p
+        v-if="props.sessionMeta"
+        class="fd-conversation__meta"
+        data-field="session-meta"
+      >
+        <span>{{ props.sessionMeta.stateLabel }}</span>
+        <span>{{ props.sessionMeta.agentId }} @ {{ props.sessionMeta.nodeId }}</span>
+        <span v-if="props.sessionCwd">cwd {{ props.sessionCwd }}</span>
+        <span>已运行 {{ props.sessionMeta.durationLabel }}</span>
+        <span v-if="props.sessionModel">模型 {{ props.sessionModel }}（只读）</span>
+      </p>
+      <button
+        v-if="props.sessionId"
+        class="fd-button fd-button--quiet"
+        type="button"
+        data-action="close-session"
+        :data-confirming="closeConfirming ? 'true' : undefined"
+        @click="onCloseClick"
+      >
+        {{ closeConfirming ? '确认释放？' : '释放' }}
+      </button>
+      <p
         v-else
         class="fd-state-line"
       >
-        还没有选择会话
+        请先选择一个会话
       </p>
       <div
         v-if="props.sessionId"
@@ -312,6 +369,18 @@ function requestRescan(): void {
           </li>
         </ol>
 
+        <div
+          v-if="props.changedFiles && props.changedFiles.length > 0"
+          class="fd-conversation__changed"
+          data-field="changed-files"
+        >
+          <span>改动文件</span>
+          <code
+            v-for="file in props.changedFiles"
+            :key="file"
+          >{{ file }}</code>
+        </div>
+
         <form
           class="fd-conversation__composer"
           data-field="composer"
@@ -350,6 +419,15 @@ function requestRescan(): void {
               请先选择一个会话
             </p>
             <button
+              v-if="props.imageCapable"
+              class="fd-button fd-button--quiet"
+              type="button"
+              data-action="attach-image"
+              :disabled="!props.sendable"
+            >
+              + 图片
+            </button>
+            <button
               class="fd-button fd-button--quiet"
               type="button"
               data-action="cancel"
@@ -377,45 +455,84 @@ function requestRescan(): void {
 
     <div
       v-else
-      class="fd-conversation__empty-guide"
+      class="fd-conversation__empty-workspace"
       data-state="no-session"
     >
-      <span class="fd-conversation__empty-guide-text">还没有会话。选择左侧会话，或新建一个开始对话。</span>
-      <p
-        v-if="props.noUsableAgent"
-        class="fd-error"
-        role="alert"
-        data-field="no-usable-agent"
+      <div class="fd-conversation__empty-eventstream">
+        <div
+          class="fd-conversation__empty-card"
+          data-field="empty-steps"
+        >
+          <h3>{{ props.noUsableAgent ? '还没有设备，先接入一台' : '还没有会话' }}</h3>
+          <p>接入后，这台机器上的 agent 会自动出现在左侧会话列表，点一下就能聊，不用先建项目、也不用背 bin 路径。</p>
+          <ol class="fd-conversation__empty-steps">
+            <li>01 生成一次性令牌</li>
+            <li>02 在机器上跑一条命令</li>
+            <li>03 回来选中可用 agent 并开始对话</li>
+          </ol>
+          <p
+            v-if="props.noUsableAgent"
+            class="fd-error"
+            role="alert"
+            data-field="no-usable-agent"
+          >{{ NO_USABLE_AGENT_MESSAGE }}</p>
+          <button
+            class="fd-button fd-button--primary"
+            type="button"
+            data-empty-browse
+            :disabled="props.noUsableAgent"
+            @click="emit('browse-agents')"
+          >去接入第一台设备 →</button>
+          <button
+            class="fd-button fd-button--quiet"
+            type="button"
+            data-action="new-session"
+            :disabled="props.noUsableAgent"
+            @click="emit('new-session')"
+          >新建会话</button>
+          <button
+            v-if="props.noUsableAgent && props.rescanNodeId"
+            class="fd-button fd-button--quiet"
+            type="button"
+            data-action="rescan-agent"
+            @click="requestRescan"
+          >重新扫描</button>
+        </div>
+      </div>
+      <form
+        class="fd-conversation__composer"
+        data-field="composer"
+        @submit.prevent="submit"
       >
-        {{ NO_USABLE_AGENT_MESSAGE }}
-      </p>
-      <button
-        class="fd-button fd-button--primary"
-        type="button"
-        data-action="new-session"
-        :disabled="props.noUsableAgent"
-        @click="emit('new-session')"
-      >
-        新建会话
-      </button>
-      <button
-        class="fd-button fd-button--quiet"
-        type="button"
-        data-empty-browse
-        :disabled="props.noUsableAgent"
-        @click="emit('browse-agents')"
-      >
-        去设备概览
-      </button>
-      <button
-        v-if="props.noUsableAgent && props.rescanNodeId"
-        class="fd-button fd-button--quiet"
-        type="button"
-        data-action="rescan-agent"
-        @click="requestRescan"
-      >
-        重新扫描
-      </button>
+        <label
+          class="fd-visually-hidden"
+          for="fd-conversation-empty-input"
+        >发送给 agent 的消息</label>
+        <textarea
+          id="fd-conversation-empty-input"
+          class="fd-conversation__input"
+          rows="3"
+          placeholder="选中会话后继续聊…（Enter 发送 · Shift+Enter 换行）"
+          :value="props.draft"
+          disabled
+          data-field="draft"
+        />
+        <div class="fd-conversation__actions">
+          <p class="fd-state-line">请先选择一个会话</p>
+          <button
+            class="fd-button fd-button--quiet"
+            type="button"
+            data-action="cancel"
+            disabled
+          >停止</button>
+          <button
+            class="fd-button fd-button--primary"
+            type="submit"
+            data-action="send"
+            disabled
+          >发送 ↵</button>
+        </div>
+      </form>
     </div>
   </section>
 </template>

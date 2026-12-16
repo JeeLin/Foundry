@@ -13,6 +13,7 @@ import {
   createSession,
   createTask,
   createToken,
+  closeSession,
   demoteSession,
   EXTERNAL_ACCESS_WARNING,
   fetchAgentSessions,
@@ -21,7 +22,6 @@ import {
   fetchCredentials,
   fetchDevices,
   fetchExecutions,
-  fetchProfiles,
   fetchOutbox,
   fetchProjectRepo,
   fetchProjects,
@@ -58,7 +58,6 @@ import {
   type DiffView,
   type ExecutionView,
   type OutboxEntryView,
-  type ProfileView,
   type ProjectRepoView,
   type ProjectView,
   type RemoteView,
@@ -73,7 +72,6 @@ import {
 import JoinDevicePage from './components/JoinDevicePage.vue'
 import DeviceOverview from './components/DeviceOverview.vue'
 import AgentDetail from './components/AgentDetail.vue'
-import AgentTable from './components/AgentTable.vue'
 import BrandMark from './components/BrandMark.vue'
 import PageShell from './components/PageShell.vue'
 import ConversationWorkspace from './components/ConversationWorkspace.vue'
@@ -83,7 +81,7 @@ import SessionImportDialog from './components/SessionImportDialog.vue'
 import TaskDetail from './components/TaskDetail.vue'
 import { RESCAN_ERROR_PREFIX, RESCAN_LOADING_TEXT, RESCAN_SUBMITTED_TEXT } from './text'
 import type { DeviceView } from './device-status'
-import { PAGE_LABELS, PAGE_SHORTCUTS, pageFromHash, pageHash, type PageKey } from './page-key'
+import { PAGE_LABELS, PAGE_SHORTCUTS, chatHash, pageFromHash, pageHash, projectHash, projectIdFromHash, sessionIdFromHash, type PageKey } from './page-key'
 import type { Theme } from './theme'
 import { applyTheme, loadTheme, resolveTheme, saveTheme } from './theme'
 import {
@@ -95,8 +93,6 @@ import {
 import LoginPanel, { type AuthMode } from './components/LoginPanel.vue'
 import PasswordForm from './components/PasswordForm.vue'
 import SettingsPage from './components/SettingsPage.vue'
-import HomePage from './components/HomePage.vue'
-import { useAppHome } from './use-app-home'
 import { useAppSettings } from './use-app-settings'
 import { syncFeedback } from './code-area'
 import { AGENT_STATE_PRESENTATION, hasUsableAgent, isAgentUsable, NO_USABLE_AGENT_MESSAGE } from './agent-state'
@@ -148,16 +144,8 @@ const taskDiffError = ref<string | undefined>(undefined)
 const selectedProjectId = ref<string | null>(null)
 const selectedTaskId = ref<string | null>(null)
 const activePage = ref<PageKey>(pageFromHash(window.location.hash))
-/** Independent conversation view; not a PageKey and not reflected in the URL. */
+/** Legacy conversation overlay flag; kept false by the chat page (URL owns deep links). */
 const conversationOpen = ref(false)
-const {
-  view: homeView,
-  loading: homeLoading,
-  error: homeError,
-  feedback: homeFeedback,
-  loadHome,
-  submitDraft,
-} = useAppHome()
 const {
   section: settingsSection,
   view: settingsView,
@@ -214,8 +202,6 @@ const hasPermissionRequest = computed(() =>
 const newSessionAgentId = ref('')
 const newSessionNodeId = ref('')
 const newSessionCwd = ref('')
-const newSessionProfileId = ref('')
-const profileOptions = ref<ProfileView[]>([])
 const newSessionError = ref<string | undefined>(undefined)
 const newSessionBusy = ref(false)
 /** Import dialog state is session-scoped and resets with the signed-in state. */
@@ -252,7 +238,7 @@ const generatedToken = ref<string | undefined>(undefined)
 /** Current Hub origin with the WebSocket scheme chosen by the page protocol. */
 const hubUrl = computed(() => {
   const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
-  return `${scheme}://${window.location.host}`
+  return `${scheme}://${window.location.host}/ws`
 })
 
 const projectPageSelectedId = computed(() => selectedProjectId.value ?? undefined)
@@ -319,6 +305,7 @@ function clearSessionState(): void {
   sessionEpoch += 1
   resetSlot(deviceLoad)
   resetSlot(agentLoad)
+  resetSlot(sessionLoad)
   externalAccess.value = false
   projects.value = []
   bindings.value = []
@@ -341,7 +328,7 @@ function clearSessionState(): void {
   selectedProjectId.value = null
   selectedTaskId.value = null
   taskActionError.value = undefined
-  activePage.value = 'home'
+  activePage.value = 'chat'
   conversationOpen.value = false
   backToDevices()
   resetTokenState()
@@ -386,12 +373,13 @@ async function withInFlight<T>(
   error: Ref<string | undefined>,
   fetch: () => Promise<T>,
   onSuccess: (value: T) => void,
+  errorPrefix = '',
 ): Promise<void> {
   if (slot.current) {
     await slot.current
     return
   }
-  const pending = withLoader(loading, error, '', fetch, onSuccess)
+  const pending = withLoader(loading, error, errorPrefix, fetch, onSuccess)
   slot.current = pending
   await pending
   if (slot.current === pending) {
@@ -460,6 +448,7 @@ async function withLoader<T>(
 
 const deviceLoad: LoadSlot = { current: undefined }
 const agentLoad: LoadSlot = { current: undefined }
+const sessionLoad: LoadSlot = { current: undefined }
 
 function loadDevices(): Promise<void> {
   return withInFlight(deviceLoad, loading, deviceError, fetchDevices, (value) => {
@@ -510,11 +499,15 @@ async function loadProjects(): Promise<void> {
 /** Repository rows are read together with tasks so the code area never lags. */
 async function loadCodeArea(): Promise<void> {
   const projectId = selectedProjectId.value
-  if (projectId === null) {
+  const project = projects.value.find((item) => item.project_id === projectId)
+  // Code-area endpoints are provisioned only for has_code projects; a plain
+  // project must show a clean board instead of a 404 from those endpoints.
+  if (projectId === null || project?.has_code !== true) {
     repo.value = null
     remotes.value = []
     credentials.value = []
     outbox.value = []
+    codeAreaError.value = undefined
     return
   }
   await withLoader(
@@ -902,15 +895,9 @@ async function retry(taskId: string): Promise<void> {
  * inside `fetchSessions`, so the page reports no session instead of guessing.
  */
 async function loadSessions(): Promise<void> {
-  await withLoader(
-    sessionsLoading,
-    sessionError,
-    '读取会话失败：',
-    fetchSessions,
-    (value) => {
-      sessions.value = value
-    },
-  )
+  await withInFlight(sessionLoad, sessionsLoading, sessionError, fetchSessions, (value) => {
+    sessions.value = value
+  }, '读取会话失败：')
 }
 
 const SESSION_EVENT_POLL_MS = 800
@@ -986,7 +973,15 @@ const sessionRows = computed(() =>
     session_id: session.session_id,
     label: `${session.agent_id} @ ${session.node_id.slice(0, 8)}`,
     fullLabel: `${session.agent_id} @ ${session.node_id}`,
+    agentId: session.agent_id,
+    nodeId: session.node_id,
+    createdAt: session.created_at,
+    updatedAt: session.updated_at,
   })),
+)
+
+const selectedSession = computed(() =>
+  sessions.value.find((session) => session.session_id === selectedSessionId.value),
 )
 
 const selectedSessionLabel = computed<string | undefined>(() =>
@@ -997,6 +992,107 @@ const selectedSessionFullLabel = computed<string | undefined>(() =>
   sessionRows.value.find((row) => row.session_id === selectedSessionId.value)?.fullLabel,
 )
 
+/**
+ * Header metadata that survives a reload. The Hub's `SessionView` carries no
+ * live status/mode/model field, so nothing is invented here: duration is the
+ * span between creation and the newest event (or now while open), and the
+ * running state is read from the last rendered event kind.
+ */
+const selectedSessionMeta = computed(() => {
+  const session = selectedSession.value
+  if (session === undefined) {
+    return undefined
+  }
+  const last = selectedSessionEvents.value[selectedSessionEvents.value.length - 1]
+  const endMs = Math.max(session.created_at, last?.fd_finished_at ?? session.updated_at)
+  return {
+    sessionId: session.session_id,
+    agentId: session.agent_id,
+    nodeId: session.node_id,
+    createdAt: session.created_at,
+    updatedAt: session.updated_at,
+    durationLabel: sessionDurationLabel(session.created_at, endMs),
+    stateLabel: last === undefined ? '已打开' : last.kind.toLowerCase().includes('error') ? '有错误' : '进行中',
+  }
+})
+
+/** Sessions not yet promoted are the rail's draft bucket; promotion moves them out. */
+const draftSessions = computed(() =>
+  sessionRows.value.map((session) => ({
+    sessionId: session.session_id,
+    label: session.label,
+    title: session.fullLabel,
+  })),
+)
+
+const railSessions = computed(() => draftSessions.value.slice(0, 3))
+
+function openDraftProject(): void {
+  closeConversation()
+  selectedProjectId.value = null
+  selectedTaskId.value = null
+  activatePage('projects')
+}
+
+/** cwd is not on SessionView; the creation-time value is remembered per session. */
+const sessionCwdById = ref<Record<string, string>>({})
+const selectedSessionCwd = computed(() => {
+  const id = selectedSessionId.value
+  return id === undefined ? undefined : sessionCwdById.value[id]
+})
+
+const sessionModelById = ref<Record<string, string>>({})
+const selectedSessionModel = computed(() => {
+  const id = selectedSessionId.value
+  return id === undefined ? undefined : sessionModelById.value[id]
+})
+
+const selectedSessionImageCapable = computed(() => {
+  const meta = selectedSessionMeta.value
+  if (meta === undefined) {
+    return false
+  }
+  const agent = agents.value.find((item) => item.node_id === meta.nodeId && item.agent_id === meta.agentId)
+  return agent !== undefined && agent.capabilities.includes('prompt/image')
+})
+
+const selectedSessionChangedFiles = computed(() => {
+  // Tool calls carry title/input text only (ToolCallView), so changed files
+  // are the paths named in edit-like calls. Nothing is invented: a call
+  // without a path-like token contributes no file.
+  const files = new Set<string>()
+  for (const event of selectedSessionEvents.value) {
+    const call = event.tool_call
+    if (call === null) {
+      continue
+    }
+    const haystack = `${call.title} ${call.input}`.toLowerCase()
+    if (!haystack.includes('edit') && !haystack.includes('write') && !haystack.includes('patch')) {
+      continue
+    }
+    for (const token of `${call.title} ${call.input}`.split(/[\s"']+/)) {
+      const trimmed = token.trim().replace(/[,;:]+$/, '')
+      if (trimmed.startsWith('/') || (trimmed.includes('/') && trimmed.includes('.'))) {
+        files.add(trimmed)
+      }
+    }
+  }
+  return [...files]
+})
+
+function sessionDurationLabel(startMs: number, endMs: number): string {
+  const seconds = Math.max(0, Math.floor((endMs - startMs) / 1000))
+  if (seconds < 60) {
+    return `${seconds} 秒`
+  }
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) {
+    return `${minutes} 分钟`
+  }
+  const hours = Math.floor(minutes / 60)
+  return `${hours} 小时 ${minutes % 60} 分钟`
+}
+
 async function retrySelectedSession(sessionId: string): Promise<void> {
   if (sessionId === selectedSessionId.value) {
     await loadSessionEvents(sessionId)
@@ -1005,12 +1101,21 @@ async function retrySelectedSession(sessionId: string): Promise<void> {
 
 async function openSession(sessionId: string): Promise<void> {
   if (sessionId === selectedSessionId.value) {
+    // Deep-link entry with the same id still needs the URL folded to the
+    // canonical `#/chat/<id>` form below.
+    if (window.location.hash !== chatHash(sessionId)) {
+      window.location.hash = chatHash(sessionId)
+    }
     return
   }
   stopEventPolling()
   sessionEpoch += 1
   selectedSessionId.value = sessionId
+  rememberedSessionId = sessionId
   conversationOpen.value = true
+  if (window.location.hash !== chatHash(sessionId)) {
+    window.location.hash = chatHash(sessionId)
+  }
   selectedSessionEvents.value = []
   sessionEventsError.value = undefined
   sessionDraft.value = ''
@@ -1113,11 +1218,16 @@ async function createNewSession(): Promise<void> {
   newSessionBusy.value = true
   newSessionError.value = undefined
   await runAuthed(
-    () => createSession(newSessionAgentId.value, newSessionNodeId.value, newSessionCwd.value, ...(newSessionProfileId.value === '' ? [] : [newSessionProfileId.value] as const)),
+    () => createSession(newSessionAgentId.value, newSessionNodeId.value, newSessionCwd.value),
     (error) => {
       newSessionError.value = `新建会话失败：${message(error)}`
     },
     async (created) => {
+      const nodeId = newSessionNodeId.value
+      sessionCwdById.value = { ...sessionCwdById.value, [created.session_id]: newSessionCwd.value }
+      if (nodeId !== '') {
+        rememberCwd(nodeId, newSessionCwd.value)
+      }
       newSessionAgentId.value = ''
       newSessionNodeId.value = ''
       newSessionCwd.value = ''
@@ -1142,20 +1252,6 @@ async function importSessionsFromAgent(): Promise<void> {
   await openImportDialog()
 }
 
-/** Detail-page entry: preselect the current agent and land on the new-session form. */
-async function newSessionFromAgent(): Promise<void> {
-  const agent = selectedAgent.value
-  if (agent === null) {
-    return
-  }
-  newSessionNodeId.value = agent.node_id
-  newSessionAgentId.value = agent.agent_id
-  newSessionError.value = undefined
-  await openNewConversation()
-  // The detail-page entry preselects an agent, so land with the panel open.
-  newSessionPanelOpen.value = true
-}
-
 /** Successful sends keep the draft empty; failures keep it for one-click retry. */
 async function sendSessionPrompt(text: string): Promise<void> {
   const sessionId = selectedSessionId.value
@@ -1171,6 +1267,28 @@ async function sendSessionPrompt(text: string): Promise<void> {
     () => {
       sessionDraft.value = ''
       void loadSessionEvents(sessionId)
+    },
+  )
+}
+
+async function closeSelectedSession(): Promise<void> {
+  const sessionId = selectedSessionId.value
+  if (sessionId === undefined || sessionId === '') {
+    return
+  }
+  sessionSendError.value = undefined
+  await runAuthed(
+    () => closeSession(sessionId),
+    (error) => {
+      sessionSendError.value = `释放失败：${message(error)}`
+    },
+    async () => {
+      await loadSessions()
+      selectedSessionId.value = undefined
+      selectedSessionEvents.value = []
+      sessionDraft.value = ''
+      stopEventPolling()
+      activatePage('chat')
     },
   )
 }
@@ -1305,11 +1423,15 @@ async function toggleAgents(nodeId: string): Promise<void> {
 
 async function refreshWorkspace(): Promise<void> {
   await loadDevices()
-  if (activePage.value === 'home' && !conversationOpen.value) {
-    await loadProjects()
-    await loadHome()
+  if (activePage.value === 'chat') {
+    await loadSessions()
+    await loadAgents()
+    const sessionId = selectedSessionId.value
+    if (sessionId !== undefined && sessionId !== '') {
+      await loadSessionEvents(sessionId)
+    }
   }
-  if (activePage.value === 'project') {
+  if (activePage.value === 'projects') {
     await loadProjects()
     if (selectedProjectId.value !== null) {
       await loadTasks()
@@ -1319,6 +1441,12 @@ async function refreshWorkspace(): Promise<void> {
       if (projectId !== null && taskId !== null) {
         await loadTaskDiff(projectId, taskId)
       }
+    }
+  }
+  if (activePage.value === 'devices') {
+    await loadAgents()
+    if (settingsSection.value === 'library') {
+      await loadTokens()
     }
   }
 }
@@ -1348,21 +1476,34 @@ function closeConversation(): void {
   sessionSendError.value = undefined
 }
 
+/** Last opened session, remembered across page switches so returning to chat restores it. */
+let rememberedSessionId: string | undefined
+
 /** Page-specific reads shared by explicit navigation and URL/history changes. */
 async function loadPageData(page: PageKey): Promise<void> {
+  if (selectedSessionId.value !== undefined && selectedSessionId.value !== '') {
+    rememberedSessionId = selectedSessionId.value
+  }
   closeConversation()
-  if (page === 'home') {
-    await loadProjects()
-    await loadHome()
+  if (page === 'chat') {
+    await loadSessions()
+    await loadAgents()
+    await syncSessionFromHash()
+    const named = sessionIdFromHash(window.location.hash)
+    if (named === undefined && rememberedSessionId !== undefined && selectedSessionId.value !== rememberedSessionId) {
+      if (sessions.value.some((session) => session.session_id === rememberedSessionId)) {
+        await openSession(rememberedSessionId)
+      }
+    }
     return
   }
-  if (page === 'project') {
-    selectedProjectId.value = null
-    selectedTaskId.value = null
+  if (page === 'projects') {
     await loadProjects()
+    await syncProjectFromHash()
     return
   }
-  // Settings owns device, agent, join and library; read what its panels show.
+  // Devices owns the device list, inline agents, the join flow and the
+  // library slot; read what its sections show.
   const section = settingsSection.value
   const keepJoin = section === 'device' && settingsView.value === 'join'
   if (keepJoin) {
@@ -1373,6 +1514,30 @@ async function loadPageData(page: PageKey): Promise<void> {
   await loadDevices()
   await loadAgents()
   await loadTokens()
+}
+
+/** `#/chat/<id>` deep link: land on the named session once the list is known. */
+async function syncSessionFromHash(): Promise<void> {
+  const sessionId = sessionIdFromHash(window.location.hash)
+  if (sessionId === undefined) {
+    return
+  }
+  if (!sessions.value.some((session) => session.session_id === sessionId)) {
+    return
+  }
+  await openSession(sessionId)
+}
+
+/** `#/projects/<id>` deep link: select the named project without a second click. */
+async function syncProjectFromHash(): Promise<void> {
+  const projectId = projectIdFromHash(window.location.hash)
+  if (projectId === undefined) {
+    return
+  }
+  if (!projects.value.some((project) => project.project_id === projectId)) {
+    return
+  }
+  await openProjectTasks(projectId)
 }
 
 async function navigate(page: PageKey): Promise<void> {
@@ -1390,10 +1555,21 @@ async function syncPageFromHash(): Promise<void> {
 function onHashChange(): void {
   const page = pageFromHash(window.location.hash)
   if (page === activePage.value) {
+    void syncDeepLink()
     return
   }
   activePage.value = page
   void loadPageData(page)
+}
+
+/** Same-page deep links (`#/chat/<id>` while already on chat) still switch context. */
+async function syncDeepLink(): Promise<void> {
+  if (activePage.value === 'chat') {
+    await syncSessionFromHash()
+  }
+  if (activePage.value === 'projects') {
+    await syncProjectFromHash()
+  }
 }
 
 async function openProjectTasks(projectId: string): Promise<void> {
@@ -1401,59 +1577,102 @@ async function openProjectTasks(projectId: string): Promise<void> {
   selectedProjectId.value = projectId
   selectedTaskId.value = null
   closeTaskDetail()
-  activatePage('project')
+  // Deep links own the hash here. `activatePage('projects')` would first
+  // rewrite `#/projects/<id>` to `#/projects`, whose hashchange calls back
+  // into this function and ping-pongs until the test runner times out.
+  activePage.value = 'projects'
+  if (window.location.hash !== projectHash(projectId)) {
+    window.location.hash = projectHash(projectId)
+  }
+  // The rail can select a project before the project list has been read on
+  // this page; the board's code area is derived from that list, so load it
+  // here instead of relying on a hashchange round trip.
+  if (projects.value.length === 0) {
+    await loadProjects()
+  }
   await loadBindings(projectId)
   await loadTasks()
   await loadCodeArea()
 }
 
-async function openSettingsAgent(): Promise<void> {
-  openSection('agent')
-  await navigate('settings')
+async function openDevicesAgent(): Promise<void> {
+  openSection('device')
+  await navigate('devices')
 }
 
 async function openSettingsJoin(): Promise<void> {
   openJoin()
-  await navigate('settings')
+  await navigate('devices')
 }
 
 /**
- * Rail search / Cmd+K target (DESIGN.md §2): always lands on the home
- * prompt box, which is the single "start here" surface. The prompt only
- * exists on the home page, so navigate first, then focus after re-render.
+ * Rail search / Cmd+K target: the chat page owns the composer, so land
+ * there and keep the URL canonical; the composer textarea takes focus.
  */
-async function focusHomePrompt(): Promise<void> {
-  closeConversation()
-  await navigate('home')
+async function focusChatComposer(): Promise<void> {
+  // Preserve the open session: `navigate('chat')` -> `loadPageData` ->
+  // `closeConversation()` would clear it and unmount the composer before
+  // focus. Land on chat without tearing the conversation down.
+  const sessionId = selectedSessionId.value
+  const wasChat = activePage.value === 'chat'
+  if (!wasChat) {
+    await navigate('chat')
+  }
+  if (sessionId !== undefined && sessionId !== '' && selectedSessionId.value !== sessionId) {
+    await openSession(sessionId)
+  }
   await nextTick()
-  document.getElementById('fd-home-prompt')?.focus()
+  document.getElementById('fd-conversation-input')?.focus()
+}
+
+async function openLibrary(): Promise<void> {
+  openSection('library')
+  await navigate('devices')
 }
 
 async function openNewConversation(): Promise<void> {
+  // The chat page owns the conversation shell since v0.11.2; land there so
+  // the creation panel is actually mounted regardless of the current page.
+  activePage.value = 'chat'
+  setPageHash('chat')
   selectedSessionId.value = ''
   conversationOpen.value = true
-  // Explicit "new session" entries (rail, home) land on the creation panel.
+  // Explicit "new session" entries land on the creation panel.
   newSessionPanelOpen.value = true
   await loadSessions()
   await loadAgents()
   await nextTick()
 }
 
-/** Home draft: record the filing feedback, then open a fresh conversation. */
-async function openHomeDraft(payload: { prompt: string, projectId: string, profileId?: string }): Promise<void> {
-  submitDraft(payload)
-  selectedSessionId.value = ''
-  sessionDraft.value = payload.prompt
-  newSessionProfileId.value = payload.profileId ?? ''
-  // FD-01: only the prompt draft + profile are seeded; newSessionCwd stays
-  // untouched. Open the panel so the seeded draft can actually be filed.
+async function openAgentChat(agent: AgentView | null): Promise<void> {
+  if (agent === null) {
+    return
+  }
+  newSessionNodeId.value = agent.node_id
+  newSessionAgentId.value = agent.agent_id
+  newSessionError.value = undefined
+  newSessionCwd.value = lastCwdForNode(agent.node_id) ?? newSessionCwd.value
+  await openNewConversation()
   newSessionPanelOpen.value = true
-  conversationOpen.value = true
-  await loadSessions()
-  await loadAgents()
-  profileOptions.value = payload.projectId === ''
-    ? []
-    : await fetchProfiles(payload.projectId).catch(() => [])
+}
+
+function lastCwdForNode(nodeId: string): string | undefined {
+  // The Hub's SessionView carries no cwd, so the last working directory is a
+  // per-device browser preference; a failed read simply leaves the field as-is.
+  try {
+    const value = window.localStorage.getItem(`fd-last-cwd:${nodeId}`)
+    return value === null || value === '' ? undefined : value
+  } catch {
+    return undefined
+  }
+}
+
+function rememberCwd(nodeId: string, cwd: string): void {
+  try {
+    window.localStorage.setItem(`fd-last-cwd:${nodeId}`, cwd)
+  } catch {
+    // Private mode blocks storage; the field value still works for this run.
+  }
 }
 
 const promoteOpen = ref(false)
@@ -1482,7 +1701,6 @@ async function submitPromote(): Promise<void> {
     async () => {
       promoteOpen.value = false
       promoteFeedback.value = '已转为任务'
-      await loadHome()
       await loadProjects()
     },
   )
@@ -1499,7 +1717,6 @@ async function demoteTask(taskId: string): Promise<void> {
       if (selectedProjectId.value !== null) {
         await loadTasks()
       }
-      await loadHome()
     },
   )
 }
@@ -1509,6 +1726,10 @@ function setTheme(next: Theme): void {
   theme.value = next
   applyTheme(next, document.documentElement)
   saveTheme(next, window.localStorage)
+}
+
+async function rescanAll(): Promise<void> {
+  await Promise.all(devices.value.map((device) => rescan(device.node_id)))
 }
 
 async function rescan(nodeId: string, bin?: string, target: 'device' | 'agent' = 'device'): Promise<void> {
@@ -1592,8 +1813,6 @@ async function authenticate(submit: () => Promise<void>) {
     authenticated.value = true
     await loadDevices()
     await loadTokens()
-    // The conversation session list follows the authenticated Hub state.
-    await loadSessions()
     await syncPageFromHash()
   } catch (error) {
     loginError.value = message(error)
@@ -1723,7 +1942,7 @@ function onKeydown(event: KeyboardEvent): void {
       return
     }
     event.preventDefault()
-    void focusHomePrompt()
+    void focusChatComposer()
     return
   }
   // Typing must always reach the field: the shortcuts never steal keystrokes
@@ -1813,29 +2032,26 @@ onBeforeUnmount(() => {
         :theme="theme"
         :refresh-disabled="loading"
         :refresh-busy="loading"
+        :projects="projects"
+        :selected-project-id="selectedProjectId"
+        :draft-sessions="draftSessions"
+        :rail-sessions="railSessions"
+        :selected-session-id="selectedSessionId ?? ''"
         @open-new-session="openNewConversation"
-        @focus-search="focusHomePrompt"
+        @focus-search="focusChatComposer"
+        @open-library="openLibrary"
         @open-help="openHelp"
         @navigate="navigate($event)"
         @refresh="refreshWorkspace"
         @change-password="openPasswordForm = true"
         @logout="onLogout"
         @set-theme="setTheme"
+        @select-project="openProjectTasks"
+        @open-draft-project="openDraftProject"
+        @open-session="openSession"
       >
-        <template v-if="!conversationOpen">
-          <HomePage
-            v-if="activePage === 'home'"
-            :projects="projects"
-            :view="homeView"
-            :loading="homeLoading"
-            :error="homeError"
-            :feedback="homeFeedback"
-            @submit="openHomeDraft"
-            @open-session="openSession($event)"
-            @open-new-session="openNewConversation"
-          />
+        <template v-if="activePage === 'projects'">
           <ProjectPage
-            v-else-if="activePage === 'project'"
             :projects="projects"
             :bindings="bindings"
             :devices="devices"
@@ -1894,9 +2110,11 @@ onBeforeUnmount(() => {
               />
             </template>
           </ProjectPage>
+        </template>
+        <template v-else-if="activePage === 'devices'">
           <SettingsPage
-            v-else-if="activePage === 'settings'"
             :section="settingsSection"
+            :hide-section-nav="true"
             @change-section="(section) => { openSection(section); if (section === 'device') void loadDevices(); if (section === 'agent') void loadAgents(); if (section === 'library') void loadTokens() }"
           >
             <template #device>
@@ -1904,7 +2122,8 @@ onBeforeUnmount(() => {
                 v-if="settingsView === 'join'"
                 class="fd-button fd-button--quiet"
                 type="button"
-                @click="backToDevices"
+                data-action="back-to-devices"
+                @click="backToDevices(); void loadDevices(); void loadAgents()"
               >
                 返回设备列表
               </button>
@@ -1932,7 +2151,7 @@ onBeforeUnmount(() => {
                 @rescan-input="agentDetailBin = $event"
                 @back="backToOverview"
                 @import-session="importSessionsFromAgent"
-                @new-session="newSessionFromAgent"
+                @new-session="openAgentChat(selectedAgent)"
                 @edit-note="editAgentNote"
               />
               <DeviceOverview
@@ -1955,6 +2174,8 @@ onBeforeUnmount(() => {
                 @rescan="rescan($event.nodeId, $event.bin)"
                 @rename="rename($event.nodeId, $event.displayName)"
                 @open-agent="openAgent"
+                @open-agent-chat="openAgentChat"
+                @rescan-all="rescanAll"
                 @open-join="openSettingsJoin"
               />
               <section
@@ -2003,21 +2224,10 @@ onBeforeUnmount(() => {
                 </form>
               </section>
             </template>
-            <template #agent>
-              <AgentTable
-                id="fd-all-agents-panel"
-                :agents="agents"
-                :loading="agentsLoading"
-                :error="agentsError"
-                node-id="所有设备"
-                @retry="() => loadAgents(true)"
-                @rescan="rescan($event.nodeId, $event.bin)"
-              />
-            </template>
           </SettingsPage>
         </template>
         <div
-          v-else
+          v-else-if="activePage === 'chat'"
           class="fd-conversation-page fd-chat-shell"
           :class="{ 'fd-chat-shell--with-permissions': hasPermissionRequest }"
         >
@@ -2082,32 +2292,6 @@ onBeforeUnmount(() => {
                   :data-agent-state="agent.state"
                 >
                   {{ isAgentUsable(agent.state) ? '●' : '○' }} {{ agent.agent_id }} @ {{ agent.node_id }}（{{ AGENT_STATE_PRESENTATION[agent.state].label }}）
-                </option>
-              </select>
-              <label
-                v-if="profileOptions.length > 0"
-                class="fd-label"
-                for="fd-new-session-profile"
-              >
-                环境档（可选）
-              </label>
-              <select
-                v-if="profileOptions.length > 0"
-                id="fd-new-session-profile"
-                v-model="newSessionProfileId"
-                class="fd-input"
-                data-field="new-session-profile"
-                :disabled="newSessionBusy"
-              >
-                <option value="">
-                  不使用环境档
-                </option>
-                <option
-                  v-for="profile in profileOptions"
-                  :key="profile.profile_id"
-                  :value="profile.profile_id"
-                >
-                  {{ profile.name }}
                 </option>
               </select>
               <label
@@ -2214,6 +2398,11 @@ onBeforeUnmount(() => {
               :session-id="selectedSessionId"
               :session-label="selectedSessionLabel"
               :session-full-label="selectedSessionFullLabel"
+              :session-meta="selectedSessionMeta"
+              :session-cwd="selectedSessionCwd"
+              :session-model="selectedSessionModel"
+              :image-capable="selectedSessionImageCapable"
+              :changed-files="selectedSessionChangedFiles"
               :events="selectedSessionEvents"
               :loading="sessionEventsLoading"
               :error="sessionEventsError"
@@ -2223,10 +2412,11 @@ onBeforeUnmount(() => {
               :no-usable-agent="noUsableAgent"
               :rescan-node-id="firstUnavailableNodeId"
               @retry="retrySelectedSession($event)"
-              @browse-agents="openSettingsAgent"
+              @browse-agents="openDevicesAgent"
               @rescan-agent="rescan($event)"
               @send="sendSessionPrompt"
               @cancel="cancelSessionPrompt"
+              @close="closeSelectedSession"
               @update:draft="sessionDraft = $event"
               @promote="promoteOpen = true"
               @new-session="newSessionPanelOpen = true"
@@ -2302,10 +2492,63 @@ onBeforeUnmount(() => {
             </p>
           </section>
           <aside
-            v-if="hasPermissionRequest"
-            class="fd-chat-shell__permissions"
+            class="fd-chat-shell__info"
+            data-field="session-info-rail"
           >
-            <PermissionPanel :events="selectedSessionEvents" />
+            <section class="fd-chat-shell__info-block">
+              <h3>会话信息</h3>
+              <dl v-if="selectedSessionMeta">
+                <dt>agent @ 设备</dt>
+                <dd>{{ selectedSessionMeta.agentId }} @ {{ selectedSessionMeta.nodeId }}</dd>
+                <dt>状态</dt>
+                <dd>{{ selectedSessionMeta.stateLabel }}</dd>
+                <dt>时长</dt>
+                <dd>{{ selectedSessionMeta.durationLabel }}</dd>
+              </dl>
+              <p v-else>还没有选择会话。</p>
+            </section>
+            <section class="fd-chat-shell__info-block">
+              <h3>改动文件 <span>{{ selectedSessionChangedFiles.length }} 个文件</span></h3>
+              <ul v-if="selectedSessionChangedFiles.length > 0">
+                <li
+                  v-for="file in selectedSessionChangedFiles"
+                  :key="file"
+                >
+                  {{ file }}
+                </li>
+              </ul>
+              <p v-else>
+                暂无改动记录
+              </p>
+            </section>
+            <section class="fd-chat-shell__permissions">
+              <h3>权限请求 <span>本机应答</span></h3>
+              <p>写类操作需在设备上确认；权限只在运行 agent 的那台设备上应答，Hub 只显示「挂起中」，不会远程批准。</p>
+              <PermissionPanel
+                v-if="hasPermissionRequest"
+                :events="selectedSessionEvents"
+              />
+              <p
+                v-else
+                class="fd-hint"
+              >暂无权限请求记录</p>
+            </section>
+            <section class="fd-chat-shell__info-block">
+              <h3>聊完之后</h3>
+              <p v-if="selectedSessionMeta === undefined">选中会话后，可把对话连同验收说明存成项目任务。</p>
+              <p v-else>把这次对话连同验收说明存成项目任务，之后按任务复盘。</p>
+            </section>
+            <section class="fd-chat-shell__info-block">
+              <h3>转为任务</h3>
+              <button
+                class="fd-button fd-button--quiet"
+                type="button"
+                data-action="promote-from-rail"
+                @click="promoteOpen = true"
+              >
+                转为任务
+              </button>
+            </section>
           </aside>
         </div>
         <p
@@ -2363,7 +2606,7 @@ onBeforeUnmount(() => {
           <dd>{{ shortcut.label }}</dd>
         </template>
         <dt>⌘K</dt>
-        <dd>跳到首页派活框</dd>
+        <dd>跳到对话输入框</dd>
         <dt>?</dt>
         <dd>打开本面板</dd>
         <dt>Esc</dt>

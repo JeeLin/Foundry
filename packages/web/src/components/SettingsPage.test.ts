@@ -197,7 +197,8 @@ describe('SettingsPage sections', () => {
       slots: { library: '<p>自定义资源区</p>' },
     })
     mounted.push(wrapper)
-    expect(wrapper.get('[data-state="settings-library"]').text()).toBe('自定义资源区')
+    expect(wrapper.get('[data-state="settings-library"]').text()).toContain('收起资源库')
+    expect(wrapper.get('[data-state="settings-library"]').text()).toContain('自定义资源区')
     expect(wrapper.find('.fd-settings__resource-card').exists()).toBe(false)
   })
 })

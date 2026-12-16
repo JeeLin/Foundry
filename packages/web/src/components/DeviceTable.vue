@@ -5,27 +5,13 @@ import { DEVICE_STATUS_OFFLINE, DEVICE_STATUS_ONLINE, type DeviceView } from '..
 import type { AgentView } from '../api'
 import { AGENT_STATE_PRESENTATION } from '../agent-state'
 import { MISSING_VALUE, VERSION_NOT_REPORTED } from '../tool-call'
-import { LOADING_TEXT } from '../text'
+import { DEVICE_READ_ERROR_PREFIX, LOADING_TEXT } from '../text'
+import { UPDATE_PHASE_PRESENTATION } from '../update-phase'
 
 const STATUS_PRESENTATION = {
   [DEVICE_STATUS_ONLINE]: { label: '在线', className: 'fd-status--online' },
   [DEVICE_STATUS_OFFLINE]: { label: '离线', className: 'fd-status--offline' },
 } as const
-
-const IDLE_UPDATE_PHASE = { label: '', className: '' }
-
-/** Discrete stages only: no fabricated percentages or animated progress. */
-const UPDATE_PHASE_PRESENTATION: Readonly<Record<string, { label: string, className: string }>> = {
-  requested: { label: '检查更新中', className: 'fd-update-phase--active' },
-  downloading: { label: '下载中', className: 'fd-update-phase--active' },
-  verifying: { label: '校验中', className: 'fd-update-phase--active' },
-  replacing: { label: '替换中', className: 'fd-update-phase--active' },
-  committed: { label: '已是最新', className: 'fd-update-phase--committed' },
-  rolling_back: { label: '回滚中', className: 'fd-update-phase--rollback' },
-  rolled_back: { label: '已回滚', className: 'fd-update-phase--rollback' },
-  failed: { label: '更新失败', className: 'fd-update-phase--error' },
-  error: { label: '错误', className: 'fd-update-phase--error' },
-}
 
 function compareVersion(left: string, right: string): number {
   const parse = (value: string) => {
@@ -49,7 +35,7 @@ function versionPresentation(version?: string): { label: string, className: stri
 
 function updatePhasePresentation(phase?: string): { label: string, className: string } {
   if (phase === undefined || phase === 'idle') {
-    return IDLE_UPDATE_PHASE
+    return { label: '', className: '' }
   }
   return UPDATE_PHASE_PRESENTATION[phase]
     ?? { label: `未知阶段：${phase}`, className: 'fd-update-phase--unknown' }
@@ -192,7 +178,7 @@ const tagsByNode = computed(() => {
         class="fd-error"
         role="alert"
       >
-        读取设备失败：{{ error }}
+        {{ DEVICE_READ_ERROR_PREFIX }}{{ error }}
       </p>
       <button
         class="fd-button fd-button--quiet"
@@ -354,6 +340,7 @@ const tagsByNode = computed(() => {
                   class="fd-button fd-button--quiet"
                   type="button"
                   :disabled="props.renamingNodeId !== null"
+                  data-device-rename
                   @click="startRename(device)"
                 >
                   改名

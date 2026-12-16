@@ -79,6 +79,8 @@ const CONTENT_TYPE_PLAIN: &str = "text/plain; charset=utf-8";
 /// external fetch. Any edit to `scripts/install.{sh,ps1}` is picked up at rebuild.
 const INSTALL_SH_SCRIPT: &str = include_str!("../../../scripts/install.sh");
 const INSTALL_PS1_SCRIPT: &str = include_str!("../../../scripts/install.ps1");
+const UNINSTALL_SH_SCRIPT: &str = include_str!("../../../scripts/uninstall.sh");
+const UNINSTALL_PS1_SCRIPT: &str = include_str!("../../../scripts/uninstall.ps1");
 /// Anonymous endpoints share the router with WebSocket upgrades, so the
 /// explicit cap protects them instead of disabling body limits globally.
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -131,7 +133,6 @@ const SESSION_PROMOTE_INVALID: &str = "只有对话状态的会话可以转为�
 const SESSION_CWD_REQUIRED: &str = "创建会话必须指定工作目录 cwd";
 const TASK_PROMPT_MISSING: &str = "任务缺少 prompt";
 const TASK_DONE_WHEN_MISSING: &str = "任务缺少完成标准描述";
-const HOME_RECENT_LIMIT: usize = 20;
 /// Result of reading the system clock, injected by tests through [`AppState`].
 type ClockResult = Result<i64, protocol::ClockError>;
 
@@ -583,26 +584,6 @@ struct PromoteSessionRequest {
     needs_human_acceptance: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct HomePayload {
-    pending: Vec<HomeTaskView>,
-    running: Vec<HomeTaskView>,
-    review: Vec<HomeTaskView>,
-    recent: Vec<HomeTaskView>,
-}
-
-#[derive(Debug, Serialize)]
-struct HomeTaskView {
-    session_id: String,
-    project_id: String,
-    title: String,
-    prompt: String,
-    done_when_description: String,
-    needs_human_acceptance: bool,
-    state: String,
-    updated_at: i64,
-}
-
 #[derive(Debug, Deserialize)]
 struct NewSessionRequest {
     #[serde(default)]
@@ -714,7 +695,6 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         )
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/import", post(import_session))
-        .route("/api/home", get(home))
         .route(
             "/api/sessions/{session_id}/events",
             get(list_session_events),
@@ -726,7 +706,9 @@ fn router_with_web_source(state: AppState, web: WebSource) -> Router {
         .route("/api/sessions/{session_id}/close", post(close_session))
         .route("/api/node-binary", get(node_binary))
         .route("/install.sh", get(install_sh))
-        .route("/install.ps1", get(install_ps1));
+        .route("/install.ps1", get(install_ps1))
+        .route("/uninstall.sh", get(uninstall_sh))
+        .route("/uninstall.ps1", get(uninstall_ps1));
     for path in WS_PATHS {
         router = router.route(path, get(websocket_or_page));
     }
@@ -818,6 +800,24 @@ async fn install_sh() -> Response {
     (
         [(http::header::CONTENT_TYPE, CONTENT_TYPE_PLAIN)],
         INSTALL_SH_SCRIPT,
+    )
+        .into_response()
+}
+
+/// Serve the Unix uninstaller from the Hub itself; mirror of [`install_sh`].
+async fn uninstall_sh() -> Response {
+    (
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_PLAIN)],
+        UNINSTALL_SH_SCRIPT,
+    )
+        .into_response()
+}
+
+/// Windows counterpart of [`uninstall_sh`], used by the `irm ... | iex` command.
+async fn uninstall_ps1() -> Response {
+    (
+        [(http::header::CONTENT_TYPE, CONTENT_TYPE_PLAIN)],
+        UNINSTALL_PS1_SCRIPT,
     )
         .into_response()
 }
@@ -1887,8 +1887,8 @@ fn visible_device(state: &AppState, now: i64, node_id: &str) -> Result<(), HttpE
 }
 
 /// Shared Option-fallback projection for task-shaped payloads: the single
-/// place Session Option fields become display strings, so task_payload and
-/// home_task_view cannot drift apart (4a F1).
+/// place Session Option fields become display strings, so task_payload stays
+/// the only task projection (4a F1).
 struct TaskCore {
     project_id: String,
     title: String,
@@ -2598,66 +2598,6 @@ async fn list_sessions(
         storage_error,
     ));
     Json(SessionListView { sessions: views }).into_response()
-}
-
-fn home_task_view(session: Session) -> HomeTaskView {
-    let core = task_core(&session);
-    HomeTaskView {
-        session_id: session.session_id,
-        project_id: core.project_id,
-        title: core.title,
-        prompt: core.prompt,
-        done_when_description: core.done_when_description,
-        needs_human_acceptance: core.needs_human_acceptance,
-        state: core.state,
-        updated_at: core.updated_at,
-    }
-}
-
-/// One round trip for the three task columns and the conversation tail. An
-/// empty column is a normal empty state, never a 404 or a 500.
-async fn home(
-    State((state, _, _)): State<(AppState, HtmlSource, AssetSource)>,
-    cookies: Cookies,
-) -> Response {
-    let now = now_or_return!(&state);
-    if let Err(response) = require_session(&state, &cookies, now) {
-        return *response;
-    }
-    let grouped = http_try!(with_storage(
-        state.storage.lock(),
-        |storage| -> Result<_, StorageError> {
-            let pending =
-                storage.list_sessions_by_state(&[protocol::vocabulary::TASK_STATE_PENDING])?;
-            let running = storage.list_sessions_by_state(&[
-                protocol::vocabulary::TASK_STATE_QUEUED,
-                protocol::vocabulary::TASK_STATE_RUNNING,
-            ])?;
-            let review =
-                storage.list_sessions_by_state(&[protocol::vocabulary::TASK_STATE_REVIEW])?;
-            let mut recent = storage
-                .list_sessions()?
-                .into_iter()
-                .filter(|session| session.state.is_none())
-                .collect::<Vec<_>>();
-            // list_sessions is created_at ASC (oldest first); the home
-            // "recent" column must keep the newest HOME_RECENT_LIMIT
-            // conversations. Reverse, truncate, then restore ASC order.
-            recent.reverse();
-            recent.truncate(HOME_RECENT_LIMIT);
-            recent.reverse();
-            Ok((pending, running, review, recent))
-        },
-        storage_error,
-    ));
-    let (pending, running, review, recent) = grouped;
-    Json(HomePayload {
-        pending: pending.into_iter().map(home_task_view).collect(),
-        running: running.into_iter().map(home_task_view).collect(),
-        review: review.into_iter().map(home_task_view).collect(),
-        recent: recent.into_iter().map(home_task_view).collect(),
-    })
-    .into_response()
 }
 
 /// File a conversation into a project and turn it into a pending task. The

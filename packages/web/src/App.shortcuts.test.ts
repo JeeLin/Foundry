@@ -1,5 +1,7 @@
 import {
   registerAppTestReset,
+  mockedFetchSessionEvents,
+  mockedFetchSessions,
   mockedLogout,
   showSettings,
   login,
@@ -9,9 +11,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 
-import DeviceTable from './components/DeviceTable.vue'
 import ProjectPage from './components/ProjectPage.vue'
-import HomePage from './components/HomePage.vue'
+import ConversationWorkspace from './components/ConversationWorkspace.vue'
 import SettingsPage from './components/SettingsPage.vue'
 import LoginPanel from './components/LoginPanel.vue'
 
@@ -40,14 +41,14 @@ describe('App', () => {
     }
 
     await press('g')
-    await press('s')
-    expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
+    await press('d')
+    expect(wrapper.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
     expect(wrapper.findComponent(SettingsPage).exists()).toBe(true)
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(true)
+    expect(wrapper.find('[data-page="device-overview"]').exists()).toBe(true)
 
     await press('g')
     await press('p')
-    expect(wrapper.get('#fd-nav-project').attributes('aria-current')).toBe('page')
+    expect(wrapper.get('#fd-nav-projects').attributes('aria-current')).toBe('page')
     expect(wrapper.findComponent(ProjectPage).exists()).toBe(true)
 
     await press('?')
@@ -60,7 +61,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="shortcut-help"]').exists()).toBe(false)
   })
 
-  it('jumps to the home prompt with Cmd+K and from the rail search box', async () => {
+  it('jumps to the chat composer with Cmd+K and from the rail search box', async () => {
     // Detached mounts never take focus in happy-dom; attach so the prompt
     // box can actually become document.activeElement.
     const wrapper = mount(App, { attachTo: document.body })
@@ -68,26 +69,34 @@ describe('App', () => {
     await flushPromises()
     await wrapper.get('#fd-password').setValue('secret')
     await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.findComponent(HomePage).exists()).toBe(true))
+    await vi.waitFor(() => expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true))
     await flushPromises()
     await showSettings(wrapper)
-    expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
+    expect(wrapper.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
 
+    // Open a session so the composer (and its textarea) actually renders.
+    mockedFetchSessions.mockResolvedValue([
+      { session_id: 'sess-1', node_id: 'mac-mini', agent_id: 'dsh', created_at: 1, updated_at: 2 },
+    ])
+    mockedFetchSessionEvents.mockResolvedValue([])
+    await (wrapper.vm as unknown as { loadSessions(): Promise<void> }).loadSessions()
+    await (wrapper.vm as unknown as { openSession(id: string): Promise<void> }).openSession('sess-1')
+    await flushPromises()
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }))
     await flushPromises()
-    expect(wrapper.get('#fd-nav-home').attributes('aria-current')).toBe('page')
-    expect(wrapper.findComponent(HomePage).exists()).toBe(true)
-    expect(document.activeElement?.id).toBe('fd-home-prompt')
+    expect(wrapper.get('#fd-nav-chat').attributes('aria-current')).toBe('page')
+    expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true)
+    expect(document.activeElement?.id).toBe('fd-conversation-input')
 
-    await wrapper.get('#fd-nav-settings').trigger('click')
+    await wrapper.get('#fd-nav-devices').trigger('click')
     await flushPromises()
-    expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
+    expect(wrapper.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
 
     const search = wrapper.get('#fd-rail-search')
     await search.trigger('click')
     await flushPromises()
-    expect(wrapper.get('#fd-nav-home').attributes('aria-current')).toBe('page')
-    expect(document.activeElement?.id).toBe('fd-home-prompt')
+    expect(wrapper.get('#fd-nav-chat').attributes('aria-current')).toBe('page')
+    expect(document.activeElement?.id).toBe('fd-conversation-input')
 
     await wrapper.get('#fd-open-help').trigger('click')
     await flushPromises()
@@ -107,7 +116,7 @@ describe('App', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }))
       await flushPromises()
       expect(wrapper.find('#fd-login-form').exists()).toBe(true)
-      expect(document.activeElement?.id).not.toBe('fd-home-prompt')
+      expect(document.activeElement?.id).not.toBe('fd-conversation-input')
     } finally {
       wrapper.unmount()
     }
@@ -121,13 +130,13 @@ describe('App', () => {
     field.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
     field.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true }))
     await flushPromises()
-    expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
+    expect(wrapper.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
     field.remove()
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }))
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true }))
     await flushPromises()
-    expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
+    expect(wrapper.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
   })
 
   it('forgets a half-typed sequence after the shortcut window', async () => {
@@ -139,7 +148,7 @@ describe('App', () => {
       vi.advanceTimersByTime(SHORTCUT_SEQUENCE_TIMEOUT_MS)
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true }))
       await flushPromises()
-      expect(wrapper.get('#fd-nav-settings').attributes('aria-current')).toBe('page')
+      expect(wrapper.get('#fd-nav-devices').attributes('aria-current')).toBe('page')
       expect(wrapper.findComponent(ProjectPage).exists()).toBe(false)
     } finally {
       vi.useRealTimers()
@@ -172,10 +181,10 @@ describe('App', () => {
     await flushPromises()
     await wrapper.get('#fd-password').setValue('secret')
     await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.findComponent(HomePage).exists()).toBe(true))
+    await vi.waitFor(() => expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true))
     await flushPromises()
 
-    const trigger = wrapper.get('#fd-nav-project').element as HTMLElement
+    const trigger = wrapper.get('#fd-nav-projects').element as HTMLElement
     trigger.focus()
     expect(document.activeElement).toBe(trigger)
 
@@ -205,9 +214,9 @@ describe('App', () => {
     await flushPromises()
     await wrapper.get('#fd-password').setValue('secret')
     await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.findComponent(HomePage).exists()).toBe(true))
+    await vi.waitFor(() => expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true))
     await flushPromises()
-    const trigger = wrapper.get('#fd-nav-project').element as HTMLElement
+    const trigger = wrapper.get('#fd-nav-projects').element as HTMLElement
     trigger.focus()
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
@@ -249,7 +258,7 @@ describe('App', () => {
     await flushPromises()
     await wrapper.get('#fd-password').setValue('secret')
     await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.findComponent(HomePage).exists()).toBe(true))
+    await vi.waitFor(() => expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true))
     window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
     await flushPromises()
     const dialog = wrapper.get('[data-testid="shortcut-help"]').element as HTMLElement
@@ -280,7 +289,7 @@ describe('App', () => {
     await flushPromises()
     await wrapper.get('#fd-password').setValue('secret')
     await wrapper.get('form').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.findComponent(HomePage).exists()).toBe(true))
+    await vi.waitFor(() => expect(wrapper.findComponent(ConversationWorkspace).exists()).toBe(true))
     window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
     await flushPromises()
     const dialog = wrapper.get('[data-testid="shortcut-help"]')
@@ -329,13 +338,13 @@ describe('App', () => {
     await wrapper.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(mockedLogout).toHaveBeenCalledTimes(1))
     expect(wrapper.findComponent(LoginPanel).exists()).toBe(true)
-    expect(wrapper.findComponent(DeviceTable).exists()).toBe(false)
+    expect(wrapper.find('[data-page="device-overview"]').exists()).toBe(false)
 
     mockedLogout.mockRejectedValue(new Error('退出登录失败：HTTP 500'))
     const second = await login()
     await second.get('#fd-logout').trigger('click')
     await vi.waitFor(() => expect(second.get('[role="alert"]').text()).toBe('退出登录失败：HTTP 500'))
     expect(second.get('[role="alert"]').text()).not.toContain('读取设备失败')
-    expect(second.findComponent(HomePage).exists()).toBe(true)
+    expect(second.findComponent(ConversationWorkspace).exists()).toBe(true)
   })
 })

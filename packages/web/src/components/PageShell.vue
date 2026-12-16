@@ -3,14 +3,37 @@ import BrandMark from './BrandMark.vue'
 import NavIcon from './NavIcon.vue'
 import { PAGE_KEYS, PAGE_LABELS, PAGE_SHORTCUTS, type PageKey } from '../page-key'
 import { nextTheme, type Theme } from '../theme'
+import type { ProjectView } from '../api'
 
-const props = defineProps<{
+export interface RailProject {
+  projectId: string
+  name: string
+}
+
+export interface RailSession {
+  sessionId: string
+  label: string
+  title?: string
+}
+
+const props = withDefaults(defineProps<{
   active: PageKey
   authenticated: boolean
   theme: Theme
   refreshDisabled?: boolean
   refreshBusy?: boolean
-}>()
+  projects?: ProjectView[]
+  selectedProjectId?: string | null
+  draftSessions?: RailSession[]
+  railSessions?: RailSession[]
+  selectedSessionId?: string
+}>(), {
+  projects: () => [],
+  selectedProjectId: null,
+  draftSessions: () => [],
+  railSessions: () => [],
+  selectedSessionId: '',
+})
 
 const emit = defineEmits<{
   (event: 'navigate', page: PageKey): void
@@ -21,6 +44,10 @@ const emit = defineEmits<{
   (event: 'set-theme', theme: Theme): void
   (event: 'open-help'): void
   (event: 'focus-search'): void
+  (event: 'open-library'): void
+  (event: 'select-project', projectId: string): void
+  (event: 'open-draft-project'): void
+  (event: 'open-session', sessionId: string): void
 }>()
 
 /** Reverse lookup so each rail row can show its own `g x` keyhint. */
@@ -32,7 +59,7 @@ const NAV = PAGE_KEYS.map((key) => ({
   key,
   label: PAGE_LABELS[key],
   hint: `g ${SHORTCUT_BY_PAGE[key]}`,
-  icon: key === 'home' ? 'home' as const : key === 'project' ? 'conversation' as const : 'agent' as const,
+  icon: key === 'chat' ? 'conversation' as const : key === 'devices' ? 'agent' as const : 'home' as const,
 }))
 
 function isActive(page: PageKey): boolean {
@@ -60,10 +87,10 @@ function onThemeToggleClick(): void {
         type="button"
         class="fd-siderail__search"
         data-testid="rail-search"
-        aria-label="跳到首页派活框（快捷键 ⌘K）"
+        aria-label="新建会话（快捷键 ⌘K）"
         @click="emit('focus-search')"
       >
-        <span>跳到派活框</span>
+        <span>新建会话</span>
         <kbd class="fd-siderail__keyhint">⌘K</kbd>
       </button>
       <nav
@@ -86,6 +113,67 @@ function onThemeToggleClick(): void {
           <kbd class="fd-siderail__keyhint">{{ item.hint }}</kbd>
         </a>
       </nav>
+      <section
+        class="fd-siderail__projects"
+        data-testid="rail-projects"
+        aria-label="项目"
+      >
+        <h3 class="fd-siderail__section-title">
+          项目
+        </h3>
+        <a
+          v-for="project in props.projects"
+          :key="project.project_id"
+          href="#"
+          class="fd-siderail__project-link"
+          :class="{ 'is-active': props.selectedProjectId === project.project_id }"
+          :aria-current="props.selectedProjectId === project.project_id ? 'page' : undefined"
+          :data-project-id="project.project_id"
+          @click.prevent="emit('select-project', project.project_id)"
+        >
+          <span class="fd-siderail__project-name">{{ project.name }}</span>
+          <span
+            v-if="project.has_code"
+            class="fd-siderail__project-badge"
+          >有代码</span>
+        </a>
+        <a
+          href="#"
+          class="fd-siderail__project-link"
+          :class="{ 'is-active': props.selectedProjectId === null }"
+          data-project-id="__draft__"
+          @click.prevent="emit('open-draft-project')"
+        >
+          <span class="fd-siderail__project-name">未归入项目 / 草稿</span>
+          <span
+            v-if="props.draftSessions.length > 0"
+            class="fd-siderail__project-badge"
+          >{{ props.draftSessions.length }} 个对话待归档</span>
+        </a>
+      </section>
+      <section
+        v-if="props.railSessions.length > 0"
+        class="fd-siderail__recent"
+        data-testid="rail-recent-sessions"
+        aria-label="最近会话"
+      >
+        <h3 class="fd-siderail__section-title">
+          最近会话
+        </h3>
+        <a
+          v-for="session in props.railSessions"
+          :key="session.sessionId"
+          href="#"
+          class="fd-siderail__session-link"
+          :class="{ 'is-active': props.selectedSessionId === session.sessionId }"
+          :aria-current="props.selectedSessionId === session.sessionId ? 'page' : undefined"
+          :data-session-id="session.sessionId"
+          :title="session.title"
+          @click.prevent="emit('open-session', session.sessionId)"
+        >
+          {{ session.label }}
+        </a>
+      </section>
       <div class="fd-siderail__footer">
         <a
           id="fd-nav-conversation"
@@ -95,18 +183,8 @@ function onThemeToggleClick(): void {
           @click.prevent="emit('open-new-session')"
         >
           <NavIcon name="conversation" />
-          <span>直接对话</span>
+          <span>新建会话</span>
         </a>
-        <button
-          id="fd-theme-toggle"
-          type="button"
-          class="fd-siderail__theme-toggle"
-          data-testid="theme-toggle"
-          @click="onThemeToggleClick"
-        >
-          <NavIcon name="theme" />
-          <span>切换主题</span>
-        </button>
         <button
           id="fd-open-help"
           type="button"
@@ -124,11 +202,21 @@ function onThemeToggleClick(): void {
       >
         <summary
           class="fd-siderail__menu-trigger"
-          aria-label="更多操作"
+          aria-label="更多"
         >
           更多
         </summary>
         <div class="fd-siderail__menu-list">
+          <button
+            id="fd-theme-toggle"
+            type="button"
+            class="fd-siderail__theme-toggle"
+            data-testid="theme-toggle"
+            @click="onThemeToggleClick"
+          >
+            <NavIcon name="theme" />
+            <span>切换主题</span>
+          </button>
           <button
             id="fd-refresh"
             type="button"
@@ -137,6 +225,14 @@ function onThemeToggleClick(): void {
             @click="emit('refresh')"
           >
             {{ refreshBusy ? '刷新中…' : '刷新数据' }}
+          </button>
+          <button
+            id="fd-open-library"
+            type="button"
+            data-testid="open-library"
+            @click="emit('open-library')"
+          >
+            资源库（折叠）
           </button>
           <button
             id="fd-change-password"
