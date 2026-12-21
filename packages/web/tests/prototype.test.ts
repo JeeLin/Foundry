@@ -190,3 +190,71 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="rail-workspace"]').trigger('click')
   })
 })
+
+describe('api projection fallbacks', () => {
+  it('keeps prototype data when runtime APIs are unavailable', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+      return new Response('bad', { status: 500 })
+    }))
+    const wrapper = await app()
+    expect(wrapper.find('[data-scene="app"]').exists()).toBe(true)
+    await wrapper.get('[data-test="rail-notifications"]').trigger('click')
+    expect(wrapper.find('[data-test="view-notifications"]').exists()).toBe(true)
+    await wrapper.get('[data-test="read-all"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('任务 #61 需要审批')
+    await wrapper.get('[data-test="rail-more"]').trigger('click')
+    await wrapper.get('[data-test="more-audit"]').trigger('click')
+    expect(wrapper.text()).toContain('主环境配置 v12')
+    await wrapper.get('[data-test="rail-environments"]').trigger('click')
+    await wrapper.get('[data-test="open-registry"]').trigger('click')
+    expect(wrapper.text()).toContain('Amp')
+  })
+
+  it('renders runtime data from API responses', async () => {
+    const nodes = [{ name: 'devbox', status: '在线', agents: [{ name: 'Amp', status: '能用' }] }]
+    const sessions = [{ id: 's1', title: 'API 会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' }]
+    const registry = [{ id: 'amp', name: 'API Amp', version: '1.0', description: 'd', repository: 'r', license: 'Apache-2.0', icon: 'A', distribution: 'binary', authMethods: ['none'] }]
+    const notifications = [{ id: 1, kind: '系统', title: '节点 devbox 已接入', meta: 'fp', read: false }]
+    const audit = [{ id: 1, object: 'devbox', action: '节点接入', source: 'node', result: '成功', at: 1 }]
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+      if (url === '/api/nodes') return json(nodes)
+      if (url === '/api/sessions') return json(sessions)
+      if (url === '/api/registry') return json(registry)
+      if (url === '/api/notifications') return json(notifications)
+      if (url === '/api/notifications/read-all') return json({ ok: true })
+      if (url === '/api/audit') return json(audit)
+      return json({ ok: true })
+    }))
+    const wrapper = await app()
+    expect(wrapper.text()).toContain('API 会话')
+    await wrapper.get('[data-test="rail-notifications"]').trigger('click')
+    expect(wrapper.text()).toContain('节点 devbox 已接入')
+    await wrapper.get('[data-test="notice-open"]').trigger('click')
+    expect(wrapper.find('[data-test="view-task"]').exists()).toBe(true)
+    await wrapper.get('[data-test="rail-notifications"]').trigger('click')
+    await wrapper.get('[data-test="read-all"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="rail-more"]').trigger('click')
+    await wrapper.get('[data-test="more-audit"]').trigger('click')
+    expect(wrapper.text()).toContain('节点接入')
+    await wrapper.get('[data-test="rail-environments"]').trigger('click')
+    await wrapper.get('[data-test="open-registry"]').trigger('click')
+    expect(wrapper.text()).toContain('API Amp')
+  })
+})
+
+describe('api projection resilience', () => {
+  it('falls back when a runtime request throws', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+      if (url === '/api/nodes') throw new Error('offline')
+      return json({ ok: true })
+    }))
+    const wrapper = await app()
+    await wrapper.get('[data-test="rail-notifications"]').trigger('click')
+    expect(wrapper.text()).toContain('任务 #61 需要审批')
+  })
+})

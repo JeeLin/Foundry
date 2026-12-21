@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   guideOrder,
   isSupportedView,
@@ -32,13 +32,19 @@ const commandOpen = ref(false)
 const commandText = ref('')
 const renewPassword = ref('')
 const contextExpanded = ref(false)
+const runtimeLoaded = ref(false)
+const runtimeNodes = ref<Array<{ name: string; status: string; agents: Array<{ name: string; status: string }> }>>([])
+const runtimeSessions = ref<Array<{ id: string; title: string; cwd: string }>>([])
+const runtimeRegistry = ref<Array<{ id: string; name: string; version: string; authMethods: string[] }>>([])
+const runtimeNotifications = ref<Array<{ kind: string; title: string; meta: string; read: boolean }>>([])
+const runtimeAudit = ref<Array<{ object: string; action: string; source: string; result: string }>>([])
 const formData = reactive({ name: '', kind: 'Agent', agent: '自动选择' })
 const activeForm = ref('')
 const actionTitle = ref('')
 const actionNote = ref('')
 const actionOpen = ref(false)
 const archiveConfirmOpen = ref(false)
-const noticeList = ref([
+const fallbackNotices = ref([
   { kind: '审批', title: '任务 #61 需要审批：使用 staging-mysql', meta: 'Foundry Core · 敏感资源授权 · 8 min ago' },
   { kind: '完成', title: '任务 #42 已完成等待验收', meta: 'Foundry Core · mac-mini · 12 min ago' },
   { kind: '失败', title: '节点 build-runner 更新失败', meta: '家庭实验室 · 系统 · 31 min ago' },
@@ -60,12 +66,13 @@ const tasks = [
   { id: '#57', title: '前端资源库抽屉', status: '待验收', meta: 'devbox · 等你看 diff' },
   { id: '#42', title: '迁移脚本 schema 冲突', status: '失败', meta: '残留 worktree 导致旧 schema' },
 ]
-const sessions = ref<AgentSession[]>([
+const fallbackSessions: AgentSession[] = [
   { title: '修 session 导入的 cwd 回退', context: 'Personal · 主环境', agent: 'opencode（自动选择）', updated: '12:04', node: 'devbox' },
   { title: 'Foundry Core · 任务 #42', context: 'Foundry Core · 主环境', agent: 'opencode（自动选择）', updated: '昨天', node: 'devbox' },
   { title: 'Foundry Core · 任务 #61 使用 staging-mysql', context: 'Foundry Core · 家庭实验室', agent: 'goose · build-runner', updated: '10:52', node: 'build-runner' },
   { title: 'v0.12 时间线接入', context: 'Foundry Core · 实验沙箱', agent: 'dsh · mac-mini', updated: '昨天', node: 'mac-mini' },
-])
+]
+const sessions = ref<AgentSession[]>([...fallbackSessions])
 let paneSeq = 1
 const panes = ref<Pane[]>([{
   id: paneSeq,
@@ -73,6 +80,10 @@ const panes = ref<Pane[]>([{
   active: 0,
 }])
 const activePaneId = ref(paneSeq)
+
+const noticeList = computed(() => runtimeLoaded.value
+  ? runtimeNotifications.value.map((item) => ({ kind: item.kind, title: item.title, meta: item.meta }))
+  : fallbackNotices.value.map((item) => ({ ...item })))
 
 const currentTitle = computed(() => pageTitles[view.value])
 const activePane = computed(() => panes.value.find((pane) => pane.id === activePaneId.value) ?? panes.value[0])
@@ -100,6 +111,42 @@ async function loadAuth(): Promise<void> {
   if (state.needs_setup) scene.value = 'setup-password'
   else if (!state.authenticated) scene.value = 'auth'
   else scene.value = 'app'
+}
+
+async function loadRuntime(): Promise<void> {
+  const paths = [
+    '/api/nodes',
+    '/api/sessions',
+    '/api/registry',
+    '/api/notifications',
+    '/api/audit',
+  ]
+  const results = await Promise.all(paths.map(async (url) => {
+    try {
+      const response = await fetch(url)
+      if (!response.ok) return null
+      return await response.json()
+    } catch {
+      return null
+    }
+  }))
+  const [nodes, apiSessions, registry, notifications, audit] = results
+  if (!nodes || !apiSessions || !registry || !notifications || !audit) return
+  if (Array.isArray(nodes)) runtimeNodes.value = nodes as typeof runtimeNodes.value
+  if (Array.isArray(registry)) runtimeRegistry.value = registry as typeof runtimeRegistry.value
+  if (Array.isArray(notifications)) runtimeNotifications.value = notifications as typeof runtimeNotifications.value
+  if (Array.isArray(audit)) runtimeAudit.value = audit as typeof runtimeAudit.value
+  if (Array.isArray(apiSessions)) runtimeSessions.value = apiSessions as typeof runtimeSessions.value
+  if (apiSessions.length > 0) {
+    sessions.value = (apiSessions as Array<{ title: string; cwd: string; fd_agent?: string; fd_node?: string }>).map((item) => ({
+      title: item.title,
+      context: item.cwd || 'ACP 会话',
+      agent: item.fd_agent || '自动选择',
+      updated: '刚刚',
+      node: item.fd_node || '未知节点',
+    }))
+  }
+  runtimeLoaded.value = true
 }
 
 async function postAuth(path: string, value: string, confirmValue = ''): Promise<boolean> {
@@ -255,13 +302,29 @@ async function confirmLogout(): Promise<void> {
   scene.value = 'auth'
 }
 
+async function markAllRead(): Promise<void> {
+  if (runtimeLoaded.value) {
+    await fetch('/api/notifications/read-all', { method: 'POST' })
+    await loadRuntime()
+    return
+  }
+  fallbackNotices.value.splice(0, fallbackNotices.value.length)
+}
+
 function archiveProject(): void {
   archiveConfirmOpen.value = false
   message.value = '项目已归档'
 }
 
+watch(() => view.value, (next) => {
+  if (next === 'notifications' || next === 'audit' || next === 'environments' || next === 'registry') {
+    void loadRuntime()
+  }
+})
+
 onMounted(() => {
   void loadAuth()
+  void loadRuntime()
   window.addEventListener('keydown', onGlobalKeydown)
 })
 onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
@@ -434,17 +497,17 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
       <template v-else-if="view === 'registry'">
         <div class="page-head"><h2>Agent 注册表</h2><span>Agent Client Protocol Registry · 通用 ACP 客户端</span><span class="sp"></span><button @click="show('environments')">返回环境</button><button @click="message = '元数据已刷新'">刷新元数据</button></div>
-        <div class="panel"><h3>Registry 元数据</h3><p>Foundry 只消费 id / name / version / license / icon / distribution / authMethods 等通用元数据；实际可用性由 node 启动后的 ACP initialize 握手决定。</p><table class="tbl"><thead><tr><th>Agent</th><th>版本</th><th>许可</th><th>分发</th><th>ACP 状态</th></tr></thead><tbody><tr><td>Amp</td><td>0.13.0</td><td>Apache-2.0</td><td>binary</td><td>能用</td></tr><tr><td>Codex ACP</td><td>1.8.0</td><td>proprietary</td><td>npx</td><td>待握手</td></tr><tr><td>Goose</td><td>0.9.2</td><td>Apache-2.0</td><td>uvx</td><td>没找到</td></tr></tbody></table></div>
+        <div class="panel"><h3>Registry 元数据</h3><p>Foundry 只消费 id / name / version / license / icon / distribution / authMethods 等通用元数据；实际可用性由 node 启动后的 ACP initialize 握手决定。</p><table class="tbl"><thead><tr><th>Agent</th><th>版本</th><th>许可</th><th>分发</th><th>ACP 状态</th></tr></thead><tbody><tr v-for="row in runtimeRegistry" :key="row.id"><td>{{ row.name }}</td><td>{{ row.version }}</td><td>Apache-2.0</td><td>registry</td><td>{{ Array.isArray(row.authMethods) && row.authMethods.length ? '待握手' : '能用' }}</td></tr><tr v-if="runtimeRegistry.length === 0"><td>Amp</td><td>0.13.0</td><td>Apache-2.0</td><td>binary</td><td>能用</td></tr></tbody></table></div>
       </template>
 
       <template v-else-if="view === 'notifications'">
-        <div class="page-head"><h2>通知</h2><span>审批 / 完成 / 失败 / 系统</span><span class="sp"></span><button data-test="read-all" @click="noticeList = []">全部已读</button></div>
-        <div class="panel"><h3>待处理</h3><div v-for="notice in noticeList" :key="notice.title" class="notice"><span class="chip">{{ notice.kind }}</span><div><b>{{ notice.title }}</b><span>{{ notice.meta }}</span></div><button @click="show('task')">查看任务</button></div></div>
+        <div class="page-head"><h2>通知</h2><span>审批 / 完成 / 失败 / 系统</span><span class="sp"></span><button data-test="read-all" @click="markAllRead">全部已读</button></div>
+        <div class="panel"><h3>待处理</h3><div v-for="notice in noticeList" :key="notice.title" class="notice"><span class="chip">{{ notice.kind }}</span><div><b>{{ notice.title }}</b><span>{{ notice.meta }}</span></div><button data-test="notice-open" @click="show('task')">查看任务</button></div></div>
       </template>
 
       <template v-else-if="view === 'audit'">
         <div class="page-head"><h2>审计日志</h2><span>跨项目 / 节点 / 资源的统一操作留痕</span></div>
-        <table class="tbl"><thead><tr><th>时间</th><th>对象</th><th>动作</th><th>来源</th><th>结果</th></tr></thead><tbody><tr><td>2m ago</td><td>主环境配置 v12</td><td>同步到 Agent</td><td>环境页</td><td>成功</td></tr><tr><td>8m ago</td><td>staging-mysql</td><td>任务授权打开</td><td>任务 #42</td><td>成功</td></tr></tbody></table>
+        <table class="tbl"><thead><tr><th>时间</th><th>对象</th><th>动作</th><th>来源</th><th>结果</th></tr></thead><tbody><tr v-for="row in runtimeAudit" :key="`${row.object}-${row.action}-${row.result}`"><td>刚刚</td><td>{{ row.object }}</td><td>{{ row.action }}</td><td>{{ row.source }}</td><td>{{ row.result }}</td></tr><tr v-if="runtimeAudit.length === 0"><td>2m ago</td><td>主环境配置 v12</td><td>同步到 Agent</td><td>环境页</td><td>成功</td></tr></tbody></table>
       </template>
 
       <template v-else-if="view === 'settings'">
