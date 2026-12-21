@@ -115,8 +115,7 @@ body.auth-mode .app{display:none}
       <div class="field"><label>管理密码</label><input id="login-password" type="password" value="foundry2026" autocomplete="current-password"></div>
       <div class="auth-actions"><button type="button" class="btn" id="login-toggle">显示密码</button><button type="submit" class="btn btn-primary">登录</button></div>
     </form>
-    <div class="auth-link-row"><button class="auth-link" data-scene="setup">首次启动？设置密码</button></div>
-    <div class="auth-note">会话过期不会回到这里：页面内弹窗输入密码即可续期，当前工作区状态保留。</div>
+    <div class="auth-note">未设置密码时会自动进入首次启动引导。会话过期不会回到这里：页面内弹窗输入密码即可续期，当前工作区状态保留。</div>
   </div>
 </section>
 
@@ -140,11 +139,11 @@ body.auth-mode .app{display:none}
       <p class="desc">第一次进入 Foundry，建议按这个顺序开始。</p>
       <div class="auth-success"><span class="ico">✓</span><span>Web 管理密码已写入。当前会话已登录，不需要再去登录页。</span></div>
       <div class="guide-list">
-        <div class="guide-row"><span class="ico">P</span><div><div class="t">创建第一个项目</div><div class="m">项目是主轴，任务和通知都挂在项目下</div></div><span class="sp"></span><button class="btn btn-sm" data-go="projects">去创建</button></div>
-        <div class="guide-row"><span class="ico">E</span><div><div class="t">添加环境</div><div class="m">环境是最大管理项，资源放在环境下</div></div><span class="sp"></span><button class="btn btn-sm" data-go="environments">去添加</button></div>
+        <div class="guide-row"><span class="ico">E</span><div><div class="t">创建第一个环境</div><div class="m">环境是最大管理项，资源放在环境下；当前不支持没有环境的项目</div></div><span class="sp"></span><button class="btn btn-sm" data-go="environments">去创建</button></div>
+        <div class="guide-row"><span class="ico">P</span><div><div class="t">创建第一个项目</div><div class="m">项目选择可用环境；任务和通知都挂在项目下</div></div><span class="sp"></span><button class="btn btn-sm" data-go="projects">去创建</button></div>
         <div class="guide-row"><span class="ico">N</span><div><div class="t">接入节点</div><div class="m">在环境页生成一次性准入令牌，节点主动外联</div></div><span class="sp"></span><button class="btn btn-sm" data-go="environments">看令牌</button></div>
       </div>
-      <div class="auth-actions"><button class="btn" data-go="projects">稍后再说 · 去项目</button><button class="btn btn-primary" id="setup-enter">进入工作区</button></div>
+      <div class="auth-actions"><button class="btn" data-go="environments">稍后再说 · 去环境</button><button class="btn btn-primary" id="setup-enter">进入工作区</button></div>
     </div>
   </div>
 </section>
