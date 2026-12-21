@@ -1,0 +1,23 @@
+[package]
+name = "fdnode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fdnode"
+path = "src/main.rs"
+
+[dependencies]
+acp.workspace = true
+hex.workspace = true
+identity.workspace = true
+protocol.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+axum.workspace = true
