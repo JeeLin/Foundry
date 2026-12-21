@@ -37,4 +37,27 @@
   - token 过期不跳回登录页，原地续期后保留当前页面状态。
   - 手机端通过按钮打开抽屉，底部无导航。
   - 页面结构与 `docs/design-prototype-final/index.html` 和 `docs/design-prototype-final/README.md` 对齐。
-- **覆盖的功能状态**：`docs/PRODUCT.md` 中「工程与质量基线」「身份与安全」「手机端与品牌」里已标为 `[已规划]` 的项，以及通知 / 审计 / 设置 / 快捷键页面骨架。
+- **覆盖的功能状态**：`docs/PRODUCT.md` 中「工程与质量基线」「身份与安全」「手机端与品牌」里已标为 `[x]` 的项，以及通知 / 审计 / 设置 / 快捷键页面骨架。
+
+### v0.1.1 节点接入与 ACP 会话闭环 🔄 当前（待用户确认）
+- **核心功能**：让节点主动外联接入 Hub，页面可见节点与 Agent；用通用 ACP 客户端实现会话创建、恢复、分栏和事件流闭环。
+- **承接阶段**：`docs/PRODUCT.md` 阶段 2「节点接入与 ACP 会话闭环」。
+- **子任务预估**：7 个
+  1. 节点身份与准入：fdnode 密钥对 / 指纹、一次性准入令牌、主动外联握手与心跳。
+  2. Hub 节点状态投影：在线 / 离线节点、节点详情、Agent 列表与实测状态；Hub 不提供入站端口。
+  3. ACP Registry 消费骨架：通用 ACP 客户端、registry 元数据模型、扫描 + 手填 bin + 页面重新扫描入口；不为具体 agent 写逻辑。
+  4. ACP initialize 三态：2s 握手，输出没找到 / 起不来 / 能用；node 管理 agent 生命周期，Hub 不 spawn agent。
+  5. 会话导入和恢复：只用 `session/list` + `session/resume`，不读 agent 私有数据库，不回放历史消息。
+  6. 工作区会话交互：新 Agent 会话、自动选择、单 pane / 分栏 / 多开、会话列表继续与新分栏打开、单列事件流和扩展输入区。
+  7. 通知 / 审计最小闭环：节点接入、Agent 握手失败、会话创建 / 恢复写入通知与审计。
+- **依赖**：v0.1.0 可登录的产品外壳与页面骨架。
+- **版本类型**：minor
+- **版本号**：v0.1.1
+- **缺陷池 bug**：0 个（docs/BUGS.md 不存在）
+- **不在范围**：环境 CRUD、资源 MCP、项目任务、mdflow 投影、桌面端操作电脑、S2 能力边界；node / fdnode 自动升级、自动分发、自动安装与自动重启更新均不做，节点版本由使用者自行管理。
+- **待确认项**：ACP Registry 首版消费形态、distribution 元数据是否参与启动发现、Registry 条目与手填 bin 优先级、authMethods 衔接；这些项在 CONFIRMATIONS.md 仍为待确认，规划不擅自定案。
+- **完成判据**：
+  - 一个远程节点可主动外联 Hub，并在页面可见节点 / Agent。
+  - 至少一个 ACP agent 能被发现并完成 2s initialize 三态判定。
+  - 工作区能创建、恢复、分栏打开 Agent 会话。
+  - Hub 不 spawn agent，权限确认不经 Hub 中转。
