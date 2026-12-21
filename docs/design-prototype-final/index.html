@@ -509,11 +509,17 @@ body.auth-mode .app{display:none}
     if(panes.length===1)layout='single';else if(panes.length===2)layout='split';else layout='grid';
     renderWorkspace();toast('已关闭 pane');
   }
+  function closeTab(paneId,tabId){
+    var p=paneById(paneId);if(!p)return;
+    p.tabs=p.tabs.filter(function(t){return t.id!==tabId;});
+    if(p.activeTabId===tabId)p.activeTabId=p.tabs.length?p.tabs[p.tabs.length-1].id:null;
+    renderWorkspace();toast('已关闭 tab');
+  }
   function renderWorkspace(){
     var wrap=$('ws-panes');wrap.className='ws-panes '+layout;wrap.innerHTML='';
     panes.forEach(function(p){
       var el=document.createElement('div');el.className='pane'+(p.id===activePaneId?' active':'');el.setAttribute('data-pane',p.id);
-      var tabs=p.tabs.map(function(t){return '<div class="pane-tab'+(t.id===p.activeTabId?' on':'')+'" data-tab="'+t.id+'" data-pane-tab="'+p.id+'"><span class="dot '+(t.kind==='Agent'?'dot-run':'dot-on')+'"></span>'+t.title+'<span class="x" data-close-tab="'+t.id+'" data-pane-tab="'+p.id+'">×</span></div>';}).join('');
+      var tabs=p.tabs.map(function(t){return '<div class="pane-tab'+(t.id===p.activeTabId?' on':'')+'" data-menu="pane-tab" data-tab="'+t.id+'" data-pane-tab="'+p.id+'"><span class="dot '+(t.kind==='Agent'?'dot-run':'dot-on')+'"></span>'+t.title+'<span class="x" data-close-tab="'+t.id+'" data-pane-tab="'+p.id+'">×</span></div>';}).join('');
       var active=p.tabs.filter(function(t){return t.id===p.activeTabId;})[0];
       var paneClose=panes.length>1?'<button class="pane-close" data-close-pane="'+p.id+'" aria-label="关闭当前面板" title="关闭当前面板">×</button>':'';
       el.innerHTML='<div class="pane-tabs">'+tabs+'<button class="pane-add" data-add-tab="'+p.id+'" aria-label="当前面板新建连接">＋</button>'+paneClose+'</div><div class="pane-head"><span class="mono">pane '+p.id+'</span><span class="sp"></span><span>'+(active?active.context:'空 pane')+'</span></div><div class="pane-body">'+(active?tabContent(active):'<div class="empty-pane">空面板：从左侧资源右键，或点＋新建连接</div>')+'</div><div class="pane-foot"><span>'+(active?active.kind:'—')+'</span><span>本机确认权限</span><span class="sp"></span><span>'+(active?active.title:'无活动标签')+'</span></div>';
@@ -523,7 +529,7 @@ body.auth-mode .app{display:none}
   renderWorkspace();
   document.addEventListener('click',function(ev){
     var tab=closest(ev.target,'[data-tab]');if(tab&&!closest(ev.target,'[data-close-tab]')){var p=paneById(tab.getAttribute('data-pane-tab'));if(p){p.activeTabId=tab.getAttribute('data-tab');activePaneId=p.id;renderWorkspace();}return;}
-    var x=closest(ev.target,'[data-close-tab]');if(x){ev.stopPropagation();var p2=paneById(x.getAttribute('data-pane-tab'));if(p2){p2.tabs=p2.tabs.filter(function(t){return t.id!==x.getAttribute('data-close-tab');});if(p2.activeTabId===x.getAttribute('data-close-tab'))p2.activeTabId=p2.tabs.length?p2.tabs[p2.tabs.length-1].id:null;renderWorkspace();toast('已关闭 tab');}return;}
+    var x=closest(ev.target,'[data-close-tab]');if(x){ev.stopPropagation();closeTab(x.getAttribute('data-pane-tab'),x.getAttribute('data-close-tab'));return;}
     var cp=closest(ev.target,'[data-close-pane]');if(cp){ev.stopPropagation();closePane(cp.getAttribute('data-close-pane'));return;}
     var add=closest(ev.target,'[data-add-tab]');if(add){activePaneId=add.getAttribute('data-add-tab');openForm('tab');return;}
     var pane=closest(ev.target,'[data-pane]');if(pane){activePaneId=pane.getAttribute('data-pane');document.querySelectorAll('.pane').forEach(function(p){p.classList.toggle('active',p===pane);});}
@@ -543,14 +549,41 @@ body.auth-mode .app{display:none}
     if(type==='resource')return [['open','打开'],['open-new','在新标签打开'],['open-pane','在新分栏打开'],['clone','克隆当前连接'],['sep'],['auth','查看授权'],['remove','从环境中移除',true]];
     if(type==='project')return [['project-open','打开项目'],['new-task','新建任务'],['copy','复制项目名'],['sep'],['archive','归档项目',true]];
     if(type==='session')return [['session-restore','恢复会话'],['session-newtab','在当前面板新开'],['session-newpane','在新面板打开'],['sep'],['copy','复制会话 ID'],['rename','重命名会话'],['remove-session','从最近会话移除',true]];
+    if(type==='pane-tab')return [['tab-close','关闭当前标签'],['tab-close-right','关闭右侧标签'],['tab-close-others','关闭其他标签'],['sep'],['tab-new','在当前面板新建连接'],['tab-copy','复制标题']];
     if(type==='environment')return [['env-open','打开环境详情'],['new-resource','新建资源'],['sync','同步配置到全部 Agent'],['token','生成准入令牌'],['sep'],['copy','复制环境名']];
     return [['new-project','新建项目'],['new-environment','新建环境'],['new-session','新建会话'],['open-command','命令面板']];
   }
   function openMenu(ev,type,target){ev.preventDefault();ctxTarget=target||{};menu.innerHTML='';menuItems(type).forEach(function(item){if(item[0]==='sep'){var s=document.createElement('div');s.className='ctx-sep';menu.appendChild(s);return;}var d=document.createElement('div');d.className='ctx-item'+(item[2]?' danger':'');d.setAttribute('data-cmd',item[0]);d.textContent=item[1];d.addEventListener('click',function(){runMenuCommand(type,item[0]);closeMenu();});menu.appendChild(d);});menu.style.left=Math.min(ev.clientX,window.innerWidth-240)+'px';menu.style.top=Math.min(ev.clientY,window.innerHeight-260)+'px';menu.classList.add('on');}
-  document.addEventListener('contextmenu',function(ev){var el=closest(ev.target,'[data-menu]');if(el)openMenu(ev,el.getAttribute('data-menu'),{label:el.getAttribute('data-resource-id')||el.getAttribute('data-project')||el.getAttribute('data-session')||el.getAttribute('data-env')||'',kind:el.getAttribute('data-resource-kind')||'',el:el});else if(closest(ev.target,'#rail'))openMenu(ev,'root',{});});
+  document.addEventListener('contextmenu',function(ev){var tab=closest(ev.target,'[data-tab]');if(tab){ev.preventDefault();openMenu(ev,'pane-tab',{label:tab.textContent.replace('×','').trim(),tabId:tab.getAttribute('data-tab'),paneId:tab.getAttribute('data-pane-tab'),el:tab});return;}var el=closest(ev.target,'[data-menu]');if(el)openMenu(ev,el.getAttribute('data-menu'),{label:el.getAttribute('data-resource-id')||el.getAttribute('data-project')||el.getAttribute('data-session')||el.getAttribute('data-env')||'',kind:el.getAttribute('data-resource-kind')||'',el:el});else if(closest(ev.target,'#rail'))openMenu(ev,'root',{});});
   document.addEventListener('click',function(ev){if(!menu.contains(ev.target))closeMenu();});
   function runMenuCommand(type,cmd){
     var label=ctxTarget&&ctxTarget.label?ctxTarget.label:'资源';
+    if(cmd==='tab-close'){closeTab(ctxTarget.paneId,ctxTarget.tabId);return;}
+    if(cmd==='tab-close-right'){
+      var pRight=paneById(ctxTarget.paneId);
+      if(pRight){
+        var idx=-1;for(var i=0;i<pRight.tabs.length;i++){if(pRight.tabs[i].id===ctxTarget.tabId){idx=i;break;}}
+        if(idx>=0){
+          var removed=pRight.tabs.length-idx-1;pRight.tabs=pRight.tabs.slice(0,idx+1);
+          if(!pRight.tabs.some(function(t){return t.id===pRight.activeTabId;}))pRight.activeTabId=ctxTarget.tabId;
+          renderWorkspace();toast(removed?'已关闭右侧 '+removed+' 个标签':'右侧没有标签');
+        }
+      }
+      return;
+    }
+    if(cmd==='tab-close-others'){
+      var pOthers=paneById(ctxTarget.paneId);
+      if(pOthers){
+        var kept=pOthers.tabs.filter(function(t){return t.id===ctxTarget.tabId;});
+        if(kept.length){
+          var removedOthers=pOthers.tabs.length-1;pOthers.tabs=kept;pOthers.activeTabId=ctxTarget.tabId;
+          renderWorkspace();toast(removedOthers?'已关闭其他 '+removedOthers+' 个标签':'没有其他标签');
+        }
+      }
+      return;
+    }
+    if(cmd==='tab-new'){activePaneId=ctxTarget.paneId;openForm('tab');return;}
+    if(cmd==='tab-copy'){toast('已复制：'+label);return;}
     if(cmd==='open')openResource(label,ctxTarget.kind||'SSH','active',label,'reuse');
     if(cmd==='open-new')openResource(label,ctxTarget.kind||'SSH','active',label,'new');
     if(cmd==='open-pane')openResource(label,ctxTarget.kind||'SSH','new',label,'new');
@@ -650,6 +683,7 @@ body.auth-mode .app{display:none}
   if(hash==='new-task'){show('projects');openForm('task');}
   if(hash==='new-agent-session'){show('workspace');openForm('session');}
   if(hash==='sql-query'){show('workspace');openResource('staging-mysql','SQL','active','staging-mysql','reuse');}
+  if(hash==='tab-context-menu'){show('workspace');var tabEl=document.querySelector('[data-tab]');if(tabEl){var r=tabEl.getBoundingClientRect();openMenu({preventDefault:function(){},clientX:r.left+20,clientY:r.bottom},'pane-tab',{label:tabEl.textContent.replace('×','').trim(),tabId:tabEl.getAttribute('data-tab'),paneId:tabEl.getAttribute('data-pane-tab'),el:tabEl});}}
   if(hash==='foot-more'){show('workspace');toggleFootMore();}
   if(hash==='login'){show('login');}
   if(hash==='setup-password'){show('setup');}

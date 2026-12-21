@@ -24,17 +24,18 @@
 1. 节点主动外联；Hub 没有入站端口。
 2. `agent` 只指 AI agent；设备进程叫 node，二进制 `fdnode`。
 3. 只接 ACP；不支持的 agent 不接入，不自己写适配器。
-4. 不代装、不查安装环境、不自动升级；支持清单编译进二进制，随版本发布，不联网不更新。
-5. 发现 = 扫描 + 手填 bin + 页面重新扫描；2s `initialize` 握手判三态（没找到 / 起不来 / 能用）。
-6. Hub 不 spawn agent 进程，node 管生命周期。
-7. 权限确认只在本机应答，绝不经 Hub 中转。
-8. 不给 agent 提供 fs / terminal host capability。
-9. 单用户：Web = 密码 + cookie；node = 密钥对 + 指纹；两套身份互不签发。
-10. SQLite 开库设 `journal_mode=WAL` 和 `busy_timeout`。
-11. 生产代码禁 `unwrap` / `expect` / `panic!` / 裸切片 / `let _ =` 吞错。非必要不使用会直接退出的代码（测试断言除外）：错误要向上传递并给出可读原因。
-12. 会话导入只用 `session/list` + `session/resume`，**不读 agent 私有数据库、不回放历史消息**。
-13. 类型投影：字段名照抄 ACP、枚举不重命名、我们加的字段带 `fd_` 前缀。
-14. 深色、等宽、高信息密度、键盘优先；不编进度百分比、不做打字机、不做气泡头像。
+4. ACP Registry 指 Agent Client Protocol Registry，不是逐 agent 适配；第一版是否支持仍待确认。
+5. 不代装、不查安装环境、不自动升级；支持清单编译进二进制，随版本发布，不联网不更新。
+6. 发现 = 扫描 + 手填 bin + 页面重新扫描；2s `initialize` 握手判三态（没找到 / 起不来 / 能用）。
+7. Hub 不 spawn agent 进程，node 管生命周期。
+8. 权限确认只在本机应答，绝不经 Hub 中转。
+9. 不给 agent 提供 fs / terminal host capability。
+10. 单用户：Web = 密码 + cookie；node = 密钥对 + 指纹；两套身份互不签发。
+11. SQLite 开库设 `journal_mode=WAL` 和 `busy_timeout`。
+12. 生产代码禁 `unwrap` / `expect` / `panic!` / 裸切片 / `let _ =` 吞错。非必要不使用会直接退出的代码（测试断言除外）：错误要向上传递并给出可读原因。
+13. 会话导入只用 `session/list` + `session/resume`，**不读 agent 私有数据库、不回放历史消息**。
+14. 类型投影：字段名照抄 ACP、枚举不重命名、我们加的字段带 `fd_` 前缀。
+15. 深色、等宽、高信息密度、键盘优先；不编进度百分比、不做打字机、不做气泡头像。
 
 ## 措辞与边界
 

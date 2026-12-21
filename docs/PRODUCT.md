@@ -52,7 +52,7 @@ Foundry 把这些内容收束到一个自托管平台：设备装一次接入，
 - 不做网盘 / 文件同步产品。
 - 不把 Hub 做成 agent 的 fs / terminal host capability 提供者。
 - 不反向修改 mdflow 文档状态。
-- 不在第一版实现动态 ACP registry。
+- Agent Client Protocol Registry（ACP Registry）是否纳入第一版仍待确认；不要把它误解为逐 agent 适配。
 
 ---
 
@@ -73,15 +73,17 @@ Foundry 把这些内容收束到一个自托管平台：设备装一次接入，
 - 深色、等宽、高信息密度、键盘优先；不编进度百分比，不做打字机，不做气泡头像。
 - 使用「私有网络 / 远程节点主动外联接入」措辞，不出现敏感网络措辞。
 
-### 2.2 第一版 ACP 策略
+### 2.2 ACP 策略
 
-第一版不做动态 ACP registry。采用：
+这里的 ACP Registry 指 **Agent Client Protocol Registry**，不是「我们对每一个 agent 做适配」。
 
-- 编译进二进制的常用 agent 支持清单；
-- 节点扫描 + 手填 bin + 页面重新扫描；
-- 2s `initialize` 握手三态。
+已拍板的 ACP 基础策略：
 
-动态 registry 留到后续阶段，不进入第一版范围。
+- 只接 ACP；不支持的 agent 不接入，不自己写适配器。
+- 不代装、不查安装环境、不自动升级；支持清单编译进二进制，随版本发布，不联网不更新。
+- 发现 = 扫描 + 手填 bin + 页面重新扫描；2s `initialize` 握手三态。
+
+ACP Registry 是否纳入第一版仍 `待确认`：确认前不得把动态 registry 写成已定，也不得把它描述成逐 agent 适配器。
 
 ### 2.3 待确认边界
 
@@ -209,7 +211,7 @@ Agent 会话界面：
 - `[待规划]` node 主动外联 Hub；Hub 不提供入站端口。
 - `[待规划]` ACP agent 发现：扫描 + 手填 bin + 页面重新扫描。
 - `[待规划]` 2s `initialize` 握手三态：没找到 / 起不来 / 能用。
-- `[待规划]` 第一版使用编译进二进制的常用 agent 支持清单，不做动态 ACP registry。
+- `[待规划]` ACP 支持清单 / Agent Client Protocol Registry 的第一版范围待确认。
 - `[待规划]` node 管理 agent 生命周期；Hub 不 spawn agent 进程。
 - `[待规划]` 会话导入只用 `session/list` + `session/resume`，不读 agent 私有数据库、不回放历史消息。
 - `[待规划]` 新 Agent 会话：可选 Agent 下拉、默认自动选择、创建并对话。
@@ -244,6 +246,7 @@ Agent 会话界面：
 - `[待规划]` 新 Agent 会话、新分栏、pane 自带关闭。
 - `[待规划]` 最近会话入口进入会话列表；列表项 / 继续在工作区当前 pane 打开并覆盖内容。
 - `[待规划]` 同一资源多开；pane 内新建连接；会话列表支持新分栏打开。
+- `[待规划]` 工作区 pane tab 右键菜单：关闭当前 / 关闭右侧 / 关闭其他 / 新建连接 / 复制标题。
 - `[待规划]` 最近会话右键菜单；手机端长按 / `⋯`。
 - `[待规划]` Agent 会话上下文顶部展开收起、单列事件流、`@ 引用` / 文件引用 / `/ 命令` 输入区。
 - `[待规划]` 手机端面板 Tab 栈；桌面端 split / grid / fullscreen。
@@ -346,7 +349,7 @@ Agent 会话界面：
 - 工作区能创建、恢复、分栏打开 Agent 会话。
 - Hub 不 spawn agent，权限确认不经 Hub 中转。
 
-**不在范围**：动态 ACP registry、项目任务、资源 MCP。
+**不在范围**：项目任务、资源 MCP。ACP Registry 第一版范围按确认结果决定。
 
 ### 阶段 3：环境与资源 MCP
 
