@@ -1,5 +1,6 @@
 mod auth;
 mod environments;
+mod projects;
 mod runtime;
 
 use auth::{AppError, AppState, PasswordRequest};
@@ -66,6 +67,7 @@ fn build_app(
     state: Arc<AppState>,
     runtime: RuntimeState,
     environments: environments::EnvironmentState,
+    projects: projects::ProjectState,
 ) -> Router {
     let assets = ServeDir::new(env!("FD_WEB_DIST"));
     let auth_router = Router::new()
@@ -132,10 +134,26 @@ fn build_app(
         .route("/api/environments/:name/sync", post(environments::sync))
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(environments);
+    let project_router = Router::new()
+        .route(
+            "/api/projects",
+            get(projects::overview).post(projects::create_handler),
+        )
+        .route(
+            "/api/projects/:name",
+            axum::routing::put(projects::rename_handler),
+        )
+        .route(
+            "/api/projects/:name/archive",
+            axum::routing::put(projects::archive_handler),
+        )
+        .layer(from_fn_with_state(state.clone(), AppState::require_login))
+        .with_state(projects);
     Router::new()
         .merge(auth_router)
         .merge(runtime_router)
         .merge(environment_router)
+        .merge(project_router)
         .route("/health", get(health))
         .route("/", get(index_html))
         .fallback_service(assets)
@@ -154,9 +172,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState::open(&AppState::default_path())?);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let environments = environments::EnvironmentState::open(&AppState::default_path())?;
+    let projects = projects::ProjectState::open(&AppState::default_path())?;
     axum::serve(
         listener,
-        build_app(state, RuntimeState::new(), environments),
+        build_app(state, RuntimeState::new(), environments, projects),
     )
     .await?;
     Ok(())
@@ -181,6 +200,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(
             Request::builder()
@@ -200,6 +220,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
         .await
@@ -214,6 +235,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(
             Request::builder()
@@ -234,6 +256,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(
             Request::builder()
@@ -276,6 +299,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(
             Request::builder()
@@ -297,6 +321,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(
             Request::builder()
@@ -319,6 +344,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(
             Request::builder()
@@ -341,6 +367,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(
             Request::builder()
@@ -362,6 +389,7 @@ mod tests {
             RuntimeState::new(),
             environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
                 .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
         )
         .oneshot(
             Request::builder()

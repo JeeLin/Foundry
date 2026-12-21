@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
+### Added
+- Project CRUD with SQLite-backed create, rename, archive, and overview projection.
+- Project statistics and static task board with four status columns and task drawer timeline skeleton.
+- Automatic schema upgrade to version 2 for project tables while preserving existing settings and sessions.
+
+### Changed
+- Project page and task drawer now follow the final prototype project scene and keep the mobile layout usable at 390x844.
+
+
 ## [0.1.2] - 2026-12-21
 
 ### Added

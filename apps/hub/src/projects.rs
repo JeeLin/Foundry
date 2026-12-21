@@ -1,0 +1,361 @@
+use crate::auth::{initialize, AppError};
+use axum::extract::{Path as AxumPath, State};
+use axum::Json;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Project {
+    pub name: String,
+    pub environment: String,
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectStats {
+    pub running: u64,
+    pub pending_decision: u64,
+    pub pending_acceptance: u64,
+    pub recent_failed: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectTask {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub meta: String,
+    pub why: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectOverview {
+    pub projects: Vec<Project>,
+    pub stats: ProjectStats,
+    pub tasks: Vec<ProjectTask>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectCreateRequest {
+    pub name: String,
+    pub environment: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectRenameRequest {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectArchiveRequest {
+    pub archived: bool,
+}
+
+#[derive(Clone)]
+pub struct ProjectState {
+    conn: Arc<Mutex<Connection>>,
+}
+
+fn seed_projects(conn: &Connection) -> Result<(), AppError> {
+    let count: u64 = conn.query_row(
+        "SELECT COUNT(*) FROM projects WHERE archived = 0",
+        [],
+        |row| row.get(0),
+    )?;
+    if count == 0 {
+        conn.execute(
+            "INSERT INTO projects (name, environment, archived) VALUES (?1, ?2, 0)",
+            params!["Foundry Core", "主环境"],
+        )?;
+        conn.execute(
+            "INSERT INTO projects (name, environment, archived) VALUES (?1, ?2, 0)",
+            params!["Personal 站点", "家庭实验室"],
+        )?;
+    }
+    let task_count: u64 =
+        conn.query_row("SELECT COUNT(*) FROM project_tasks", [], |row| row.get(0))?;
+    if task_count == 0 {
+        let seed = [
+            (
+                "#58",
+                "接入 REX SQL 协议作为 MCP 工具",
+                "待办",
+                "约束 devbox",
+                "",
+            ),
+            ("#61", "任务模板：done_when 骨架", "待办", "任意节点", ""),
+            ("#60", "v0.12 时间线接入", "在跑", "mac-mini · dsh", ""),
+            (
+                "#59",
+                "修 session 导入 cwd 回退",
+                "在跑",
+                "devbox · opencode",
+                "",
+            ),
+            (
+                "#57",
+                "前端资源库抽屉",
+                "待验收",
+                "devbox · 等你看 diff",
+                "",
+            ),
+            (
+                "#42",
+                "迁移脚本 schema 冲突",
+                "失败",
+                "迁移幂等；测试全绿",
+                "残留 worktree 导致旧 schema",
+            ),
+        ];
+        for (id, title, status, meta, why) in seed {
+            conn.execute(
+                "INSERT INTO project_tasks (id, title, status, meta, why) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, title, status, meta, why],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl ProjectState {
+    pub fn open(path: &Path) -> Result<Self, AppError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| AppError::Internal(error.to_string()))?;
+        }
+        let mut conn = Connection::open(path)?;
+        initialize(&mut conn)?;
+        seed_projects(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn from_connection(conn: Connection) -> Result<Self, AppError> {
+        let mut conn = conn;
+        initialize(&mut conn)?;
+        seed_projects(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
+        self.conn
+            .lock()
+            .map_err(|error| AppError::Internal(error.to_string()))
+    }
+
+    pub fn overview_data(&self) -> Result<ProjectOverview, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, environment, archived FROM projects WHERE archived = 0 ORDER BY rowid",
+        )?;
+        let projects = stmt
+            .query_map([], |row| {
+                Ok(Project {
+                    name: row.get(0)?,
+                    environment: row.get(1)?,
+                    archived: row.get::<_, u8>(2)? != 0,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let query_count = |status: &str| -> Result<u64, AppError> {
+            let count = conn.query_row(
+                "SELECT COUNT(*) FROM project_tasks WHERE status = ?1",
+                params![status],
+                |row| row.get(0),
+            )?;
+            Ok(count)
+        };
+        let stats = ProjectStats {
+            running: query_count("在跑")?,
+            pending_decision: query_count("等你决定")?,
+            pending_acceptance: query_count("待验收")?,
+            recent_failed: query_count("失败")?,
+        };
+        let mut stmt =
+            conn.prepare("SELECT id, title, status, meta, why FROM project_tasks ORDER BY rowid")?;
+        let tasks = stmt
+            .query_map([], |row| {
+                Ok(ProjectTask {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    status: row.get(2)?,
+                    meta: row.get(3)?,
+                    why: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ProjectOverview {
+            projects,
+            stats,
+            tasks,
+        })
+    }
+
+    pub fn create(&self, request: ProjectCreateRequest) -> Result<Project, AppError> {
+        let name = request.name.trim();
+        if name.is_empty() {
+            return Err(AppError::BadRequest("project name is required"));
+        }
+        let conn = self.lock()?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT name FROM projects WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Err(AppError::BadRequest("project already exists"));
+        }
+        conn.execute(
+            "INSERT INTO projects (name, environment, archived) VALUES (?1, ?2, 0)",
+            params![name, request.environment.trim()],
+        )?;
+        Ok(Project {
+            name: name.to_string(),
+            environment: request.environment.trim().to_string(),
+            archived: false,
+        })
+    }
+
+    pub fn rename(&self, name: &str, request: ProjectRenameRequest) -> Result<Project, AppError> {
+        let next = request.name.trim();
+        if next.is_empty() {
+            return Err(AppError::BadRequest("project name is required"));
+        }
+        let conn = self.lock()?;
+        let current: Option<(String, u8)> = conn
+            .query_row(
+                "SELECT environment, archived FROM projects WHERE name = ?1",
+                params![name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (environment, archived) = current.ok_or(AppError::BadRequest("project not found"))?;
+        conn.execute(
+            "UPDATE projects SET name = ?1 WHERE name = ?2",
+            params![next, name],
+        )?;
+        Ok(Project {
+            name: next.to_string(),
+            environment,
+            archived: archived != 0,
+        })
+    }
+
+    pub fn archive(&self, name: &str, request: ProjectArchiveRequest) -> Result<Project, AppError> {
+        let conn = self.lock()?;
+        let environment: Option<String> = conn
+            .query_row(
+                "SELECT environment FROM projects WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let environment = environment.ok_or(AppError::BadRequest("project not found"))?;
+        let archived = u8::from(request.archived);
+        conn.execute(
+            "UPDATE projects SET archived = ?1 WHERE name = ?2",
+            params![archived, name],
+        )?;
+        Ok(Project {
+            name: name.to_string(),
+            environment,
+            archived: request.archived,
+        })
+    }
+}
+
+pub async fn overview(
+    State(state): State<ProjectState>,
+) -> Result<Json<ProjectOverview>, AppError> {
+    Ok(Json(state.overview_data()?))
+}
+
+pub async fn create_handler(
+    State(state): State<ProjectState>,
+    Json(request): Json<ProjectCreateRequest>,
+) -> Result<Json<Project>, AppError> {
+    Ok(Json(state.create(request)?))
+}
+
+pub async fn rename_handler(
+    State(state): State<ProjectState>,
+    AxumPath(name): AxumPath<String>,
+    Json(request): Json<ProjectRenameRequest>,
+) -> Result<Json<Project>, AppError> {
+    Ok(Json(state.rename(&name, request)?))
+}
+
+pub async fn archive_handler(
+    State(state): State<ProjectState>,
+    AxumPath(name): AxumPath<String>,
+    Json(request): Json<ProjectArchiveRequest>,
+) -> Result<Json<Project>, AppError> {
+    Ok(Json(state.archive(&name, request)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> ProjectState {
+        ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn project_crud_and_stats_keep_archive_state() {
+        let state = state();
+        let overview = state.overview_data().unwrap();
+        assert_eq!(overview.projects.len(), 2);
+        assert_eq!(overview.stats.running, 2);
+        assert_eq!(overview.stats.pending_acceptance, 1);
+        assert_eq!(overview.stats.recent_failed, 1);
+        assert_eq!(overview.tasks.len(), 6);
+        let created = state
+            .create(ProjectCreateRequest {
+                name: "Docs".to_string(),
+                environment: "主环境".to_string(),
+            })
+            .unwrap();
+        assert_eq!(created.name, "Docs");
+        assert_eq!(created.environment, "主环境");
+        assert!(state
+            .create(ProjectCreateRequest {
+                name: "Docs".to_string(),
+                environment: "实验沙箱".to_string(),
+            })
+            .is_err());
+        let renamed = state
+            .rename(
+                "Docs",
+                ProjectRenameRequest {
+                    name: "Docs V2".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(renamed.name, "Docs V2");
+        assert!(state
+            .rename(
+                "Missing",
+                ProjectRenameRequest {
+                    name: "Nope".to_string()
+                }
+            )
+            .is_err());
+        let archived = state
+            .archive("Docs V2", ProjectArchiveRequest { archived: true })
+            .unwrap();
+        assert!(archived.archived);
+        assert_eq!(state.overview_data().unwrap().projects.len(), 2);
+        assert!(state
+            .archive("Missing", ProjectArchiveRequest { archived: true })
+            .is_err());
+    }
+}

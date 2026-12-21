@@ -14,8 +14,11 @@ async function app(): Promise<VueWrapper> {
 
 beforeEach(() => {
   vi.restoreAllMocks()
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { method?: string }) => {
     if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+    if (url === '/api/projects' && init?.method === 'POST') return json({ name: '新项目', environment: '主环境', archived: false })
+    if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 }, tasks: [{ id: '#42', title: '迁移脚本 schema 冲突', status: '失败', meta: '残留 worktree', why: '残留 worktree 导致旧 schema' }] })
+    if (url.startsWith('/api/projects/')) return json({ ok: true })
     return json({ ok: true })
   }))
 })
@@ -98,8 +101,13 @@ describe('prototype-aligned shell', () => {
     const wrapper = await app()
     await wrapper.get('[data-test="rail-projects"]').trigger('click')
     await wrapper.get('[data-test="new-project"]').trigger('click')
+    await wrapper.get('[data-test="manage-environments"]').trigger('click')
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
+    await wrapper.get('[data-test="rail-projects"]').trigger('click')
+    await wrapper.get('[data-test="new-project"]').trigger('click')
     await wrapper.get('[data-test="form-name"]').setValue('新项目')
     await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await flushPromises()
     expect(wrapper.text()).toContain('已创建：新项目')
     await wrapper.get('[data-test="new-task"]').trigger('click')
     await wrapper.get('[data-test="form-name"]').setValue('新任务')
@@ -112,6 +120,7 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="archive-project"]').trigger('click')
     expect(wrapper.find('[data-test="archive-confirm"]').exists()).toBe(true)
     await wrapper.get('[data-test="archive-submit"]').trigger('click')
+    await flushPromises()
     expect(wrapper.text()).toContain('项目已归档')
     await wrapper.get('[data-test="archive-project"]').trigger('click')
     await wrapper.findAll('[data-test="archive-confirm"] button')[0].trigger('click')

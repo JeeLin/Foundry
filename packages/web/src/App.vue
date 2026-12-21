@@ -27,6 +27,13 @@ type Environment = {
 }
 type Scene = 'auth' | 'setup-password' | 'guide' | 'app'
 type AdmissionToken = { token: string; revoked: boolean; used: boolean }
+type Project = { name: string; environment: string; archived: boolean }
+type ProjectTask = { id: string; title: string; status: string; meta: string; why: string }
+type ProjectOverview = {
+  projects: Project[]
+  stats: { running: number; pending_decision: number; pending_acceptance: number; recent_failed: number }
+  tasks: ProjectTask[]
+}
 type AgentSession = { title: string; context: string; agent: string; updated: string; node: string }
 type Pane = { id: number; tabs: AgentSession[]; active: number }
 
@@ -53,6 +60,10 @@ const runtimeRegistry = ref<Array<{ id: string; name: string; version: string; a
 const runtimeNotifications = ref<Array<{ kind: string; title: string; meta: string; read: boolean }>>([])
 const runtimeAudit = ref<Array<{ object: string; action: string; source: string; result: string }>>([])
 const runtimeEnvironments = ref<Environment[]>([])
+const runtimeProjects = ref<Project[]>([])
+const runtimeProjectStats = ref<ProjectOverview['stats']>({ running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 })
+const runtimeTasks = ref<ProjectTask[]>([])
+const activeTask = ref<ProjectTask | null>(null)
 const runtimeTokens = ref<AdmissionToken[]>([])
 const formData = reactive({ name: '', kind: 'Agent', agent: '自动选择' })
 const resourceForm = reactive({ name: '', address: '', mcp: true, mode: '只读' })
@@ -79,18 +90,8 @@ const environments = [
   { name: '家庭实验室', resources: ['nas-s3 · S3', 'build-runner · SSH'], status: '在线', nodes: 2, agents: 3, resourcesCount: 6, config: 'v11 · 已同步' },
   { name: '实验沙箱', resources: [], status: '离线', nodes: 1, agents: 2, resourcesCount: 3, config: 'v9 · 1/2 待同步' },
 ]
-const projects = [
-  { name: 'Foundry Core', badge: '有代码', running: 3 },
-  { name: 'Personal 站点', badge: '', running: 1 },
-]
-const tasks = [
-  { id: '#58', title: '接入 REX SQL 协议作为 MCP 工具', status: '待办', meta: '约束 devbox' },
-  { id: '#61', title: '任务模板：done_when 骨架', status: '待办', meta: '任意节点' },
-  { id: '#60', title: 'v0.12 时间线接入', status: '在跑', meta: 'mac-mini · dsh' },
-  { id: '#59', title: '修 session 导入 cwd 回退', status: '在跑', meta: 'devbox · opencode' },
-  { id: '#57', title: '前端资源库抽屉', status: '待验收', meta: 'devbox · 等你看 diff' },
-  { id: '#42', title: '迁移脚本 schema 冲突', status: '失败', meta: '残留 worktree 导致旧 schema' },
-]
+const projects = computed(() => runtimeProjects.value)
+const tasks = computed(() => runtimeTasks.value)
 const fallbackSessions: AgentSession[] = [
   { title: '修 session 导入的 cwd 回退', context: 'Personal · 主环境', agent: 'opencode（自动选择）', updated: '12:04', node: 'devbox' },
   { title: 'Foundry Core · 任务 #42', context: 'Foundry Core · 主环境', agent: 'opencode（自动选择）', updated: '昨天', node: 'devbox' },
@@ -117,7 +118,7 @@ const commandMatches = computed(() => {
   const views = Object.entries(pageRoutes)
     .filter(([, label]) => label.includes(query))
     .map(([name, label]) => ({ key: name, main: `跳到 ${label}`, sub: '', keyHint: '' }))
-  const taskRows = tasks
+  const taskRows = tasks.value
     .filter((task) => `${task.id} ${task.title} ${task.status}`.toLowerCase().includes(query))
     .map((task) => ({ key: `task-${task.id.replace('#', '')}`, main: `任务 ${task.id} · ${task.title}`, sub: `Foundry Core · ${task.status}`, keyHint: '打开' }))
   return views.concat(query ? taskRows : [])
@@ -146,6 +147,7 @@ async function loadRuntime(): Promise<void> {
     '/api/notifications',
     '/api/audit',
     '/api/environments',
+    '/api/projects',
   ]
   const results = await Promise.all(paths.map(async (url) => {
     try {
@@ -156,14 +158,20 @@ async function loadRuntime(): Promise<void> {
       return null
     }
   }))
-  const [nodes, apiSessions, registry, apiTokens, notifications, audit, apiEnvironments] = results
-  if (!nodes || !apiSessions || !registry || !apiTokens || !notifications || !audit || !apiEnvironments) return
+  const [nodes, apiSessions, registry, apiTokens, notifications, audit, apiEnvironments, apiProjects] = results
+  if (!nodes || !apiSessions || !registry || !apiTokens || !notifications || !audit || !apiEnvironments || !apiProjects) return
   if (Array.isArray(nodes)) runtimeNodes.value = nodes as typeof runtimeNodes.value
   if (Array.isArray(apiTokens)) runtimeTokens.value = apiTokens as AdmissionToken[]
   if (Array.isArray(registry)) runtimeRegistry.value = registry as typeof runtimeRegistry.value
   if (Array.isArray(notifications)) runtimeNotifications.value = notifications as typeof runtimeNotifications.value
   if (Array.isArray(audit)) runtimeAudit.value = audit as typeof runtimeAudit.value
   if (Array.isArray(apiEnvironments) && apiEnvironments.length > 0) runtimeEnvironments.value = apiEnvironments as Environment[]
+  if (apiProjects && typeof apiProjects === 'object') {
+    const overview = apiProjects as ProjectOverview
+    if (Array.isArray(overview.projects)) runtimeProjects.value = overview.projects
+    if (overview.stats) runtimeProjectStats.value = overview.stats
+    if (Array.isArray(overview.tasks)) runtimeTasks.value = overview.tasks
+  }
   if (Array.isArray(apiSessions)) runtimeSessions.value = apiSessions as typeof runtimeSessions.value
   if (apiSessions.length > 0) {
     sessions.value = (apiSessions as Array<{ title: string; cwd: string; fd_agent?: string; fd_node?: string }>).map((item) => ({
@@ -246,6 +254,11 @@ function openForm(name: string): void {
   moreOpen.value = false
 }
 
+function openTask(task: ProjectTask): void {
+  activeTask.value = task
+  show('task')
+}
+
 function closeForm(): void {
   activeForm.value = ''
 }
@@ -275,6 +288,19 @@ async function submitForm(): Promise<void> {
   const name = formData.name.trim()
   if (!name) {
     message.value = '请先填写名称'
+    return
+  }
+  if (activeForm.value === 'project') {
+    const result = await requestJson('/api/projects', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, environment: currentEnvironment()?.name ?? runtimeEnvironments.value[0]?.name ?? '' }),
+    })
+    if (!result) return
+    const project = result as Project
+    runtimeProjects.value = [...runtimeProjects.value, project]
+    closeForm()
+    message.value = `已创建：${name}`
     return
   }
   if (activeForm.value === 'environment') {
@@ -500,13 +526,23 @@ async function markAllRead(): Promise<void> {
   fallbackNotices.value.splice(0, fallbackNotices.value.length)
 }
 
-function archiveProject(): void {
+async function archiveProject(): Promise<void> {
+  const target = projects.value[0]
+  if (target) {
+    const result = await requestJson(`/api/projects/${encodeURIComponent(target.name)}/archive`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ archived: true }),
+    })
+    if (!result) return
+    await loadRuntime()
+  }
   archiveConfirmOpen.value = false
   message.value = '项目已归档'
 }
 
 watch(() => view.value, (next) => {
-  if (next === 'notifications' || next === 'audit' || next === 'environments' || next === 'registry') {
+  if (next === 'notifications' || next === 'audit' || next === 'environments' || next === 'registry' || next === 'projects') {
     void loadRuntime()
   }
 })
@@ -577,7 +613,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </section>
         <section class="nav-group">
           <div class="nav-item"><span class="ico">P</span><button data-test="rail-projects" @click="show('projects')">项目</button><span class="badge">3 在跑</span><button class="nav-add" data-test="add-project" @click="openForm('project')">＋</button></div>
-          <button v-for="project in projects" :key="project.name" class="nav-child" data-test="rail-project" @click="show('projects')">{{ project.name }}<span>{{ project.running }} 在跑</span></button>
+          <button v-for="project in projects" :key="project.name" class="nav-child" data-test="rail-project" @click="show('projects')">{{ project.name }}<span>{{ runtimeProjectStats.running }} 在跑</span></button>
         </section>
         <section class="nav-group session-group">
           <div class="nav-item"><span class="ico">W</span><button data-test="rail-sessions" @click="show('sessions')">最近会话</button><span class="badge">{{ sessions.length }}</span><button class="nav-add" data-test="add-session" @click="openForm('session')">＋</button></div>
@@ -648,19 +684,19 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
       <template v-else-if="view === 'projects'">
         <div class="page-head" data-test="view-projects"><h2>项目</h2><span>Foundry Core · 有代码 · 可用多个环境</span><span class="sp"></span><button data-test="new-project" @click="openForm('project')">＋ 新建项目</button><button data-test="archive-project" @click="archiveConfirmOpen = true">归档项目</button><button data-test="new-task" @click="openForm('task')">＋ 新建任务</button></div>
-        <div class="stats"><div><b>3</b><span>在跑</span></div><div><b>1</b><span>等你决定</span></div><div><b>2</b><span>待验收</span></div><div><b>1</b><span>最近失败</span></div></div>
-        <div class="panel"><h3>可用环境</h3><p>项目必须选择环境，当前只支持一个环境；任务运行时继承该环境配置和资源 MCP。</p><label><input type="radio" name="project-env" checked> 主环境 · 默认</label><label><input type="radio" name="project-env"> 家庭实验室 · 可用</label></div>
+        <div class="stat-row" data-test="project-stats"><div class="stat"><b>{{ runtimeProjectStats.running }}</b><span>在跑</span></div><div class="stat"><b>{{ runtimeProjectStats.pending_decision }}</b><span>等你决定</span></div><div class="stat"><b>{{ runtimeProjectStats.pending_acceptance }}</b><span>待验收</span></div><div class="stat"><b>{{ runtimeProjectStats.recent_failed }}</b><span>最近失败</span></div></div>
+        <div class="panel"><h3>可用环境</h3><p>项目可选择多个可用运行环境；任务运行时从其中选择一个环境，继承该环境的配置与资源 MCP 候选。敏感资源仍按任务授权。</p><label><input type="checkbox" checked> 主环境 · 默认</label><label><input type="checkbox" checked> 家庭实验室 · 可用</label><label><input type="checkbox"> 实验沙箱 · 可用</label><button data-test="manage-environments" @click="show('environments')">管理环境</button></div>
         <div class="board">
           <div v-for="status in ['待办','在跑','待验收','失败']" :key="status" class="board-col">
             <h3>{{ status }} <span>{{ tasks.filter((task) => task.status === status).length }}</span></h3>
-            <button v-for="task in tasks.filter((task) => task.status === status)" :key="task.id" class="task-card" data-test="task-card" @click="show('task')"><b>{{ task.title }}</b><span>{{ task.meta }} · {{ task.id }}</span></button>
+            <button v-for="task in tasks.filter((task) => task.status === status)" :key="task.id" class="task-card" data-test="task-card" @click="openTask(task)"><b>{{ task.title }}</b><span>{{ task.meta }} · {{ task.id }}</span></button>
           </div>
         </div>
       </template>
 
       <template v-else-if="view === 'task'">
-        <div class="page-head"><h2>任务 #42 · 迁移脚本 schema 冲突</h2><span>项目 Foundry Core · 环境 主环境 · 配置 v12</span><span class="sp"></span><button @click="show('projects')">关闭抽屉</button></div>
-        <div class="panel"><p>状态：失败</p><p>约束：仅 mac-mini · dsh</p><p>验收：迁移幂等；测试全绿；写回失败原因</p><h3>时间线 / 因果链</h3><p>执行 #1 失败 · schema conflict</p><p>执行 #2 失败 · 同因：残留 worktree</p><p>唯一操作面：换节点重派 / 改任务再跑 / 打开执行现场</p></div>
+        <div class="page-head" data-test="view-task"><h2>{{ activeTask ? `任务 ${activeTask.id} · ${activeTask.title}` : '任务详情' }}</h2><span>项目 Foundry Core · 环境 主环境 · 配置 v12</span><span class="sp"></span><button data-test="close-task" @click="show('projects')">关闭抽屉</button></div>
+        <div class="panel"><p>状态：{{ activeTask?.status ?? '失败' }}</p><p>约束：{{ activeTask?.meta ?? '仅 mac-mini · dsh' }}</p><p>验收：迁移幂等；测试全绿；写回失败原因</p><h3>时间线 / 因果链</h3><p>执行 #1 失败 · schema conflict</p><p>执行 #2 失败 · 同因：{{ activeTask?.why ?? '残留 worktree' }}</p><p>唯一操作面：换节点重派 / 改任务再跑 / 打开执行现场</p></div>
       </template>
 
       <template v-else-if="view === 'environments'">

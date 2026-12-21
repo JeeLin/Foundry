@@ -131,7 +131,15 @@ pub fn initialize(conn: &mut Connection) -> Result<(), AppError> {
         "CREATE TABLE IF NOT EXISTS config_items (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, group_name TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0)",
         [],
     )?;
-    conn.pragma_update(None, "user_version", 1)?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, environment TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS project_tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '')",
+        [],
+    )?;
+    conn.pragma_update(None, "user_version", 2)?;
     Ok(())
 }
 
@@ -430,6 +438,8 @@ mod tests {
             "environments",
             "resources",
             "config_items",
+            "projects",
+            "project_tasks",
         ] {
             let found: Option<u8> = conn
                 .query_row(
@@ -444,7 +454,7 @@ mod tests {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         let hash: String = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'password_hash'",
