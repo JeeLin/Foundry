@@ -4,6 +4,7 @@ mod runtime;
 use auth::{AppError, AppState, PasswordRequest};
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use include_dir::{include_dir, Dir};
@@ -68,7 +69,7 @@ fn build_app(state: Arc<AppState>, runtime: RuntimeState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/auth/renew", post(renew_token))
         .route("/api/auth/logout", post(logout))
-        .with_state(state);
+        .with_state(state.clone());
     let runtime_router = Router::new()
         .route("/api/nodes", get(runtime::nodes))
         .route("/api/nodes/join", post(runtime::join))
@@ -95,6 +96,7 @@ fn build_app(state: Arc<AppState>, runtime: RuntimeState) -> Router {
         .route("/api/notifications", get(runtime::notifications))
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))
+        .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(runtime);
     Router::new()
         .merge(auth_router)
@@ -161,6 +163,59 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/auth/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn runtime_api_requires_web_login() {
+        let state = test_state();
+        let response = build_app(state.clone(), RuntimeState::new())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn runtime_api_allows_authenticated_web_request() {
+        let state = test_state();
+        assert!(state
+            .setup(auth::PasswordRequest {
+                password: "foundry2026".to_string(),
+                confirm: "foundry2026".to_string(),
+            })
+            .is_ok());
+        let login = state
+            .login(auth::PasswordRequest {
+                password: "foundry2026".to_string(),
+                confirm: "foundry2026".to_string(),
+            })
+            .unwrap();
+        let cookie = login
+            .0
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let response = build_app(state, RuntimeState::new())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .header("cookie", cookie)
                     .body(Body::empty())
                     .unwrap(),
             )

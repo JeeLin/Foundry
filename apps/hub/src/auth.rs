@@ -1,4 +1,6 @@
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rand::rngs::OsRng;
@@ -21,13 +23,16 @@ pub struct AppState {
 #[derive(Debug)]
 pub enum AppError {
     BadRequest(&'static str),
+    Unauthorized(&'static str),
     Internal(String),
 }
 
 impl std::fmt::Display for AppError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AppError::BadRequest(message) => formatter.write_str(message),
+            AppError::BadRequest(message) | AppError::Unauthorized(message) => {
+                formatter.write_str(message)
+            }
             AppError::Internal(message) => formatter.write_str(message),
         }
     }
@@ -45,6 +50,7 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         match self {
             AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+            AppError::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message).into_response(),
             AppError::Internal(message) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
             }
@@ -224,6 +230,18 @@ impl AppState {
         request: PasswordRequest,
     ) -> Result<(HeaderMap, Json<OkResponse>), AppError> {
         self.login(request)
+    }
+
+    pub async fn require_login(
+        State(state): State<Arc<AppState>>,
+        request: Request,
+        next: Next,
+    ) -> Result<axum::response::Response, AppError> {
+        let token = cookie_value(request.headers(), COOKIE_NAME);
+        if !state.session_valid(token) {
+            return Err(AppError::Unauthorized("login required"));
+        }
+        Ok(next.run(request).await)
     }
 
     pub fn logout(&self, headers: &HeaderMap) -> Result<HeaderMap, AppError> {
