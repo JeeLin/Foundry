@@ -332,3 +332,11 @@
 - [x] `已定` SQL 资源的「只读」不能只靠工具名判断；执行层必须拒绝 DELETE / UPDATE / INSERT / DROP / ALTER / TRUNCATE 等写操作和多语句执行。
 - [x] `已定` 只读 SQL 仅允许 SELECT / SHOW / EXPLAIN 等只读语句；可写模式仍需任务授权和本机确认。
 - [x] `作废` 之前把环境配置写成默认模型端点 / Agent 规则 / MCP 端点白名单 / 环境变量白名单的表述不准确，按本节修正。
+
+
+## 26. 环境配置使用链路（2026-12-21）
+
+- [x] `已定` 环境配置不是直接编辑自由文本，而是从已登记 Provider 中选择启用项。
+- [x] `已定` Provider 先作为资源 / MCP 候选登记，再由环境配置引用。
+- [x] `已定` 同步后由 node 解析 Provider 引用，并在 ACP 会话建立时注入 skills / tools / instructions / context。
+- [x] `已定` 敏感 Provider / 资源即使被环境引用，仍需按任务授权。

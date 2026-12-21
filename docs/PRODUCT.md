@@ -188,7 +188,7 @@ Agent 会话界面：
 
 1. 从这里开始：创建环境 → 接入节点 → 登记资源 / MCP → 同步配置。
 2. Agent 可用性：按节点分组显示已发现 Agent 的 Registry 匹配和实测状态；区分能用 / 起不来并展示不可用原因；没找到的 Agent 只汇总提示，不逐条展示。
-3. 配置同步：先编辑 Agent 运行时 Provider（Skill Provider、MCP Provider、Rules / Instruction Provider、Context Provider、环境变量白名单）并生成版本，再查看待同步 Agent 与同步动作；secret 只传引用。
+3. 配置同步：从已登记 Provider 中选择启用项（Skill Provider、MCP Provider、Rules / Instruction Provider、Context Provider、环境变量白名单），生成版本并同步；node 解析引用后在 ACP 会话注入 skills / tools / instructions / context，敏感能力仍需任务授权。
 4. 资源 / MCP 候选：资源嵌在环境下；每个资源有「作为 MCP 暴露给 Agent」开关和只读 / 可写模式，敏感资源再按任务授权。
 5. 节点与准入：节点状态、一次性准入令牌。
 6. Agent 来源：Agent 注册表入口与通用 ACP 接入说明。

@@ -106,7 +106,7 @@
   - 详情区按编号分区：1 Agent 可用性、2 配置同步、3 资源 / MCP 候选、4 节点与准入、5 Agent 来源。
   - 左侧环境列表中资源缩进展示在所属环境下面。
   - Agent 可用性按节点分组显示已发现 Agent 的 Registry 匹配情况和实测状态：能用 / 起不来，并展示不可用原因；没找到的 Agent 不逐条展示，只显示折叠汇总；支持筛选、重新扫描、重试握手、新会话。
-  - 配置同步先展示可编辑的 Agent 运行时配置表（Skill Provider、MCP Provider、Rules / Instruction Provider、Context Provider、环境变量白名单）和「编辑配置」入口；保存生成新版本后，再在下方状态表查看 Agent / 节点 / 配置版本 / 同步状态。
+  - 配置同步展示「选择启用的 Provider」链路：Provider 先作为资源登记 → 环境配置中选择启用项 → 生成配置版本 → 同步到 Agent → node 解析引用 → ACP 会话注入 skills / tools / instructions / context。页面列出 Skill Provider、MCP Provider、Rules / Instruction Provider、Context Provider 和环境变量白名单；敏感能力仍需任务授权。
   - 一次性准入令牌放在「节点与准入」分区，不再和配置混在一起。
   - Agent 注册表入口放在环境页顶部和「Agent 来源」分区；返回环境按钮在注册表页顶部。
   - 切换环境会更新副标题、配置版本、统计与抽屉环境上下文。
