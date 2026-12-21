@@ -1,14 +1,66 @@
-[env]
-_.file = ".env"
+# Foundry toolchain and task registry. Gate tasks mirror .github/workflows/ci.yml.
 
-[tasks.dev]
-run = "bun --cwd packages/web run dev"
+[settings.status]
+show_env = false
 
-[tasks.build]
-run = "bun --cwd packages/web run build && cargo build --workspace"
+[tools]
+node = "24"
+bun = "latest"
+rust = "1.100.1"
+
+[tasks.lint]
+description = "Rust workspace clippy with warnings denied"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.fmt]
+description = "Rust formatting check"
+run = "cargo fmt --check"
+
+[tasks.test-doc]
+description = "Rust workspace documentation tests"
+run = "cargo test --workspace --doc"
+
+[tasks.cov-gate]
+description = "Rust line coverage gate: 100%"
+run = "bash scripts/cov-gate.sh"
 
 [tasks.check]
+description = "Repository policy gates"
 run = "bash scripts/check.sh"
 
+[tasks.web-check]
+description = "Frontend type-check and lint via bun"
+run = "cd packages/web && bun run type-check && bun run lint"
+
+[tasks.web-test]
+description = "Frontend tests via bun"
+run = "cd packages/web && bun run test"
+
+[tasks.web-cov]
+description = "Frontend line coverage gate: 100%"
+run = "cd packages/web && bun run test:coverage"
+
+[tasks.web-build]
+description = "Frontend production build via bun"
+run = "cd packages/web && bun run build"
+
 [tasks.ci]
-run = "bash scripts/check.sh"
+description = "Full gate suite; every gate is recorded individually"
+depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]
+
+[tasks.dev-hub]
+description = "Rust hub watch; bind derived from packages/web/dev-hub.config.json"
+run = "cargo watch -x 'run -p foundry-hub'"
+
+[tasks.dev-web]
+description = "Vite dev server via bun"
+run = "cd packages/web && bun run dev"
+
+[tasks.dev]
+description = "Run dev-hub and dev-web in parallel"
+depends = ["dev-hub", "dev-web"]
+
+[tasks.build]
+description = "Build embedded web assets first, then Rust workspace"
+depends = ["web-build"]
+run = "cargo build --workspace"

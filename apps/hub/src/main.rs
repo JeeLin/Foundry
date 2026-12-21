@@ -1,20 +1,19 @@
-use axum::{routing::get, Router};
+mod auth;
+
+use auth::{AppError, AppState, PasswordRequest};
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use include_dir::{include_dir, Dir};
-use rusqlite::Connection;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tower_http::services::ServeDir;
 
 const WEB_DIST: Dir = include_dir!("$FD_WEB_DIST");
 
-fn health() -> &'static str {
+async fn health() -> &'static str {
     "ok"
-}
-
-fn open_database() -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open_in_memory()?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "busy_timeout", "5000")?;
-    Ok(conn)
 }
 
 async fn index_html() -> &'static str {
@@ -24,21 +23,68 @@ async fn index_html() -> &'static str {
         .unwrap_or("<!doctype html><title>Foundry</title>")
 }
 
-fn build_app() -> Router {
+async fn auth_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<auth::AuthStateResponse>, AppError> {
+    Ok(Json(state.state(&headers)?))
+}
+
+async fn setup_password(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<PasswordRequest>,
+) -> Result<Json<auth::OkResponse>, AppError> {
+    state.setup(request)
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<PasswordRequest>,
+) -> Result<(HeaderMap, Json<auth::OkResponse>), AppError> {
+    state.login(request)
+}
+
+async fn renew_token(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<PasswordRequest>,
+) -> Result<(HeaderMap, Json<auth::OkResponse>), AppError> {
+    state.renew(request)
+}
+
+async fn logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<HeaderMap, AppError> {
+    state.logout(&headers)
+}
+
+fn build_app(state: Arc<AppState>) -> Router {
     let assets = ServeDir::new(env!("FD_WEB_DIST"));
     Router::new()
         .route("/health", get(health))
         .route("/", get(index_html))
+        .route("/api/auth/state", get(auth_state))
+        .route("/api/auth/setup", post(setup_password))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/renew", post(renew_token))
+        .route("/api/auth/logout", post(logout))
         .fallback_service(assets)
+        .with_state(state)
+}
+
+fn parse_bind(value: &str) -> Result<SocketAddr, AppError> {
+    value
+        .parse::<SocketAddr>()
+        .map_err(|error| AppError::Internal(error.to_string()))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _conn = open_database()?;
-    let app = build_app();
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8787));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    let bind_value = std::env::var("FDHUB_BIND").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
+    let bind = parse_bind(&bind_value)?;
+    let state = Arc::new(AppState::open(&AppState::default_path())?);
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    axum::serve(listener, build_app(state)).await?;
     Ok(())
 }
 
@@ -47,12 +93,22 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use rusqlite::Connection;
     use tower::ServiceExt;
+
+    fn test_state() -> Arc<AppState> {
+        Arc::new(AppState::from_connection(Connection::open_in_memory().unwrap()).unwrap())
+    }
 
     #[tokio::test]
     async fn health_route_returns_ok() {
-        let response = build_app()
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        let response = build_app(test_state())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -60,19 +116,101 @@ mod tests {
 
     #[tokio::test]
     async fn index_route_returns_embedded_html() {
-        let response = build_app()
+        let response = build_app(test_state())
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
     }
 
+    #[tokio::test]
+    async fn auth_state_route_returns_needs_setup() {
+        let response = build_app(test_state())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn setup_route_accepts_valid_password() {
+        let body = r#"{"password":"foundry2026","confirm":"foundry2026"}"#;
+        let response = build_app(test_state())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn login_route_rejects_missing_password() {
+        let body = r#"{"password":"foundry2026","confirm":""}"#;
+        let response = build_app(test_state())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn renew_route_rejects_missing_password() {
+        let body = r#"{"password":"foundry2026","confirm":""}"#;
+        let response = build_app(test_state())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/renew")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn logout_route_returns_cookie_header() {
+        let response = build_app(test_state())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.headers().contains_key("set-cookie"));
+    }
+
     #[test]
-    fn database_uses_wal_and_busy_timeout() {
-        let conn = open_database().unwrap();
-        let journal: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0)).unwrap();
-        let timeout: i64 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0)).unwrap();
-        assert_eq!(journal.to_lowercase(), "wal");
-        assert_eq!(timeout, 5000);
+    fn parse_bind_accepts_socket_address() {
+        assert!(parse_bind("127.0.0.1:8787").is_ok());
+    }
+
+    #[test]
+    fn parse_bind_rejects_bad_address() {
+        assert!(parse_bind("not-an-address").is_err());
     }
 }

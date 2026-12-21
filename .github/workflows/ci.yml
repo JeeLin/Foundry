@@ -1,9 +1,73 @@
+# Foundry CI gates. Mirrors docs/DEVELOPMENT.md quality baseline.
 name: ci
-on: [push, pull_request]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
 jobs:
-  verify:
-    runs-on: ubuntu-latest
+  gate-static:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
-      - run: mise run ci
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: check
+        run: scripts/check.sh
+      - name: fmt
+        run: cargo fmt --check
+      - name: lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test-doc
+        run: cargo test --workspace --doc
+
+  gate-coverage:
+    runs-on: ubuntu-24.04
+    needs: [gate-web]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: packages/web/dist
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+      - name: cov-gate
+        run: bash scripts/cov-gate.sh
+
+  gate-web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - working-directory: packages/web
+        run: bun install --frozen-lockfile
+      - working-directory: packages/web
+        run: bun run type-check
+      - working-directory: packages/web
+        run: bun run lint
+      - working-directory: packages/web
+        run: bun run test
+      - working-directory: packages/web
+        run: bun run test:coverage
+      - working-directory: packages/web
+        run: bun run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: packages/web/dist
+          if-no-files-found: error

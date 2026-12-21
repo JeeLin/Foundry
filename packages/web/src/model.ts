@@ -1,0 +1,44 @@
+export type ViewName =
+  | 'workspace'
+  | 'projects'
+  | 'environments'
+  | 'sessions'
+  | 'notifications'
+  | 'audit'
+  | 'settings'
+  | 'registry'
+
+export const railOrder: ViewName[] = ['environments', 'projects', 'sessions']
+export const pageRoutes: Record<ViewName, string> = {
+  workspace: '工作区',
+  projects: '项目',
+  environments: '环境',
+  sessions: '最近会话',
+  notifications: '通知',
+  audit: '审计日志',
+  settings: '设置',
+  registry: 'Agent 注册表',
+}
+export const guideOrder = ['创建环境', '创建项目', '接入节点', '进入工作区'] as const
+export const shortcutKeys = ['⌘K / Ctrl+K', '?', 'Esc', 'g w / g s', 'g p', 'g e', 'g n', 'r ssh / r sql'] as const
+
+export function isSupportedView(value: string): value is ViewName {
+  return Object.prototype.hasOwnProperty.call(pageRoutes, value)
+}
+
+export function routeForCommand(command: string): ViewName | null {
+  const map: Record<string, ViewName> = {
+    'g w': 'workspace',
+    'g s': 'workspace',
+    'g p': 'projects',
+    'g e': 'environments',
+    'g n': 'notifications',
+  }
+  return map[command] ?? null
+}
+
+export function validatePassword(password: string, confirm: string): string | null {
+  if (password.length < 8) return '密码至少 8 位'
+  if (password !== confirm) return '两次密码不一致'
+  return null
+}
