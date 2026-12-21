@@ -120,6 +120,13 @@ describe('prototype-aligned shell', () => {
   it('opens environment actions and registry flow', async () => {
     const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
+    const stats = wrapper.get('[data-test="env-stats"]')
+    expect(stats.findAll('.stat')).toHaveLength(4)
+    expect(stats.text()).toContain('资源 / MCP 候选')
+    expect(stats.text()).toContain('配置版本')
+    expect(wrapper.get('[data-test="toc-agents"]').text()).toBe('查看 Agent')
+    await wrapper.get('[data-test="toc-agents"]').trigger('click')
+    expect(wrapper.text()).toContain('已定位到 Agent 可用性')
     await wrapper.get('[data-test="open-registry"]').trigger('click')
     expect(wrapper.find('[data-test="view-registry"]').exists()).toBe(true)
     await wrapper.findAll('[data-test="view-registry"] button')[1].trigger('click')
