@@ -5,6 +5,10 @@ Foundry 是个人自托管的项目平台：远程节点主动接入后，在页
 
 当前 `main` 是从空根切出的干净孤儿分支，只保留本轮设计产物；旧的 `develop` 与 `agent/*` 分支仅作参考，旧实现、旧文档、旧目录结构不继承。生产代码将按 `docs/DEVELOPMENT.md` 的里程碑重新实现。
 
+## 许可证
+
+Foundry 使用 Apache License 2.0，详见 `LICENSE`。
+
 ## 当前文档
 
 - `docs/PRODUCT.md`：产品边界、核心概念、信息架构、功能规格和实现状态。
