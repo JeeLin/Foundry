@@ -1,0 +1,47 @@
+# mdflow milestones (local only)
+.mdflow/
+
+# Foundry local editor / IDE state
+.openidea/
+.vscode/
+.idea/
+.claude/
+.cursorrules
+*.swp
+*.swo
+*~
+
+# Rust
+/target
+**/*.rs.bk
+
+# Node / Bun
+node_modules/
+dist/
+.bun/
+.vite/
+tsconfig.tsbuildinfo
+
+# Environment / local state
+.env
+.env.local
+.env.*.local
+/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Local browser debug artifacts (may contain session cookies)
+.tmp-click/
+
+# Build artifacts
+*.o
+*.so
+*.dylib
+
+# Worktrees and local-only analysis
+.worktrees/
+local/
+.mnemon/
+bak/
