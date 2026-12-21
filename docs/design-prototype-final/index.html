@@ -247,7 +247,7 @@ body.auth-mode .app{display:none}
   <section class="view" id="view-environments">
     <div class="page-head"><h1>环境</h1><span class="sub" id="env-sub">最大管理项：节点 / 资源 MCP / 配置同步 · 接入边界 · 主环境</span><span class="sp"></span><button class="btn btn-sm" data-scene="registry">Agent 注册表</button><button class="btn btn-sm" data-open-form="environment">＋ 新建环境</button></div>
     <div class="env-page">
-      <aside class="env-list"><div class="rail-sec" style="color:var(--faint);font-size:11px;padding:5px 8px">环境</div><div class="env-card on" data-menu="environment" data-env="foundry"><div class="t"><span class="dot dot-on"></span>主环境</div><div class="d">5 节点 · 7 Agent · 10 资源</div><div class="v">配置 v12 · 3/7 待同步</div></div><div class="env-card" data-menu="environment" data-env="lab"><div class="t"><span class="dot dot-on"></span>家庭实验室</div><div class="d">2 节点 · 3 Agent · 6 资源</div><div class="v">配置 v11 · 已同步</div></div><div class="env-card" data-menu="environment" data-env="sandbox"><div class="t"><span class="dot dot-run"></span>实验沙箱</div><div class="d">1 节点 · 2 Agent · 3 资源</div><div class="v">配置 v9 · 1/2 待同步</div></div></aside>
+      <aside class="env-list"><div class="rail-sec" style="color:var(--faint);font-size:11px;padding:5px 8px">环境</div><div class="env-card on" data-menu="environment" data-env="foundry"><div class="t"><span class="dot dot-on"></span>主环境</div><div class="d">5 节点 · 6 Agent · 10 资源</div><div class="v">配置 v12 · 3/6 待同步</div></div><div class="env-card" data-menu="environment" data-env="lab"><div class="t"><span class="dot dot-on"></span>家庭实验室</div><div class="d">2 节点 · 3 Agent · 6 资源</div><div class="v">配置 v11 · 已同步</div></div><div class="env-card" data-menu="environment" data-env="sandbox"><div class="t"><span class="dot dot-run"></span>实验沙箱</div><div class="d">1 节点 · 2 Agent · 3 资源</div><div class="v">配置 v9 · 1/2 待同步</div></div></aside>
       <div class="env-detail">
         <div class="panel env-section" id="env-overview">
           <h2>从这里开始</h2>
@@ -261,22 +261,21 @@ body.auth-mode .app{display:none}
           <div class="env-toc"><button data-scroll-env="env-agents">查看 Agent</button><button data-scroll-env="env-nodes">去接入节点</button><button data-scroll-env="env-resources">去登记资源</button><button data-scroll-env="env-config">去同步配置</button><button data-scene="registry">查看 Agent 注册表</button></div>
         </div>
 
-        <div class="stat-row" id="env-stats"><div class="stat"><div class="n">5</div><div class="l">在线节点</div></div><div class="stat"><div class="n">7</div><div class="l">Agent</div></div><div class="stat"><div class="n">10</div><div class="l">资源 / MCP 候选</div></div><div class="stat"><div class="n">v12</div><div class="l">配置版本</div></div></div>
+        <div class="stat-row" id="env-stats"><div class="stat"><div class="n">5</div><div class="l">在线节点</div></div><div class="stat"><div class="n">6</div><div class="l">Agent</div></div><div class="stat"><div class="n">10</div><div class="l">资源 / MCP 候选</div></div><div class="stat"><div class="n">v12</div><div class="l">配置版本</div></div></div>
 
         <div class="env-section" id="env-agents">
           <div class="env-section-title"><h2>1 · Agent 可用性</h2><span class="sub">按节点查看哪些 Agent 能用，以及不能用的原因</span></div>
           <div class="panel">
             <div class="panel-head"><h2>当前环境 Agent</h2><span class="sp"></span><button class="btn btn-sm" data-action="rescan-agents">重新扫描</button><button class="btn btn-sm" data-scene="registry">Agent 注册表</button></div>
-            <div class="desc">Registry 元数据只说明“可发现 / 可启动模板”；这里显示节点实测状态：能用 / 起不来 / 没找到。2s `initialize` 握手决定最终可用性。</div>
-            <div class="agent-availability"><button class="on" data-agent-filter="all">全部 7</button><button data-agent-filter="ready">能用 4</button><button data-agent-filter="failed">起不来 2</button><button data-agent-filter="missing">没找到 1</button></div>
+            <div class="desc">Registry 元数据只说明“可发现 / 可启动模板”；这里只展示已发现的 Agent 和实测状态：能用 / 起不来。没找到的 Agent 不逐条展示，避免列表过载；可点「重新扫描」或「Agent 注册表」查看目录。2s `initialize` 握手决定最终可用性。</div>
+            <div class="agent-availability"><button class="on" data-agent-filter="all">全部 6</button><button data-agent-filter="ready">能用 4</button><button data-agent-filter="failed">起不来 2</button></div><div class="desc">另有 1 个 Registry 条目未在本环境节点发现，已折叠；需要时从 Agent 注册表查看。</div>
             <div class="agent-node"><div class="agent-node-h"><span class="dot dot-on"></span><b>devbox</b><span class="mono">在线 · 3 agents</span></div><div class="agent-grid">
               <div class="agent-tile" data-agent-state="ready"><div class="t"><span class="dot dot-on"></span>opencode <span class="mono">v0.12.0</span></div><div class="m">binary · registry: matched</div><div class="act"><button class="btn btn-sm" data-action="agent-open-session">新会话</button></div></div>
               <div class="agent-tile" data-agent-state="ready"><div class="t"><span class="dot dot-on"></span>dsh <span class="mono">v1.4.0</span></div><div class="m">binary · registry: matched</div><div class="act"><button class="btn btn-sm" data-action="agent-open-session">新会话</button></div></div>
               <div class="agent-tile" data-agent-state="failed"><div class="t"><span class="dot dot-run"></span>goose <span class="mono">v0.9.2</span></div><div class="m">uvx · registry: matched</div><div class="why">起不来：2s initialize 超时</div><div class="act"><button class="btn btn-sm" data-action="agent-retry">重试握手</button></div></div>
             </div></div>
-            <div class="agent-node"><div class="agent-node-h"><span class="dot dot-on"></span><b>build-runner</b><span class="mono">在线 · 2 agents</span></div><div class="agent-grid">
+            <div class="agent-node"><div class="agent-node-h"><span class="dot dot-on"></span><b>build-runner</b><span class="mono">在线 · 1 agent</span></div><div class="agent-grid">
               <div class="agent-tile" data-agent-state="ready"><div class="t"><span class="dot dot-on"></span>goose <span class="mono">v0.9.2</span></div><div class="m">uvx · registry: matched</div><div class="act"><button class="btn btn-sm" data-action="agent-open-session">新会话</button></div></div>
-              <div class="agent-tile" data-agent-state="missing"><div class="t"><span class="dot dot-off"></span>codex-acp <span class="mono">v1.8.0</span></div><div class="m">npx · registry: matched</div><div class="why">没找到：本机没有可用 bin / 启动模板未命中</div><div class="act"><button class="btn btn-sm" data-action="agent-fill-bin">手填 bin</button></div></div>
             </div></div>
             <div class="agent-node"><div class="agent-node-h"><span class="dot dot-run"></span><b>mac-mini</b><span class="mono">更新中 · 2 agents</span></div><div class="agent-grid">
               <div class="agent-tile" data-agent-state="ready"><div class="t"><span class="dot dot-on"></span>dsh <span class="mono">v1.3.9</span></div><div class="m">binary · registry: matched</div><div class="act"><button class="btn btn-sm" data-action="agent-open-session">新会话</button></div></div>
@@ -287,7 +286,7 @@ body.auth-mode .app{display:none}
 
         <div class="env-section" id="env-config">
           <div class="env-section-title"><h2>2 · 配置同步</h2><span class="sub">把环境级配置下发到当前环境所有 Agent</span></div>
-          <div class="panel"><div class="sync-bar"><div><b id="config-version">环境配置 v12</b><span class="meta">模型端点 · Agent 规则 · MCP 端点 · 环境变量白名单</span></div><span class="state" id="config-state">3/7 待同步</span><span class="sp"></span><button class="btn btn-primary btn-sm" data-action="sync-config">同步到全部 Agent</button></div><div class="desc">secret 只传引用，明文留在节点侧。同步后，任务会继承此环境的配置与资源 MCP。</div><table class="tbl"><thead><tr><th>Agent</th><th>节点</th><th>配置</th><th>状态</th></tr></thead><tbody id="config-rows"><tr><td>opencode</td><td>devbox</td><td class="config-ver">v12</td><td class="config-status"><span class="dot dot-on"></span>最新</td></tr><tr><td>goose</td><td>build-runner</td><td class="config-ver">v11</td><td class="config-status"><span class="dot dot-run"></span>同步中</td></tr></tbody></table></div>
+          <div class="panel"><div class="sync-bar"><div><b id="config-version">环境配置 v12</b><span class="meta">模型端点 · Agent 规则 · MCP 端点 · 环境变量白名单</span></div><span class="state" id="config-state">3/6 待同步</span><span class="sp"></span><button class="btn btn-primary btn-sm" data-action="sync-config">同步到全部 Agent</button></div><div class="desc">secret 只传引用，明文留在节点侧。同步后，任务会继承此环境的配置与资源 MCP。</div><table class="tbl"><thead><tr><th>Agent</th><th>节点</th><th>配置</th><th>状态</th></tr></thead><tbody id="config-rows"><tr><td>opencode</td><td>devbox</td><td class="config-ver">v12</td><td class="config-status"><span class="dot dot-on"></span>最新</td></tr><tr><td>goose</td><td>build-runner</td><td class="config-ver">v11</td><td class="config-status"><span class="dot dot-run"></span>同步中</td></tr></tbody></table></div>
         </div>
 
         <div class="env-section" id="env-resources">
@@ -675,7 +674,7 @@ body.auth-mode .app{display:none}
   function pushNotification(title,meta){
     var row=document.createElement('div');row.className='info-row';row.setAttribute('data-notification','');row.innerHTML='<span class="chip">审批</span><div><div class="t"></div><div class="m">'+meta+'</div></div><span class="sp"></span><button class="btn btn-sm" data-action="approve-notification">处理</button>';row.querySelector('.t').textContent=title;$('notification-list').insertBefore(row,$('notification-list').firstChild);$('notification-count').textContent=String(parseInt($('notification-count').textContent,10)+1);
   }
-  var envState={foundry:['主环境','v12','3/7 待同步',['5','7','10','v12']],lab:['家庭实验室','v11','0/3 已同步',['2','3','6','v11']],sandbox:['实验沙箱','v9','1/2 待同步',['1','2','3','v9']]};
+  var envState={foundry:['主环境','v12','3/6 待同步',['5','6','10','v12']],lab:['家庭实验室','v11','0/3 已同步',['2','3','6','v11']],sandbox:['实验沙箱','v9','1/2 待同步',['1','2','3','v9']]};
   function selectEnv(id){var e=envState[id];if(!e)return;$('env-sub').textContent='最大管理项：节点 / 资源 MCP / 配置同步 / 接入边界 · '+e[0];$('config-version').textContent='环境配置 '+e[1];$('config-state').textContent=e[2];$('env-stats').querySelectorAll('.n').forEach(function(n,i){n.textContent=e[3][i];});$('drawer-env').textContent=e[0]+' · 配置 '+e[1];document.querySelectorAll('.env-card').forEach(function(c){c.classList.toggle('on',c.getAttribute('data-env')===id);});toast('已选择 '+e[0]);}
   on('[data-select-env]','click',function(ev){selectEnv(ev.currentTarget.getAttribute('data-select-env'));});
   on('.env-card','click',function(ev){selectEnv(ev.currentTarget.getAttribute('data-env'));});
