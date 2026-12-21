@@ -80,7 +80,7 @@ fn parse_bind(value: &str) -> Result<SocketAddr, AppError> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bind_value = std::env::var("FDHUB_BIND").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
+    let bind_value = std::env::var("FDHUB_BIND").unwrap_or_else(|_| "0.0.0.0:8002".to_string());
     let bind = parse_bind(&bind_value)?;
     let state = Arc::new(AppState::open(&AppState::default_path())?);
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn parse_bind_accepts_socket_address() {
-        assert!(parse_bind("127.0.0.1:8787").is_ok());
+        assert!(parse_bind("0.0.0.0:8002").is_ok());
     }
 
     #[test]

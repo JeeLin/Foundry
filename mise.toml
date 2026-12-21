@@ -18,7 +18,7 @@ run = "cargo fmt --check"
 
 [tasks.test-doc]
 description = "Rust workspace documentation tests"
-run = "cargo test --workspace --doc"
+run = "bash scripts/test-doc.sh"
 
 [tasks.cov-gate]
 description = "Rust line coverage gate: 100%"

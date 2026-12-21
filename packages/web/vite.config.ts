@@ -1,15 +1,16 @@
-import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-const hub = JSON.parse(readFileSync(new URL('./dev-hub.config.json', import.meta.url), 'utf8'))
+const port = Number(process.env.VITE_PORT ?? 8002)
+const hubTarget = process.env.FDHUB_PROXY_TARGET ?? `http://127.0.0.1:${port}`
 
 export default defineConfig({
   plugins: [vue()],
   server: {
+    port,
     proxy: {
-      '/api': `http://${hub.host}:${hub.port}`,
-      '/health': `http://${hub.host}:${hub.port}`,
+      '/api': hubTarget,
+      '/health': hubTarget,
     },
   },
 })

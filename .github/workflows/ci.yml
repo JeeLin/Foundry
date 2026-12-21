@@ -27,7 +27,7 @@ jobs:
       - name: lint
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test-doc
-        run: cargo test --workspace --doc
+        run: bash scripts/test-doc.sh
 
   gate-coverage:
     runs-on: ubuntu-24.04
@@ -46,6 +46,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cov-gate
         run: bash scripts/cov-gate.sh
+
+  build-image-artifacts:
+    runs-on: ubuntu-24.04
+    needs: [gate-web]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: packages/web/dist
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: build fdhub
+        run: FD_WEB_DIST_DIR=packages/web/dist cargo build --release -p foundry-hub
+      - name: collect dist
+        run: mkdir -p dist && cp target/release/foundry-hub dist/fdhub
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-dist
+          path: dist/
+          if-no-files-found: error
 
   gate-web:
     runs-on: ubuntu-24.04

@@ -141,7 +141,10 @@ impl AppState {
     }
 
     pub fn default_path() -> PathBuf {
-        PathBuf::from("data/foundry.db")
+        let base = std::env::var_os("FDHUB_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("data"));
+        base.join("foundry.db")
     }
 
     fn password_hash(&self) -> Result<Option<String>, AppError> {
@@ -343,7 +346,18 @@ mod tests {
 
     #[test]
     fn default_path_is_stable() {
+        std::env::remove_var("FDHUB_DATA_DIR");
         assert_eq!(AppState::default_path(), PathBuf::from("data/foundry.db"));
+    }
+
+    #[test]
+    fn default_path_uses_data_dir_override() {
+        std::env::set_var("FDHUB_DATA_DIR", "/tmp/foundry-data");
+        assert_eq!(
+            AppState::default_path(),
+            PathBuf::from("/tmp/foundry-data/foundry.db")
+        );
+        std::env::remove_var("FDHUB_DATA_DIR");
     }
 
     #[test]

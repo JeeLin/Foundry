@@ -3,6 +3,7 @@ export type ViewName =
   | 'projects'
   | 'environments'
   | 'sessions'
+  | 'task'
   | 'notifications'
   | 'audit'
   | 'settings'
@@ -14,13 +15,35 @@ export const pageRoutes: Record<ViewName, string> = {
   projects: '项目',
   environments: '环境',
   sessions: '最近会话',
+  task: '任务',
+  notifications: '通知',
+  audit: '审计日志',
+  settings: '设置',
+  registry: 'Agent 注册表',
+}
+export const pageTitles: Record<ViewName, string> = {
+  workspace: '工作区',
+  projects: '项目',
+  environments: '环境',
+  sessions: '会话列表',
+  task: '任务详情',
   notifications: '通知',
   audit: '审计日志',
   settings: '设置',
   registry: 'Agent 注册表',
 }
 export const guideOrder = ['创建环境', '创建项目', '接入节点', '进入工作区'] as const
-export const shortcutKeys = ['⌘K / Ctrl+K', '?', 'Esc', 'g w / g s', 'g p', 'g e', 'g n', 'r ssh / r sql'] as const
+export const shortcutKeys = [
+  '⌘K / Ctrl+K  命令面板',
+  '?  快捷键列表',
+  'Esc  关闭浮层',
+  'g w / g s  工作区',
+  'g p  项目',
+  'g e  环境',
+  'g n  通知',
+  'n p / n e / n r  新建项目 / 环境 / 资源',
+  'r ssh / r sql  打开资源',
+] as const
 
 export function isSupportedView(value: string): value is ViewName {
   return Object.prototype.hasOwnProperty.call(pageRoutes, value)

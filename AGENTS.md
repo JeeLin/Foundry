@@ -49,7 +49,7 @@
 
 - Rust 依赖全部收敛到根 `Cargo.toml` 的 `[workspace.dependencies]`；子 crate 一律 `xxx.workspace = true`，不得在子 crate 写版本号、git、path 或 source；dev / build 依赖同样适用。
 - 前端命令用 `bun`，不用 `npm run`。
-- 本地 dev Hub 的 bind 地址只允许一个真相源：`packages/web/dev-hub.config.json`；`mise.toml` 只允许保留与其一致的镜像值，前端代理必须从 JSON 派生，不得再写死端口。
+- 本地 dev 前端默认端口是 `8002`，可由 `VITE_PORT` 覆盖；Hub 默认 `0.0.0.0:8002`，可由 `FDHUB_BIND` 覆盖；Docker 默认暴露 `8002`。
 - 编译期嵌入必须保证 `FD_WEB_DIST` 在所有 `build.rs` 返回路径上都已发出，避免 `include_dir!` 报无关错误。
 - 测试只断言用户可见行为：禁止 `wrapper.vm` 白盒内部断言、禁止直调生产不可达的 guard / 抛异常的 getter / object-shaped payload 直调来凑覆盖率；不可达分支应删除，覆盖率不足用真实 DOM 行为补。
 - 前端 UI 改动必须逐项对比 `docs/design-prototype-final/index.html` 与 `docs/design-prototype-final/README.md`，包括 `show()` 的场景切换是否真的显示目标元素。空白截图不能当布局真值。

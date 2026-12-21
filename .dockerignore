@@ -1,0 +1,11 @@
+.git
+.github
+.mdflow
+node_modules
+target
+coverage
+packages/web/coverage
+packages/web/dist
+*.db
+*.db-wal
+*.db-shm

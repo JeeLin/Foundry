@@ -10,7 +10,7 @@ describe('model', () => {
   it('validates supported views', () => {
     expect(isSupportedView('workspace')).toBe(true)
     expect(isSupportedView('missing')).toBe(false)
-    expect(Object.keys(pageRoutes)).toHaveLength(8)
+    expect(Object.keys(pageRoutes)).toHaveLength(9)
   })
 
   it('maps commands to views', () => {
