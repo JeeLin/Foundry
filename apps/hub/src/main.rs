@@ -1,4 +1,5 @@
 mod auth;
+mod runtime;
 
 use auth::{AppError, AppState, PasswordRequest};
 use axum::extract::State;
@@ -6,6 +7,7 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use include_dir::{include_dir, Dir};
+use runtime::RuntimeState;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::services::ServeDir;
@@ -58,18 +60,48 @@ async fn logout(
     state.logout(&headers)
 }
 
-fn build_app(state: Arc<AppState>) -> Router {
+fn build_app(state: Arc<AppState>, runtime: RuntimeState) -> Router {
     let assets = ServeDir::new(env!("FD_WEB_DIST"));
-    Router::new()
-        .route("/health", get(health))
-        .route("/", get(index_html))
+    let auth_router = Router::new()
         .route("/api/auth/state", get(auth_state))
         .route("/api/auth/setup", post(setup_password))
         .route("/api/auth/login", post(login))
         .route("/api/auth/renew", post(renew_token))
         .route("/api/auth/logout", post(logout))
+        .with_state(state);
+    let runtime_router = Router::new()
+        .route("/api/nodes", get(runtime::nodes))
+        .route("/api/nodes/join", post(runtime::join))
+        .route("/api/nodes/heartbeat", post(runtime::heartbeat))
+        .route("/api/nodes/agents", post(runtime::report_agents))
+        .route("/api/nodes/sessions", post(runtime::report_sessions))
+        .route(
+            "/api/nodes/tokens",
+            get(runtime::list_tokens).post(runtime::create_token),
+        )
+        .route("/api/nodes/tokens/revoke", post(runtime::revoke_token))
+        .route(
+            "/api/registry",
+            get(runtime::registry).post(runtime::set_registry),
+        )
+        .route("/api/registry/scan", post(runtime::request_scan))
+        .route("/api/registry/bin", post(runtime::add_manual_bin))
+        .route("/api/registry/bins", get(runtime::manual_bins))
+        .route(
+            "/api/sessions",
+            get(runtime::sessions).post(runtime::create_session),
+        )
+        .route("/api/sessions/resume", post(runtime::resume_session))
+        .route("/api/notifications", get(runtime::notifications))
+        .route("/api/notifications/read-all", post(runtime::read_all))
+        .route("/api/audit", get(runtime::audit))
+        .with_state(runtime);
+    Router::new()
+        .merge(auth_router)
+        .merge(runtime_router)
+        .route("/health", get(health))
+        .route("/", get(index_html))
         .fallback_service(assets)
-        .with_state(state)
 }
 
 fn parse_bind(value: &str) -> Result<SocketAddr, AppError> {
@@ -84,7 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind = parse_bind(&bind_value)?;
     let state = Arc::new(AppState::open(&AppState::default_path())?);
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    axum::serve(listener, build_app(state)).await?;
+    axum::serve(listener, build_app(state, RuntimeState::new())).await?;
     Ok(())
 }
 
@@ -102,7 +134,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_route_returns_ok() {
-        let response = build_app(test_state())
+        let response = build_app(test_state(), RuntimeState::new())
             .oneshot(
                 Request::builder()
                     .uri("/health")
@@ -116,7 +148,7 @@ mod tests {
 
     #[tokio::test]
     async fn index_route_returns_embedded_html() {
-        let response = build_app(test_state())
+        let response = build_app(test_state(), RuntimeState::new())
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -125,7 +157,7 @@ mod tests {
 
     #[tokio::test]
     async fn auth_state_route_returns_needs_setup() {
-        let response = build_app(test_state())
+        let response = build_app(test_state(), RuntimeState::new())
             .oneshot(
                 Request::builder()
                     .uri("/api/auth/state")
@@ -140,7 +172,7 @@ mod tests {
     #[tokio::test]
     async fn setup_route_accepts_valid_password() {
         let body = r#"{"password":"foundry2026","confirm":"foundry2026"}"#;
-        let response = build_app(test_state())
+        let response = build_app(test_state(), RuntimeState::new())
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -157,7 +189,7 @@ mod tests {
     #[tokio::test]
     async fn login_route_rejects_missing_password() {
         let body = r#"{"password":"foundry2026","confirm":""}"#;
-        let response = build_app(test_state())
+        let response = build_app(test_state(), RuntimeState::new())
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -174,7 +206,7 @@ mod tests {
     #[tokio::test]
     async fn renew_route_rejects_missing_password() {
         let body = r#"{"password":"foundry2026","confirm":""}"#;
-        let response = build_app(test_state())
+        let response = build_app(test_state(), RuntimeState::new())
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -190,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn logout_route_returns_cookie_header() {
-        let response = build_app(test_state())
+        let response = build_app(test_state(), RuntimeState::new())
             .oneshot(
                 Request::builder()
                     .method("POST")

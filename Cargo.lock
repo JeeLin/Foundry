@@ -329,7 +329,6 @@ version = "0.1.0"
 name = "fdnode"
 version = "0.1.0"
 dependencies = [
- "axum",
  "fd-acp",
  "fd-identity",
  "fd-protocol",
@@ -366,10 +365,12 @@ name = "foundry-hub"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "fd-acp",
  "include_dir",
  "rand 0.8.8",
  "rusqlite",
  "serde",
+ "serde_json",
  "sha2",
  "tokio",
  "tower 0.4.13",

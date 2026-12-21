@@ -344,14 +344,18 @@ mod tests {
         assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn default_path_is_stable() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("FDHUB_DATA_DIR");
         assert_eq!(AppState::default_path(), PathBuf::from("data/foundry.db"));
     }
 
     #[test]
     fn default_path_uses_data_dir_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("FDHUB_DATA_DIR", "/tmp/foundry-data");
         assert_eq!(
             AppState::default_path(),
