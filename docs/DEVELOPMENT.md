@@ -11,6 +11,7 @@
 - Rust 与前端行覆盖率门槛均为 100%。
 - Rust 门禁必须走 `mise exec -- <command>` 或 `mise run <task>`。
 - 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-final/index.html`，操作路径真相源是 `docs/design-prototype-final/README.md`。
+- 产品实现大阶段见 `docs/PRODUCT.md` 第 5 节；每个里程碑必须明确承接其中一个阶段，不跨阶段混做。
 
 ## 里程碑划分
 
