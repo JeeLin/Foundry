@@ -1,0 +1,64 @@
+# AGENTS.md
+
+只写「不读就会做错」的事。
+
+## 当前状态（先认清，别按旧仓库续写）
+
+- 产品名 **Foundry**：个人自托管项目平台；agent 只是执行细节。
+- 当前 `main` 是从空根切出的孤儿分支；本轮只带过来设计产物：
+  - `docs/design-prototype-final/`（可点击原型、E2E 参考、截图、`shot.sh`）
+  - `docs/CONFIRMATIONS.md`（设计确认单）
+  - `docs/PRODUCT.md`、`docs/DEVELOPMENT.md`、`README.md`、`AGENTS.md`
+- 尚无 Rust workspace、前端生产代码、`.mdflow/milestones/`、`mise.toml`、CI 或其他旧实现。
+- 旧 `develop`、`agent/*` 分支与远端分支只作参考；旧文档、约束编号、目录结构、代码一律不继承。
+- 仓库事实以文件树为准。产品边界见 `docs/PRODUCT.md`；设计状态以 `docs/CONFIRMATIONS.md` 为准；原型像素 / 布局真相源是 `docs/design-prototype-final/index.html`；E2E 路径真相源是 `docs/design-prototype-final/README.md`。
+- `docs/CONFIRMATIONS.md` 中 `待确认` 的项不得擅自写成 `已定`；特别是 W3、S2、S3、L1/L2/L3。
+
+## 产品是什么
+
+个人自托管的项目平台：设备装一次接入，页面上能看到节点 / agent 并对话，之后按项目派任务、看进度、接通知和审计。
+主轴是**项目**，不是设备 / agent。基本原则：**易用好上手**，复杂度是敌人。
+
+## 阶段 0 已拍板的决策（不要重新讨论，照做）
+
+1. 节点主动外联；Hub 没有入站端口。
+2. `agent` 只指 AI agent；设备进程叫 node，二进制 `fdnode`。
+3. 只接 ACP；不支持的 agent 不接入，不自己写适配器。
+4. 不代装、不查安装环境、不自动升级；支持清单编译进二进制，随版本发布，不联网不更新。
+5. 发现 = 扫描 + 手填 bin + 页面重新扫描；2s `initialize` 握手判三态（没找到 / 起不来 / 能用）。
+6. Hub 不 spawn agent 进程，node 管生命周期。
+7. 权限确认只在本机应答，绝不经 Hub 中转。
+8. 不给 agent 提供 fs / terminal host capability。
+9. 单用户：Web = 密码 + cookie；node = 密钥对 + 指纹；两套身份互不签发。
+10. SQLite 开库设 `journal_mode=WAL` 和 `busy_timeout`。
+11. 生产代码禁 `unwrap` / `expect` / `panic!` / 裸切片 / `let _ =` 吞错。非必要不使用会直接退出的代码（测试断言除外）：错误要向上传递并给出可读原因。
+12. 会话导入只用 `session/list` + `session/resume`，**不读 agent 私有数据库、不回放历史消息**。
+13. 类型投影：字段名照抄 ACP、枚举不重命名、我们加的字段带 `fd_` 前缀。
+14. 深色、等宽、高信息密度、键盘优先；不编进度百分比、不做打字机、不做气泡头像。
+
+## 措辞与边界
+
+- 使用「私有网络 / 远程节点主动外联接入」，不要出现敏感网络措辞。
+- 桌面端「SkyDrive 类」能力不是网盘 / 文件同步，而是接入的 Windows / macOS 桌面端由 agent 直接操作电脑。
+- S2（允许操作哪些电脑能力）和 S3（本机确认策略）仍未确认；不得借「直接操作电脑」绕过阶段 0 决策，不得擅自实现文件系统 / 终端 / 进程管理。
+- 环境是最大管理项；资源嵌在环境下。项目选择可用环境是单选；任务继承所选环境的配置与资源 MCP；敏感资源仍按任务授权。
+- mdflow 文档是任务流程状态唯一真相源；Foundry 只做只读投影 + 调度 + 通知，不反向改 mdflow 状态。
+
+## 写代码时就要遵守的约定
+
+- Rust 依赖全部收敛到根 `Cargo.toml` 的 `[workspace.dependencies]`；子 crate 一律 `xxx.workspace = true`，不得在子 crate 写版本号、git、path 或 source；dev / build 依赖同样适用。
+- 前端命令用 `bun`，不用 `npm run`。
+- 本地 dev Hub 的 bind 地址只允许一个真相源：`packages/web/dev-hub.config.json`；`mise.toml` 只允许保留与其一致的镜像值，前端代理必须从 JSON 派生，不得再写死端口。
+- 编译期嵌入必须保证 `FD_WEB_DIST` 在所有 `build.rs` 返回路径上都已发出，避免 `include_dir!` 报无关错误。
+- 测试只断言用户可见行为：禁止 `wrapper.vm` 白盒内部断言、禁止直调生产不可达的 guard / 抛异常的 getter / object-shaped payload 直调来凑覆盖率；不可达分支应删除，覆盖率不足用真实 DOM 行为补。
+- 前端 UI 改动必须逐项对比 `docs/design-prototype-final/index.html` 与 `docs/design-prototype-final/README.md`，包括 `show()` 的场景切换是否真的显示目标元素。空白截图不能当布局真值。
+- 里程碑里的每条 finding / bug 都必须真正修复并用可失败命令复验；禁止仅把 `[x]` 或写「用户裁定不修」当作关闭依据。只有用户明确说过「不修」才能跳过，并要在描述里保留原话与理由。
+- 提交信息（subject 与 body）一律用英文 ASCII，不用中文、emoji 或非 ASCII 标点；`Co-Authored-By` trailer 原样保留，其余 trailer 遵循已有历史。
+
+## 流程要求（用户明确裁定）
+
+- 只有**方案审核**需要人工确认（里程碑规划、设计核对结论）；其余步骤按流程自动推进，不逐步等待。
+- 行覆盖率门槛 **100%**，Rust 与前端都适用。
+- `mise run ci` 要逐项记录命令 / 阈值 / 实际值，不能用聚合命令代替逐项记录。
+- **跑 Rust 门禁必须走 `mise exec -- <command>`（或 `mise run <task>`），不要裸跑 `cargo` / `bash scripts/cov-gate.sh`。** 裸 shell 的 rustc 与 `mise.toml` 钉住的版本可能不一致；覆盖率异常先检查工具链，不要盲目补测试。
+- 使用 mdflow-planner 时一次只规划一个里程碑；规划结果写入 `docs/DEVELOPMENT.md`，同步更新 `docs/PRODUCT.md` 功能状态，并等待用户确认后才算完成。
