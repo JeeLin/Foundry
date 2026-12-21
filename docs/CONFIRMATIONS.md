@@ -303,7 +303,7 @@
 ## 22. 环境配置编辑入口（2026-12-21）
 
 - [x] `已定` 环境配置在环境页「配置同步」区顶部显式编辑；不能只有同步按钮和状态表。
-- [x] `已定` 可编辑项是 Agent 运行时 Provider：Skill Provider、MCP Provider、Rules / Instruction Provider、Context Provider、环境变量白名单；不是默认模型端点。
+- [x] `作废` 之前把可编辑项写成 Skill Provider / MCP Provider / Rules / Instruction Provider / Context Provider / 环境变量白名单，并声明不是模型端点的表达不准确；Provider 指模型提供商，按 §28 修正。
 - [x] `已定` 配置保存后生成新版本；下方表格只展示同步状态，不承担编辑入口。
 - [x] `已定` secret 只传引用，明文留在节点侧。
 
@@ -327,16 +327,51 @@
 
 ## 25. Agent 配置语义、资源编辑与 SQL 只读保护（2026-12-21）
 
-- [x] `已定` 环境配置指 Agent 运行时使用的 Provider 配置，例如 Skill Provider、MCP Provider、Rules / Instruction Provider、Context Provider；不是模型端点配置。
+- [x] `作废` 之前把环境配置写成 Skill Provider / MCP Provider / Rules / Instruction Provider / Context Provider，并排除模型端点的表达不准确；Provider 指模型提供商，按 §28 修正。
 - [x] `已定` 资源必须能在页面编辑，至少包括名称、地址、是否作为 MCP、MCP 模式。
 - [x] `已定` SQL 资源的「只读」不能只靠工具名判断；执行层必须拒绝 DELETE / UPDATE / INSERT / DROP / ALTER / TRUNCATE 等写操作和多语句执行。
 - [x] `已定` 只读 SQL 仅允许 SELECT / SHOW / EXPLAIN 等只读语句；可写模式仍需任务授权和本机确认。
-- [x] `作废` 之前把环境配置写成默认模型端点 / Agent 规则 / MCP 端点白名单 / 环境变量白名单的表述不准确，按本节修正。
+- [x] `作废` 之前把环境配置写成 Skill / MCP / Rules / Context 等抽象 Provider 引用或排除模型端点的表述不准确，按 §28 修正。
 
 
 ## 26. 环境配置使用链路（2026-12-21）
 
-- [x] `已定` 环境配置不是直接编辑自由文本，而是从已登记 Provider 中选择启用项。
-- [x] `已定` Provider 先作为资源 / MCP 候选登记，再由环境配置引用。
-- [x] `已定` 同步后由 node 解析 Provider 引用，并在 ACP 会话建立时注入 skills / tools / instructions / context。
-- [x] `已定` 敏感 Provider / 资源即使被环境引用，仍需按任务授权。
+- [x] `已定` Agent 配置区直接编辑四个具体清单：模型提供商、Skills 技能、Rules / Instructions、Context 上下文。
+- [x] `作废` 之前「Provider 先作为资源登记，环境中只选择 URI 引用」的表达不准确；Provider 指模型提供商，MCP 候选由资源层的「作为 MCP 暴露」开关控制。
+- [x] `已定` 同步后由 node 下发这些具体配置，并在 ACP 会话建立时注入 skills / tools / instructions / context。
+- [x] `已定` 敏感模型提供商 / 资源即使被环境引用，仍需按任务授权。
+
+
+## 27. Agent 配置清单重做（2026-12-21）
+
+- [x] `已定` Agent 配置区不再展示抽象 URI 选择，而是直接编辑四个清单：模型提供商、Skills 技能、Rules / Instructions、Context 上下文。
+- [x] `已定` 每个清单支持添加 / 编辑；原型中点击「＋ 添加」或条目「编辑」必须真实新增 / 更新列表项；保存后生成新配置版本，并标记当前环境 Agent 待同步。
+- [x] `已定` 同步后当前环境所有 Agent 使用这些具体配置；secret 不填明文。
+- [x] `已定` 敏感能力仍需任务授权；SQL 只读模式仍按执行层白名单保护。
+
+
+## 28. 模型提供商语义修正（2026-12-21）
+
+- [x] `已定` Agent 配置里的 Provider 指**模型提供商**（model provider），包括 Base URL / 认证引用 / 默认模型 / 模型列表等端点与凭据引用信息；secret 不填明文。
+- [x] `已定` Agent 配置四个清单是：模型提供商、Skills 技能、Rules / Instructions、Context 上下文；MCP 候选来自资源层的「作为 MCP 暴露给 Agent」开关，不在模型提供商清单里登记。
+- [x] `作废` 之前「不是默认模型端点 / 不是模型端点配置」以及 Skill Provider / MCP Provider / Rules Provider / Context Provider 等抽象引用描述，禁止按旧方向实现。
+
+
+## 29. 环境复制与配置复制（2026-12-21）
+
+- [x] `已定` 第一版做「环境复制」和「从其他环境复制配置」，不做配置模板。
+- [x] `已定` 环境复制是**一次性快照**，不是引用、不是继承、不是联动；复制后两个环境互不影响。
+- [x] `已定` 环境复制默认复制 Agent 配置和资源定义；资源定义包括名称、类型、地址、作为 MCP、只读 / 可写模式。
+- [x] `已定` 环境复制不复制节点身份、指纹、准入令牌、Agent 可用性、项目、任务、审计、通知；secret 不复制明文。
+- [x] `已定` 环境复制入口：环境页顶部「复制当前环境」、左侧环境右键「复制环境（快照）」。
+- [x] `已定` 新环境配置版本从 v1 开始；同步状态不继承；节点接入后重新发现 Agent。
+- [x] `已定` 环境配置区支持「从其他环境复制配置」；它只复制模型提供商 / Skills / Rules / Context，不影响资源、MCP 开关、任务授权、节点或项目。
+- [x] `已定` 从其他环境复制配置会生成当前环境新配置版本并标记 Agent 待同步；不会自动同步；源环境后续变更不会影响当前环境。
+- [x] `作废` 配置模板 / 环境继承 / 全局默认自动生效均不在第一版实现范围，禁止按引用或继承语义实现。
+
+
+## 30. 一次性准入令牌初始化入口（2026-12-21）
+
+- [x] `已定` 环境页「节点与准入」分区必须显式提供「＋ 初始化新令牌」，不能只有已有令牌列表和撤销按钮。
+- [x] `已定` 生成新令牌时旧令牌立即失效；新令牌只在创建时完整显示一次；节点密钥对与指纹独立，不在登录页出现。
+- [x] `已定` 环境右键菜单「生成准入令牌」与页面按钮共用同一初始化动作。

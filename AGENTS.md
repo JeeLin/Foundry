@@ -12,7 +12,7 @@
 - 尚无 Rust workspace、前端生产代码、`.mdflow/milestones/`、`mise.toml`、CI 或其他旧实现。
 - 旧 `develop`、`agent/*` 分支与远端分支只作参考；旧文档、约束编号、目录结构、代码一律不继承。
 - 仓库事实以文件树为准。产品边界见 `docs/PRODUCT.md`；设计状态以 `docs/CONFIRMATIONS.md` 为准；原型像素 / 布局真相源是 `docs/design-prototype-final/index.html`；E2E 路径真相源是 `docs/design-prototype-final/README.md`。
-- `docs/CONFIRMATIONS.md` 中 `待确认` 的项不得擅自写成 `已定`；特别是 W3、S2、S3、L1/L2/L3。
+- `docs/CONFIRMATIONS.md` 中 `待确认` 的项不得擅自写成 `已定`；当前主要是 S2 与 ACP Registry 细节。W3、S3、L1/L2/L3 已确认。
 
 ## 产品是什么
 
@@ -41,7 +41,7 @@
 
 - 使用「私有网络 / 远程节点主动外联接入」，不要出现敏感网络措辞。
 - 桌面端「SkyDrive 类」能力不是网盘 / 文件同步，而是接入的 Windows / macOS 桌面端由 agent 直接操作电脑。
-- S2（允许操作哪些电脑能力）和 S3（本机确认策略）仍未确认；不得借「直接操作电脑」绕过阶段 0 决策，不得擅自实现文件系统 / 终端 / 进程管理。
+- S2（允许操作哪些电脑能力）仍未确认；S3（本机确认策略）已确认；不得借「直接操作电脑」绕过阶段 0 决策，不得擅自实现文件系统 / 终端 / 进程管理。
 - 环境是最大管理项；资源嵌在环境下。项目选择可用环境是单选；任务继承所选环境的配置与资源 MCP；敏感资源仍按任务授权。
 - mdflow 文档是任务流程状态唯一真相源；Foundry 只做只读投影 + 调度 + 通知，不反向改 mdflow 状态。
 
