@@ -39,7 +39,7 @@
   - 页面结构与 `docs/design-prototype-final/index.html` 和 `docs/design-prototype-final/README.md` 对齐。
 - **覆盖的功能状态**：`docs/PRODUCT.md` 中「工程与质量基线」「身份与安全」「手机端与品牌」里已标为 `[x]` 的项，以及通知 / 审计 / 设置 / 快捷键页面骨架。
 
-### v0.1.1 节点接入与 ACP 会话闭环 🔄 当前（待用户确认）
+### v0.1.1 节点接入与 ACP 会话闭环 ✅ 已完成
 - **核心功能**：让节点主动外联接入 Hub，页面可见节点与 Agent；用通用 ACP 客户端实现会话创建、恢复、分栏和事件流闭环。
 - **承接阶段**：`docs/PRODUCT.md` 阶段 2「节点接入与 ACP 会话闭环」。
 - **子任务预估**：7 个

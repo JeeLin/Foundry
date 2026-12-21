@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
+### Added
+- Remote node identity, one-time admission tokens, active outbound join, continuous heartbeat, and Hub node status projection.
+- Generic ACP client with registry metadata and manual binary discovery, 2s initialize tri-state probing, and session/list plus session/resume import.
+- Workspace session creation, automatic selection, multi-pane layouts, session continuation, single-column event stream, and extended input area.
+- Notification and audit records for node join, agent handshake failure, session creation, and session resume.
+
+### Changed
+- Web runtime APIs now require the single-user Web login session.
+- Setup guide opens real environment, project, node token, and workspace flows.
+- Removed the prototype-only top bar and made the mobile navigation drawer fit phone screens.
+- Split Hub runtime state, routes, and tests into separate modules.
+
+### Fixed
+- `fdnode` heartbeat now repeats continuously and can be cancelled.
+- Hub registry and manual binary settings are consumed by node discovery and rescan.
+- ACP `session/resume` responses are checked instead of discarded.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added
