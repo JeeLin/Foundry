@@ -31,6 +31,7 @@ shot shortcuts 15-shortcuts.png
 shot command-tasks 16-command-task-search.png
 shot new-agent-session 17-new-agent-session.png
 shot foot-more 18-rail-more-menu.png
+shot sessions 22-sessions.png
 shot login 19-login.png
 shot setup-password 20-setup-password.png
 shot setup-done 21-setup-done.png

@@ -75,7 +75,7 @@ body.auth-mode .app{display:none}
 .pane-tabs{display:flex;align-items:center;gap:4px;padding:6px 7px;border-bottom:1px solid var(--border-soft);overflow:auto}.pane-tab{display:flex;align-items:center;gap:6px;padding:4px 8px;border:1px solid var(--border);border-radius:6px;color:var(--muted);font-size:11px;white-space:nowrap;cursor:pointer;background:var(--bg)}.pane-tab.on{color:var(--text);border-color:var(--accent);background:var(--accent-soft)}.pane-tab .x{color:var(--faint);font-size:13px}.pane-add{width:22px;height:22px;border:1px dashed var(--border);border-radius:6px;color:var(--faint)}.pane-tabs .pane-close{margin-left:auto}
 .pane-head{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid var(--border-soft);font-size:11.5px;color:var(--text)}.pane-head .mono{color:var(--faint);font-size:10px}.pane-head .sp{flex:1}.pane-close{width:20px;height:20px;flex:0 0 20px;border:1px solid var(--border);border-radius:5px;color:var(--faint);font-size:12px;line-height:1}.pane-close:hover{color:var(--text);border-color:var(--border-strong);background:var(--raised)}.pane-body{flex:1;min-height:0;overflow:auto;padding:12px}.pane-foot{display:flex;gap:12px;padding:6px 10px;border-top:1px solid var(--border-soft);color:var(--faint);font:10px var(--mono)}.empty-pane{height:100%;display:grid;place-items:center;color:var(--faint);font-size:11px;text-align:center}
 .term{font:11.5px/1.6 var(--mono)}.term .p{color:var(--accent-press)}.term .dim,.dim{color:var(--faint)}.cursor{display:inline-block;width:7px;height:12px;background:var(--body);vertical-align:-2px;animation:blink 1s step-end infinite}@keyframes blink{50%{opacity:0}}
-.chat-wrap{display:flex;flex-direction:column;height:100%}.chat-scroll{flex:1;overflow:auto;padding-right:8px}.msg{display:flex;gap:10px;margin-bottom:12px}.msg .who{width:42px;flex:0 0 42px;color:var(--faint);font:10px var(--mono)}.msg .body{white-space:pre-wrap;color:var(--body)}.msg.user .body{color:var(--text)}.msg .meta{font:10px var(--mono);color:var(--faint);margin-top:4px}.tool{margin-top:6px;border:1px solid var(--border);border-radius:6px;overflow:hidden}.tool .th{padding:5px 8px;background:var(--raised);font-size:10.5px;color:var(--muted)}.tool .tb{padding:7px 8px;font:10.5px var(--mono);white-space:pre-wrap}.chat-input{border-top:1px solid var(--border-soft);padding-top:8px}.chat-input textarea{width:100%;min-height:42px;resize:vertical;background:var(--bg-sunken);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px;font:inherit}.chat-bar{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:10px;color:var(--faint)}
+.agent-context{border:1px solid var(--border-soft);border-radius:var(--radius-sm);background:var(--raised);padding:8px 10px;margin-bottom:8px}.agent-context-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--text)}.agent-context-head .mono{color:var(--faint);font-size:10.5px}.agent-context-head .sp{flex:1}.agent-context-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-soft);font:10.5px/1.5 var(--mono);color:var(--muted)}.agent-context.expanded .agent-context-details{display:grid}.agent-context:not(.expanded) .agent-context-details{display:none}.agent-context-details b{color:var(--body);font-weight:500}.chat-wrap{display:flex;flex-direction:column;height:100%;gap:8px}.chat-scroll{flex:1;min-height:0;overflow:auto;padding-right:6px}.msg{display:flex;gap:10px;margin-bottom:10px}.msg .who{width:48px;flex:0 0 48px;color:var(--faint);font:10px var(--mono);padding-top:2px}.msg .body{white-space:pre-wrap;color:var(--body);font-size:11.5px}.msg.user .who{color:var(--accent-hover)}.msg.user .body{color:var(--text)}.msg.agent .who{color:var(--success)}.msg.tool .who{color:var(--warning)}.msg.error .who{color:var(--danger)}.msg.warn .who{color:var(--warning)}.msg .meta{font:10px var(--mono);color:var(--faint);margin-top:4px}.tool{margin-top:6px;border:1px solid var(--border);border-radius:6px;overflow:hidden}.tool .th{padding:5px 8px;background:var(--raised);font-size:10.5px;color:var(--muted)}.tool .tb{padding:7px 8px;font:10.5px var(--mono);white-space:pre-wrap}.chat-input{border-top:1px solid var(--border-soft);padding-top:8px}.chat-toolbar{display:flex;align-items:center;gap:6px;margin-bottom:6px}.chat-toolbar button{border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--muted);font-size:10.5px;padding:4px 8px}.chat-toolbar button:hover{color:var(--text);border-color:var(--border-strong)}.chat-input textarea{width:100%;min-height:48px;resize:vertical;background:var(--bg-sunken);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px;font:inherit}.chat-bar{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:10px;color:var(--faint)}.sessions-page .panel{padding:0;overflow:hidden}.sessions-page .panel-head{padding:12px 14px;border-bottom:1px solid var(--border-soft)}.sessions-page .tbl td{padding:11px 12px}.sessions-page .tbl .acts{display:flex;gap:6px;justify-content:flex-end}
 /* drawer */
 .scrim{position:fixed;inset:0;background:rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.18s;z-index:40}.scrim.on{opacity:1;pointer-events:auto}.drawer{position:fixed;top:0;right:0;bottom:0;width:min(620px,92vw);background:var(--bg);border-left:1px solid var(--border);box-shadow:var(--shadow);transform:translateX(100%);transition:.2s;z-index:41;display:flex;flex-direction:column}.drawer.on{transform:translateX(0)}.drawer-h{display:flex;align-items:center;gap:10px;padding:16px 20px;border-bottom:1px solid var(--border-soft)}.drawer-h h2{margin:0;font-size:14px;color:var(--text)}.drawer-h .x{margin-left:auto;font-size:18px;color:var(--muted)}.drawer-b{flex:1;overflow:auto;padding:18px 20px}.kv{display:grid;grid-template-columns:110px 1fr;gap:8px 14px;font-size:12px;margin-bottom:18px}.kv dt{color:var(--faint)}.kv dd{margin:0;color:var(--body)}.tl{border-left:1px solid var(--border);margin:8px 0 18px 6px;padding-left:16px}.tl .ev{position:relative;padding:0 0 14px;font-size:12px}.tl .ev:before{content:"";position:absolute;left:-21px;top:5px;width:7px;height:7px;border-radius:50%;background:var(--accent);border:2px solid var(--bg)}.tl .ev.bad:before{background:var(--danger)}.tl .ev .m{color:var(--muted);font-size:11px;margin-top:2px}.tl .ev .time{font:10px var(--mono);color:var(--faint);margin-left:8px}.acts{display:flex;gap:8px;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--border-soft)}
 /* overlays */
@@ -91,9 +91,10 @@ body.auth-mode .app{display:none}
 <div class="proto-bar">
   <b>FOUNDRY · 交互原型</b><span class="tag">可点击 · 有状态 · E2E 参考</span>
   <button class="home-btn" data-go="workspace" title="回到工作区">⌂ 回到工作区</button>
-  <span>左侧：项目 / 环境 / 最近会话（列表底部滚动加载） · 底部只留通知 + 更多（审计 / 设置 / 快捷键 / 退出） · 主区域为工作区，默认单 pane，按需分栏</span>
+  <span>左侧：项目 / 环境 / 最近会话（进入会话列表） · 底部只留通知 + 更多（审计 / 设置 / 快捷键 / 退出） · 主区域为工作区，默认单 pane，按需分栏</span>
   <nav aria-label="场景">
     <button data-scene="workspace" class="on">工作区</button>
+    <button data-scene="sessions">会话列表</button>
     <button data-scene="projects">项目</button>
     <button data-scene="environments">环境</button>
     <button data-scene="task">任务</button>
@@ -178,12 +179,12 @@ body.auth-mode .app{display:none}
       </div>
     </div>
     <div class="nav-group session-group">
-      <a href="#/workspace" data-go="workspace" class="nav-item is-active" data-menu="session-root"><span class="ico">W</span><span class="t">最近会话</span><span class="badge" id="session-count">4</span><button class="nav-add" data-action="new-session" aria-label="新建 Agent 会话">＋</button></a>
+      <a href="#/sessions" data-go="sessions" class="nav-item" data-menu="session-root"><span class="ico">W</span><span class="t">最近会话</span><span class="badge" id="session-count">4</span><button class="nav-add" data-action="new-session" aria-label="新建 Agent 会话">＋</button></a>
       <div class="nav-children session-list" id="session-list">
-        <a href="#/workspace" data-go="workspace" data-menu="session" data-session="修 session 导入的 cwd 回退"><span class="t">修 session 导入的 cwd 回退</span><span class="time">12:04</span></a>
-        <a href="#/workspace" data-go="workspace" data-menu="session" data-session="Foundry Core · 任务 #42"><span class="t">Foundry Core · 任务 #42</span><span class="time">昨天</span></a>
-        <a href="#/workspace" data-go="workspace" data-menu="session" data-session="Foundry Core · 任务 #61 使用 staging-mysql"><span class="t">Foundry Core · 任务 #61 使用 staging-mysql</span><span class="time">10:52</span></a>
-        <a href="#/workspace" data-go="workspace" data-menu="session" data-session="v0.12 时间线接入"><span class="t">v0.12 时间线接入</span><span class="time">昨天</span></a>
+        <a href="#/workspace" data-menu="session" data-session="修 session 导入的 cwd 回退"><span class="t">修 session 导入的 cwd 回退</span><span class="time">12:04</span></a>
+        <a href="#/workspace" data-menu="session" data-session="Foundry Core · 任务 #42"><span class="t">Foundry Core · 任务 #42</span><span class="time">昨天</span></a>
+        <a href="#/workspace" data-menu="session" data-session="Foundry Core · 任务 #61 使用 staging-mysql"><span class="t">Foundry Core · 任务 #61 使用 staging-mysql</span><span class="time">10:52</span></a>
+        <a href="#/workspace" data-menu="session" data-session="v0.12 时间线接入"><span class="t">v0.12 时间线接入</span><span class="time">昨天</span></a>
       </div>
     </div>
   </nav>
@@ -202,8 +203,26 @@ body.auth-mode .app{display:none}
 </aside>
 <main class="main">
   <section class="view on" id="view-workspace">
-    <div class="page-head"><h1>工作区</h1><span class="sub">默认单 pane；按需分栏；同一资源可多开；Agent 会话会进入最近会话</span><span class="sp"></span><button class="btn btn-sm" data-action="new-session">＋ 新 Agent 会话</button><button class="btn btn-sm" data-action="new-pane">＋ 新分栏</button><button class="btn btn-sm" data-action="close-pane" id="close-pane-btn">关闭分栏</button></div>
+    <div class="page-head"><h1>工作区</h1><span class="sub">默认单 pane；按需分栏；会话上下文在顶部展开收起；消息区为单列事件流</span><span class="sp"></span><button class="btn btn-sm" data-action="new-session">＋ 新 Agent 会话</button><button class="btn btn-sm" data-action="new-pane">＋ 新分栏</button></div>
     <div class="ws-body"><div class="ws-panes split" id="ws-panes"></div></div>
+  </section>
+
+  <section class="view" id="view-sessions">
+    <div class="page-head"><h1>会话列表</h1><span class="sub">最近会话入口；点击会话在工作区当前 pane 打开；支持新分栏打开</span><span class="sp"></span><button class="btn btn-sm" data-action="new-session">＋ 新 Agent 会话</button></div>
+    <div class="pad sessions-page">
+      <div class="panel">
+        <div class="panel-head"><h2>最近会话</h2><span class="sub">滚动加载更早会话；项目创建的会话会出现在这里</span></div>
+        <table class="tbl">
+          <thead><tr><th>会话</th><th>上下文</th><th>Agent</th><th>更新</th><th class="act">操作</th></tr></thead>
+          <tbody>
+            <tr><td>修 session 导入的 cwd 回退</td><td class="mono">Personal · 主环境</td><td class="mono">opencode（自动选择）</td><td class="mono">12:04</td><td class="act"><div class="acts"><button class="btn btn-sm" data-session="修 session 导入的 cwd 回退">继续</button><button class="btn btn-sm" data-session-newpane="修 session 导入的 cwd 回退">新分栏打开</button><button class="btn btn-sm" data-action="session-menu" data-session-title="修 session 导入的 cwd 回退">⋯</button></div></td></tr>
+            <tr><td>Foundry Core · 任务 #42</td><td class="mono">Foundry Core · 主环境</td><td class="mono">opencode（自动选择）</td><td class="mono">昨天</td><td class="act"><div class="acts"><button class="btn btn-sm" data-session="Foundry Core · 任务 #42">继续</button><button class="btn btn-sm" data-session-newpane="Foundry Core · 任务 #42">新分栏打开</button><button class="btn btn-sm" data-action="session-menu" data-session-title="Foundry Core · 任务 #42">⋯</button></div></td></tr>
+            <tr><td>Foundry Core · 任务 #61 使用 staging-mysql</td><td class="mono">Foundry Core · 家庭实验室</td><td class="mono">goose · build-runner</td><td class="mono">10:52</td><td class="act"><div class="acts"><button class="btn btn-sm" data-session="Foundry Core · 任务 #61 使用 staging-mysql">继续</button><button class="btn btn-sm" data-session-newpane="Foundry Core · 任务 #61 使用 staging-mysql">新分栏打开</button><button class="btn btn-sm" data-action="session-menu" data-session-title="Foundry Core · 任务 #61 使用 staging-mysql">⋯</button></div></td></tr>
+            <tr><td>v0.12 时间线接入</td><td class="mono">Foundry Core · 实验沙箱</td><td class="mono">dsh · mac-mini</td><td class="mono">昨天</td><td class="act"><div class="acts"><button class="btn btn-sm" data-session="v0.12 时间线接入">继续</button><button class="btn btn-sm" data-session-newpane="v0.12 时间线接入">新分栏打开</button><button class="btn btn-sm" data-action="session-menu" data-session-title="v0.12 时间线接入">⋯</button></div></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </section>
 
   <section class="view" id="view-projects">
@@ -271,7 +290,7 @@ body.auth-mode .app{display:none}
   <form class="form-pane" data-form="environment"><div class="field"><label>环境名称</label><input placeholder="例如：家庭实验室"></div><div class="field"><label>节点准入</label><div class="choices" data-single><span class="choice on">一次性准入令牌</span><span class="choice">手动批准</span></div></div><div class="field"><label>用途</label><textarea placeholder="这个环境用来做什么？"></textarea></div></form>
   <form class="form-pane" data-form="resource"><div class="field-row"><div class="field"><label>资源名称</label><input placeholder="staging-redis"></div><div class="field"><label>类型</label><select><option>SSH</option><option>MySQL</option><option>Redis</option><option>S3</option><option>Files</option></select></div></div><div class="field"><label>地址</label><input placeholder="10.0.4.31:6379"></div><div class="field"><label>授权</label><div class="choices" data-single><span class="choice">默认继承</span><span class="choice on">任务授权</span></div></div></form>
   <form class="form-pane" data-form="task"><div class="field"><label>目标</label><input placeholder="要完成什么"></div><div class="field"><label>约束</label><input placeholder="节点 / agent"></div><div class="field"><label>验收</label><textarea placeholder="done_when"></textarea></div></form>
-  <form class="form-pane" data-form="session"><div class="field-row"><div class="field"><label>会话名称</label><input id="session-name" value="新 Agent 会话"></div><div class="field"><label>Agent（可选）</label><select id="session-agent"><option>自动选择</option><option>opencode · devbox</option><option>goose · build-runner</option><option>dsh · mac-mini</option></select></div></div><div class="field"><label>说明</label><div class="hint">会在当前面板创建一个 ACP Agent 会话标签，并加入最近会话；选择「自动选择」时由环境决定实际 Agent。</div></div></form>
+  <form class="form-pane" data-form="session"><div class="field-row"><div class="field"><label>会话名称</label><input id="session-name" value="新 Agent 会话"></div><div class="field"><label>Agent（可选）</label><select id="session-agent"><option>自动选择</option><option>opencode · devbox</option><option>goose · build-runner</option><option>dsh · mac-mini</option></select></div></div><div class="field"><label>说明</label><div class="hint">会在当前面板创建一个 ACP Agent 会话标签，并加入最近会话；选择「自动选择」时会在可用 Agent 中解析实际 Agent，并在会话上下文显示。</div></div></form>
   <form class="form-pane" data-form="tab"><div class="field"><label>类型</label><select id="tab-kind"><option>Agent</option><option>SSH</option><option>SQL</option><option>Redis</option><option>Files</option><option>S3</option></select></div><div class="field"><label>显示名</label><input id="tab-name" value="新会话"></div><div class="field" id="tab-agent-field"><label>Agent（可选）</label><select id="tab-agent"><option>自动选择</option><option>opencode · devbox</option><option>goose · build-runner</option><option>dsh · mac-mini</option></select></div></form>
 </div><div class="modal-f"><span class="note-line" id="modal-note"></span><span class="sp"></span><button class="btn btn-sm" id="modal-cancel">取消</button><button class="btn btn-primary btn-sm" id="modal-submit">创建</button></div></div>
 
@@ -333,7 +352,7 @@ body.auth-mode .app{display:none}
   });
   $('setup-enter').addEventListener('click',function(){show('workspace');toast('已进入工作区');});
 
-  var views={workspace:'view-workspace',projects:'view-projects',environments:'view-environments',task:'view-task',notifications:'view-notifications',audit:'view-audit',settings:'view-settings'};
+  var views={workspace:'view-workspace',sessions:'view-sessions',projects:'view-projects',environments:'view-environments',task:'view-task',notifications:'view-notifications',audit:'view-audit',settings:'view-settings'};
   var authViews={login:'auth-login',setup:'auth-setup','setup-done':'auth-setup'};
   var drawer=$('drawer'),scrim=$('scrim');
   function openDrawer(){drawer.classList.add('on');scrim.classList.add('on');}
@@ -416,7 +435,7 @@ body.auth-mode .app{display:none}
   var sessionList=$('session-list'),sessionSeq=0;
   function sessionCountNow(){return sessionList.querySelectorAll('a[data-menu="session"]').length;}
   function refreshSessionCount(){var c=$('session-count');if(c)c.textContent=String(sessionCountNow());}
-  function addSession(title,time){var a=document.createElement('a');a.href='#/workspace';a.setAttribute('data-go','workspace');a.setAttribute('data-menu','session');a.setAttribute('data-session',title);a.innerHTML='<span class="t"></span><span class="time"></span>';a.querySelector('.t').textContent=title;a.querySelector('.time').textContent=time||'刚刚';var more=sessionList.querySelector('.load-more');if(more)sessionList.insertBefore(a,more);else sessionList.appendChild(a);refreshSessionCount();}
+  function addSession(title,time){var a=document.createElement('a');a.href='#/workspace';a.setAttribute('data-menu','session');a.setAttribute('data-session',title);a.innerHTML='<span class="t"></span><span class="time"></span>';a.querySelector('.t').textContent=title;a.querySelector('.time').textContent=time||'刚刚';var more=sessionList.querySelector('.load-more');if(more)sessionList.insertBefore(a,more);else sessionList.appendChild(a);refreshSessionCount();}
   function appendOlderSessions(n){var more=sessionList.querySelector('.load-more');if(more)more.remove();var samples=['Foundry Core · 任务模板','v0.11 资源授权复盘','家庭实验室 · 节点接入','实验沙箱 · MCP 连通性','Personal 站点 · 构建修复','Foundry Core · session 导入'];for(var i=0;i<n;i++){addSession(samples[sessionSeq%samples.length]+' · '+(sessionSeq+1),'更早');sessionSeq++;}if(!more){more=document.createElement('div');more.className='load-more';more.textContent='继续向下滚动加载更早会话';sessionList.appendChild(more);}}
   appendOlderSessions(0);
   sessionList.addEventListener('scroll',function(){if(sessionList.scrollTop+sessionList.clientHeight>=sessionList.scrollHeight-40)appendOlderSessions(8);});
@@ -463,10 +482,11 @@ body.auth-mode .app{display:none}
   cmdInput.addEventListener('input',renderCommands);
 
   // Workspace state: panes own tabs; every open creates a new instance.
-  var panes=[{id:'p1',tabs:[{id:'i-default',resourceId:'session:Foundry Core · 任务 #42',kind:'Agent',title:'Foundry Core · 任务 #42',context:'最近会话',agent:'自动选择'}],activeTabId:'i-default'}],activePaneId='p1',layout='single',counters={};
+  var panes=[{id:'p1',tabs:[{id:'i-default',sessionNo:'#18',resourceId:'session:Foundry Core · 任务 #42',kind:'Agent',title:'Foundry Core · 任务 #42',context:'最近会话',agent:'自动选择',agentResolved:'opencode',ctxExpanded:false}],activeTabId:'i-default'}],activePaneId='p1',layout='single',counters={},sessionViewSeq=18;
+  function resolvedAgent(t){return t.agent&&t.agent!=='自动选择'?t.agent:(t.agentResolved||'opencode')+'（自动选择）';}
   function newInstance(resourceId,kind,title,context,agent){
-    counters[resourceId]=(counters[resourceId]||0)+1;
-    return {id:'i-'+Date.now()+'-'+Math.random().toString(16).slice(2),resourceId:resourceId,kind:kind,title:title+' #'+counters[resourceId],context:context||'手动打开',agent:agent||'自动选择'};
+    counters[resourceId]=(counters[resourceId]||0)+1;sessionViewSeq++;
+    return {id:'i-'+Date.now()+'-'+Math.random().toString(16).slice(2),sessionNo:'#'+sessionViewSeq,resourceId:resourceId,kind:kind,title:title+' #'+counters[resourceId],context:context||'手动打开',agent:agent||'自动选择',agentResolved:agent&&agent!=='自动选择'?agent:'opencode',ctxExpanded:false};
   }
   function paneById(id){return panes.filter(function(p){return p.id===id;})[0];}
   function activePane(){return paneById(activePaneId)||panes[0];}
@@ -474,15 +494,22 @@ body.auth-mode .app{display:none}
     var pane=target==='new'?createPane():activePane();
     var resourceId=id||title;
     var found=mode==='reuse'?pane.tabs.filter(function(t){return t.resourceId===resourceId;})[0]:null;
-    if(found){pane.activeTabId=found.id;activePaneId=pane.id;renderWorkspace();toast('已聚焦 '+title+'（同资源仍可多开）');return;}
+    if(found){
+      pane.activeTabId=found.id;activePaneId=pane.id;renderWorkspace();
+      var sameResource=pane.tabs.filter(function(t){return t.resourceId===resourceId;});
+      toast(sameResource.length>1?'已聚焦 '+title+'（同资源仍可多开）':'已聚焦 '+title);return;
+    }
     var inst=newInstance(resourceId,kind||'resource',title,kind==='Agent'?'最近会话 / Agent':'来自左侧资源',agent);
     pane.tabs.push(inst);pane.activeTabId=inst.id;activePaneId=pane.id;renderWorkspace();toast('已打开 '+title+'（可多开）');
   }
   function createPane(){var p={id:'p'+Date.now(),tabs:[],activeTabId:null};panes.push(p);if(panes.length===2&&layout==='single')layout='split';if(panes.length>=3)layout='grid';return p;}
   function tabContent(t){
     if(t.kind==='Agent'){
-      var agentLabel=t.agent&&t.agent!=='自动选择'?t.agent:'自动选择 · 由环境决定';
-      return '<div class="chat-wrap"><div class="chat-scroll"><div class="msg user"><div class="who">YOU</div><div class="body">继续任务 #42。</div></div><div class="msg"><div class="who">agent</div><div class="body">ACP session 已就绪 · '+agentLabel+'。权限确认在本机完成。</div></div></div><div class="chat-input"><textarea>继续对话…</textarea><div class="chat-bar"><span>↑ 发送</span><span>'+agentLabel+'</span><span>'+t.title+'</span></div></div></div>';
+      var agentLabel=resolvedAgent(t);
+      var context='<div class="agent-context'+(t.ctxExpanded?' expanded':'')+'" data-context="'+t.id+'"><div class="agent-context-head"><span class="dot dot-run"></span><b>'+(t.sessionNo||'#18')+' · '+t.title+'</b><span class="mono">agent: '+agentLabel+'</span><span class="mono">node: mac-mini</span><span class="sp"></span><button class="btn btn-sm" data-action="toggle-context" data-context-id="'+t.id+'">'+(t.ctxExpanded?'收起上下文':'展开上下文')+'</button></div><div class="agent-context-details"><span>关联任务 <b>#42 登录过期弹窗续期</b></span><span>资源 MCP <b>repo / docs / staging-mysql</b></span><span>配置版本 <b>v12</b></span><span>环境 <b>主环境</b></span></div></div>';
+      var events='<div class="chat-scroll"><div class="msg user"><div class="who">user</div><div class="body">请检查登录过期后的处理。<div class="meta">created · 刚刚</div></div></div><div class="msg agent"><div class="who">agent</div><div class="body">已定位到 token 续期分支，正在核对工作区状态。<div class="meta">'+agentLabel+' · 1s</div></div></div><div class="msg tool"><div class="who">tool</div><div class="body">session/list 返回 4 个可恢复会话。<div class="tool"><div class="th">ACP · session/list</div><div class="tb">sessions: 4 · resume_allowed: true</div></div></div></div><div class="msg warn"><div class="who">warn</div><div class="body">权限确认必须在节点本机完成，Hub 不中转确认结果。</div></div></div>';
+      var input='<div class="chat-input"><div class="chat-toolbar"><button data-action="chat-tool" data-chat-tool="at">@ 引用</button><button data-action="chat-tool" data-chat-tool="file">文件</button><button data-action="chat-tool" data-chat-tool="cmd">/ 命令</button></div><textarea placeholder="@ 引用上下文，/ 输入命令；Shift+Enter 换行">继续对话…</textarea><div class="chat-bar"><span>Enter 发送 · Shift+Enter 换行 · @ 引用上下文 · / 命令</span><span class="sp"></span><span>agent: '+agentLabel+'</span></div></div>';
+      return '<div class="chat-wrap">'+context+events+input+'</div>';
     }
     if(t.kind==='SSH')return '<div class="term"><div><span class="p">'+t.title+'$</span> git status --short</div><div> M crates/hub/src/executor.rs</div><div><span class="cursor"></span></div><div class="dim">— '+t.context+' —</div></div>';
     return '<div class="dim">— '+t.kind+' 资源：'+t.title+' —<br><br><span class="dot dot-on"></span>已连接 · '+t.context+'</div>';
@@ -500,10 +527,10 @@ body.auth-mode .app{display:none}
       var el=document.createElement('div');el.className='pane'+(p.id===activePaneId?' active':'');el.setAttribute('data-pane',p.id);
       var tabs=p.tabs.map(function(t){return '<div class="pane-tab'+(t.id===p.activeTabId?' on':'')+'" data-tab="'+t.id+'" data-pane-tab="'+p.id+'"><span class="dot '+(t.kind==='Agent'?'dot-run':'dot-on')+'"></span>'+t.title+'<span class="x" data-close-tab="'+t.id+'" data-pane-tab="'+p.id+'">×</span></div>';}).join('');
       var active=p.tabs.filter(function(t){return t.id===p.activeTabId;})[0];
-      el.innerHTML='<div class="pane-tabs">'+tabs+'<button class="pane-add" data-add-tab="'+p.id+'" aria-label="当前面板新建连接">＋</button><button class="pane-close" data-close-pane="'+p.id+'" aria-label="关闭当前面板" title="关闭当前面板">×</button></div><div class="pane-head"><span class="mono">pane '+p.id+'</span><span class="sp"></span><span>'+(active?active.context:'空 pane')+'</span></div><div class="pane-body">'+(active?tabContent(active):'<div class="empty-pane">空面板：从左侧资源右键，或点＋新建连接</div>')+'</div><div class="pane-foot"><span>'+(active?active.kind:'—')+'</span><span>本机确认权限</span><span class="sp"></span><span>'+(active?active.title:'无活动标签')+'</span></div>';
+      var paneClose=panes.length>1?'<button class="pane-close" data-close-pane="'+p.id+'" aria-label="关闭当前面板" title="关闭当前面板">×</button>':'';
+      el.innerHTML='<div class="pane-tabs">'+tabs+'<button class="pane-add" data-add-tab="'+p.id+'" aria-label="当前面板新建连接">＋</button>'+paneClose+'</div><div class="pane-head"><span class="mono">pane '+p.id+'</span><span class="sp"></span><span>'+(active?active.context:'空 pane')+'</span></div><div class="pane-body">'+(active?tabContent(active):'<div class="empty-pane">空面板：从左侧资源右键，或点＋新建连接</div>')+'</div><div class="pane-foot"><span>'+(active?active.kind:'—')+'</span><span>本机确认权限</span><span class="sp"></span><span>'+(active?active.title:'无活动标签')+'</span></div>';
       wrap.appendChild(el);
     });
-    var btn=$('close-pane-btn');if(btn){btn.disabled=panes.length<=1;btn.style.opacity=panes.length<=1?'.5':'1';}
   }
   renderWorkspace();
   document.addEventListener('click',function(ev){
@@ -575,7 +602,8 @@ body.auth-mode .app{display:none}
     'new-session':function(){openForm('session');},
     'new-tab':function(){openForm('tab');},
     'new-pane':function(){activePaneId=createPane().id;renderWorkspace();toast('已新建 pane');},
-    'close-pane':function(){closePane(activePaneId);},
+    'toggle-context':function(ev){var id=ev.currentTarget.getAttribute('data-context-id');var p=activePane();var t=p&&p.tabs.filter(function(x){return x.id===id;})[0];if(t){t.ctxExpanded=!t.ctxExpanded;renderWorkspace();}},
+    'chat-tool':function(ev){var kind=ev.currentTarget.getAttribute('data-chat-tool');if(kind==='at'){openAction('引用上下文','Agent 会话','<div class="field"><label>引用</label><input value="@任务 #42"></div><div class="hint">可引用任务、项目、环境、节点、资源、会话和上下文文件引用。</div>','插入引用','插入',function(){closeAction();toast('已插入上下文引用');});return;}if(kind==='file'){openAction('附加文件引用','Agent 会话','<div class="field"><label>文件路径 / 引用</label><input placeholder="docs/PRODUCT.md"></div><div class="hint">这里只添加上下文文件引用；不开放 Hub 文件系统能力，敏感资源仍按任务授权。</div>','添加引用','添加',function(){closeAction();toast('已添加文件引用');});return;}openAction('斜杠命令','Agent 会话','<div class="field"><label>命令</label><select><option>/status 查看会话状态</option><option>/approve 发起审批</option><option>/stop 停止当前执行</option></select></div><div class="hint">命令走 ACP 会话；权限确认仍在本机完成。</div>','执行命令','执行',function(){closeAction();toast('已插入斜杠命令');});},
     'archive-project':function(){openConfirm('归档项目','归档会保留失败归因与历史，不删除项目。',function(){$('project-sub').classList.add('archived');toast('项目已归档');});},
     'new-task':function(){openForm('task');},
     'sync-config':function(){var ver=envState[currentEnvKey()]?envState[currentEnvKey()][1]:'v12';document.querySelectorAll('#config-rows .config-ver').forEach(function(r){r.textContent=ver;});document.querySelectorAll('#config-rows .config-status').forEach(function(s){s.innerHTML='<span class="dot dot-on"></span>最新';});$('config-state').textContent='0/2 待同步';toast('已同步配置 '+ver);},
@@ -593,12 +621,14 @@ body.auth-mode .app{display:none}
     'open-task-from-notification':function(){show('task');},
     'go-environment':function(){show('environments');},
     'simulate-token-expired':expireToken,
+    'session-menu':function(ev){openMenu(ev,'session',{label:ev.currentTarget.getAttribute('data-session-title'),el:ev.currentTarget});},
     'logout':function(){openConfirm('退出登录','退出后会回到登录页；token 过期不会触发此流程。',function(){show('login');toast('原型演示：已退出');});}
   };
   function currentEnvKey(){return 'foundry';}
   document.addEventListener('click',function(ev){
     if(!cmdPanel.contains(ev.target)&&!closest(ev.target,'[data-action="open-command"]'))closeCommand();
     var scene=closest(ev.target,'[data-scene]');if(scene){show(scene.getAttribute('data-scene'));return;}
+    var sessionNewPane=closest(ev.target,'[data-session-newpane]');if(sessionNewPane){ev.preventDefault();var npTitle=sessionNewPane.getAttribute('data-session-newpane');show('workspace');openResource(npTitle,'Agent','new','session:'+npTitle,'reuse');return;}
     var session=closest(ev.target,'[data-session]');if(session){ev.preventDefault();var title=session.getAttribute('data-session');show('workspace');openResource(title,'Agent','active','session:'+title,'reuse');return;}
     var go=closest(ev.target,'[data-go]');if(go){ev.preventDefault();if(footMore.contains(go))closeFootMore();show(go.getAttribute('data-go'));return;}
     var task=closest(ev.target,'[data-open-task]');if(task){openTaskDrawer(task.getAttribute('data-task-id')||'#42');return;}
