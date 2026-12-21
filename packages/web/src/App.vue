@@ -34,7 +34,6 @@ const scene = ref<Scene>('auth')
 const authState = reactive<AuthState>({ needs_setup: false, authenticated: false })
 const view = ref<ViewName>('workspace')
 const password = ref('')
-const showPassword = ref(false)
 const confirm = ref('')
 const setupStep = ref(0)
 const message = ref('')
@@ -527,12 +526,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <h1>登录 Foundry</h1>
       <p class="desc">单用户自托管。输入管理密码进入工作区；节点使用独立密钥对，不在这里登录。</p>
       <label>管理密码</label>
-      <input v-model="password" :type="showPassword ? 'text' : 'password'" data-test="login-password" placeholder="密码" />
-      <div class="auth-actions">
-        <button data-test="login-toggle" @click="showPassword = !showPassword">{{ showPassword ? '隐藏密码' : '显示密码' }}</button>
-        <button class="primary" data-test="login-submit" @click="submitLogin">登录</button>
-      </div>
-      <p class="hint">未设置密码时会自动进入首次启动引导。会话过期不会回到这里：页面内弹窗输入密码即可续期，当前工作区状态保留。</p>
+      <input v-model="password" type="password" data-test="login-password" placeholder="密码" />
+      <button class="primary" data-test="login-submit" @click="submitLogin">登录</button>
+      <p class="hint">未设置密码时会自动进入首次启动引导。会话过期不会回到这里。</p>
       <p class="message">{{ message }}</p>
     </div>
   </section>

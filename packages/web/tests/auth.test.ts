@@ -52,22 +52,6 @@ describe('auth scenes', () => {
     expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
   })
 
-  it('toggles login password visibility', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({}, false)))
-    const wrapper = mount(App)
-    await flushPromises()
-    const input = wrapper.get('[data-test="login-password"]')
-    const toggle = wrapper.get('[data-test="login-toggle"]')
-    expect(input.attributes('type')).toBe('password')
-    expect(toggle.text()).toBe('显示密码')
-    await toggle.trigger('click')
-    expect(input.attributes('type')).toBe('text')
-    expect(toggle.text()).toBe('隐藏密码')
-    await toggle.trigger('click')
-    expect(input.attributes('type')).toBe('password')
-    expect(toggle.text()).toBe('显示密码')
-  })
-
   it('shows login failure message', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
