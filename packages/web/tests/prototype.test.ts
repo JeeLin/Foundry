@@ -164,7 +164,7 @@ describe('prototype-aligned shell', () => {
 
   it('opens command task search, notice actions and settings theme', async () => {
     const wrapper = await app()
-    await wrapper.get('[data-test="open-command"]').trigger('click')
+    await wrapper.get('[data-test="open-command-rail"]').trigger('click')
     await wrapper.get('[data-test="command-input"]').setValue('schema')
     expect(wrapper.text()).toContain('任务 #42')
     await wrapper.get('[data-test="command-task-42"]').trigger('click')
@@ -187,7 +187,7 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="renew-password"]').setValue('foundry2026')
     await wrapper.get('[data-test="renew-submit"]').trigger('click')
     await wrapper.findAll('[data-test="view-settings"] button').forEach(async (button) => { await button.trigger('click') })
-    await wrapper.get('[data-test="rail-workspace"]').trigger('click')
+    await wrapper.get('[data-test="rail-brand"]').trigger('click')
   })
 })
 

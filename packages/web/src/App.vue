@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
-  guideOrder,
   isSupportedView,
   pageRoutes,
-  pageTitles,
   routeForCommand,
   shortcutKeys,
   validatePassword,
@@ -85,7 +83,6 @@ const noticeList = computed(() => runtimeLoaded.value
   ? runtimeNotifications.value.map((item) => ({ kind: item.kind, title: item.title, meta: item.meta }))
   : fallbackNotices.value.map((item) => ({ ...item })))
 
-const currentTitle = computed(() => pageTitles[view.value])
 const activePane = computed(() => panes.value.find((pane) => pane.id === activePaneId.value) ?? panes.value[0])
 const activeTab = computed(() => activePane.value.tabs[activePane.value.active])
 const commandMatches = computed(() => {
@@ -181,12 +178,19 @@ async function submitSetup(): Promise<void> {
   setupStep.value = 0
 }
 
-function completeGuideStep(): void {
-  if (setupStep.value < guideOrder.length - 1) {
-    setupStep.value += 1
-    return
-  }
+function openGuideStep(index: number): void {
+  setupStep.value = index
   scene.value = 'app'
+  const targets: ViewName[] = ['environments', 'projects', 'environments']
+  const target = targets[index] ?? 'workspace'
+  show(target)
+  if (index === 0) openForm('environment')
+  else if (index === 1) openForm('project')
+}
+
+function completeGuideStep(): void {
+  scene.value = 'app'
+  show('workspace')
 }
 
 function show(value: string): void {
@@ -364,23 +368,17 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="brand-line"><span class="mark">F</span> FOUNDRY</div>
       <div class="stepper"><span class="on">1 · 设置密码</span><span class="on">2 · 完成</span></div>
       <h1>密码已设置</h1>
-      <p class="desc">第一次进入 Foundry，建议按这个顺序开始。</p>
-      <ol class="guide-list">
-        <li v-for="(step, index) in guideOrder" :key="step" :class="{ current: index === setupStep, done: index < setupStep }">{{ step }}</li>
-      </ol>
-      <button class="primary" data-test="guide-next" @click="completeGuideStep">{{ setupStep === guideOrder.length - 1 ? '进入工作区' : '下一步' }}</button>
+      <p class="desc">Web 管理密码已写入；当前会话已登录，不需要再去登录页。</p>
+      <div class="guide-list">
+        <div class="guide-row" :class="{ current: setupStep === 0, done: setupStep > 0 }"><b>创建第一个环境</b><span>环境是最大管理项，资源放在环境下；当前不支持没有环境的项目</span><button data-test="guide-environment" @click="openGuideStep(0)">去创建</button></div>
+        <div class="guide-row" :class="{ current: setupStep === 1, done: setupStep > 1 }"><b>创建第一个项目</b><span>项目选择可用环境；任务和通知都挂在项目下</span><button data-test="guide-project" @click="openGuideStep(1)">去创建</button></div>
+        <div class="guide-row" :class="{ current: setupStep === 2, done: setupStep > 2 }"><b>接入节点</b><span>在环境页生成一次性准入令牌，节点主动外联</span><button data-test="guide-node" @click="openGuideStep(2)">看令牌</button></div>
+      </div>
+      <div class="auth-actions"><button data-test="guide-later" @click="openGuideStep(2)">稍后再说 · 去环境</button><button class="primary" data-test="guide-next" @click="completeGuideStep">进入工作区</button></div>
     </div>
   </section>
 
   <main v-else class="app-shell" data-scene="app">
-    <header class="topbar">
-      <button data-test="open-drawer" @click="drawerOpen = true">☰</button>
-      <button data-test="rail-workspace" @click="show('workspace')">⌂ 回到工作区</button>
-      <strong>{{ currentTitle }}</strong>
-      <span class="sp"></span>
-      <button data-test="open-command" @click="commandOpen = true">⌕ 搜索 / 命令</button>
-    </header>
-
     <aside class="rail" :class="{ open: drawerOpen }" data-test="rail">
       <button class="brand" data-test="rail-brand" @click="show('workspace')"><span class="mark">F</span> FOUNDRY</button>
       <button class="rail-search" data-test="open-command-rail" @click="commandOpen = true">⌕ 搜索 / 命令 <span>⌘K</span></button>
@@ -416,7 +414,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section class="content" :data-test="`view-${view}`">
       <template v-if="view === 'workspace'">
-        <div class="page-head"><h2>工作区</h2><span>默认单 pane；按需分栏；会话上下文在顶部展开收起；消息区为单列事件流</span><span class="sp"></span><button data-test="new-session" @click="openForm('session')">＋ 新 Agent 会话</button><button data-test="new-pane" @click="addPane">＋ 新分栏</button></div>
+        <div class="page-head" data-test="view-workspace"><h2>工作区</h2><span>默认单 pane；按需分栏；会话上下文在顶部展开收起；消息区为单列事件流</span><span class="sp"></span><button data-test="new-session" @click="openForm('session')">＋ 新 Agent 会话</button><button data-test="new-pane" @click="addPane">＋ 新分栏</button></div>
         <div class="ws-panes" :class="panes.length > 1 ? 'multi' : 'single'">
           <article v-for="pane in panes" :key="pane.id" class="pane">
             <div class="pane-tabs">
@@ -448,7 +446,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </template>
 
       <template v-else-if="view === 'sessions'">
-        <div class="page-head"><h2>会话列表</h2><span>最近会话入口；点击会话在工作区当前 pane 打开；支持新分栏打开</span><span class="sp"></span><button data-test="new-session" @click="openForm('session')">＋ 新 Agent 会话</button></div>
+        <div class="page-head" data-test="view-sessions"><h2>会话列表</h2><span>最近会话入口；点击会话在工作区当前 pane 打开；支持新分栏打开</span><span class="sp"></span><button data-test="new-session" @click="openForm('session')">＋ 新 Agent 会话</button></div>
         <div class="panel">
           <h3>最近会话</h3>
           <table class="tbl">
@@ -464,7 +462,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </template>
 
       <template v-else-if="view === 'projects'">
-        <div class="page-head"><h2>项目</h2><span>Foundry Core · 有代码 · 可用多个环境</span><span class="sp"></span><button data-test="new-project" @click="openForm('project')">＋ 新建项目</button><button data-test="archive-project" @click="archiveConfirmOpen = true">归档项目</button><button data-test="new-task" @click="openForm('task')">＋ 新建任务</button></div>
+        <div class="page-head" data-test="view-projects"><h2>项目</h2><span>Foundry Core · 有代码 · 可用多个环境</span><span class="sp"></span><button data-test="new-project" @click="openForm('project')">＋ 新建项目</button><button data-test="archive-project" @click="archiveConfirmOpen = true">归档项目</button><button data-test="new-task" @click="openForm('task')">＋ 新建任务</button></div>
         <div class="stats"><div><b>3</b><span>在跑</span></div><div><b>1</b><span>等你决定</span></div><div><b>2</b><span>待验收</span></div><div><b>1</b><span>最近失败</span></div></div>
         <div class="panel"><h3>可用环境</h3><p>项目必须选择环境，当前只支持一个环境；任务运行时继承该环境配置和资源 MCP。</p><label><input type="radio" name="project-env" checked> 主环境 · 默认</label><label><input type="radio" name="project-env"> 家庭实验室 · 可用</label></div>
         <div class="board">
@@ -481,7 +479,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </template>
 
       <template v-else-if="view === 'environments'">
-        <div class="page-head"><h2>环境</h2><span>最大管理项：节点 / 资源 MCP / 配置同步 · 接入边界 · 主环境</span><span class="sp"></span><button data-test="open-registry" @click="show('registry')">Agent 注册表</button><button data-test="copy-environment" @click="openAction('复制当前环境', '一次性快照 · 非引用 / 非继承')">复制当前环境</button><button data-test="new-environment" @click="openForm('environment')">＋ 新建环境</button></div>
+        <div class="page-head" data-test="view-environments"><h2>环境</h2><span>最大管理项：节点 / 资源 MCP / 配置同步 · 接入边界 · 主环境</span><span class="sp"></span><button data-test="open-registry" @click="show('registry')">Agent 注册表</button><button data-test="copy-environment" @click="openAction('复制当前环境', '一次性快照 · 非引用 / 非继承')">复制当前环境</button><button data-test="new-environment" @click="openForm('environment')">＋ 新建环境</button></div>
         <div class="environment-layout">
           <aside><button v-for="env in environments" :key="env.name" class="env-card" @click="openAction('查看环境', env.name)"><b>{{ env.name }}</b><span>{{ env.nodes }} 节点 · {{ env.agents }} Agent · {{ env.resourcesCount }} 资源</span><em>{{ env.config }}</em></button></aside>
           <div>
@@ -518,6 +516,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <div v-if="drawerOpen" class="scrim" data-test="drawer-scrim" @click="drawerOpen = false"></div>
+    <button v-if="drawerOpen" class="mobile-rail-button" data-test="open-drawer" @click="drawerOpen = false">×</button>
+    <button v-else class="mobile-rail-button" data-test="open-drawer" @click="drawerOpen = true">☰</button>
     <div v-if="commandOpen" class="dialog" data-test="command-dialog">
       <input v-model="commandText" data-test="command-input" placeholder="跳项目 / 找任务 / 开资源 / 新建" />
       <button v-for="item in commandMatches" :key="item.key" :data-test="`command-${item.key}`" @click="item.key.startsWith('task-') ? show('task') : show(item.key)">{{ item.main }} <small>{{ item.sub }}</small></button>
