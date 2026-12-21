@@ -64,6 +64,9 @@ const runtimeProjects = ref<Project[]>([])
 const runtimeProjectStats = ref<ProjectOverview['stats']>({ running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 })
 const runtimeTasks = ref<ProjectTask[]>([])
 const activeTask = ref<ProjectTask | null>(null)
+const paneMenu = ref<{ paneId: number; tabIndex: number } | null>(null)
+const sessionMenu = ref<{ session: AgentSession; index: number } | null>(null)
+let longPressTimer: ReturnType<typeof setTimeout> | null = null
 const runtimeTokens = ref<AdmissionToken[]>([])
 const formData = reactive({ name: '', kind: 'Agent', agent: '自动选择' })
 const resourceForm = reactive({ name: '', address: '', mcp: true, mode: '只读' })
@@ -470,6 +473,78 @@ function openSession(session: AgentSession, newPane = false): void {
   show('workspace')
 }
 
+function openSessionMenu(session: AgentSession, index: number): void {
+  sessionMenu.value = { session, index }
+  paneMenu.value = null
+}
+
+function closeSessionMenu(): void {
+  sessionMenu.value = null
+}
+
+async function startLongPress(action: () => void): Promise<void> {
+  cancelLongPress()
+  await new Promise((resolve) => {
+    longPressTimer = setTimeout(() => {
+      action()
+      longPressTimer = null
+      resolve(null)
+    }, 420)
+  })
+}
+
+function cancelLongPress(): void {
+  if (!longPressTimer) return
+  clearTimeout(longPressTimer)
+  longPressTimer = null
+}
+
+function openSessionMenuLongPress(session: AgentSession, index: number): void {
+  startLongPress(() => openSessionMenu(session, index))
+}
+
+function openPaneMenu(paneId: number, tabIndex: number): void {
+  paneMenu.value = { paneId, tabIndex }
+  sessionMenu.value = null
+}
+
+function closePaneMenu(): void {
+  paneMenu.value = null
+}
+
+function closePaneTab(paneId: number, index: number): void {
+  const pane = panes.value.find((item) => item.id === paneId)
+  if (!pane || pane.tabs.length <= 1) return
+  pane.tabs.splice(index, 1)
+  if (pane.active >= pane.tabs.length) pane.active = pane.tabs.length - 1
+  closePaneMenu()
+}
+
+function closePaneTabsRight(paneId: number, index: number): void {
+  const pane = panes.value.find((item) => item.id === paneId)
+  if (!pane) return
+  pane.tabs.splice(index + 1)
+  if (pane.active > index) pane.active = index
+  closePaneMenu()
+}
+
+function closePaneTabsOthers(paneId: number, index: number): void {
+  const pane = panes.value.find((item) => item.id === paneId)
+  if (!pane) return
+  const kept = pane.tabs[index]
+  if (!kept) return
+  pane.tabs = [kept]
+  pane.active = 0
+  closePaneMenu()
+}
+
+function copyPaneTabTitle(paneId: number, index: number): void {
+  const pane = panes.value.find((item) => item.id === paneId)
+  const title = pane?.tabs[index]?.title ?? ''
+  message.value = title ? `已复制标题：${title}` : '没有可复制的标题'
+  closePaneMenu()
+}
+
 function addPane(): void {
   paneSeq += 1
   const tab = activeTab.value
@@ -496,6 +571,8 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     activeForm.value = ''
     actionOpen.value = false
     archiveConfirmOpen.value = false
+    paneMenu.value = null
+    sessionMenu.value = null
     return
   }
   const target = event.target as HTMLElement | null
@@ -617,7 +694,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </section>
         <section class="nav-group session-group">
           <div class="nav-item"><span class="ico">W</span><button data-test="rail-sessions" @click="show('sessions')">最近会话</button><span class="badge">{{ sessions.length }}</span><button class="nav-add" data-test="add-session" @click="openForm('session')">＋</button></div>
-          <button v-for="session in sessions" :key="session.title" class="nav-child" data-test="rail-session" @click="openSession(session)">{{ session.title }}<span>{{ session.updated }}</span></button>
+          <div v-for="(session, index) in sessions" :key="session.title" class="nav-child-wrap">
+            <button class="nav-child" data-test="rail-session" @click="openSession(session)" @contextmenu.prevent="openSessionMenu(session, index)" @touchstart.passive="openSessionMenuLongPress(session, index)" @touchend.passive="cancelLongPress" @touchmove.passive="cancelLongPress">{{ session.title }}<span>{{ session.updated }}</span></button>
+            <button class="nav-menu-button" data-test="rail-session-menu" @click="openSessionMenu(session, index)" @contextmenu.prevent="openSessionMenu(session, index)">⋯</button>
+            <div v-if="sessionMenu?.index === index" class="ctx-menu on" data-test="session-context-menu">
+              <button data-test="session-menu-continue" @click="openSession(session); closeSessionMenu()">继续</button>
+              <button data-test="session-menu-new-pane" @click="openSession(session, true); closeSessionMenu()">新分栏打开</button>
+            </div>
+          </div>
         </section>
       </nav>
       <footer>
@@ -639,7 +723,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="ws-panes" :class="panes.length > 1 ? 'multi' : 'single'">
           <article v-for="pane in panes" :key="pane.id" class="pane">
             <div class="pane-tabs">
-              <button v-for="(tab, index) in pane.tabs" :key="tab.title" :class="{ active: index === pane.active }" data-test="pane-tab" @click="pane.active = index">{{ tab.title }}</button>
+              <button v-for="(tab, index) in pane.tabs" :key="tab.title" :class="{ active: index === pane.active }" data-test="pane-tab" @click="pane.active = index" @contextmenu.prevent="openPaneMenu(pane.id, index)" @touchstart.passive="startLongPress(() => openPaneMenu(pane.id, index))" @touchend.passive="cancelLongPress" @touchmove.passive="cancelLongPress">{{ tab.title }}</button>
+              <button data-test="pane-tab-menu" @click="openPaneMenu(pane.id, pane.active)" @contextmenu.prevent="openPaneMenu(pane.id, pane.active)">⋯</button>
+              <div v-if="paneMenu?.paneId === pane.id" class="ctx-menu on pane-tab-context" data-test="pane-tab-context-menu">
+                <button data-test="pane-menu-close-current" @click="closePaneTab(pane.id, paneMenu.tabIndex)">关闭当前</button>
+                <button data-test="pane-menu-close-right" @click="closePaneTabsRight(pane.id, paneMenu.tabIndex)">关闭右侧</button>
+                <button data-test="pane-menu-close-others" @click="closePaneTabsOthers(pane.id, paneMenu.tabIndex)">关闭其他</button>
+                <button data-test="pane-menu-new-connection" @click="openForm('tab'); closePaneMenu()">新建连接</button>
+                <button data-test="pane-menu-copy-title" @click="copyPaneTabTitle(pane.id, paneMenu.tabIndex)">复制标题</button>
+              </div>
               <button v-if="pane.tabs[pane.active]" data-test="new-connection" @click="openForm('tab')">＋</button>
               <span class="sp"></span>
               <button v-if="panes.length > 1" data-test="close-pane" @click="closePane(pane.id)">×</button>
@@ -675,7 +767,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <tbody>
               <tr v-for="session in sessions" :key="session.title">
                 <td>{{ session.title }}</td><td>{{ session.context }}</td><td>{{ session.agent }}</td><td>{{ session.updated }}</td>
-                <td><button data-test="session-continue" @click="openSession(session)">继续</button><button data-test="session-new-pane" @click="openSession(session, true)">新分栏打开</button><button @click="openAction('会话操作', session.title)">⋯</button></td>
+                <td><button data-test="session-continue" @click="openSession(session)">继续</button><button data-test="session-new-pane" @click="openSession(session, true)">新分栏打开</button><button data-test="session-row-menu" @click="openSessionMenu(session, sessions.indexOf(session))">⋯</button></td>
               </tr>
             </tbody>
           </table>

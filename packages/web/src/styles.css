@@ -56,6 +56,16 @@ nav { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; min-hei
 .nav-child, .nav-resource { margin-left: 17px; padding-left: 9px; font-size: 12px; }
 .nav-child span:last-child, .nav-resource span:last-child { margin-left: auto; color: var(--faint); font-size: 10.5px; }
 .badge { margin-left: auto; color: var(--muted); font-family: var(--mono); font-size: 10.5px; background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; }
+
+.nav-child-wrap { position: relative; display: flex; align-items: center; }
+.nav-child-wrap .nav-child { padding-right: 28px; }
+.nav-menu-button { flex: 0 0 22px; width: 22px; height: 22px; min-height: 22px; padding: 0; margin-left: -24px; color: var(--faint); font-size: 14px; line-height: 1; border-radius: 5px; }
+.nav-menu-button:hover { color: var(--text); background: var(--raised); }
+.ctx-menu { position: fixed; z-index: 70; min-width: 220px; padding: 6px; background: var(--raised2); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow); display: none; }
+.ctx-menu.on { display: block; }
+.session-group .ctx-menu, .pane-tab-context { position: absolute; left: 12px; top: 30px; }
+.ctx-menu button { display: block; width: 100%; padding: 7px 9px; border-radius: 5px; text-align: left; font-size: 12px; color: var(--body); }
+.ctx-menu button:hover { background: var(--accent); color: var(--accent-on); }
 .ico { display: inline-grid; place-items: center; width: 18px; height: 18px; border: 1px solid var(--border); border-radius: 5px; font-size: 10px; }
 .nav-add { width: 20px; height: 20px; flex: 0 0 20px; border: 1px solid transparent; border-radius: 5px; color: var(--faint); font-size: 14px; padding: 0; }
 .nav-add:hover { color: var(--text); border-color: var(--border-strong); background: var(--raised) }
