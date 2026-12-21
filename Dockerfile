@@ -25,9 +25,9 @@ WORKDIR /app
 
 COPY --from=bundle /build/fdhub /app/fdhub
 
-ENV FDHUB_BIND=0.0.0.0:8002
+ENV FDHUB_BIND=0.0.0.0:8080
 ENV FDHUB_DATA_DIR=/app/data
 
-EXPOSE 8002
+EXPOSE 8080
 
 CMD ["/app/fdhub"]

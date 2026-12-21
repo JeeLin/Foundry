@@ -19,24 +19,23 @@ cd "$root" || exit 1
 # CARGO is an optional override for unusual environments.
 cargo_bin="${CARGO:-cargo}"
 
-# cargo-llvm-cov 0.9.1 + Rust 1.99.0: reusing a dirty `target/llvm-cov-target`
-# makes the merged --text report emit phantom zero-count lines (closing `);` /
-# `?` continuation lines) even when every binary's own export is 100%. Wiping
-# the instrumented target first makes the gate deterministic: the same commit
-# must give the same answer twice in a row. `llvm-cov clean` alone only drops
-# profraw counters, not the stale instrumented artifacts, so it is not enough.
-cov_target="${CARGO_TARGET_DIR:-target}/llvm-cov-target"
+# Use a dedicated coverage target directory. Reusing the project `target/`
+# conflicts with `mise run dev` / `cargo watch`, and stale instrumented
+# artifacts can make the merged --text report emit phantom zero-count lines.
+# Wiping this dedicated target first makes the gate deterministic while leaving
+# the normal development build cache untouched.
+cov_target="${FDHUB_COV_TARGET_DIR:-${TMPDIR:-/tmp}/foundry-llvm-cov-target}"
 if [ -d "$cov_target" ]; then
   rm -rf "$cov_target"
 fi
 
-"$cargo_bin" llvm-cov clean --workspace >/dev/null 2>&1
+CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov clean --workspace >/dev/null 2>&1
 clean_rc=$?
 if [ "$clean_rc" -ne 0 ]; then
   echo "cov-gate FAIL: cargo llvm-cov clean exited $clean_rc" >&2
   exit "$clean_rc"
 fi
-"$cargo_bin" llvm-cov --workspace --all-targets --text --output-path "$cov_file" --fail-under-lines 0 >/dev/null 2>&1
+CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov --workspace --all-targets --text --output-path "$cov_file" --fail-under-lines 0 >/dev/null 2>&1
 cov_rc=$?
 if [ "$cov_rc" -ne 0 ]; then
   echo "cov-gate FAIL: cargo llvm-cov text report exited $cov_rc" >&2
