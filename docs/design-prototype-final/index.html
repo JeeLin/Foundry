@@ -97,6 +97,7 @@ body.auth-mode .app{display:none}
     <button data-scene="sessions">会话列表</button>
     <button data-scene="projects">项目</button>
     <button data-scene="environments">环境</button>
+    <button data-scene="registry">Agent 注册表</button>
     <button data-scene="task">任务</button>
     <button data-scene="notifications">通知</button>
     <button data-scene="audit">审计日志</button>
@@ -255,6 +256,16 @@ body.auth-mode .app{display:none}
     </div></div>
   </section>
 
+  <section class="view" id="view-registry">
+    <div class="page-head"><h1>Agent 注册表</h1><span class="sub">Agent Client Protocol Registry · 通用 ACP 客户端 · 不为具体 agent 写适配逻辑</span><span class="sp"></span><button class="btn btn-sm" data-action="refresh-registry">刷新元数据</button></div>
+    <div class="pad"><div class="panel"><h2>Registry 元数据</h2><div class="desc">Foundry 只消费 id / name / version / description / repository / license / icon / distribution / authMethods 等通用元数据；实际可用性由 node 启动后的 ACP initialize 握手决定。</div><table class="tbl"><thead><tr><th>Agent</th><th>版本</th><th>许可</th><th>分发方式</th><th>ACP 状态</th><th>操作</th></tr></thead><tbody>
+      <tr><td><span class="ico">A</span> Amp</td><td class="mono">0.13.0</td><td>Apache-2.0</td><td class="mono">binary</td><td><span class="dot dot-on"></span>能用</td><td class="act"><button class="btn btn-sm" data-action="registry-connect">通用接入</button></td></tr>
+      <tr><td><span class="ico">C</span> Codex ACP</td><td class="mono">1.8.0</td><td>proprietary</td><td class="mono">npx</td><td><span class="dot dot-run"></span>待握手</td><td class="act"><button class="btn btn-sm" data-action="registry-connect">通用接入</button></td></tr>
+      <tr><td><span class="ico">G</span> Goose</td><td class="mono">0.9.2</td><td>Apache-2.0</td><td class="mono">uvx</td><td><span class="dot dot-off"></span>没找到</td><td class="act"><button class="btn btn-sm" data-action="registry-connect">通用接入</button></td></tr>
+    </tbody></table></div>
+    <div class="panel"><h2>接入边界</h2><div class="desc">Registry 是目录与启动模板，不是安装器。首版只做元数据发现、展示和启动参数来源；不自动安装、不自动升级。Hub 不 spawn agent，node 管生命周期；权限确认只在本机应答。</div></div></div>
+  </section>
+
   <section class="view" id="view-notifications">
     <div class="page-head"><h1>通知</h1><span class="sub">审批 / 完成 / 失败 / 系统</span><span class="sp"></span><button class="btn btn-sm" data-action="read-all">全部已读</button></div>
     <div class="pad"><div class="panel"><h2>待处理</h2><div id="notification-list"><div class="info-row" data-notification><span class="chip">审批</span><div><div class="t">任务 #61 需要审批：使用 staging-mysql</div><div class="m">Foundry Core · 敏感资源授权 · 8 min ago</div></div><span class="sp"></span><button class="btn btn-sm btn-primary" data-action="approve-notification">批准</button><button class="btn btn-sm" data-action="deny-notification">拒绝</button></div><div class="info-row" data-notification><span class="chip">完成</span><div><div class="t">任务 #42 已完成等待验收</div><div class="m">Foundry Core · mac-mini · 12 min ago</div></div><span class="sp"></span><button class="btn btn-sm" data-action="open-task-from-notification">查看任务</button></div><div class="info-row" data-notification><span class="chip bad">失败</span><div><div class="t">节点 build-runner 更新失败</div><div class="m">家庭实验室 · 系统 · 31 min ago</div></div><span class="sp"></span><button class="btn btn-sm" data-action="go-environment">查看环境</button></div></div></div><div class="panel"><h2>已读</h2><div class="desc">最近 24 小时的完成、失败与准入通知会折叠在这里。</div><div class="info-row archived"><span class="chip">完成</span><div><div class="t">任务 #37 已合入 main</div><div class="m">Foundry Core · 完成 · 昨天 19:20</div></div><span class="sp"></span><button class="btn btn-sm" data-action="open-task-from-notification">查看任务</button></div></div></div>
@@ -351,7 +362,7 @@ body.auth-mode .app{display:none}
   });
   $('setup-enter').addEventListener('click',function(){show('workspace');toast('已进入工作区');});
 
-  var views={workspace:'view-workspace',sessions:'view-sessions',projects:'view-projects',environments:'view-environments',task:'view-task',notifications:'view-notifications',audit:'view-audit',settings:'view-settings'};
+  var views={workspace:'view-workspace',sessions:'view-sessions',projects:'view-projects',environments:'view-environments',registry:'view-registry',task:'view-task',notifications:'view-notifications',audit:'view-audit',settings:'view-settings'};
   var authViews={login:'auth-login',setup:'auth-setup','setup-done':'auth-setup'};
   var drawer=$('drawer'),scrim=$('scrim');
   function openDrawer(){drawer.classList.add('on');scrim.classList.add('on');}
@@ -617,6 +628,8 @@ body.auth-mode .app{display:none}
   on('.env-card','click',function(ev){selectEnv(ev.currentTarget.getAttribute('data-env'));});
 
   var handlers={
+    'refresh-registry':function(){toast('Registry 元数据已刷新（原型演示）');},
+    'registry-connect':function(){show('workspace');openForm('session');toast('使用通用 ACP 客户端创建会话');},
     'open-command':openCommand,
     'open-shortcuts':openShortcuts,
     'new-session':function(){openForm('session');},
@@ -683,6 +696,7 @@ body.auth-mode .app{display:none}
   if(hash==='new-agent-session'){show('workspace');openForm('session');}
   if(hash==='sql-query'){show('workspace');openResource('staging-mysql','SQL','active','staging-mysql','reuse');}
   if(hash==='tab-context-menu'){show('workspace');var tabEl=document.querySelector('[data-tab]');if(tabEl){var r=tabEl.getBoundingClientRect();openMenu({preventDefault:function(){},clientX:r.left+20,clientY:r.bottom},'pane-tab',{label:tabEl.textContent.replace('×','').trim(),tabId:tabEl.getAttribute('data-tab'),paneId:tabEl.getAttribute('data-pane-tab'),el:tabEl});}}
+  if(hash==='registry'){show('registry');}
   if(hash==='foot-more'){show('workspace');toggleFootMore();}
   if(hash==='login'){show('login');}
   if(hash==='setup-password'){show('setup');}

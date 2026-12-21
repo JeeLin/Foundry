@@ -277,3 +277,14 @@
 - [ ] `TODO / 待确认` S2：桌面端 agent 能力边界暂不定义；用户尚未使用过类似产品，了解不够。
 - [x] `已定` 许可证采用 Apache-2.0；不再使用 MIT。
 - [x] `已定` ACP Registry 细节统一后续讨论；§18 的待确认项暂不推进。
+
+
+## 20. ACP 客户端 + Registry 设计确认（2026-12-21）
+
+- [x] `已定` 设计方向是 **通用 ACP 客户端 + Agent Client Protocol Registry**。
+- [x] `已定` Foundry 只实现一次通用 ACP 客户端逻辑，不为每一种 agent 写具体适配。
+- [x] `已定` Registry 作为 agent 元数据目录与启动模板来源；实际可用性由 node 启动后的 ACP `initialize` 握手决定。
+- [x] `已定` 不自动安装、不自动升级；Registry 的 `binary` / `npx` / `uvx` distribution 只能作为发现 / 展示 / 启动参数来源。
+- [x] `已定` 原型新增 `#/registry`「Agent 注册表」场景，展示通用 ACP 接入入口。
+- [ ] `待确认` Registry 首版消费形态：在线 CDN / 编译期快照 / 本地缓存 / 手动导入 / 组合。
+- [ ] `待确认` `binary` / `npx` / `uvx` 参与启动发现的具体层级；该决策不得变成逐 agent 适配。

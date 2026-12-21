@@ -221,7 +221,8 @@ Agent 会话界面：
 - `[待规划]` node 主动外联 Hub；Hub 不提供入站端口。
 - `[待规划]` ACP agent 发现：扫描 + 手填 bin + 页面重新扫描。
 - `[待规划]` 2s `initialize` 握手三态：没找到 / 起不来 / 能用。
-- `[待规划]` 通用 ACP 客户端读取 Agent Client Protocol Registry 元数据；不写具体 agent 适配逻辑，首版消费形态待确认。
+- `[待规划]` Agent 注册表页面：展示 Registry 元数据与通用 ACP 接入入口。
+- `[待规划]` 通用 ACP 客户端 + Agent Client Protocol Registry 注册表；不写具体 agent 适配逻辑，首版消费形态待确认。
 - `[待规划]` node 管理 agent 生命周期；Hub 不 spawn agent 进程。
 - `[待规划]` 会话导入只用 `session/list` + `session/resume`，不读 agent 私有数据库、不回放历史消息。
 - `[待规划]` 新 Agent 会话：可选 Agent 下拉、默认自动选择、创建并对话。
@@ -344,7 +345,7 @@ Agent 会话界面：
 - node 身份：密钥对 + 指纹。
 - 主动外联握手与心跳。
 - 一次性准入令牌接入。
-- 基于 Agent Client Protocol Registry 元数据的通用 agent 发现 / 展示 + 手填 bin + 页面重新扫描；不为具体 agent 写逻辑。
+- 实现通用 ACP 客户端与 Agent 注册表页面；Registry 提供元数据和启动模板，node 启动后做 2s initialize 三态；不为具体 agent 写逻辑。
 - 2s `initialize` 三态。
 - node 管理 agent 生命周期。
 - `session/list` + `session/resume` 会话导入。

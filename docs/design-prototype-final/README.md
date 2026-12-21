@@ -413,3 +413,15 @@ bash docs/design-prototype-final/shot.sh
   - 关闭其他标签只保留被右键的 tab。
   - 新建连接打开现有「新建连接」表单；复制标题给出 toast。
 - 生产实现差异：生产实现中关闭动作只影响当前 pane 的打开标签，不从最近会话删除会话；危险确认规则不作用于普通 tab 关闭。
+
+
+### 23. Agent 注册表
+
+- 场景：Agent Client Protocol Registry 元数据目录与通用 ACP 接入入口。
+- 路径：`#/registry`
+- 点击点：顶部「Agent 注册表」、刷新元数据、每个 agent 的「通用接入」。
+- 预期结果：
+  - 页面展示 Agent 名称、版本、许可、分发方式、ACP 状态。
+  - 页面明确说明 Foundry 只消费通用元数据，不为具体 agent 写适配逻辑。
+  - 「通用接入」打开工作区的新 Agent 会话表单。
+- 生产实现差异：生产从 Registry 元数据读取 agent 信息；实际接入由 node 启动后做 ACP initialize 握手；不自动安装、不自动升级。
