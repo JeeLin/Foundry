@@ -91,7 +91,7 @@ body.auth-mode .app{display:none}
 <div class="proto-bar">
   <b>FOUNDRY · 交互原型</b><span class="tag">可点击 · 有状态 · E2E 参考</span>
   <button class="home-btn" data-go="workspace" title="回到工作区">⌂ 回到工作区</button>
-  <span>左侧：项目 / 环境 / 最近会话（进入会话列表） · 底部只留通知 + 更多（审计 / 设置 / 快捷键 / 退出） · 主区域为工作区，默认单 pane，按需分栏</span>
+  <span>左侧：环境 / 项目 / 最近会话（进入会话列表） · 底部只留通知 + 更多（审计 / 设置 / 快捷键 / 退出） · 主区域为工作区，默认单 pane，按需分栏</span>
   <nav aria-label="场景">
     <button data-scene="workspace" class="on">工作区</button>
     <button data-scene="sessions">会话列表</button>
@@ -156,13 +156,6 @@ body.auth-mode .app{display:none}
   <div class="cmd-wrap"><div class="cmd-panel" id="cmd-panel"><div class="cmd-search"><span>›</span><input id="cmd-input" placeholder="跳项目 / 找任务 / 开资源 / 新建" autocomplete="off"><kbd>Esc</kbd></div><div class="cmd-list" id="cmd-list"></div></div></div>
   <nav aria-label="主导航">
     <div class="nav-group">
-      <a href="#/projects" data-go="projects" class="nav-item" data-menu="project-root"><span class="ico">P</span><span class="t">项目</span><span class="badge">3 在跑</span><button class="nav-add" data-open-form="project" aria-label="新建项目">＋</button></a>
-      <div class="nav-children">
-        <a href="#/projects" data-go="projects" data-menu="project" data-project="Foundry Core"><span class="t">Foundry Core <span class="badge">有代码</span></span><span class="d">3 在跑</span></a>
-        <a href="#/projects" data-go="projects" data-menu="project" data-project="Personal 站点"><span class="t">Personal 站点</span><span class="d">1 在跑</span></a>
-      </div>
-    </div>
-    <div class="nav-group">
       <a href="#/environments" data-go="environments" class="nav-item" data-menu="environment-root"><span class="ico">E</span><span class="t">环境</span><span class="badge">3</span><button class="nav-add" data-open-form="environment" aria-label="新建环境">＋</button></a>
       <div class="nav-children" id="env-tree">
         <a href="#/environments" data-go="environments" data-menu="environment" data-env="foundry"><span class="t"><span class="dot dot-on"></span>主环境</span><span class="d">2 资源</span></a>
@@ -176,6 +169,13 @@ body.auth-mode .app{display:none}
           <div class="nav-res-item" data-menu="resource" data-open-resource="build-runner" data-resource-kind="SSH" data-resource-id="build-runner"><span class="ic">$</span><span class="t">build-runner</span><span class="kind">SSH</span></div>
         </div>
         <a href="#/environments" data-go="environments" data-menu="environment" data-env="sandbox"><span class="t"><span class="dot dot-off"></span>实验沙箱</span><span class="d">离线</span></a>
+      </div>
+    </div>
+    <div class="nav-group">
+      <a href="#/projects" data-go="projects" class="nav-item" data-menu="project-root"><span class="ico">P</span><span class="t">项目</span><span class="badge">3 在跑</span><button class="nav-add" data-open-form="project" aria-label="新建项目">＋</button></a>
+      <div class="nav-children">
+        <a href="#/projects" data-go="projects" data-menu="project" data-project="Foundry Core"><span class="t">Foundry Core <span class="badge">有代码</span></span><span class="d">3 在跑</span></a>
+        <a href="#/projects" data-go="projects" data-menu="project" data-project="Personal 站点"><span class="t">Personal 站点</span><span class="d">1 在跑</span></a>
       </div>
     </div>
     <div class="nav-group session-group">
