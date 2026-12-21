@@ -241,7 +241,7 @@
 - [x] `已定` SQL 资源打开后展示「已保存查询」列表、编辑器与结果表；支持运行 / 保存查询。
 - [x] `已定` 手机端 SSH 资源 pane 增加 ↑ ↓ ← → Tab Esc 快捷键条；桌面端隐藏。
 - [x] `已定` 左侧栏项目 / 环境 / 资源不设固定展示上限；以后有真实问题再优化。
-- [ ] `待确认` ACP Registry 指 **Agent Client Protocol Registry**，不是逐 agent 适配；第一版是否支持动态 registry 尚待确认。已定基础仍是只接 ACP、支持清单编译进二进制、扫描 / 手填 bin / 2s initialize 三态。
+- [x] `已定` ACP Registry 指 [Agent Client Protocol Registry](https://github.com/agentclientprotocol/registry)；Foundry 是通用 ACP 客户端，不为具体 agent 软件写适配逻辑。细节见 §18。
 - [ ] `待办` 生产实现中 SQL 已保存查询与手机 SSH 输入必须遵守阶段 0 权限边界，凭据留在节点侧。
 
 
@@ -252,3 +252,16 @@
 - [x] `已定` 关闭类动作只影响当前 pane 的打开标签，不从最近会话删除会话。
 - [x] `已定` 原型补 `#/tab-context-menu` 场景；E2E 文档补对应点击点。
 - [ ] `待办` 生产实现中右键菜单项调用真实 tab 状态管理；普通 tab 关闭不触发危险操作二次确认。
+
+
+## 18. ACP Registry 方向修正（2026-12-21）
+
+- [x] `已定` ACP Registry 指 [Agent Client Protocol Registry](https://github.com/agentclientprotocol/registry)。
+- [x] `已定` 产品方向：像 IDEA / Zed 一样做通用 ACP 客户端，从 Registry 元数据获取 agent 的 id / name / version / license / icon / distribution 等信息。
+- [x] `已定` 不为具体 agent 软件写适配逻辑、硬编码启动分支或维护自有逐 agent 产品清单。
+- [x] `作废` 之前「维护自有支持清单并编译进二进制、随版本发布、不联网不更新」不是最终产品方向，禁止按该方向实现。
+- [x] `已定` 不代装、不查安装环境、不自动升级仍是当前边界；Registry distribution 元数据不得自动触发安装 / 升级。
+- [ ] `待确认` 首版 Registry 消费形态：在线 CDN `registry.json` / 编译期快照 / 本地缓存 / 手动导入 / 组合。
+- [ ] `待确认` 是否使用 `binary` / `npx` / `uvx` distribution 元数据参与启动发现，以及在哪一层解析。
+- [ ] `待确认` Registry 条目与手填 bin 的优先级。
+- [ ] `待确认` `authMethods` 与单用户登录、本机确认的衔接；Hub 永远不中转权限确认。

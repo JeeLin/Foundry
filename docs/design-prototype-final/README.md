@@ -275,6 +275,7 @@
 - 预期：
   - 弹窗标题为「新建 Agent 会话」。
   - Agent 下拉默认「自动选择」，可选 opencode / goose / dsh 示例。
+  - 示例选项仅代表通用 ACP Registry / 节点元数据展示，不代表 Foundry 为这些 agent 写适配逻辑。
   - 提交后当前 pane 创建会话，最近会话新增一项。
   - 「自动选择」在会话上下文显示为实际 agent + `（自动选择）`，例如 `opencode（自动选择）`。
 - 生产实现差异：生产需要真实 ACP session 创建与节点选择。

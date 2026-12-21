@@ -52,7 +52,7 @@ Foundry 把这些内容收束到一个自托管平台：设备装一次接入，
 - 不做网盘 / 文件同步产品。
 - 不把 Hub 做成 agent 的 fs / terminal host capability 提供者。
 - 不反向修改 mdflow 文档状态。
-- Agent Client Protocol Registry（ACP Registry）是否纳入第一版仍待确认；不要把它误解为逐 agent 适配。
+- 不为具体 agent 软件写适配逻辑；Agent Client Protocol Registry 的方向见 2.2。
 
 ---
 
@@ -63,7 +63,7 @@ Foundry 把这些内容收束到一个自托管平台：设备装一次接入，
 - 节点主动外联；Hub 没有入站端口。
 - `agent` 只指 AI agent；设备进程叫 node，二进制 `fdnode`。
 - 只接 ACP；不支持的 agent 不接入，不自己写适配器。
-- 不代装、不查安装环境、不自动升级；支持清单编译进二进制，随版本发布，不联网不更新。
+- 不代装、不查安装环境、不自动升级；registry 元数据可驱动通用发现与展示，但不自动触发安装 / 升级。
 - 发现 = 扫描 + 手填 bin + 页面重新扫描；2s `initialize` 握手判三态：没找到 / 起不来 / 能用。
 - Hub 不 spawn agent 进程；node 管理 agent 生命周期。
 - 权限确认只在本机应答，绝不经 Hub 中转。
@@ -75,15 +75,25 @@ Foundry 把这些内容收束到一个自托管平台：设备装一次接入，
 
 ### 2.2 ACP 策略
 
-这里的 ACP Registry 指 **Agent Client Protocol Registry**，不是「我们对每一个 agent 做适配」。
+这里的 ACP Registry 指 [Agent Client Protocol Registry](https://github.com/agentclientprotocol/registry)，不是「我们对每一个 agent 做适配」。
+
+产品方向已明确：Foundry 要像 IDEA / Zed 一样做**通用 ACP 客户端**。agent 的 `id` / `name` / `version` / `description` / `repository` / `license` / `icon` / `distribution` 等元数据来自 Registry；Foundry 不为具体 agent 软件维护适配代码或产品内分支。
 
 已拍板的 ACP 基础策略：
 
-- 只接 ACP；不支持的 agent 不接入，不自己写适配器。
-- 不代装、不查安装环境、不自动升级；支持清单编译进二进制，随版本发布，不联网不更新。
+- 只接 ACP；不支持的 ACP 实现不接入，不自己写适配器。
+- 不代装、不查安装环境、不自动升级；Registry 元数据不能自动触发安装或升级。
 - 发现 = 扫描 + 手填 bin + 页面重新扫描；2s `initialize` 握手三态。
+- Registry 里的 `authMethods` 只能作为通用认证元数据；权限确认仍只在本机应答，Hub 不中转。
 
-ACP Registry 是否纳入第一版仍 `待确认`：确认前不得把动态 registry 写成已定，也不得把它描述成逐 agent 适配器。
+仍 `待确认` 的实现形态：
+
+- 首版 Registry 消费方式：在线 CDN `registry.json`、编译期快照、本地缓存、手动导入，或组合；
+- 是否使用 `binary` / `npx` / `uvx` distribution 元数据参与启动发现，以及在何处解析；
+- Registry 条目与手填 bin 的优先级；
+- `authMethods` 与单用户登录 / 本机确认的衔接细节。
+
+确认前不得把某一种 Registry 消费形态写成已定，也不得把产品描述成逐 agent 适配器。
 
 ### 2.3 待确认边界
 
@@ -211,7 +221,7 @@ Agent 会话界面：
 - `[待规划]` node 主动外联 Hub；Hub 不提供入站端口。
 - `[待规划]` ACP agent 发现：扫描 + 手填 bin + 页面重新扫描。
 - `[待规划]` 2s `initialize` 握手三态：没找到 / 起不来 / 能用。
-- `[待规划]` ACP 支持清单 / Agent Client Protocol Registry 的第一版范围待确认。
+- `[待规划]` 通用 ACP 客户端读取 Agent Client Protocol Registry 元数据；不写具体 agent 适配逻辑，首版消费形态待确认。
 - `[待规划]` node 管理 agent 生命周期；Hub 不 spawn agent 进程。
 - `[待规划]` 会话导入只用 `session/list` + `session/resume`，不读 agent 私有数据库、不回放历史消息。
 - `[待规划]` 新 Agent 会话：可选 Agent 下拉、默认自动选择、创建并对话。
@@ -334,7 +344,7 @@ Agent 会话界面：
 - node 身份：密钥对 + 指纹。
 - 主动外联握手与心跳。
 - 一次性准入令牌接入。
-- 常用 agent 扫描 + 手填 bin + 页面重新扫描。
+- 基于 Agent Client Protocol Registry 元数据的通用 agent 发现 / 展示 + 手填 bin + 页面重新扫描；不为具体 agent 写逻辑。
 - 2s `initialize` 三态。
 - node 管理 agent 生命周期。
 - `session/list` + `session/resume` 会话导入。
@@ -349,7 +359,7 @@ Agent 会话界面：
 - 工作区能创建、恢复、分栏打开 Agent 会话。
 - Hub 不 spawn agent，权限确认不经 Hub 中转。
 
-**不在范围**：项目任务、资源 MCP。ACP Registry 第一版范围按确认结果决定。
+**不在范围**：项目任务、资源 MCP。Registry 的最终消费形态按确认结果决定。
 
 ### 阶段 3：环境与资源 MCP
 

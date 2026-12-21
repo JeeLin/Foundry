@@ -24,8 +24,8 @@
 1. 节点主动外联；Hub 没有入站端口。
 2. `agent` 只指 AI agent；设备进程叫 node，二进制 `fdnode`。
 3. 只接 ACP；不支持的 agent 不接入，不自己写适配器。
-4. ACP Registry 指 Agent Client Protocol Registry，不是逐 agent 适配；第一版是否支持仍待确认。
-5. 不代装、不查安装环境、不自动升级；支持清单编译进二进制，随版本发布，不联网不更新。
+4. ACP Registry 指 Agent Client Protocol Registry；Foundry 的目标是像 IDEA / Zed 一样做通用 ACP 客户端，使用 registry 元数据，不为具体 agent 软件写适配逻辑；首版消费形态待确认。
+5. 不代装、不查安装环境、不自动升级；registry 元数据只能作为发现 / 展示 / 启动参数的来源，不自动触发安装或升级。
 6. 发现 = 扫描 + 手填 bin + 页面重新扫描；2s `initialize` 握手判三态（没找到 / 起不来 / 能用）。
 7. Hub 不 spawn agent 进程，node 管生命周期。
 8. 权限确认只在本机应答，绝不经 Hub 中转。
