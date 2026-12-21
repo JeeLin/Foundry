@@ -18,6 +18,7 @@
 # Node / Bun
 node_modules/
 dist/
+coverage/
 .bun/
 .vite/
 tsconfig.tsbuildinfo
