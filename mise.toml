@@ -1,0 +1,14 @@
+[env]
+_.file = ".env"
+
+[tasks.dev]
+run = "bun --cwd packages/web run dev"
+
+[tasks.build]
+run = "bun --cwd packages/web run build && cargo build --workspace"
+
+[tasks.check]
+run = "bash scripts/check.sh"
+
+[tasks.ci]
+run = "bash scripts/check.sh"

@@ -1,0 +1,14 @@
+[workspace]
+members = ["apps/hub"]
+resolver = "2"
+
+[workspace.dependencies]
+axum = "0.7"
+include_dir = "0.7"
+rusqlite = { version = "0.31", features = ["bundled"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["fs"] }
+
+[profile.dev]
+incremental = false
