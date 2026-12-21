@@ -1,3 +1,5 @@
+mod acp_client;
+
 use acp::{AgentProbe, RegistryEntry, SessionResume, SessionSummary};
 use identity::KeyPair;
 use protocol::{INITIALIZE, SESSION_LIST, SESSION_RESUME};
@@ -20,7 +22,15 @@ pub struct HeartbeatRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AgentReportRequest {
     pub node_name: String,
-    pub agent: AgentProbe,
+    pub fingerprint: String,
+    pub agents: Vec<AgentProbe>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionReportRequest {
+    pub node_name: String,
+    pub fingerprint: String,
+    pub sessions: Vec<SessionSummary>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -106,10 +116,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let request = JoinRequest {
         token,
-        node_name: name,
+        node_name: name.clone(),
         fingerprint: key.fingerprint(),
     };
     post_json(&format!("{hub}/api/nodes/join"), &request).await?;
+    let heartbeat = HeartbeatRequest {
+        node_name: name,
+        fingerprint: key.fingerprint(),
+    };
+    post_json(&format!("{hub}/api/nodes/heartbeat"), &heartbeat).await?;
+    let entries = registry_entries();
+    let sessions = acp_client::collect_sessions(&entries, &heartbeat.node_name);
+    if let Ok(session_id) = std::env::var("FDRESUME_SESSION") {
+        if let Ok(bin) = std::env::var("FDRESUME_BIN") {
+            let _resume = acp_client::resume_session(Path::new(&bin), &session_id)?;
+        }
+    }
+    let probes: Vec<AgentProbe> = entries
+        .iter()
+        .map(|entry| {
+            acp_client::probe_binary(Path::new(&entry.distribution), entry, &heartbeat.node_name)
+        })
+        .collect();
+    let report = AgentReportRequest {
+        node_name: heartbeat.node_name.clone(),
+        fingerprint: heartbeat.fingerprint.clone(),
+        agents: probes,
+    };
+    post_json(&format!("{hub}/api/nodes/agents"), &report).await?;
+    let sessions = SessionReportRequest {
+        node_name: heartbeat.node_name,
+        fingerprint: heartbeat.fingerprint,
+        sessions,
+    };
+    post_json(&format!("{hub}/api/nodes/sessions"), &sessions).await?;
     Ok(())
 }
 

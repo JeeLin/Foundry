@@ -16,7 +16,6 @@ identity.workspace = true
 protocol.workspace = true
 reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
-[dev-dependencies]
-serde_json.workspace = true

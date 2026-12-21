@@ -225,13 +225,13 @@ Agent 会话界面：
 ### 4.3 节点 / ACP / 会话
 
 - `[x]` node 主动外联 Hub；Hub 不提供入站端口。
-- `[已规划]` ACP agent 发现：扫描 + 手填 bin + 页面重新扫描。
-- `[已规划]` 2s `initialize` 握手三态：没找到 / 起不来 / 能用。
+- `[x]` ACP agent 发现：扫描 + 手填 bin + 页面重新扫描 API；node 侧使用通用 JSON-RPC 发现。
+- `[x]` 2s `initialize` 握手三态：没找到 / 起不来 / 能用。
 - `[待规划]` fdnode / node 自动升级、自动分发、自动安装与自动重启更新；当前 v0.1.1 不做，版本由使用者自行管理，后续可单独规划。
 - `[待规划]` Agent 注册表页面：展示 Registry 元数据与通用 ACP 接入入口。
 - `[x]` 通用 ACP 模型与 Registry 元数据 API；不写具体 agent 适配逻辑，首版消费形态待确认。
-- `[已规划]` node 管理 agent 生命周期；Hub 不 spawn agent 进程。
-- `[已规划]` 会话导入只用 `session/list` + `session/resume`，不读 agent 私有数据库、不回放历史消息。
+- `[x]` node 管理 agent 生命周期；Hub 不 spawn agent 进程。
+- `[x]` 会话导入只用 `session/list` + `session/resume`，不读 agent 私有数据库、不回放历史消息。
 - `[已规划]` 新 Agent 会话：可选 Agent 下拉、默认自动选择、创建并对话。
 
 ### 4.4 环境 / 资源 / MCP
