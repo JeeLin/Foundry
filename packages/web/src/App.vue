@@ -10,7 +10,23 @@ import {
 } from './model'
 
 type AuthState = { needs_setup: boolean; authenticated: boolean }
+type RequestOptions = { method?: string; headers?: Record<string, string>; body?: string }
+type Resource = { id: number; name: string; address: string; mcp: boolean; mode: string }
+type ConfigItem = { name: string; value: string; secret: boolean }
+type AgentConfig = { providers: ConfigItem[]; skills: ConfigItem[]; rules: ConfigItem[]; context: ConfigItem[] }
+type Environment = {
+  name: string
+  resources: Resource[]
+  config: AgentConfig
+  config_version: number
+  sync_status: string
+  synced_at: number
+  next_resource_id: number
+  nodes: string[]
+  agents: string[]
+}
 type Scene = 'auth' | 'setup-password' | 'guide' | 'app'
+type AdmissionToken = { token: string; revoked: boolean; used: boolean }
 type AgentSession = { title: string; context: string; agent: string; updated: string; node: string }
 type Pane = { id: number; tabs: AgentSession[]; active: number }
 
@@ -36,7 +52,12 @@ const runtimeSessions = ref<Array<{ id: string; title: string; cwd: string }>>([
 const runtimeRegistry = ref<Array<{ id: string; name: string; version: string; authMethods: string[] }>>([])
 const runtimeNotifications = ref<Array<{ kind: string; title: string; meta: string; read: boolean }>>([])
 const runtimeAudit = ref<Array<{ object: string; action: string; source: string; result: string }>>([])
+const runtimeEnvironments = ref<Environment[]>([])
+const runtimeTokens = ref<AdmissionToken[]>([])
 const formData = reactive({ name: '', kind: 'Agent', agent: '自动选择' })
+const resourceForm = reactive({ name: '', address: '', mcp: true, mode: '只读' })
+const copySource = ref('')
+const copyTarget = ref('')
 const activeForm = ref('')
 const actionTitle = ref('')
 const actionNote = ref('')
@@ -47,6 +68,12 @@ const fallbackNotices = ref([
   { kind: '完成', title: '任务 #42 已完成等待验收', meta: 'Foundry Core · mac-mini · 12 min ago' },
   { kind: '失败', title: '节点 build-runner 更新失败', meta: '家庭实验室 · 系统 · 31 min ago' },
 ])
+const configGroups = [
+  { key: 'providers' as const, mark: 'M', title: '模型提供商' },
+  { key: 'skills' as const, mark: 'S', title: 'Skills 技能' },
+  { key: 'rules' as const, mark: 'R', title: 'Rules / Instructions' },
+  { key: 'context' as const, mark: 'C', title: 'Context 上下文' },
+]
 const environments = [
   { name: '主环境', resources: ['devbox shell · SSH', 'staging-mysql · SQL'], status: '在线', nodes: 5, agents: 6, resourcesCount: 10, config: 'v12 · 3/6 待同步' },
   { name: '家庭实验室', resources: ['nas-s3 · S3', 'build-runner · SSH'], status: '在线', nodes: 2, agents: 3, resourcesCount: 6, config: 'v11 · 已同步' },
@@ -115,8 +142,10 @@ async function loadRuntime(): Promise<void> {
     '/api/nodes',
     '/api/sessions',
     '/api/registry',
+    '/api/nodes/tokens',
     '/api/notifications',
     '/api/audit',
+    '/api/environments',
   ]
   const results = await Promise.all(paths.map(async (url) => {
     try {
@@ -127,12 +156,14 @@ async function loadRuntime(): Promise<void> {
       return null
     }
   }))
-  const [nodes, apiSessions, registry, notifications, audit] = results
-  if (!nodes || !apiSessions || !registry || !notifications || !audit) return
+  const [nodes, apiSessions, registry, apiTokens, notifications, audit, apiEnvironments] = results
+  if (!nodes || !apiSessions || !registry || !apiTokens || !notifications || !audit || !apiEnvironments) return
   if (Array.isArray(nodes)) runtimeNodes.value = nodes as typeof runtimeNodes.value
+  if (Array.isArray(apiTokens)) runtimeTokens.value = apiTokens as AdmissionToken[]
   if (Array.isArray(registry)) runtimeRegistry.value = registry as typeof runtimeRegistry.value
   if (Array.isArray(notifications)) runtimeNotifications.value = notifications as typeof runtimeNotifications.value
   if (Array.isArray(audit)) runtimeAudit.value = audit as typeof runtimeAudit.value
+  if (Array.isArray(apiEnvironments) && apiEnvironments.length > 0) runtimeEnvironments.value = apiEnvironments as Environment[]
   if (Array.isArray(apiSessions)) runtimeSessions.value = apiSessions as typeof runtimeSessions.value
   if (apiSessions.length > 0) {
     sessions.value = (apiSessions as Array<{ title: string; cwd: string; fd_agent?: string; fd_node?: string }>).map((item) => ({
@@ -207,6 +238,10 @@ function openForm(name: string): void {
   formData.name = ''
   formData.kind = 'Agent'
   formData.agent = '自动选择'
+  resourceForm.name = ''
+  resourceForm.address = ''
+  resourceForm.mcp = true
+  resourceForm.mode = '只读'
   activeForm.value = name
   moreOpen.value = false
 }
@@ -215,10 +250,58 @@ function closeForm(): void {
   activeForm.value = ''
 }
 
-function submitForm(): void {
+function currentEnvironment(): Environment | undefined {
+  return runtimeEnvironments.value[0]
+}
+
+async function requestJson(path: string, init?: RequestOptions): Promise<unknown> {
+  const response = await fetch(path, init)
+  if (!response.ok) {
+    message.value = `操作失败：${response.status}`
+    return null
+  }
+  return response.json()
+}
+
+function syncRuntimeEnvironment(environment: unknown): void {
+  if (!environment || typeof environment !== 'object') return
+  const updated = environment as Environment
+  const index = runtimeEnvironments.value.findIndex((item) => item.name === updated.name)
+  if (index >= 0) runtimeEnvironments.value[index] = updated
+  else runtimeEnvironments.value.push(updated)
+}
+
+async function submitForm(): Promise<void> {
   const name = formData.name.trim()
   if (!name) {
     message.value = '请先填写名称'
+    return
+  }
+  if (activeForm.value === 'environment') {
+    const result = await requestJson('/api/environments', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name }),
+    })
+    if (!result) return
+    syncRuntimeEnvironment(result)
+    closeForm()
+    message.value = `已创建环境：${name}`
+    return
+  }
+  if (activeForm.value === 'resource') {
+    const environment = currentEnvironment()
+    const source = environment?.name ?? environments[0].name
+    const payload = { ...resourceForm, name: resourceForm.name || name }
+    const result = await requestJson(`/api/environments/${encodeURIComponent(source)}/resources`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!result) return
+    await loadRuntime()
+    closeForm()
+    message.value = `已创建：${payload.name}`
     return
   }
   if (activeForm.value === 'session' || activeForm.value === 'tab') {
@@ -245,6 +328,108 @@ function openAction(title: string, note: string): void {
 
 function closeAction(): void {
   actionOpen.value = false
+}
+
+function submitAction(): void {
+  if (actionTitle.value === '复制当前环境') void copyEnvironment()
+  else if (actionTitle.value === '从其他环境复制配置') void copyConfig(copyTarget.value)
+}
+
+function addConfigItem(group: { key: 'providers' | 'skills' | 'rules' | 'context'; title: string }): void {
+  const environment = currentEnvironment()
+  if (!environment) {
+    message.value = `已添加${group.title}`
+    return
+  }
+  const config = environment.config ?? { providers: [], skills: [], rules: [], context: [] }
+  environment.config = config
+  config[group.key].push({ name: `${group.title} 新项`, value: '', secret: false })
+  environment.config_version += 1
+  environment.sync_status = '待同步'
+  message.value = `已添加${group.title}`
+}
+
+function prepareEnvironmentCopy(): void {
+  const fallback = environments[0]
+  const environment = currentEnvironment()
+  copySource.value = environment?.name ?? fallback.name
+  copyTarget.value = `${copySource.value}-副本`
+  actionTitle.value = '复制当前环境'
+  actionNote.value = '一次性快照 · 非引用 / 非继承'
+  actionOpen.value = true
+}
+
+async function copyEnvironment(): Promise<void> {
+  const source = copySource.value || currentEnvironment()?.name || environments[0].name
+  const name = copyTarget.value.trim()
+  if (!name) {
+    message.value = '请输入新环境名称'
+    return
+  }
+  const result = await requestJson(`/api/environments/${encodeURIComponent(source)}/copy`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name }),
+  })
+  closeAction()
+  if (!result) return
+  syncRuntimeEnvironment(result)
+  message.value = `已复制环境：${name}`
+}
+
+async function syncConfig(): Promise<void> {
+  const environment = currentEnvironment()
+  if (!environment) {
+    message.value = '请先创建环境'
+    return
+  }
+  const result = await requestJson(`/api/environments/${encodeURIComponent(environment.name)}/sync`, {
+    method: 'POST',
+  })
+  if (!result) return
+  syncRuntimeEnvironment(result)
+  message.value = `配置已同步：${(result as Environment)?.name ?? environment.name}`
+}
+
+async function initToken(): Promise<void> {
+  const result = await requestJson('/api/nodes/tokens', { method: 'POST' })
+  if (!result) return
+  runtimeTokens.value = [result as AdmissionToken]
+  message.value = '已初始化新令牌，旧令牌已失效'
+}
+
+async function revokeToken(token: string): Promise<void> {
+  const result = await requestJson('/api/nodes/tokens/revoke', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token }),
+  })
+  if (!result) return
+  runtimeTokens.value = []
+  await loadRuntime()
+  message.value = '令牌已撤销'
+}
+
+async function copyConfig(source: string): Promise<void> {
+  const environment = currentEnvironment() ?? { name: environments[0].name } as Environment
+  const result = await requestJson(`/api/environments/${encodeURIComponent(environment.name)}/copy-config`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ source }),
+  })
+  closeAction()
+  if (!result) return
+  syncRuntimeEnvironment(result)
+  message.value = `已复制配置：${source}`
+}
+
+function openConfigCopy(): void {
+  const names = runtimeEnvironments.value.map((item) => item.name)
+  actionTitle.value = '从其他环境复制配置'
+  const source = names[1] ?? names[0] ?? '主环境'
+  actionNote.value = names.length > 1 ? `源环境：${source}` : '请先创建另一个环境'
+  copyTarget.value = source
+  actionOpen.value = true
 }
 
 function openSession(session: AgentSession, newPane = false): void {
@@ -479,16 +664,20 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </template>
 
       <template v-else-if="view === 'environments'">
-        <div class="page-head" data-test="view-environments"><h2>环境</h2><span>最大管理项：节点 / 资源 MCP / 配置同步 · 接入边界 · 主环境</span><span class="sp"></span><button data-test="open-registry" @click="show('registry')">Agent 注册表</button><button data-test="copy-environment" @click="openAction('复制当前环境', '一次性快照 · 非引用 / 非继承')">复制当前环境</button><button data-test="new-environment" @click="openForm('environment')">＋ 新建环境</button></div>
-        <div class="environment-layout">
-          <aside><button v-for="env in environments" :key="env.name" class="env-card" @click="openAction('查看环境', env.name)"><b>{{ env.name }}</b><span>{{ env.nodes }} 节点 · {{ env.agents }} Agent · {{ env.resourcesCount }} 资源</span><em>{{ env.config }}</em></button></aside>
-          <div>
-            <div class="panel"><h3>从这里开始</h3><p>项目必须选择环境；当前不支持没有环境的项目。</p><ol><li>创建环境</li><li>接入节点</li><li>登记资源 / MCP</li><li>同步环境配置</li></ol></div>
-            <div class="panel"><h3>当前环境 Agent</h3><p>按节点查看哪些 Agent 能用，以及不能用的原因；没找到的不逐条展示。</p><button data-test="rescan-agents" @click="message = '已重新扫描'">重新扫描</button><table class="tbl"><thead><tr><th>节点</th><th>状态</th><th>Agent</th><th>版本</th></tr></thead><tbody><tr><td>devbox</td><td>在线</td><td>opencode · dsh</td><td>v0.12.0</td></tr></tbody></table></div>
-            <div class="panel"><h3>资源 / MCP 候选</h3><table class="tbl"><thead><tr><th>名称</th><th>类型</th><th>作为 MCP</th><th>模式</th><th>授权</th></tr></thead><tbody><tr><td>devbox shell</td><td>SSH</td><td>是</td><td>—</td><td>默认继承</td></tr><tr><td>staging-mysql</td><td>MySQL</td><td>是</td><td>只读</td><td>任务授权</td></tr><tr><td>nas-s3</td><td>S3</td><td>否</td><td>—</td><td>不作为 MCP</td></tr></tbody></table><button data-test="new-resource" @click="openForm('resource')">＋ 新建资源</button></div>
-            <div class="panel"><h3>配置同步</h3><p>模型提供商 / 技能 / 规则 / 上下文。配置下发到当前环境所有 Agent，不自动同步。</p><button data-test="sync-config" @click="message = '配置已生成新版本，等待同步'">同步配置</button><button @click="openAction('从其他环境复制配置', '一次性快照 · 非引用 / 非继承')">从其他环境复制配置</button></div>
-            <div class="panel"><h3>节点与准入</h3><p>节点主动外联；Hub 不暴露入站端口。</p><button data-test="init-token" @click="message = '已初始化新令牌，旧令牌已失效'">＋ 初始化新令牌</button><p class="mono">fdjoin_9c2… · 有效 · 10 min ago</p></div>
-            <div class="panel"><h3>Agent 来源</h3><p>通用 ACP 客户端 + Registry 元数据；不为具体 agent 写适配逻辑。</p><button @click="show('registry')">打开 Agent 注册表</button></div>
+        <div class="page-head" data-test="view-environments"><h2>环境</h2><span>最大管理项：节点 / 资源 MCP / 配置同步 · 接入边界 · 主环境</span><span class="sp"></span><button data-test="open-registry" @click="show('registry')">Agent 注册表</button><button data-test="copy-environment" @click="prepareEnvironmentCopy">复制当前环境</button><button data-test="new-environment" @click="openForm('environment')">＋ 新建环境</button></div>
+        <div class="env-page">
+          <aside class="env-list">
+            <div class="rail-sec">环境</div>
+            <button v-for="env in environments" :key="env.name" class="env-card" :class="{ on: env.name === environments[0].name }" @click="openAction('查看环境', env.name)"><span class="t"><span class="dot" :class="env.status === '在线' ? 'on' : 'off'"></span>{{ env.name }}</span><span class="d">{{ env.nodes }} 节点 · {{ env.agents }} Agent · {{ env.resourcesCount }} 资源</span><span class="v">{{ env.config }}</span></button>
+          </aside>
+          <div class="env-detail">
+            <div class="panel env-section"><h3>从这里开始</h3><p>项目必须选择环境；当前不支持没有环境的项目。按顺序完成四步，环境就能承接项目任务。</p><div class="setup-steps"><div class="setup-step done"><div class="step-n">01 · 已完成</div><div class="step-t">创建环境</div><div class="step-d">当前：{{ currentEnvironment()?.name ?? '未创建' }}</div></div><div class="setup-step current"><div class="step-n">02 · 下一步</div><div class="step-t">接入节点</div><div class="step-d">生成准入令牌，节点主动外联</div></div><div class="setup-step"><div class="step-n">03 · 待配置</div><div class="step-t">登记资源 / MCP</div><div class="step-d">SSH / SQL / Redis / S3 / Files</div></div><div class="setup-step"><div class="step-n">04 · 待同步</div><div class="step-t">同步环境配置</div><div class="step-d">模型提供商 · 技能 · 规则 · 上下文</div></div></div><div class="env-toc"><button data-test="rescan-agents" @click="message = '已重新扫描'">重新扫描 Agent</button><button @click="initToken">去接入节点</button><button @click="openForm('resource')">去登记资源</button><button @click="syncConfig">去同步配置</button><button @click="show('registry')">查看 Agent 注册表</button></div></div>
+            <div class="stat-row"><div class="stat"><b>{{ runtimeNodes.length }}</b><span>在线节点</span></div><div class="stat"><b>{{ runtimeRegistry.length }}</b><span>Agent</span></div><div class="stat"><b>{{ runtimeEnvironments.reduce((sum, item) => sum + (item.resources || []).length, 0) }}</b><span>资源 / MCP 候选</span></div><div class="stat"><b>v{{ currentEnvironment()?.config_version ?? 1 }}</b><span>配置版本</span></div></div>
+            <div class="env-section"><div class="env-section-title"><h3>1 · Agent 可用性</h3><span>按节点查看哪些 Agent 能用，以及不能用的原因</span></div><div class="panel"><div class="panel-head"><h3>当前环境 Agent</h3><span class="sp"></span><button data-test="rescan-agents" @click="message = '已重新扫描'">重新扫描</button><button @click="show('registry')">Agent 注册表</button></div><p>Registry 元数据只说明可发现 / 可启动模板；这里只展示已发现的 Agent 和实测状态。2s initialize 握手决定最终可用性。</p><table class="tbl"><thead><tr><th>节点</th><th>状态</th><th>Agent</th><th>版本</th></tr></thead><tbody><template v-for="node in runtimeNodes" :key="node.name"><tr v-for="agent in node.agents" :key="`${node.name}-${agent.name}`"><td>{{ node.name }}</td><td>{{ node.status }}</td><td>{{ agent.name }}</td><td>{{ agent.status }}</td></tr></template><tr v-if="runtimeNodes.length === 0"><td>devbox</td><td>在线</td><td>opencode · dsh</td><td>v0.12.0</td></tr></tbody></table></div></div>
+            <div class="env-section"><div class="env-section-title"><h3>2 · Agent 配置</h3><span>直接编辑模型提供商、技能、规则和上下文</span></div><div class="panel"><div class="panel-head"><h3>配置内容</h3><span class="sp"></span><button @click="openConfigCopy">从其他环境复制配置</button><button class="primary" data-test="sync-config" @click="syncConfig">同步到全部 Agent</button></div><p>这里不填抽象引用。每个清单都可以直接新增 / 编辑；同步后 node 把这些具体配置下发给当前环境的 Agent。</p><div class="config-grid"><div v-for="group in configGroups" :key="group.key" class="config-card"><div class="h"><span class="ico">{{ group.mark }}</span>{{ group.title }}<span class="sp"></span><button data-test="add-config" @click="addConfigItem(group)">＋ 添加</button></div><ul><li v-for="item in currentEnvironment()?.config?.[group.key] ?? []" :key="item.name"><span>{{ item.name }}</span><span class="meta">{{ item.secret ? 'secret-ref' : item.value }}</span></li></ul></div></div></div><div class="panel"><div class="sync-bar"><div><b>环境配置 v{{ currentEnvironment()?.config_version ?? 1 }}</b><span class="meta">当前版本 · 修改任一清单后生成新版本</span></div><span class="state">{{ currentEnvironment()?.sync_status ?? '待同步' }}</span></div><table class="tbl"><thead><tr><th>Agent</th><th>状态</th></tr></thead><tbody><tr><td>当前环境 Agent</td><td>{{ currentEnvironment()?.sync_status ?? '待同步' }}</td></tr></tbody></table></div></div>
+            <div class="env-section"><div class="env-section-title"><h3>3 · 资源 / MCP 候选</h3><span>资源嵌在环境下；敏感资源仍按任务授权</span></div><div class="panel"><div class="panel-head"><h3>已登记资源</h3><span class="sp"></span><button data-test="new-resource" @click="openForm('resource')">＋ 新建资源</button></div><p>「作为 MCP」决定资源是否会暴露给 Agent；关闭后只保留人工连接入口。敏感资源即使作为 MCP，仍需任务授权。</p><table class="tbl"><thead><tr><th>资源</th><th>地址</th><th>作为 MCP</th><th>MCP 模式</th><th>授权</th></tr></thead><tbody><template v-for="environment in runtimeEnvironments" :key="environment.name"><tr v-for="resource in environment.resources" :key="resource.id"><td>{{ resource.name }}</td><td>{{ resource.address }}</td><td>{{ resource.mcp ? '是' : '否' }}</td><td>{{ resource.mode }}</td><td>任务授权</td></tr></template></tbody></table></div></div>
+            <div class="env-section"><div class="env-section-title"><h3>4 · 节点与准入</h3><span>节点主动外联；Hub 不暴露入站端口</span></div><div class="panel"><h3>已连接节点</h3><table class="tbl"><thead><tr><th>节点</th><th>状态</th><th>Agent</th></tr></thead><tbody><tr v-for="node in runtimeNodes" :key="node.name"><td>{{ node.name }}</td><td>{{ node.status }}</td><td>{{ (node.agents || []).length }}</td></tr><tr v-if="runtimeNodes.length === 0"><td>devbox</td><td>在线</td><td>2</td></tr></tbody></table></div><div class="panel"><div class="panel-head"><h3>一次性准入令牌</h3><span class="sp"></span><button data-test="init-token" @click="initToken">＋ 初始化新令牌</button></div><p>节点首次接入使用；生成后可撤销。生成新令牌会使旧令牌立即失效。</p><table class="tbl"><thead><tr><th>令牌</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="token in runtimeTokens" :key="token.token"><td class="mono">{{ token.token }}</td><td>{{ token.revoked ? '已撤销' : token.used ? '已使用' : '有效' }}</td><td><button data-test="revoke-token" @click="revokeToken(token.token)">撤销</button></td></tr><tr v-if="runtimeTokens.length === 0"><td class="mono">fdjoin_9c2…</td><td>有效</td><td><button data-test="revoke-token" @click="message = '令牌已撤销'">撤销</button></td></tr></tbody></table></div></div>
+            <div class="env-section"><div class="env-section-title"><h3>5 · Agent 来源</h3><span>通用 ACP 客户端 + Registry 元数据</span></div><div class="panel"><h3>Agent 注册表</h3><p>查看 Agent Client Protocol Registry 元数据与通用接入入口；Foundry 不为具体 agent 写适配逻辑。</p><button @click="show('registry')">打开 Agent 注册表</button></div></div>
           </div>
         </div>
       </template>
@@ -524,12 +713,18 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </div>
     <div v-if="activeForm" class="dialog" data-test="form-dialog">
       <h3>{{ activeForm === 'session' ? '新建 Agent 会话' : activeForm === 'resource' ? '新建资源' : activeForm === 'task' ? '新建任务' : '新建' }}</h3>
-      <input v-model="formData.name" data-test="form-name" placeholder="名称" />
+      <input v-model="formData.name" data-test="form-name" :placeholder="activeForm === 'resource' ? '资源名称' : '名称'" />
+      <template v-if="activeForm === 'resource'">
+        <input v-model="resourceForm.name" data-test="resource-name" placeholder="资源名称" />
+        <input v-model="resourceForm.address" data-test="resource-address" placeholder="地址" />
+        <label class="check-row"><input v-model="resourceForm.mcp" type="checkbox" data-test="resource-mcp" />作为 MCP 暴露给 Agent</label>
+        <select v-model="resourceForm.mode" data-test="resource-mode"><option>只读</option><option>可写</option></select>
+      </template>
       <select v-if="activeForm === 'tab'" v-model="formData.kind" data-test="form-kind"><option>Agent</option><option>SSH</option><option>SQL</option><option>Redis</option><option>Files</option><option>S3</option></select>
       <select v-if="activeForm === 'session' || (activeForm === 'tab' && formData.kind === 'Agent')" v-model="formData.agent" data-test="form-agent"><option>自动选择</option><option>opencode</option><option>goose</option><option>dsh</option></select>
-      <button data-test="form-cancel" @click="closeForm">取消</button><button class="primary" data-test="form-submit" @click="submitForm">创建</button>
+      <button data-test="form-cancel" @click="closeForm">取消</button><button class="primary" data-test="form-submit" @click="submitForm">{{ activeForm === 'environment' || activeForm === 'resource' ? '保存' : '创建' }}</button>
     </div>
-    <div v-if="actionOpen" class="dialog" data-test="action-dialog"><h3>{{ actionTitle }}</h3><p>{{ actionNote }}</p><button data-test="action-cancel" @click="closeAction">取消</button><button class="primary" data-test="action-submit" @click="closeAction">确定</button></div>
+    <div v-if="actionOpen" class="dialog" data-test="action-dialog"><h3>{{ actionTitle }}</h3><p>{{ actionNote }}</p><input v-if="actionTitle === '复制当前环境'" v-model="copyTarget" data-test="copy-name" placeholder="新环境名称" /><input v-if="actionTitle === '从其他环境复制配置'" v-model="copyTarget" data-test="copy-source" placeholder="源环境" /><button data-test="action-cancel" @click="closeAction()">取消</button><button class="primary" data-test="action-submit" @click="submitAction">确定</button></div>
     <div v-if="archiveConfirmOpen" class="dialog" data-test="archive-confirm"><h3>归档项目</h3><p>归档后项目不再出现在默认列表，历史任务和审计仍保留。</p><button @click="archiveConfirmOpen = false">取消</button><button class="danger" data-test="archive-submit" @click="archiveProject">确认归档</button></div>
     <div v-if="shortcutsOpen" class="dialog" data-test="shortcuts-dialog"><h3>快捷键</h3><p v-for="key in shortcutKeys" :key="key">{{ key }}</p></div>
     <div v-if="renewOpen" class="dialog" data-test="renew-dialog"><h3>登录已过期</h3><input v-model="renewPassword" type="password" data-test="renew-password" /><button data-test="renew-submit" @click="submitRenew">续期</button></div>

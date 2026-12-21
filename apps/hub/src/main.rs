@@ -1,4 +1,5 @@
 mod auth;
+mod environments;
 mod runtime;
 
 use auth::{AppError, AppState, PasswordRequest};
@@ -61,7 +62,11 @@ async fn logout(
     state.logout(&headers)
 }
 
-fn build_app(state: Arc<AppState>, runtime: RuntimeState) -> Router {
+fn build_app(
+    state: Arc<AppState>,
+    runtime: RuntimeState,
+    environments: environments::EnvironmentState,
+) -> Router {
     let assets = ServeDir::new(env!("FD_WEB_DIST"));
     let auth_router = Router::new()
         .route("/api/auth/state", get(auth_state))
@@ -98,9 +103,39 @@ fn build_app(state: Arc<AppState>, runtime: RuntimeState) -> Router {
         .route("/api/audit", get(runtime::audit))
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(runtime);
+    let environment_router = Router::new()
+        .route(
+            "/api/environments",
+            get(environments::list).post(environments::create),
+        )
+        .route(
+            "/api/environments/:name",
+            axum::routing::put(environments::rename),
+        )
+        .route("/api/environments/:name/copy", post(environments::copy))
+        .route(
+            "/api/environments/:name/resources",
+            post(environments::add_resource),
+        )
+        .route(
+            "/api/environments/:name/resources/:id",
+            axum::routing::put(environments::update_resource),
+        )
+        .route(
+            "/api/environments/:name/agent-config",
+            axum::routing::put(environments::update_config),
+        )
+        .route(
+            "/api/environments/:name/copy-config",
+            post(environments::copy_config),
+        )
+        .route("/api/environments/:name/sync", post(environments::sync))
+        .layer(from_fn_with_state(state.clone(), AppState::require_login))
+        .with_state(environments);
     Router::new()
         .merge(auth_router)
         .merge(runtime_router)
+        .merge(environment_router)
         .route("/health", get(health))
         .route("/", get(index_html))
         .fallback_service(assets)
@@ -118,7 +153,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind = parse_bind(&bind_value)?;
     let state = Arc::new(AppState::open(&AppState::default_path())?);
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    axum::serve(listener, build_app(state, RuntimeState::new())).await?;
+    let environments = environments::EnvironmentState::open(&AppState::default_path())?;
+    axum::serve(
+        listener,
+        build_app(state, RuntimeState::new(), environments),
+    )
+    .await?;
     Ok(())
 }
 
@@ -136,53 +176,73 @@ mod tests {
 
     #[tokio::test]
     async fn health_route_returns_ok() {
-        let response = build_app(test_state(), RuntimeState::new())
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = build_app(
+            test_state(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), 200);
     }
 
     #[tokio::test]
     async fn index_route_returns_embedded_html() {
-        let response = build_app(test_state(), RuntimeState::new())
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = build_app(
+            test_state(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
         assert_eq!(response.status(), 200);
     }
 
     #[tokio::test]
     async fn auth_state_route_returns_needs_setup() {
-        let response = build_app(test_state(), RuntimeState::new())
-            .oneshot(
-                Request::builder()
-                    .uri("/api/auth/state")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = build_app(
+            test_state(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), 200);
     }
 
     #[tokio::test]
     async fn runtime_api_requires_web_login() {
         let state = test_state();
-        let response = build_app(state.clone(), RuntimeState::new())
-            .oneshot(
-                Request::builder()
-                    .uri("/api/nodes")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = build_app(
+            state.clone(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .uri("/api/nodes")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), 401);
     }
 
@@ -211,82 +271,107 @@ mod tests {
             .next()
             .unwrap()
             .to_string();
-        let response = build_app(state, RuntimeState::new())
-            .oneshot(
-                Request::builder()
-                    .uri("/api/nodes")
-                    .header("cookie", cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = build_app(
+            state,
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .uri("/api/nodes")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), 200);
     }
 
     #[tokio::test]
     async fn setup_route_accepts_valid_password() {
         let body = r#"{"password":"foundry2026","confirm":"foundry2026"}"#;
-        let response = build_app(test_state(), RuntimeState::new())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/auth/setup")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = build_app(
+            test_state(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), 200);
     }
 
     #[tokio::test]
     async fn login_route_rejects_missing_password() {
         let body = r#"{"password":"foundry2026","confirm":""}"#;
-        let response = build_app(test_state(), RuntimeState::new())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/auth/login")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = build_app(
+            test_state(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]
     async fn renew_route_rejects_missing_password() {
         let body = r#"{"password":"foundry2026","confirm":""}"#;
-        let response = build_app(test_state(), RuntimeState::new())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/auth/renew")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = build_app(
+            test_state(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/renew")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]
     async fn logout_route_returns_cookie_header() {
-        let response = build_app(test_state(), RuntimeState::new())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/auth/logout")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = build_app(
+            test_state(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), 200);
         assert!(response.headers().contains_key("set-cookie"));
     }

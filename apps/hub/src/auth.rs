@@ -119,6 +119,19 @@ pub fn initialize(conn: &mut Connection) -> Result<(), AppError> {
         "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, created_at TEXT NOT NULL)",
         [],
     )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS environments (name TEXT PRIMARY KEY, config_version INTEGER NOT NULL DEFAULT 1, sync_status TEXT NOT NULL DEFAULT '待同步', synced_at INTEGER NOT NULL DEFAULT 0, next_resource_id INTEGER NOT NULL DEFAULT 1)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS resources (environment TEXT NOT NULL, id INTEGER NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, mcp INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT '只读', PRIMARY KEY (environment, id))",
+        [],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS config_items (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, group_name TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0)",
+        [],
+    )?;
+    conn.pragma_update(None, "user_version", 1)?;
     Ok(())
 }
 
@@ -264,6 +277,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::OptionalExtension;
 
     fn state() -> AppState {
         AppState::from_connection(Connection::open_in_memory().unwrap()).unwrap()
@@ -380,6 +394,67 @@ mod tests {
             PathBuf::from("/tmp/foundry-data/foundry.db")
         );
         std::env::remove_var("FDHUB_DATA_DIR");
+    }
+
+    #[test]
+    fn open_upgrades_legacy_database_schema() {
+        let dir = std::env::temp_dir().join(format!("foundry-migrate-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("foundry.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE sessions (token TEXT PRIMARY KEY, created_at TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('password_hash', 'legacy')",
+                [],
+            )
+            .unwrap();
+        }
+        let state = AppState::open(&path).unwrap();
+        let conn = state.conn.lock().unwrap();
+        for table in [
+            "settings",
+            "sessions",
+            "environments",
+            "resources",
+            "config_items",
+        ] {
+            let found: Option<u8> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert!(found.is_some(), "missing table {table}");
+        }
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let hash: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'password_hash'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hash, "legacy");
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
+### Added
+- Environment CRUD with SQLite-backed snapshot copy, resource/MCP candidate management, agent configuration lists, config versioning, and sync visibility.
+- Environment page wiring for node admission tokens, registry entry, node/agent projection, and real environment/resource API writes.
+- Automatic schema upgrade on Hub startup, preserving existing settings and sessions while creating environment tables.
+
+### Changed
+- Production UI now follows the final prototype tokens and environment-page layout while keeping the mobile drawer behavior.
+
+### Fixed
+- Production pages now align with the final prototype styling and environment information hierarchy.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

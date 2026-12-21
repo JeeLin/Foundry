@@ -305,7 +305,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fd-acp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "fd-identity"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -323,11 +323,11 @@ dependencies = [
 
 [[package]]
 name = "fd-protocol"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "fdnode"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fd-acp",
  "fd-identity",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-hub"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "fd-acp",
