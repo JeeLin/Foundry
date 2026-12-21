@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Production pages now align with the final prototype styling and environment information hierarchy.
+- Environment page now shows the prototype four-stat summary and the "View Agent" shortcut, with the mobile layout verified at 390x844.
 
 ## [0.1.1] - 2026-12-21
 
