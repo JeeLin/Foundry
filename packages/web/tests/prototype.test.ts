@@ -61,9 +61,9 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="form-name"]').setValue('devbox')
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     expect(wrapper.text()).toContain('devbox')
-    await wrapper.get('[data-test="chat-at"]').trigger('click')
-    await wrapper.get('[data-test="chat-file"]').trigger('click')
-    await wrapper.get('[data-test="chat-command"]').trigger('click')
+    expect(wrapper.find('[data-test="ssh-pane"]').exists()).toBe(true)
+    await wrapper.get('[data-test="ssh-key"]').trigger('click')
+    expect(wrapper.text()).toContain('已发送按键')
   })
 
   it('opens session list and reopens sessions in current or new pane', async () => {
@@ -150,6 +150,28 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="pane-menu-new-connection"]').trigger('click')
     expect(wrapper.find('[data-test="form-dialog"]').exists()).toBe(true)
     await wrapper.get('[data-test="form-cancel"]').trigger('click')
+  })
+
+  it('runs read-only SQL queries and shows saved query feedback', async () => {
+    const wrapper = await app()
+    await wrapper.get('[data-test="new-connection"]').trigger('click')
+    await wrapper.get('[data-test="form-kind"]').setValue('SQL')
+    await wrapper.get('[data-test="form-name"]').setValue('staging-mysql')
+    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    expect(wrapper.find('[data-test="sql-pane"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-test="sql-saved-query"]')).toHaveLength(3)
+    await wrapper.get('[data-test="sql-saved-query"]').trigger('click')
+    await wrapper.get('[data-test="sql-editor"]').setValue('select id from tasks;')
+    await wrapper.get('[data-test="sql-run"]').trigger('click')
+    expect(wrapper.text()).toContain('只读查询已执行')
+    await wrapper.get('[data-test="sql-editor"]').setValue('delete from tasks')
+    await wrapper.get('[data-test="sql-run"]').trigger('click')
+    expect(wrapper.text()).toContain('写操作被拒绝')
+    await wrapper.get('[data-test="sql-editor"]').setValue('select 1; delete from tasks')
+    await wrapper.get('[data-test="sql-run"]').trigger('click')
+    expect(wrapper.text()).toContain('多语句与写操作被拒绝')
+    await wrapper.get('[data-test="sql-save"]').trigger('click')
+    expect(wrapper.text()).toContain('已保存到当前 SQL 资源')
   })
 
   it('opens context menus with long press, cancels short touch and closes sessions', async () => {

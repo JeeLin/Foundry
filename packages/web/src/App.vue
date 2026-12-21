@@ -34,7 +34,7 @@ type ProjectOverview = {
   stats: { running: number; pending_decision: number; pending_acceptance: number; recent_failed: number }
   tasks: ProjectTask[]
 }
-type AgentSession = { title: string; context: string; agent: string; updated: string; node: string }
+type AgentSession = { title: string; context: string; agent: string; updated: string; node: string; kind?: string }
 type Pane = { id: number; tabs: AgentSession[]; active: number }
 
 const scene = ref<Scene>('auth')
@@ -44,6 +44,8 @@ const password = ref('')
 const confirm = ref('')
 const setupStep = ref(0)
 const message = ref('')
+const sqlEditor = ref("select id, title, status\nfrom tasks\nwhere status in ('running', 'failed')\norder by updated_at desc limit 20;")
+const activeSavedQuery = ref('在线任务状态')
 const drawerOpen = ref(false)
 const moreOpen = ref(false)
 const shortcutsOpen = ref(false)
@@ -340,6 +342,7 @@ async function submitForm(): Promise<void> {
       agent: formData.kind === 'Agent' ? `${formData.agent}（自动选择）` : formData.kind,
       updated: '刚刚',
       node: 'mac-mini',
+      kind: formData.kind,
     }
     sessions.value.unshift(session)
     activePane.value.tabs.push(session)
@@ -347,6 +350,19 @@ async function submitForm(): Promise<void> {
   }
   message.value = `已创建：${name}`
   closeForm()
+}
+
+function runReadOnlySql(sql: string): string {
+  const normalized = sql.trim().replace(/;\s*$/, '')
+  if (!normalized) return '没有可运行的查询'
+  if (normalized.includes(';')) return '只读查询：仅允许 SELECT / SHOW / EXPLAIN；多语句与写操作被拒绝'
+  const firstWord = normalized.split(/\s+/)[0]?.toUpperCase() ?? ''
+  if (!['SELECT', 'SHOW', 'EXPLAIN'].includes(firstWord)) return '只读查询：仅允许 SELECT / SHOW / EXPLAIN；DELETE / UPDATE / DROP 等写操作被拒绝'
+  return `只读查询已执行：${normalized.slice(0, 60)}`
+}
+
+function sendSshKey(key: string): void {
+  message.value = `已发送按键：${key}`
 }
 
 function openAction(title: string, note: string): void {
@@ -737,22 +753,49 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <button v-if="panes.length > 1" data-test="close-pane" @click="closePane(pane.id)">×</button>
             </div>
             <template v-if="activeTab">
-              <div class="agent-context">
-                <span class="dot run"></span><b>#18 · {{ activeTab.title }}</b><span>agent: {{ activeTab.agent }}</span><span>node: {{ activeTab.node }}</span><span class="sp"></span>
-                <button data-test="toggle-context" @click="contextExpanded = !contextExpanded">{{ contextExpanded ? '收起上下文' : '展开上下文' }}</button>
-                <div v-if="contextExpanded" class="agent-context-details">关联任务 #42 · 资源 MCP repo/docs/staging-mysql · 配置 v12 · 环境 主环境</div>
-              </div>
-              <div class="events">
-                <div class="event"><span class="who">user</span><span>请检查登录过期后的处理。</span></div>
-                <div class="event"><span class="who">agent</span><span>已定位到 token 续期分支，正在核对工作区状态。</span></div>
-                <div class="event"><span class="who">tool</span><span>ACP · session/list → sessions: 4 · resume_allowed: true</span></div>
-                <div class="event"><span class="who">warn</span><span>权限确认必须在节点本机完成，Hub 不中转确认结果。</span></div>
-              </div>
-              <div class="chat-input">
-                <div><button data-test="chat-at">@ 引用</button><button data-test="chat-file">文件</button><button data-test="chat-command">/ 命令</button></div>
-                <textarea placeholder="@ 引用上下文，/ 输入命令；Shift+Enter 换行"></textarea>
-                <div><span>Enter 发送 · Shift+Enter 换行</span><span class="sp"></span><span>agent: {{ activeTab.agent }}</span></div>
-              </div>
+              <template v-if="activeTab.kind === 'SQL'">
+                <div class="sql-wrap" data-test="sql-pane">
+                  <div class="sql-bar"><span class="dot run"></span><b>{{ activeTab.title }} · 已保存查询</b><span class="sp"></span><span class="chip">只读保护：仅 SELECT / SHOW / EXPLAIN</span><button data-test="sql-run" @click="message = runReadOnlySql(sqlEditor)">只读运行</button><button data-test="sql-save" @click="message = '已保存到当前 SQL 资源'">保存</button></div>
+                  <div class="sql-body">
+                    <div class="sql-list">
+                      <button v-for="query in ['在线任务状态','最近失败任务','节点心跳']" :key="query" class="sql-query" :class="{ on: activeSavedQuery === query }" data-test="sql-saved-query" @click="activeSavedQuery = query">{{ query }}</button>
+                    </div>
+                    <div class="sql-main">
+                      <textarea v-model="sqlEditor" class="sql-editor" data-test="sql-editor" spellcheck="false"></textarea>
+                      <table class="tbl sql-table"><thead><tr><th>id</th><th>title</th><th>status</th></tr></thead><tbody><tr><td>#60</td><td>v0.12 时间线接入</td><td>running</td></tr><tr><td>#42</td><td>迁移脚本 schema 冲突</td><td>failed</td></tr></tbody></table>
+                    </div>
+                  </div>
+                </div>
+              </template>
+              <template v-else-if="activeTab.kind === 'SSH' || activeTab.kind === 'Redis' || activeTab.kind === 'Files' || activeTab.kind === 'S3'">
+                <div class="term" data-test="ssh-pane">
+                  <div><span class="p">{{ activeTab.title }}$</span> git status --short</div>
+                  <div> M crates/hub/src/executor.rs</div>
+                  <div><span class="cursor"></span></div>
+                  <div class="dim">— {{ activeTab.context }} —</div>
+                </div>
+                <div class="term-keys" data-test="ssh-key-bar">
+                  <button v-for="key in ['↑','↓','←','→','Tab','Esc']" :key="key" data-test="ssh-key" @click="sendSshKey(key)">{{ key }}</button>
+                </div>
+              </template>
+              <template v-else>
+                <div class="agent-context">
+                  <span class="dot run"></span><b>#18 · {{ activeTab.title }}</b><span>agent: {{ activeTab.agent }}</span><span>node: {{ activeTab.node }}</span><span class="sp"></span>
+                  <button data-test="toggle-context" @click="contextExpanded = !contextExpanded">{{ contextExpanded ? '收起上下文' : '展开上下文' }}</button>
+                  <div v-if="contextExpanded" class="agent-context-details">关联任务 #42 · 资源 MCP repo/docs/staging-mysql · 配置 v12 · 环境 主环境</div>
+                </div>
+                <div class="events">
+                  <div class="event"><span class="who">user</span><span>请检查登录过期后的处理。</span></div>
+                  <div class="event"><span class="who">agent</span><span>已定位到 token 续期分支，正在核对工作区状态。</span></div>
+                  <div class="event"><span class="who">tool</span><span>ACP · session/list → sessions: 4 · resume_allowed: true</span></div>
+                  <div class="event"><span class="who">warn</span><span>权限确认必须在节点本机完成，Hub 不中转确认结果。</span></div>
+                </div>
+                <div class="chat-input">
+                  <div><button data-test="chat-at">@ 引用</button><button data-test="chat-file">文件</button><button data-test="chat-command">/ 命令</button></div>
+                  <textarea placeholder="@ 引用上下文，/ 输入命令；Shift+Enter 换行"></textarea>
+                  <div><span>Enter 发送 · Shift+Enter 换行</span><span class="sp"></span><span>agent: {{ activeTab.agent }}</span></div>
+                </div>
+              </template>
             </template>
           </article>
         </div>
