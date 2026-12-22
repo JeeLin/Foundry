@@ -343,15 +343,14 @@ mod tests {
         assert_eq!(overview.stats.pending_acceptance, 1);
         assert_eq!(overview.stats.recent_failed, 1);
         assert_eq!(overview.tasks.len(), 6);
-        let task = overview
-            .tasks
-            .iter()
-            .find(|task| task.id == "#42")
-            .unwrap();
+        let task = overview.tasks.iter().find(|task| task.id == "#42").unwrap();
         assert_eq!(task.fd_step, "步骤3 开发");
         assert_eq!(task.fd_review, "第1轮");
         assert_eq!(task.fd_bugs, "1（🔴 迁移幂等）");
-        assert_eq!(task.fd_report, ".mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md");
+        assert_eq!(
+            task.fd_report,
+            ".mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md"
+        );
         assert_eq!(task.fd_git_ref, "77b78ad");
         assert_eq!(task.fd_events, "审批 · 等待决定");
         let created = state

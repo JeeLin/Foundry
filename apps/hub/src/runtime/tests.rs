@@ -208,13 +208,9 @@ mod route_tests {
             400
         );
         assert_eq!(
-            post_body(
-                &router,
-                "/api/tasks/%2342/decision",
-                r#"{"reason":""}"#,
-            )
-            .await
-            .status(),
+            post_body(&router, "/api/tasks/%2342/decision", r#"{"reason":""}"#,)
+                .await
+                .status(),
             400
         );
     }

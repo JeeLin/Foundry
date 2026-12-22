@@ -655,11 +655,17 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(!state.resource_access("主环境", sensitive.id, "#42").unwrap());
+        assert!(!state
+            .resource_access("主环境", sensitive.id, "#42")
+            .unwrap());
         let granted = state.grant_resource("主环境", sensitive.id, "#42").unwrap();
         assert_eq!(granted.fd_task_grants, "#42");
-        assert!(state.resource_access("主环境", sensitive.id, "#42").unwrap());
-        assert!(!state.resource_access("主环境", sensitive.id, "#43").unwrap());
+        assert!(state
+            .resource_access("主环境", sensitive.id, "#42")
+            .unwrap());
+        assert!(!state
+            .resource_access("主环境", sensitive.id, "#43")
+            .unwrap());
         assert!(state.grant_resource("主环境", 999, "#42").is_err());
         assert!(state.grant_resource("主环境", sensitive.id, "").is_err());
         assert!(state.resource_access("主环境", 999, "#42").is_err());

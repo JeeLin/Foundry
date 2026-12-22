@@ -153,9 +153,6 @@ pub async fn decide_task(
     let decision = request
         .get("decision")
         .ok_or(AppError::BadRequest("decision is required"))?;
-    let reason = request
-        .get("reason")
-        .map(String::as_str)
-        .unwrap_or("");
+    let reason = request.get("reason").map(String::as_str).unwrap_or("");
     Ok(Json(state.decide_task(&id, decision, reason)?))
 }

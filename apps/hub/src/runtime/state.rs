@@ -402,17 +402,13 @@ impl RuntimeState {
             ("step".to_string(), "步骤3 开发".to_string()),
             ("review".to_string(), "第1轮".to_string()),
             ("bugs".to_string(), "0".to_string()),
-            ("report".to_string(), ".mdflow/milestones/v0.1.7-reports/round1/step4d-acceptance.md".to_string()),
+            (
+                "report".to_string(),
+                ".mdflow/milestones/v0.1.7-reports/round1/step4d-acceptance.md".to_string(),
+            ),
             ("gitRef".to_string(), "77b78ad".to_string()),
         ]);
-        Self::notify_task(
-            &mut inner,
-            decision,
-            &title,
-            reason,
-            task_id,
-            Some(context),
-        );
+        Self::notify_task(&mut inner, decision, &title, reason, task_id, Some(context));
         let record = AuditRecord {
             id: Self::next_id(&mut inner),
             object: task_id.to_string(),
