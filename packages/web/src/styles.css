@@ -309,3 +309,28 @@ input, select, textarea { background: var(--surface); border: 1px solid var(--bo
 .sessions-page .panel-head { padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
 .sessions-page .tbl td { padding: 11px 12px; }
 .sessions-page .tbl .acts { display: flex; gap: 6px; justify-content: flex-end; }
+
+/* v0.1.8 environments and registry alignment */
+.env-page { display: flex; flex: 1; min-height: 0; }
+.env-list { width: 232px; flex: 0 0 232px; overflow: auto; border-right: 1px solid var(--border-soft); padding: 10px; }
+.env-card { display: flex; flex-direction: column; gap: 3px; width: 100%; margin-bottom: 8px; padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); text-align: left; }
+.env-card:hover, .env-card.on { border-color: var(--accent); background: var(--accent-soft); }
+.env-card .t { color: var(--text); font-size: 12px; }
+.env-card .d, .env-card .v { color: var(--muted); font-size: 10.5px; }
+.env-card .v { color: var(--faint); font-family: var(--mono); }
+.env-detail { flex: 1; min-width: 0; padding: 14px 18px; overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+.env-section { display: flex; flex-direction: column; gap: 8px; }
+.setup-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.setup-step { padding: 10px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--raised); }
+.setup-step.current { border-color: var(--accent); }
+.setup-step.done { border-color: var(--success); }
+.setup-step .step-n { color: var(--faint); font: 10px var(--mono); }
+.setup-step .step-t { color: var(--text); font-size: 12px; margin-top: 4px; }
+.setup-step .step-d { color: var(--muted); font-size: 10.5px; margin-top: 2px; }
+.env-toc { display: flex; gap: 8px; flex-wrap: wrap; }
+.env-toc button { border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--surface); color: var(--muted); padding: 5px 9px; font-size: 11px; }
+.stat-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.stat { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--raised); }
+.stat b { color: var(--text); font: 20px/1.1 var(--mono); }
+.stat span { color: var(--muted); font-size: 10.5px; }
+.config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
