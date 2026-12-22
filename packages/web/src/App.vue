@@ -408,8 +408,29 @@ async function submitForm(): Promise<void> {
     message.value = `已创建：${payload.name}`
     return
   }
+  if (activeForm.value === 'bin') {
+    const result = await requestJson('/api/registry/bin', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ bin: name }),
+    })
+    if (!result) return
+    await loadRuntime()
+    closeForm()
+    message.value = `已登记 bin：${name}`
+    return
+  }
   if (activeForm.value === 'session' || activeForm.value === 'tab') {
     const environment = formData.environment || currentEnvironment()?.name || runtimeEnvironments.value[0]?.name || '主环境'
+    if (activeForm.value === 'session' && runtimeLoaded.value) {
+      const result = await requestJson('/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: name, node_name: runtimeNodes.value[0]?.name ?? 'devbox', agent: formData.agent === '自动选择' ? '' : formData.agent }),
+      })
+      if (!result) return
+      await loadRuntime()
+    }
     const session: AgentSession = {
       title: name,
       context: `Foundry Core · ${environment}`,
@@ -421,9 +442,18 @@ async function submitForm(): Promise<void> {
     sessions.value.unshift(session)
     activePane.value.tabs.push(session)
     activePane.value.active = activePane.value.tabs.length - 1
+    message.value = `已创建：${name}${activeForm.value === 'session' ? ` · ${environment}` : ''}`
+    closeForm()
+    return
   }
-  message.value = `已创建：${name}${activeForm.value === 'session' ? ` · ${formData.environment || currentEnvironment()?.name || runtimeEnvironments.value[0]?.name || '主环境'}` : ''}`
+  message.value = `已创建：${name}`
   closeForm()
+}
+
+async function scanRegistry(): Promise<void> {
+  const result = await requestJson('/api/registry/scan', { method: 'POST' })
+  if (!result) return
+  message.value = 'Registry 重新扫描已触发'
 }
 
 function runReadOnlySql(sql: string): string {
@@ -546,6 +576,18 @@ function openConfigCopy(): void {
 }
 
 function openSession(session: AgentSession, newPane = false): void {
+  if (runtimeLoaded.value && runtimeSessions.value.some((item) => item.title === session.title)) {
+    const matched = runtimeSessions.value.find((item) => item.title === session.title)
+    if (matched) {
+      void requestJson('/api/sessions/resume', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ session_id: matched.id, fd_node: session.node, fd_agent: session.agent }),
+      }).then((result) => {
+        if (result) message.value = `已恢复会话：${session.title}`
+      })
+    }
+  }
   if (newPane) addPane()
   const pane = activePane.value
   const index = pane.tabs.findIndex((tab) => tab.title === session.title)
@@ -634,6 +676,7 @@ function railMenuItems(): Array<{ key: string; label: string }> {
     { key: 'toggle-mcp', label: '切换作为 MCP' },
     { key: 'toggle-mode', label: '切换 MCP 模式' },
     { key: 'view-grants', label: '查看授权' },
+    { key: 'grant-resource', label: '登记任务授权' },
     { key: 'remove-resource', label: '从环境移除' },
   ]
   if (menu.type === 'project-root') return [{ key: 'new-project', label: '新建项目' }, { key: 'open-projects', label: '打开项目看板' }]
@@ -723,10 +766,26 @@ async function runRailMenuAction(key: string): Promise<void> {
     openResourcePane(resource)
     return
   }
-  if (resource && key === 'view-grants') {
+  if (resource && environment && key === 'view-grants') {
+    const taskId = resource.fd_task_grants?.split(',')[0]?.trim() || ''
+    const access = await requestJson(`/api/environments/${encodeURIComponent(environment)}/resources/${resource.id}/access?task=${encodeURIComponent(taskId)}`)
     actionTitle.value = `查看授权 · ${resource.name}`
-    actionNote.value = `授权任务：${resource.fd_task_grants || '未授权'}`
+    actionNote.value = access && typeof access === 'object' && 'allowed' in access
+      ? `授权任务：${taskId || '无'} · 访问：${(access as { allowed: boolean }).allowed ? '允许' : '拒绝'}`
+      : `授权任务：${resource.fd_task_grants || '未授权'}`
     actionOpen.value = true
+    return
+  }
+  if (resource && environment && key === 'grant-resource') {
+    const result = await requestJson(`/api/environments/${encodeURIComponent(environment)}/resources/${resource.id}/grant`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ task_id: resource.fd_task_grants?.split(',')[0]?.trim() || '#42' }),
+    })
+    if (result) {
+      await loadRuntime()
+      message.value = `已登记任务授权：${resource.name}`
+    }
     return
   }
   if (key === 'rename-project' && menu.project) {
@@ -1075,7 +1134,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </template>
 
       <template v-else-if="view === 'registry'">
-        <div class="page-head"><h2>Agent 注册表</h2><span>Agent Client Protocol Registry · 通用 ACP 客户端</span><span class="sp"></span><button @click="show('environments')">返回环境</button><button @click="message = '元数据已刷新'">刷新元数据</button></div>
+        <div class="page-head"><h2>Agent 注册表</h2><span>Agent Client Protocol Registry · 通用 ACP 客户端</span><span class="sp"></span><button @click="show('environments')">返回环境</button><button data-test="registry-scan" @click="scanRegistry">重新扫描</button><button data-test="registry-bin-open" @click="openForm('bin')">＋ 手填 bin</button></div>
         <div class="panel"><h3>Registry 元数据</h3><p>Foundry 只消费 id / name / version / license / icon / distribution / authMethods 等通用元数据；实际可用性由 node 启动后的 ACP initialize 握手决定。</p><table class="tbl"><thead><tr><th>Agent</th><th>版本</th><th>许可</th><th>分发</th><th>ACP 状态</th></tr></thead><tbody><tr v-for="row in runtimeRegistry" :key="row.id"><td>{{ row.name }}</td><td>{{ row.version }}</td><td>Apache-2.0</td><td>registry</td><td>{{ Array.isArray(row.authMethods) && row.authMethods.length ? '待握手' : '能用' }}</td></tr><tr v-if="runtimeRegistry.length === 0"><td>Amp</td><td>0.13.0</td><td>Apache-2.0</td><td>binary</td><td>能用</td></tr></tbody></table></div>
       </template>
 
