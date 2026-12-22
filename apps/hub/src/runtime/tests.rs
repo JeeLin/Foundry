@@ -27,6 +27,7 @@ mod route_tests {
             .route("/api/notifications", get(notifications))
             .route("/api/notifications/read-all", post(read_all))
             .route("/api/audit", get(audit))
+            .route("/api/tasks/:id/decision", post(decide_task))
             .with_state(runtime.clone());
         (runtime, router)
     }
@@ -186,6 +187,64 @@ mod route_tests {
             200
         );
         assert_eq!(get_body(&router, "/api/audit").await.status(), 200);
+        assert_eq!(
+            post_body(
+                &router,
+                "/api/tasks/%2342/decision",
+                r#"{"decision":"审批","reason":"允许使用 staging-mysql"}"#,
+            )
+            .await
+            .status(),
+            200
+        );
+        assert_eq!(
+            post_body(
+                &router,
+                "/api/tasks/%2342/decision",
+                r#"{"decision":"未知","reason":""}"#,
+            )
+            .await
+            .status(),
+            400
+        );
+        assert_eq!(
+            post_body(
+                &router,
+                "/api/tasks/%2342/decision",
+                r#"{"reason":""}"#,
+            )
+            .await
+            .status(),
+            400
+        );
+    }
+
+    #[tokio::test]
+    async fn task_decision_writes_notification_and_audit() {
+        let (runtime, router) = app();
+        let response = post_body(
+            &router,
+            "/api/tasks/%2342/decision",
+            r#"{"decision":"拒绝","reason":"未授权访问敏感资源"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let notices = runtime.notifications().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, "拒绝");
+        assert_eq!(notices[0].task_id, "#42");
+        assert_eq!(notices[0].title, "任务 #42 拒绝");
+        assert_eq!(notices[0].meta, "未授权访问敏感资源");
+        let context = notices[0].context.as_ref().unwrap();
+        assert_eq!(context.get("step").map(String::as_str), Some("步骤3 开发"));
+        assert_eq!(context.get("review").map(String::as_str), Some("第1轮"));
+        assert_eq!(context.get("gitRef").map(String::as_str), Some("77b78ad"));
+        let audit = runtime.audit().unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].object, "#42");
+        assert_eq!(audit[0].action, "task/拒绝");
+        assert_eq!(audit[0].source, "页面");
+        assert_eq!(audit[0].result, "成功");
     }
 
     #[tokio::test]

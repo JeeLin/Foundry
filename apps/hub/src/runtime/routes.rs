@@ -144,3 +144,18 @@ pub async fn read_all(State(state): State<RuntimeState>) -> Result<Json<OkRespon
 pub async fn audit(State(state): State<RuntimeState>) -> Result<Json<Vec<AuditRecord>>, AppError> {
     Ok(Json(state.audit()?))
 }
+
+pub async fn decide_task(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::Json(request): axum::Json<HashMap<String, String>>,
+) -> Result<Json<OkResponse>, AppError> {
+    let decision = request
+        .get("decision")
+        .ok_or(AppError::BadRequest("decision is required"))?;
+    let reason = request
+        .get("reason")
+        .map(String::as_str)
+        .unwrap_or("");
+    Ok(Json(state.decide_task(&id, decision, reason)?))
+}

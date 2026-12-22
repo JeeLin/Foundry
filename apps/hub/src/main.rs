@@ -103,6 +103,10 @@ fn build_app(
         .route("/api/notifications", get(runtime::notifications))
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))
+        .route(
+            "/api/projects/:name/tasks/:id/decision",
+            post(runtime::decide_task),
+        )
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(runtime);
     let environment_router = Router::new()

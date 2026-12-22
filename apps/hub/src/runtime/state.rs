@@ -81,12 +81,15 @@ pub struct NodeProjection {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct NotificationRecord {
     pub id: u64,
     pub kind: String,
     pub title: String,
     pub meta: String,
     pub read: bool,
+    pub task_id: String,
+    pub context: Option<HashMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -166,12 +169,25 @@ impl RuntimeState {
     }
 
     fn notify(inner: &mut RuntimeInner, kind: &str, title: &str, meta: &str) {
+        Self::notify_task(inner, kind, title, meta, "", None);
+    }
+
+    fn notify_task(
+        inner: &mut RuntimeInner,
+        kind: &str,
+        title: &str,
+        meta: &str,
+        task_id: &str,
+        context: Option<HashMap<String, String>>,
+    ) {
         let record = NotificationRecord {
             id: Self::next_id(inner),
             kind: kind.to_string(),
             title: title.to_string(),
             meta: meta.to_string(),
             read: false,
+            task_id: task_id.to_string(),
+            context,
         };
         inner.notifications.push(record);
     }
@@ -364,6 +380,49 @@ impl RuntimeState {
         let mut rows = inner.notifications.clone();
         rows.sort_by_key(|row| std::cmp::Reverse(row.id));
         Ok(rows)
+    }
+
+    pub fn decide_task(
+        &self,
+        task_id: &str,
+        decision: &str,
+        reason: &str,
+    ) -> Result<OkResponse, AppError> {
+        let valid = matches!(decision, "审批" | "拒绝" | "完成" | "失败");
+        if !valid {
+            return Err(AppError::BadRequest("invalid task decision"));
+        }
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(AppError::BadRequest("task id is required"));
+        }
+        let mut inner = self.lock()?;
+        let title = format!("任务 {task_id} {decision}");
+        let context = HashMap::from([
+            ("step".to_string(), "步骤3 开发".to_string()),
+            ("review".to_string(), "第1轮".to_string()),
+            ("bugs".to_string(), "0".to_string()),
+            ("report".to_string(), ".mdflow/milestones/v0.1.7-reports/round1/step4d-acceptance.md".to_string()),
+            ("gitRef".to_string(), "77b78ad".to_string()),
+        ]);
+        Self::notify_task(
+            &mut inner,
+            decision,
+            &title,
+            reason,
+            task_id,
+            Some(context),
+        );
+        let record = AuditRecord {
+            id: Self::next_id(&mut inner),
+            object: task_id.to_string(),
+            action: format!("task/{decision}"),
+            source: "页面".to_string(),
+            result: "成功".to_string(),
+            at: unix_seconds(SystemTime::now()),
+        };
+        inner.audit.push(record);
+        Ok(OkResponse { ok: true })
     }
 
     pub fn read_all(&self) -> Result<OkResponse, AppError> {

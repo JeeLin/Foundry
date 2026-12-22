@@ -346,6 +346,10 @@ describe('api projection fallbacks', () => {
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
     await wrapper.findAll('[data-test="notice-open"]')[1].trigger('click')
     expect(wrapper.find('[data-test="view-task"]').text()).toContain('任务 #99 · 任务 #99 需要审批')
+    await wrapper.get('[data-test="rail-notifications"]').trigger('click')
+    await wrapper.get('[data-test="notice-decide"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('任务 #61 审批已记录')
   })
 
   it('keeps prototype data when runtime APIs are unavailable', async () => {
