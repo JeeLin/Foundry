@@ -553,6 +553,9 @@ describe('api projection fallbacks', () => {
     await flushPromises()
     await wrapper.get('[data-test="open-registry"]').trigger('click')
     expect(wrapper.text()).toContain('API Amp')
+    await wrapper.get('[data-test="registry-scan"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Registry 重新扫描已触发')
   })
 })
 
