@@ -219,3 +219,39 @@ input, select, textarea { background: var(--surface); border: 1px solid var(--bo
   .notice .meta { overflow-wrap: anywhere }
   .notice button { margin-left: auto }
 }
+
+/* v0.1.8 shared primitives aligned with the final prototype */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); padding: 7px 11px; color: var(--body); font-size: 12px; line-height: 1.2; white-space: nowrap; }
+.btn:hover { border-color: var(--border-strong); color: var(--text); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-on); }
+.btn.primary:hover { background: var(--accent-press); }
+.btn.danger { border-color: var(--danger); color: var(--danger); }
+.btn.sm { padding: 4px 9px; font-size: 11px; }
+.dot { display: inline-block; width: 7px; height: 7px; margin-right: 6px; flex: 0 0 7px; border-radius: 50%; vertical-align: 1px; background: var(--faint); }
+.dot.on, .dot.dot-on { background: var(--success); }
+.dot.run, .dot.dot-run { background: var(--accent-press); }
+.dot.off, .dot.dot-off { background: var(--faint); }
+.dot.err, .dot.dot-err { background: var(--danger); }
+.ico, .ic { width: 18px; height: 18px; flex: 0 0 18px; display: grid; place-items: center; font: 600 10px/1 var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
+.panel { border: 1px solid var(--border-soft); border-radius: var(--radius); background: var(--surface); padding: 14px; }
+.panel h2, .panel h3 { margin: 0 0 8px; color: var(--text); }
+.panel h3 { font-size: 13px; }
+.panel-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.panel-head h2 { margin: 0; font-size: 13px; }
+.panel-head h3 { margin: 0; font-size: 13px; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.tbl th, .tbl td { border-bottom: 1px solid var(--border-soft); padding: 8px 10px; text-align: left; }
+.tbl th { color: var(--muted); font-weight: 500; font-size: 10.5px; }
+.tbl td { color: var(--body); }
+.dialog { gap: 12px; }
+.dialog h2, .dialog h3 { color: var(--text); margin: 0; font-size: 14px; }
+.dialog h3 { font-size: 13px; }
+.dialog-b { display: flex; flex-direction: column; gap: 12px; }
+.dialog-f { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
+.message.on, .toast.on { opacity: 1; transform: translateX(-50%); }
+.toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 80; padding: 8px 16px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--raised2); color: var(--text); font-size: 12px; box-shadow: var(--shadow); }
+.ctx-menu { position: fixed; z-index: 70; min-width: 220px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--raised2); box-shadow: var(--shadow); }
+.ctx-item { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 5px; color: var(--body); font-size: 12px; cursor: pointer; }
+.ctx-item:hover { background: var(--accent); color: var(--accent-on); }
+.ctx-item.danger { color: var(--danger); }
+.ctx-sep { height: 1px; margin: 5px 2px; background: var(--border); }
