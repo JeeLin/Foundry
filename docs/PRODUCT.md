@@ -258,8 +258,8 @@ Agent 会话界面：
 - `[x]` 不把 Bugs 表逐条拆成 Foundry 子任务。
 - `[x]` 不用平台任务状态驱动 mdflow GUARD。
 - `[x]` 通知里展示 mdflow 上下文：当前步骤、审查轮、Bugs、报告、git 基准。
-- `[已规划]` 新建 `docs/TASK-SPEC.md`，只写 Foundry 对 mdflow 的适配规则，不复制 mdflow 全文。
-- `[已规划]` 左侧栏搜索项目内自建任务并打开任务抽屉。
+- `[x]` 新建 `docs/TASK-SPEC.md`，只写 Foundry 对 mdflow 的适配规则，不复制 mdflow 全文。
+- `[x]` 左侧栏搜索项目内自建任务并打开任务抽屉。
 
 ### 4.6 工作区 / 最近会话
 

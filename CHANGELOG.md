@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-22
+
+### Added
+- Backend mdflow read-only task projection (`fd_step`, `fd_review`, `fd_bugs`, `fd_report`, `fd_git_ref`, `fd_events`) with decision events deriving notification context from the projected task.
+- Task decision API (`/api/projects/:name/tasks/:id/decision`) writing persistent notifications and audit records for approval, rejection, completion, and failure.
+- Sensitive resource task grants with append-and-dedupe semantics and comma-injection validation.
+- Mobile topbar quick navigation (environments, projects, sessions, search) with a visible drawer button.
+- `docs/TASK-SPEC.md` defining the Foundry-to-mdflow adaptation rules.
+
+### Fixed
+- Mobile drawer button computed `display:none` in the 900px media query; now `display:inline-flex` and verified at 390x844.
+- Multiple task grants on a sensitive resource no longer revoke previously granted tasks.
+- Decision notification context no longer uses hardcoded step, review, bugs, report, or git reference values.
+- PC and mobile layouts brought closer to the design prototype, including sidebar, toast, context menus, environment view, and persistent login sessions.
+
 ## [0.1.6] - 2026-12-22
 
 ### Added
