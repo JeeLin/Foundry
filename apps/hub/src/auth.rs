@@ -159,7 +159,20 @@ pub fn initialize(conn: &mut Connection) -> Result<(), AppError> {
             }
         })?;
     }
-    conn.pragma_update(None, "user_version", 3)?;
+    for column in ["fd_sensitive", "fd_task_grants"] {
+        conn.execute(
+            &format!("ALTER TABLE resources ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+            [],
+        )
+        .or_else(|error| {
+            if error.to_string().contains("duplicate column name") {
+                Ok(0)
+            } else {
+                Err(error)
+            }
+        })?;
+    }
+    conn.pragma_update(None, "user_version", 4)?;
     Ok(())
 }
 
@@ -474,7 +487,7 @@ mod tests {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         for column in [
             "fd_step",
             "fd_review",
@@ -486,6 +499,17 @@ mod tests {
             let found: Option<u8> = conn
                 .query_row(
                     &format!("SELECT 1 FROM pragma_table_info('project_tasks') WHERE name = ?1"),
+                    params![column],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert!(found.is_some(), "missing column {column}");
+        }
+        for column in ["fd_sensitive", "fd_task_grants"] {
+            let found: Option<u8> = conn
+                .query_row(
+                    &format!("SELECT 1 FROM pragma_table_info('resources') WHERE name = ?1"),
                     params![column],
                     |row| row.get(0),
                 )

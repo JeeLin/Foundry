@@ -3,6 +3,7 @@ use axum::extract::State;
 use axum::Json;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +15,8 @@ pub struct Resource {
     pub address: String,
     pub mcp: bool,
     pub mode: String,
+    pub fd_sensitive: bool,
+    pub fd_task_grants: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -67,6 +70,15 @@ pub struct ResourceRequest {
     pub mcp: bool,
     #[serde(default = "default_mode")]
     pub mode: String,
+    #[serde(default)]
+    pub fd_sensitive: bool,
+    #[serde(default)]
+    pub fd_task_grants: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ResourceGrantRequest {
+    pub task_id: String,
 }
 
 fn default_mode() -> String {
@@ -152,7 +164,7 @@ impl EnvironmentState {
 
     fn load_resources(conn: &Connection, name: &str) -> Result<Vec<Resource>, AppError> {
         let mut statement = conn.prepare(
-            "SELECT id, name, address, mcp, mode FROM resources WHERE environment = ?1 ORDER BY id",
+            "SELECT id, name, address, mcp, mode, fd_sensitive, fd_task_grants FROM resources WHERE environment = ?1 ORDER BY id",
         )?;
         let rows = statement.query_map(params![name], |row| {
             Ok(Resource {
@@ -161,6 +173,8 @@ impl EnvironmentState {
                 address: row.get(2)?,
                 mcp: row.get(3)?,
                 mode: row.get(4)?,
+                fd_sensitive: row.get::<_, u8>(5)? == 1,
+                fd_task_grants: row.get(6)?,
             })
         })?;
         let mut resources = Vec::new();
@@ -288,7 +302,7 @@ impl EnvironmentState {
             params![from, to],
         )?;
         transaction.execute(
-            "INSERT INTO resources (environment, id, name, address, mcp, mode) SELECT ?2, id, name, address, mcp, mode FROM resources WHERE environment = ?1",
+            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants) SELECT ?2, id, name, address, mcp, mode, fd_sensitive, fd_task_grants FROM resources WHERE environment = ?1",
             params![from, to],
         )?;
         transaction.execute(
@@ -317,14 +331,16 @@ impl EnvironmentState {
         )?;
         let transaction = conn.transaction()?;
         transaction.execute(
-            "INSERT INTO resources (environment, id, name, address, mcp, mode) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 environment,
                 id,
                 request.name,
                 request.address,
                 request.mcp,
-                request.mode
+                request.mode,
+                request.fd_sensitive,
+                request.fd_task_grants
             ],
         )?;
         transaction.execute(
@@ -338,7 +354,59 @@ impl EnvironmentState {
             address: request.address,
             mcp: request.mcp,
             mode: request.mode,
+            fd_sensitive: request.fd_sensitive,
+            fd_task_grants: request.fd_task_grants,
         })
+    }
+
+    pub fn grant_resource(
+        &self,
+        environment: &str,
+        id: u64,
+        task_id: &str,
+    ) -> Result<Resource, AppError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(AppError::BadRequest("task id is required"));
+        }
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let updated = transaction.execute(
+            "UPDATE resources SET fd_task_grants = ?3 WHERE environment = ?1 AND id = ?2",
+            params![environment, id, task_id],
+        )?;
+        if updated == 0 {
+            return Err(AppError::BadRequest("resource not found"));
+        }
+        transaction.commit()?;
+        Self::load(&conn, environment)?
+            .resources
+            .into_iter()
+            .find(|resource| resource.id == id)
+            .ok_or(AppError::BadRequest("resource not found"))
+    }
+
+    pub fn resource_access(
+        &self,
+        environment: &str,
+        id: u64,
+        task_id: &str,
+    ) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let row: Option<(u8, String)> = conn
+            .query_row(
+                "SELECT fd_sensitive, fd_task_grants FROM resources WHERE environment = ?1 AND id = ?2",
+                params![environment, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            None => Err(AppError::BadRequest("resource not found")),
+            Some((sensitive, grants)) if sensitive == 1 => Ok(grants
+                .split(',')
+                .any(|granted| granted.trim() == task_id && !task_id.is_empty())),
+            Some(_) => Ok(true),
+        }
     }
 
     pub fn update_resource(
@@ -352,14 +420,16 @@ impl EnvironmentState {
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
         let updated = transaction.execute(
-            "UPDATE resources SET name = ?3, address = ?4, mcp = ?5, mode = ?6 WHERE environment = ?1 AND id = ?2",
+            "UPDATE resources SET name = ?3, address = ?4, mcp = ?5, mode = ?6, fd_sensitive = ?7, fd_task_grants = ?8 WHERE environment = ?1 AND id = ?2",
             params![
                 environment,
                 id,
                 request.name,
                 request.address,
                 request.mcp,
-                request.mode
+                request.mode,
+                request.fd_sensitive,
+                request.fd_task_grants
             ],
         )?;
         if updated == 0 {
@@ -376,6 +446,8 @@ impl EnvironmentState {
             address: request.address,
             mcp: request.mcp,
             mode: request.mode,
+            fd_sensitive: request.fd_sensitive,
+            fd_task_grants: request.fd_task_grants,
         })
     }
 
@@ -504,6 +576,24 @@ pub async fn update_resource(
     Ok(Json(state.update_resource(&name, id, request)?))
 }
 
+pub async fn grant_resource(
+    State(state): State<EnvironmentState>,
+    axum::extract::Path((name, id)): axum::extract::Path<(String, u64)>,
+    Json(request): Json<ResourceGrantRequest>,
+) -> Result<Json<Resource>, AppError> {
+    Ok(Json(state.grant_resource(&name, id, &request.task_id)?))
+}
+
+pub async fn resource_access(
+    State(state): State<EnvironmentState>,
+    axum::extract::Path((name, id)): axum::extract::Path<(String, u64)>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let task_id = query.get("task").map(String::as_str).unwrap_or("");
+    let allowed = state.resource_access(&name, id, task_id)?;
+    Ok(Json(serde_json::json!({ "allowed": allowed })))
+}
+
 pub async fn update_config(
     State(state): State<EnvironmentState>,
     axum::extract::Path(name): axum::extract::Path<String>,
@@ -541,6 +631,8 @@ mod tests {
             address: "mysql://db".to_string(),
             mcp: true,
             mode: "只读".to_string(),
+            fd_sensitive: false,
+            fd_task_grants: String::new(),
         }
     }
 
@@ -552,6 +644,25 @@ mod tests {
         state.create(String::new()).unwrap_err();
         let resource = state.add_resource("主环境", request()).unwrap();
         assert_eq!(resource.id, 1);
+        assert!(!resource.fd_sensitive);
+        assert!(state.resource_access("主环境", 1, "#42").unwrap());
+        let sensitive = state
+            .add_resource(
+                "主环境",
+                ResourceRequest {
+                    fd_sensitive: true,
+                    ..request()
+                },
+            )
+            .unwrap();
+        assert!(!state.resource_access("主环境", sensitive.id, "#42").unwrap());
+        let granted = state.grant_resource("主环境", sensitive.id, "#42").unwrap();
+        assert_eq!(granted.fd_task_grants, "#42");
+        assert!(state.resource_access("主环境", sensitive.id, "#42").unwrap());
+        assert!(!state.resource_access("主环境", sensitive.id, "#43").unwrap());
+        assert!(state.grant_resource("主环境", 999, "#42").is_err());
+        assert!(state.grant_resource("主环境", sensitive.id, "").is_err());
+        assert!(state.resource_access("主环境", 999, "#42").is_err());
         state
             .add_resource(
                 "主环境",
@@ -584,7 +695,7 @@ mod tests {
         assert_eq!(updated.name, "staging-mysql-2");
         state.update_resource("主环境", 999, request()).unwrap_err();
         let copy = state.copy("主环境", "复制环境".to_string()).unwrap();
-        assert_eq!(copy.resources.len(), 1);
+        assert_eq!(copy.resources.len(), 2);
         assert!(copy.nodes.is_empty());
         assert!(copy.agents.is_empty());
         assert_eq!(copy.config_version, 1);

@@ -11,7 +11,7 @@ import {
 
 type AuthState = { needs_setup: boolean; authenticated: boolean }
 type RequestOptions = { method?: string; headers?: Record<string, string>; body?: string }
-type Resource = { id: number; name: string; address: string; mcp: boolean; mode: string }
+type Resource = { id: number; name: string; address: string; mcp: boolean; mode: string; fd_sensitive?: boolean; fd_task_grants?: string; kind?: string }
 type ConfigItem = { name: string; value: string; secret: boolean }
 type AgentConfig = { providers: ConfigItem[]; skills: ConfigItem[]; rules: ConfigItem[]; context: ConfigItem[] }
 type Environment = {
@@ -24,6 +24,8 @@ type Environment = {
   next_resource_id: number
   nodes: string[]
   agents: string[]
+  status?: string
+  resourcesCount?: number
 }
 type Scene = 'auth' | 'setup-password' | 'guide' | 'app'
 type AdmissionToken = { token: string; revoked: boolean; used: boolean }
@@ -69,11 +71,13 @@ const runtimeProjectStats = ref<ProjectOverview['stats']>({ running: 0, pending_
 const runtimeTasks = ref<ProjectTask[]>([])
 const activeTask = ref<ProjectTask | null>(null)
 const paneMenu = ref<{ paneId: number; tabIndex: number } | null>(null)
+const paneMenuAnchor = ref({ left: '0px', right: 'auto', top: '0px', bottom: 'auto' })
 const sessionMenu = ref<{ session: AgentSession; index: number } | null>(null)
 let longPressTimer: ReturnType<typeof setTimeout> | null = null
 const runtimeTokens = ref<AdmissionToken[]>([])
-const formData = reactive({ name: '', kind: 'Agent', agent: '自动选择' })
-const resourceForm = reactive({ name: '', address: '', mcp: true, mode: '只读' })
+const formData = reactive({ name: '', kind: 'Agent', agent: '自动选择', environment: '' })
+const resourceForm = reactive({ name: '', address: '', kind: 'SSH', mcp: true, mode: '只读', fd_sensitive: false, fd_task_grants: '' })
+const railMenu = ref<{ type: string; label: string; x: number; y: number; environment?: string; resource?: Resource; project?: Project } | null>(null)
 const copySource = ref('')
 const copyTarget = ref('')
 const activeForm = ref('')
@@ -92,10 +96,10 @@ const configGroups = [
   { key: 'rules' as const, mark: 'R', title: 'Rules / Instructions' },
   { key: 'context' as const, mark: 'C', title: 'Context 上下文' },
 ]
-const environments = [
-  { name: '主环境', resources: ['devbox shell · SSH', 'staging-mysql · SQL'], status: '在线', nodes: 5, agents: 6, resourcesCount: 10, config: 'v12 · 3/6 待同步' },
-  { name: '家庭实验室', resources: ['nas-s3 · S3', 'build-runner · SSH'], status: '在线', nodes: 2, agents: 3, resourcesCount: 6, config: 'v11 · 已同步' },
-  { name: '实验沙箱', resources: [], status: '离线', nodes: 1, agents: 2, resourcesCount: 3, config: 'v9 · 1/2 待同步' },
+const environments: Environment[] = [
+  { name: '主环境', resources: [{ id: 1, name: 'devbox shell', address: 'devbox', mcp: false, mode: '只读', kind: 'SSH' }, { id: 2, name: 'staging-mysql', address: 'mysql://db', mcp: true, mode: '只读', fd_sensitive: true, fd_task_grants: '#61', kind: 'SQL' }], config: { providers: [], skills: [], rules: [], context: [] }, config_version: 12, sync_status: '3/6 待同步', synced_at: 0, next_resource_id: 3, nodes: ['devbox'], agents: ['opencode', 'goose'], status: '在线', resourcesCount: 10 },
+  { name: '家庭实验室', resources: [{ id: 1, name: 'nas-s3', address: 's3://nas', mcp: true, mode: '只读', kind: 'S3' }, { id: 2, name: 'build-runner', address: 'build-runner', mcp: false, mode: '只读', kind: 'SSH' }], config: { providers: [], skills: [], rules: [], context: [] }, config_version: 11, sync_status: '已同步', synced_at: 0, next_resource_id: 3, nodes: ['build-runner'], agents: ['dsh'], status: '在线', resourcesCount: 6 },
+  { name: '实验沙箱', resources: [], config: { providers: [], skills: [], rules: [], context: [] }, config_version: 9, sync_status: '1/2 待同步', synced_at: 0, next_resource_id: 1, nodes: [], agents: [], status: '离线', resourcesCount: 3 },
 ]
 const projects = computed(() => runtimeProjects.value)
 const tasks = computed(() => runtimeTasks.value)
@@ -300,6 +304,9 @@ function completeGuideStep(): void {
 }
 
 function show(value: string): void {
+  closeSessionMenu()
+  closePaneMenu()
+  closeRailMenu()
   if (!isSupportedView(value)) return
   view.value = value
   drawerOpen.value = false
@@ -313,10 +320,14 @@ function openForm(name: string): void {
   formData.name = ''
   formData.kind = 'Agent'
   formData.agent = '自动选择'
+  formData.environment = ''
   resourceForm.name = ''
   resourceForm.address = ''
+  resourceForm.kind = 'SSH'
   resourceForm.mcp = true
   resourceForm.mode = '只读'
+  resourceForm.fd_sensitive = false
+  resourceForm.fd_task_grants = ''
   activeForm.value = name
   moreOpen.value = false
 }
@@ -398,9 +409,10 @@ async function submitForm(): Promise<void> {
     return
   }
   if (activeForm.value === 'session' || activeForm.value === 'tab') {
+    const environment = formData.environment || currentEnvironment()?.name || runtimeEnvironments.value[0]?.name || '主环境'
     const session: AgentSession = {
       title: name,
-      context: 'Foundry Core · 主环境',
+      context: `Foundry Core · ${environment}`,
       agent: formData.kind === 'Agent' ? `${formData.agent}（自动选择）` : formData.kind,
       updated: '刚刚',
       node: 'mac-mini',
@@ -410,7 +422,7 @@ async function submitForm(): Promise<void> {
     activePane.value.tabs.push(session)
     activePane.value.active = activePane.value.tabs.length - 1
   }
-  message.value = `已创建：${name}`
+  message.value = `已创建：${name}${activeForm.value === 'session' ? ` · ${formData.environment || currentEnvironment()?.name || runtimeEnvironments.value[0]?.name || '主环境'}` : ''}`
   closeForm()
 }
 
@@ -581,13 +593,149 @@ function openSessionMenuLongPress(session: AgentSession, index: number): void {
   startLongPress(() => openSessionMenu(session, index))
 }
 
-function openPaneMenu(paneId: number, tabIndex: number): void {
+function openPaneMenu(paneId: number, tabIndex: number, event?: MouseEvent): void {
   paneMenu.value = { paneId, tabIndex }
   sessionMenu.value = null
+  railMenu.value = null
+  if (event) {
+    const right = window.innerWidth - event.clientX
+    const bottom = window.innerHeight - event.clientY
+    paneMenuAnchor.value = { left: right < 240 ? `auto` : `${event.clientX}px`, right: right < 240 ? `${right}px` : `auto`, top: bottom < 240 ? `auto` : `${event.clientY}px`, bottom: bottom < 240 ? `${bottom}px` : `auto` }
+  }
 }
 
 function closePaneMenu(): void {
   paneMenu.value = null
+}
+
+function openRailMenu(
+  type: string,
+  label: string,
+  event: MouseEvent,
+  target: { environment?: string; resource?: Resource; project?: Project } = {},
+): void {
+  sessionMenu.value = null
+  paneMenu.value = null
+  railMenu.value = {
+    type,
+    label,
+    x: event.clientX,
+    y: event.clientY,
+    ...target,
+  }
+}
+
+function closeRailMenu(): void {
+  railMenu.value = null
+}
+
+function railMenuItems(): Array<{ key: string; label: string }> {
+  const menu = railMenu.value
+  if (!menu) return []
+  switch (menu.type) {
+    case 'environment-root': return [{ key: 'new-environment', label: '新建环境' }, { key: 'open-environments', label: '打开环境管理' }]
+    case 'environment': return [{ key: 'open-environment', label: '打开环境' }, { key: 'sync-config', label: '同步配置' }, { key: 'init-token', label: '生成准入令牌' }]
+    case 'resource': return [
+      { key: 'edit-resource', label: '编辑资源' },
+      { key: 'open-resource', label: '在新面板打开' },
+      { key: 'clone-resource', label: '克隆连接' },
+      { key: 'toggle-mcp', label: '切换作为 MCP' },
+      { key: 'toggle-mode', label: '切换 MCP 模式' },
+      { key: 'view-grants', label: '查看授权' },
+      { key: 'remove-resource', label: '从环境移除' },
+    ]
+    case 'project-root': return [{ key: 'new-project', label: '新建项目' }, { key: 'open-projects', label: '打开项目看板' }]
+    case 'project': return [{ key: 'open-project', label: '打开项目' }, { key: 'rename-project', label: '重命名' }, { key: 'archive-project', label: '归档' }]
+    case 'session-root': return [{ key: 'new-session', label: '新 Agent 会话' }, { key: 'open-workspace', label: '打开工作区' }]
+    default: return []
+  }
+}
+
+function openResourcePane(resource: Resource): void {
+  const session: AgentSession = {
+    title: resource.name,
+    context: resource.address,
+    agent: resource.kind ?? 'SSH',
+    updated: '刚刚',
+    node: 'devbox',
+    kind: resource.kind ?? 'SSH',
+  }
+  activePane.value.tabs.splice(activePane.value.active + 1, 0, session)
+  activePane.value.active += 1
+  show('workspace')
+}
+
+async function runRailMenuAction(key: string): Promise<void> {
+  const menu = railMenu.value
+  if (!menu) return
+  closeRailMenu()
+  const environment = menu.environment
+  const resource = menu.resource
+  if (key === 'new-environment' || key === 'new-project' || key === 'new-session') {
+    openForm(key === 'new-session' ? 'session' : key.replace('new-', ''))
+    return
+  }
+  if (key === 'open-environments' || key === 'open-environment') {
+    show('environments')
+    return
+  }
+  if (key === 'open-projects' || key === 'open-project') {
+    show('projects')
+    return
+  }
+  if (key === 'open-workspace') {
+    show('workspace')
+    return
+  }
+  if (key === 'sync-config' && environment) {
+    await syncConfig()
+    return
+  }
+  if (key === 'init-token') {
+    await initToken()
+    return
+  }
+  if (resource && environment && ['edit-resource', 'clone-resource', 'toggle-mcp', 'toggle-mode', 'remove-resource'].includes(key)) {
+    const payload = { ...resourceForm, name: resource.name, address: resource.address, kind: resource.kind ?? 'SSH', mcp: resource.mcp, mode: resource.mode, fd_sensitive: resource.fd_sensitive ?? false, fd_task_grants: resource.fd_task_grants ?? '' }
+    if (key === 'toggle-mcp') payload.mcp = !resource.mcp
+    if (key === 'toggle-mode') payload.mode = resource.mode === '只读' ? '可写' : '只读'
+    if (key === 'clone-resource') payload.name = `${resource.name} 副本`
+    if (key === 'remove-resource') {
+      actionTitle.value = `从「${environment}」移除资源`
+      actionNote.value = `${resource.name} 将从资源列表移除。`
+      actionOpen.value = true
+      return
+    }
+    const result = await requestJson(`/api/environments/${encodeURIComponent(environment)}/resources/${resource.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (result) {
+      await loadRuntime()
+      message.value = key === 'edit-resource' ? `已更新：${resource.name}` : `${resource.name} ${key} 已执行`
+    }
+    return
+  }
+  if (resource && key === 'open-resource') {
+    openResourcePane(resource)
+    return
+  }
+  if (resource && key === 'view-grants') {
+    actionTitle.value = `查看授权 · ${resource.name}`
+    actionNote.value = `授权任务：${resource.fd_task_grants || '未授权'}`
+    actionOpen.value = true
+    return
+  }
+  if (key === 'rename-project' && menu.project) {
+    actionTitle.value = `重命名项目 · ${menu.project.name}`
+    actionNote.value = '请在项目页修改项目名称。'
+    actionOpen.value = true
+    return
+  }
+  if (key === 'archive-project') {
+    archiveConfirmOpen.value = true
+  }
 }
 
 function closePaneTab(paneId: number, index: number): void {
@@ -755,23 +903,23 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
   </section>
 
   <main v-else class="app-shell" data-scene="app">
-    <aside class="rail" :class="{ open: drawerOpen }" data-test="rail">
+    <aside class="rail" :class="{ open: drawerOpen }" data-test="rail" @contextmenu.self.prevent="openRailMenu('blank', '左侧栏', $event)">
       <button class="brand" data-test="rail-brand" @click="show('workspace')"><span class="mark">F</span> FOUNDRY</button>
       <button class="rail-search" data-test="open-command-rail" @click="commandOpen = true">⌕ 搜索 / 命令 <span>⌘K</span></button>
       <nav>
         <section class="nav-group">
-          <div class="nav-item"><span class="ico">E</span><button data-test="rail-environments" @click="show('environments')">环境</button><span class="badge">3</span><button class="nav-add" data-test="add-environment" @click="openForm('environment')">＋</button></div>
+          <div class="nav-item" data-test="rail-environment-root" data-menu="environment-root" @contextmenu.prevent="openRailMenu('environment-root', '环境', $event)"><span class="ico">E</span><button data-test="rail-environments" @click="show('environments')">环境</button><span class="badge">{{ environments.length }}</span><button class="nav-add" data-test="add-environment" @click="openForm('environment')">＋</button></div>
           <div v-for="env in environments" :key="env.name" class="nav-children">
-            <button class="nav-child" data-test="rail-environment" @click="show('environments')"><span class="dot" :class="env.status === '在线' ? 'on' : 'off'"></span>{{ env.name }}<span>{{ env.resources.length }} 资源</span></button>
-            <div v-for="resource in env.resources" :key="resource" class="nav-resource"><span class="ic">$</span>{{ resource }}</div>
+            <button class="nav-child" data-test="rail-environment" data-menu="environment" @click="show('environments')" @contextmenu.prevent="openRailMenu('environment', env.name, $event, { environment: env.name })"><span class="dot" :class="env.status === '在线' ? 'on' : 'off'"></span>{{ env.name }}<span>{{ env.status === '离线' ? '离线' : `${env.resources.length} 资源` }}</span></button>
+            <div v-for="resource in env.resources" :key="`${env.name}-${resource.id}`" class="nav-res-item" data-test="rail-resource" data-menu="resource" @click="openResourcePane(resource)" @contextmenu.prevent="openRailMenu('resource', resource.name, $event, { environment: env.name, resource })"><span class="ic">{{ resource.kind === 'SQL' ? 'D' : resource.kind === 'S3' ? 'S' : '$' }}</span><span class="t">{{ resource.name }}</span><span class="kind">{{ resource.kind }}</span></div>
           </div>
         </section>
         <section class="nav-group">
-          <div class="nav-item"><span class="ico">P</span><button data-test="rail-projects" @click="show('projects')">项目</button><span class="badge">3 在跑</span><button class="nav-add" data-test="add-project" @click="openForm('project')">＋</button></div>
-          <button v-for="project in projects" :key="project.name" class="nav-child" data-test="rail-project" @click="show('projects')">{{ project.name }}<span>{{ runtimeProjectStats.running }} 在跑</span></button>
+          <div class="nav-item" data-test="rail-project-root" data-menu="project-root" @contextmenu.prevent="openRailMenu('project-root', '项目', $event)"><span class="ico">P</span><button data-test="rail-projects" @click="show('projects')">项目</button><span class="badge">{{ runtimeProjectStats.running }} 在跑</span><button class="nav-add" data-test="add-project" @click="openForm('project')">＋</button></div>
+          <button v-for="project in projects" :key="project.name" class="nav-child" data-test="rail-project" data-menu="project" @click="show('projects')" @contextmenu.prevent="openRailMenu('project', project.name, $event, { project })">{{ project.name }}<span>{{ project.name === 'Foundry Core' ? runtimeProjectStats.running : Math.max(0, runtimeProjectStats.running - 2) }} 在跑</span></button>
         </section>
         <section class="nav-group session-group">
-          <div class="nav-item"><span class="ico">W</span><button data-test="rail-sessions" @click="show('sessions')">最近会话</button><span class="badge">{{ sessions.length }}</span><button class="nav-add" data-test="add-session" @click="openForm('session')">＋</button></div>
+          <div class="nav-item" data-test="rail-session-root" data-menu="session-root" @contextmenu.prevent="openRailMenu('session-root', '最近会话', $event)"><span class="ico">W</span><button data-test="rail-sessions" @click="show('sessions')">最近会话</button><span class="badge">{{ sessions.length }}</span><button class="nav-add" data-test="add-session" @click="openForm('session')">＋</button></div>
           <div v-for="(session, index) in sessions" :key="session.title" class="nav-child-wrap">
             <button class="nav-child" data-test="rail-session" @click="openSession(session)" @contextmenu.prevent="openSessionMenu(session, index)" @touchstart.passive="openSessionMenuLongPress(session, index)" @touchend.passive="cancelLongPress" @touchmove.passive="cancelLongPress">{{ session.title }}<span>{{ session.updated }}</span></button>
             <button class="nav-menu-button" data-test="rail-session-menu" @click="openSessionMenu(session, index)" @contextmenu.prevent="openSessionMenu(session, index)">⋯</button>
@@ -783,14 +931,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </section>
       </nav>
       <footer>
-        <button data-test="rail-notifications" @click="show('notifications')">通知 <span class="badge">4</span></button>
-        <button data-test="rail-more" @click="moreOpen = !moreOpen">更多</button>
+        <button data-test="rail-notifications" @click="show('notifications')"><span class="ico">N</span>通知 <span class="badge">4</span></button>
+        <button data-test="rail-more" @click="moreOpen = !moreOpen"><span class="ico">⋯</span>更多</button>
         <div v-if="moreOpen" class="more-menu">
-          <button data-test="more-audit" @click="show('audit')">审计日志</button>
-          <button data-test="more-settings" @click="show('settings')">设置</button>
-          <button data-test="more-shortcuts" @click="shortcutsOpen = true">快捷键</button>
+          <button data-test="more-audit" @click="show('audit')"><span class="ico">A</span>审计日志</button>
+          <button data-test="more-settings" @click="show('settings')"><span class="ico">G</span>设置</button>
+          <button data-test="more-shortcuts" @click="shortcutsOpen = true"><span class="ico">?</span>快捷键</button>
           <div class="divider"></div>
-          <button data-test="more-logout" @click="logoutConfirmOpen = true">退出</button>
+          <button data-test="more-logout" @click="logoutConfirmOpen = true"><span class="ico">L</span>退出</button>
         </div>
       </footer>
     </aside>
@@ -801,9 +949,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="ws-panes" :class="panes.length > 1 ? 'multi' : 'single'">
           <article v-for="pane in panes" :key="pane.id" class="pane">
             <div class="pane-tabs">
-              <button v-for="(tab, index) in pane.tabs" :key="tab.title" :class="{ active: index === pane.active }" data-test="pane-tab" @click="pane.active = index" @contextmenu.prevent="openPaneMenu(pane.id, index)" @touchstart.passive="startLongPress(() => openPaneMenu(pane.id, index))" @touchend.passive="cancelLongPress" @touchmove.passive="cancelLongPress">{{ tab.title }}</button>
-              <button data-test="pane-tab-menu" @click="openPaneMenu(pane.id, pane.active)" @contextmenu.prevent="openPaneMenu(pane.id, pane.active)">⋯</button>
-              <div v-if="paneMenu?.paneId === pane.id" class="ctx-menu on pane-tab-context" data-test="pane-tab-context-menu">
+              <button v-for="(tab, index) in pane.tabs" :key="tab.title" :class="{ active: index === pane.active }" data-test="pane-tab" @click="pane.active = index" @contextmenu.prevent="openPaneMenu(pane.id, index, $event)" @touchstart.passive="startLongPress(() => openPaneMenu(pane.id, index))" @touchend.passive="cancelLongPress" @touchmove.passive="cancelLongPress">{{ tab.title }}</button>
+              <button data-test="pane-tab-menu" @click="openPaneMenu(pane.id, pane.active)" @contextmenu.prevent="openPaneMenu(pane.id, pane.active, $event)">⋯</button>
+              <div v-if="paneMenu?.paneId === pane.id" class="ctx-menu on pane-tab-context" data-test="pane-tab-context-menu" :style="paneMenuAnchor">
                 <button data-test="pane-menu-close-current" @click="closePaneTab(pane.id, paneMenu.tabIndex)">关闭当前</button>
                 <button data-test="pane-menu-close-right" @click="closePaneTabsRight(pane.id, paneMenu.tabIndex)">关闭右侧</button>
                 <button data-test="pane-menu-close-others" @click="closePaneTabsOthers(pane.id, paneMenu.tabIndex)">关闭其他</button>
@@ -943,21 +1091,29 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <div v-if="drawerOpen" class="scrim" data-test="drawer-scrim" @click="drawerOpen = false"></div>
-    <button v-if="drawerOpen" class="mobile-rail-button" data-test="open-drawer" @click="drawerOpen = false">×</button>
-    <button v-else class="mobile-rail-button" data-test="open-drawer" @click="drawerOpen = true">☰</button>
+    <div class="mobile-topbar" data-test="mobile-topbar">
+      <button class="mobile-rail-button" data-test="open-drawer" @click="drawerOpen = !drawerOpen">{{ drawerOpen ? '×' : '☰' }}</button>
+      <button data-test="mobile-quick-environments" @click="show('environments'); drawerOpen = false">环境</button>
+      <button data-test="mobile-quick-projects" @click="show('projects'); drawerOpen = false">项目</button>
+      <button data-test="mobile-quick-sessions" @click="show('sessions'); drawerOpen = false">会话</button>
+      <button data-test="mobile-quick-search" @click="commandOpen = true; drawerOpen = false">搜索</button>
+    </div>
     <div v-if="commandOpen" class="dialog" data-test="command-dialog">
       <input v-model="commandText" data-test="command-input" placeholder="跳项目 / 找任务 / 开资源 / 新建" />
       <button v-for="item in commandItems()" :key="item.key" :data-test="`command-${item.key}`" @click="runCommand(item)">{{ item.main }} <small>{{ item.sub }}</small></button>
     </div>
     <div v-if="activeForm" class="dialog" data-test="form-dialog">
-      <h3>{{ activeForm === 'session' ? '新建 Agent 会话' : activeForm === 'resource' ? '新建资源' : activeForm === 'task' ? '新建任务' : '新建' }}</h3>
+      <h3>{{ activeForm === 'session' ? '新建 Agent 会话' : activeForm === 'resource' ? `在「${formData.environment || currentEnvironment()?.name || environments[0]?.name}」中新建资源` : activeForm === 'task' ? '新建任务' : '新建' }}</h3>
       <input v-model="formData.name" data-test="form-name" :placeholder="activeForm === 'resource' ? '资源名称' : '名称'" />
       <template v-if="activeForm === 'resource'">
         <input v-model="resourceForm.name" data-test="resource-name" placeholder="资源名称" />
         <input v-model="resourceForm.address" data-test="resource-address" placeholder="地址" />
+        <select v-model="resourceForm.kind" data-test="resource-kind"><option>SSH</option><option>SQL</option><option>Redis</option><option>Files</option><option>S3</option></select>
         <label class="check-row"><input v-model="resourceForm.mcp" type="checkbox" data-test="resource-mcp" />作为 MCP 暴露给 Agent</label>
+        <label class="check-row"><input v-model="resourceForm.fd_sensitive" type="checkbox" data-test="resource-sensitive" />敏感资源，需任务授权</label>
         <select v-model="resourceForm.mode" data-test="resource-mode"><option>只读</option><option>可写</option></select>
       </template>
+      <select v-if="activeForm === 'session' || activeForm === 'tab'" v-model="formData.environment" data-test="form-environment"><option value="">自动选择环境</option><option v-for="environment in environments" :key="environment.name" :value="environment.name">{{ environment.name }}</option></select>
       <select v-if="activeForm === 'tab'" v-model="formData.kind" data-test="form-kind"><option>Agent</option><option>SSH</option><option>SQL</option><option>Redis</option><option>Files</option><option>S3</option></select>
       <select v-if="activeForm === 'session' || (activeForm === 'tab' && formData.kind === 'Agent')" v-model="formData.agent" data-test="form-agent"><option>自动选择</option><option>opencode</option><option>goose</option><option>dsh</option></select>
       <button data-test="form-cancel" @click="closeForm">取消</button><button class="primary" data-test="form-submit" @click="submitForm">{{ activeForm === 'environment' || activeForm === 'resource' ? '保存' : '创建' }}</button>
@@ -967,6 +1123,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <div v-if="shortcutsOpen" class="dialog" data-test="shortcuts-dialog"><h3>快捷键</h3><p v-for="key in shortcutKeys" :key="key">{{ key }}</p></div>
     <div v-if="renewOpen" class="dialog" data-test="renew-dialog"><h3>登录已过期</h3><input v-model="renewPassword" type="password" data-test="renew-password" /><button data-test="renew-submit" @click="submitRenew">续期</button></div>
     <div v-if="logoutConfirmOpen" class="dialog" data-test="logout-confirm"><p>退出后会回到登录页</p><button data-test="logout-submit" @click="confirmLogout">确认退出</button></div>
+    <div v-if="railMenu" class="ctx-scrim" data-test="rail-menu-scrim" @click="closeRailMenu" @contextmenu.prevent="closeRailMenu"></div>
+    <div v-if="railMenu" class="ctx-menu on rail-context-menu" data-test="rail-context-menu" :style="{ left: `${railMenu.x}px`, top: `${railMenu.y}px` }" @contextmenu.prevent>
+      <button v-for="item in railMenuItems()" :key="item.key" :data-test="`rail-menu-${item.key}`" @click="runRailMenuAction(item.key)">{{ item.label }}</button>
+    </div>
     <p v-if="message" class="message">{{ message }}</p>
   </main>
 </template>

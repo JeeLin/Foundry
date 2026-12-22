@@ -128,6 +128,14 @@ fn build_app(
             axum::routing::put(environments::update_resource),
         )
         .route(
+            "/api/environments/:name/resources/:id/grant",
+            post(environments::grant_resource),
+        )
+        .route(
+            "/api/environments/:name/resources/:id/access",
+            get(environments::resource_access),
+        )
+        .route(
             "/api/environments/:name/agent-config",
             axum::routing::put(environments::update_config),
         )

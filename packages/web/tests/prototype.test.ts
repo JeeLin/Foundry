@@ -26,6 +26,18 @@ beforeEach(() => {
 describe('prototype-aligned shell', () => {
   it('unmounts cleanly and ignores unsupported routes', async () => {
     const wrapper = await app()
+    expect(wrapper.find('[data-test="mobile-topbar"]').exists()).toBe(true)
+    await wrapper.get('[data-test="mobile-quick-environments"]').trigger('click')
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
+    await wrapper.get('[data-test="mobile-quick-projects"]').trigger('click')
+    expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
+    await wrapper.get('[data-test="mobile-quick-sessions"]').trigger('click')
+    expect(wrapper.find('[data-test="view-sessions"]').exists()).toBe(true)
+    await wrapper.get('[data-test="mobile-quick-search"]').trigger('click')
+    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(true)
+    await wrapper.get('[data-test="command-input"]').setValue('')
+    await wrapper.get('[data-test="open-drawer"]').trigger('click')
+    expect(wrapper.get('[data-test="rail"]').classes()).toContain('open')
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'q' }))
     const command = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true })
     window.dispatchEvent(command)
@@ -42,9 +54,10 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     expect(wrapper.text()).toContain('请先填写名称')
     await wrapper.get('[data-test="form-name"]').setValue('新 Agent 会话')
+    await wrapper.get('[data-test="form-environment"]').setValue('家庭实验室')
     await wrapper.get('[data-test="form-agent"]').setValue('goose')
     await wrapper.get('[data-test="form-submit"]').trigger('click')
-    expect(wrapper.text()).toContain('已创建：新 Agent 会话')
+    expect(wrapper.text()).toContain('已创建：新 Agent 会话 · 家庭实验室')
     await wrapper.get('[data-test="toggle-context"]').trigger('click')
     expect(wrapper.text()).toContain('关联任务 #42')
     await wrapper.get('[data-test="new-pane"]').trigger('click')
@@ -95,6 +108,38 @@ describe('prototype-aligned shell', () => {
     expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(true)
     await wrapper.get('[data-test="session-menu-new-pane"]').trigger('click')
     expect(wrapper.findAll('[data-test="close-pane"]').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('opens rail context menus at the click position and applies actions', async () => {
+    const wrapper = await app()
+    await wrapper.get('[data-test="rail-environment-root"]').trigger('contextmenu', { clientX: 88, clientY: 142 })
+    const menu = wrapper.get('[data-test="rail-context-menu"]')
+    expect(menu.attributes('style')).toContain('left: 88px')
+    expect(menu.attributes('style')).toContain('top: 142px')
+    expect(menu.text()).toContain('新建环境')
+    await wrapper.get('[data-test="rail-menu-new-environment"]').trigger('click')
+    expect(wrapper.get('[data-test="form-dialog"]').text()).toContain('新建')
+
+    const env = wrapper.get('[data-test="rail-environment"]')
+    await env.trigger('contextmenu', { clientX: 96, clientY: 186 })
+    expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('生成准入令牌')
+
+    const resource = wrapper.get('[data-test="rail-resource"]')
+    await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
+    expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('切换作为 MCP')
+    await wrapper.get('[data-test="rail-menu-clone-resource"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已执行')
+
+    await wrapper.get('[data-test="rail-project-root"]').trigger('contextmenu', { clientX: 72, clientY: 260 })
+    expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('打开项目看板')
+
+    const project = wrapper.get('[data-test="rail-project"]')
+    await project.trigger('contextmenu', { clientX: 80, clientY: 286 })
+    expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('归档')
+
+    await wrapper.get('[data-test="rail-session-root"]').trigger('contextmenu', { clientX: 64, clientY: 330 })
+    expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('新 Agent 会话')
   })
 
   it('opens project actions, task drawer and archive confirmation', async () => {
