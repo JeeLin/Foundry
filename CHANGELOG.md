@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-22
+
+### Added
+- Notice mdflow context: step, review round, Bugs, report path, and git reference, with task drawer navigation from notices.
+- Command palette search over project tasks by title or id, opening the matching task drawer.
+- Planned v0.1.7 backend capability milestone and explicit v0.1.6 scope boundary.
+
+### Fixed
+- Mobile notice cards wrap long mdflow context without horizontal overflow at 390x844.
+- Notice actions open a task drawer even when the referenced task is not present in the current task list.
+
+
 ## [0.1.3] - 2026-12-22
 
 ### Added
