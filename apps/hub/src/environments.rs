@@ -402,7 +402,7 @@ impl EnvironmentState {
             .optional()?;
         match row {
             None => Err(AppError::BadRequest("resource not found")),
-            Some((sensitive, grants)) if sensitive == 1 => Ok(grants
+            Some((1, grants)) => Ok(grants
                 .split(',')
                 .any(|granted| granted.trim() == task_id && !task_id.is_empty())),
             Some(_) => Ok(true),

@@ -498,7 +498,7 @@ mod tests {
         ] {
             let found: Option<u8> = conn
                 .query_row(
-                    &format!("SELECT 1 FROM pragma_table_info('project_tasks') WHERE name = ?1"),
+                    "SELECT 1 FROM pragma_table_info('project_tasks') WHERE name = ?1",
                     params![column],
                     |row| row.get(0),
                 )
@@ -509,7 +509,7 @@ mod tests {
         for column in ["fd_sensitive", "fd_task_grants"] {
             let found: Option<u8> = conn
                 .query_row(
-                    &format!("SELECT 1 FROM pragma_table_info('resources') WHERE name = ?1"),
+                    "SELECT 1 FROM pragma_table_info('resources') WHERE name = ?1",
                     params![column],
                     |row| row.get(0),
                 )
