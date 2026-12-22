@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-22
+
+### Added
+- Centralized frontend API client for existing Hub endpoints, including manual registry bin, session create/resume, task decisions, resource grants/access, and read-all notifications.
+- User-visible frontend flows and tests for registry bin entry, session creation/resume, and resource grant/access feedback.
+
+### Changed
+- PC and mobile frontend views brought closer to the final design prototype across shell, rail, workspace, sessions, environments, projects, tasks, notifications, audit, settings, and auth scenes.
+- Frontend API calls now live in `packages/web/src/api.ts` instead of inline request construction in `App.vue`.
+
+### Fixed
+- Restored frontend API linkage for manual registry bin entry, session creation/resume, and resource grant/access.
+- Fixed round-one acceptance findings for v0.1.8 and kept Rust and frontend line coverage at 100%.
+
 ## [0.1.7] - 2026-12-22
 
 ### Added
