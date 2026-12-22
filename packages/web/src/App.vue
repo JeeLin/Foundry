@@ -115,7 +115,7 @@ const panes = ref<Pane[]>([{
 const activePaneId = ref(paneSeq)
 
 const noticeList = computed<Notice[]>(() => {
-  const source = runtimeLoaded.value
+  const source = runtimeLoaded.value && runtimeNotifications.value.length > 0
     ? runtimeNotifications.value.map((item) => ({
         kind: item.kind,
         title: item.title,
