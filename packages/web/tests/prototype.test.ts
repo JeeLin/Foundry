@@ -310,6 +310,37 @@ describe('prototype-aligned shell', () => {
 })
 
 describe('api projection fallbacks', () => {
+  it('shows mdflow context and opens corresponding task from notices', async () => {
+    const notices = [
+      {
+        id: 1,
+        kind: '审批',
+        title: '任务 #61 需要审批：使用 staging-mysql',
+        meta: 'Foundry Core · 敏感资源授权 · 8 min ago',
+        read: false,
+        taskId: '#61',
+        context: { step: '步骤4d 功能验收', review: '第1轮', bugs: '0', report: '.mdflow/milestones/v0.1.6-reports/round1/step4d-acceptance.md', gitRef: 'f479f0e' },
+      },
+      { id: 2, kind: '失败', title: '节点更新失败', meta: '家庭实验室 · 系统', read: false },
+    ]
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+      if (url === '/api/notifications') return json(notices)
+      if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 }, tasks: [{ id: '#61', title: '使用 staging-mysql', status: '待办', meta: '敏感资源授权', why: '等待审批' }] })
+      return json({ ok: true })
+    }))
+    const wrapper = await app()
+    await wrapper.get('[data-test="rail-notifications"]').trigger('click')
+    expect(wrapper.text()).toContain('mdflow · 步骤4d 功能验收 · 第1轮 · Bugs 0')
+    expect(wrapper.text()).toContain('报告 .mdflow/milestones/v0.1.6-reports/round1/step4d-acceptance.md · git f479f0e')
+    expect(wrapper.text()).toContain('mdflow · 未记录 · 未记录 · Bugs 未记录')
+    await wrapper.findAll('[data-test="notice-open"]')[0].trigger('click')
+    expect(wrapper.find('[data-test="view-task"]').text()).toContain('任务 #61')
+    await wrapper.get('[data-test="rail-notifications"]').trigger('click')
+    await wrapper.findAll('[data-test="notice-open"]')[1].trigger('click')
+    expect(wrapper.find('[data-test="view-task"]').exists()).toBe(true)
+  })
+
   it('keeps prototype data when runtime APIs are unavailable', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })

@@ -29,6 +29,8 @@ type Scene = 'auth' | 'setup-password' | 'guide' | 'app'
 type AdmissionToken = { token: string; revoked: boolean; used: boolean }
 type Project = { name: string; environment: string; archived: boolean }
 type ProjectTask = { id: string; title: string; status: string; meta: string; why: string }
+type NoticeContext = { step: string; review: string; bugs: string; report: string; gitRef: string }
+type Notice = { kind: string; title: string; meta: string; context: NoticeContext; taskId: string }
 type ProjectOverview = {
   projects: Project[]
   stats: { running: number; pending_decision: number; pending_acceptance: number; recent_failed: number }
@@ -59,7 +61,7 @@ const runtimeLoaded = ref(false)
 const runtimeNodes = ref<Array<{ name: string; status: string; agents: Array<{ name: string; status: string }> }>>([])
 const runtimeSessions = ref<Array<{ id: string; title: string; cwd: string }>>([])
 const runtimeRegistry = ref<Array<{ id: string; name: string; version: string; authMethods: string[] }>>([])
-const runtimeNotifications = ref<Array<{ kind: string; title: string; meta: string; read: boolean }>>([])
+const runtimeNotifications = ref<Array<{ kind: string; title: string; meta: string; read: boolean; context?: Partial<NoticeContext>; taskId?: string }>>([])
 const runtimeAudit = ref<Array<{ object: string; action: string; source: string; result: string }>>([])
 const runtimeEnvironments = ref<Environment[]>([])
 const runtimeProjects = ref<Project[]>([])
@@ -79,10 +81,10 @@ const actionTitle = ref('')
 const actionNote = ref('')
 const actionOpen = ref(false)
 const archiveConfirmOpen = ref(false)
-const fallbackNotices = ref([
-  { kind: '审批', title: '任务 #61 需要审批：使用 staging-mysql', meta: 'Foundry Core · 敏感资源授权 · 8 min ago' },
-  { kind: '完成', title: '任务 #42 已完成等待验收', meta: 'Foundry Core · mac-mini · 12 min ago' },
-  { kind: '失败', title: '节点 build-runner 更新失败', meta: '家庭实验室 · 系统 · 31 min ago' },
+const fallbackNotices = ref<Notice[]>([
+  { kind: '审批', title: '任务 #61 需要审批：使用 staging-mysql', meta: 'Foundry Core · 敏感资源授权 · 8 min ago', context: { step: '步骤4d 功能验收', review: '第1轮', bugs: '0', report: '.mdflow/milestones/v0.1.6-reports/round1/step4d-acceptance.md', gitRef: 'f479f0e' }, taskId: '#61' },
+  { kind: '完成', title: '任务 #42 已完成等待验收', meta: 'Foundry Core · mac-mini · 12 min ago', context: { step: '步骤8 提交', review: '第1轮', bugs: '0', report: '.mdflow/milestones/v0.1.5-reports/round1/step4d-acceptance.md', gitRef: 'f479f0e' }, taskId: '#42' },
+  { kind: '失败', title: '节点 build-runner 更新失败', meta: '家庭实验室 · 系统 · 31 min ago', context: { step: '步骤3 开发', review: '第1轮', bugs: '1（🔴 节点更新回退）', report: '.mdflow/milestones/v0.1.6-reports/round1/step4c-tests.md', gitRef: 'f479f0e' }, taskId: '' },
 ])
 const configGroups = [
   { key: 'providers' as const, mark: 'M', title: '模型提供商' },
@@ -112,9 +114,40 @@ const panes = ref<Pane[]>([{
 }])
 const activePaneId = ref(paneSeq)
 
-const noticeList = computed(() => runtimeLoaded.value
-  ? runtimeNotifications.value.map((item) => ({ kind: item.kind, title: item.title, meta: item.meta }))
-  : fallbackNotices.value.map((item) => ({ ...item })))
+const noticeList = computed<Notice[]>(() => {
+  const source = runtimeLoaded.value
+    ? runtimeNotifications.value.map((item) => ({
+        kind: item.kind,
+        title: item.title,
+        meta: item.meta,
+        context: item.context ?? {},
+        taskId: item.taskId ?? '',
+      }))
+    : fallbackNotices.value
+  return source.map((item) => ({
+    ...item,
+    context: {
+      step: item.context.step || '未记录',
+      review: item.context.review || '未记录',
+      bugs: item.context.bugs || '未记录',
+      report: item.context.report || '未记录',
+      gitRef: item.context.gitRef || '未记录',
+    },
+  }))
+})
+
+function noticeContextText(context: NoticeContext): string {
+  return `mdflow · ${context.step} · ${context.review} · Bugs ${context.bugs} · 报告 ${context.report} · git ${context.gitRef}`
+}
+
+function openNoticeTask(notice: Notice): void {
+  const task = tasks.value.find((item) => item.id === notice.taskId)
+  if (task) {
+    openTask(task)
+    return
+  }
+  show('task')
+}
 
 const activePane = computed(() => panes.value.find((pane) => pane.id === activePaneId.value) ?? panes.value[0])
 const activeTab = computed(() => activePane.value.tabs[activePane.value.active])
@@ -865,7 +898,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
       <template v-else-if="view === 'notifications'">
         <div class="page-head"><h2>通知</h2><span>审批 / 完成 / 失败 / 系统</span><span class="sp"></span><button data-test="read-all" @click="markAllRead">全部已读</button></div>
-        <div class="panel"><h3>待处理</h3><div v-for="notice in noticeList" :key="notice.title" class="notice"><span class="chip">{{ notice.kind }}</span><div><b>{{ notice.title }}</b><span>{{ notice.meta }}</span></div><button data-test="notice-open" @click="show('task')">查看任务</button></div></div>
+        <div class="panel"><h3>待处理</h3><div v-for="notice in noticeList" :key="notice.title" class="notice"><span class="chip">{{ notice.kind }}</span><div><b>{{ notice.title }}</b><span>{{ notice.meta }}</span><span class="meta" data-test="notice-context">{{ noticeContextText(notice.context) }}</span></div><button data-test="notice-open" @click="openNoticeTask(notice)">查看任务</button></div></div>
       </template>
 
       <template v-else-if="view === 'audit'">
