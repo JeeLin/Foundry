@@ -255,3 +255,26 @@ input, select, textarea { background: var(--surface); border: 1px solid var(--bo
 .ctx-item:hover { background: var(--accent); color: var(--accent-on); }
 .ctx-item.danger { color: var(--danger); }
 .ctx-sep { height: 1px; margin: 5px 2px; background: var(--border); }
+
+/* v0.1.8 app shell and rail alignment */
+.app-shell { height: 100vh; overflow: hidden; }
+.rail { gap: 6px; }
+.rail nav { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; min-height: 0; flex: 1; }
+.rail .nav-group { display: flex; flex-direction: column; gap: 1px; flex: 0 0 auto; }
+.rail .nav-group.session-group { flex: 1 1 auto; min-height: 180px; }
+.rail .nav-group.session-group .nav-item { flex: 0 0 auto; }
+.rail .nav-subtitle { font: 10px var(--mono); color: var(--faint); padding: 3px 8px 1px; letter-spacing: .06em; }
+.rail-search kbd { margin-left: auto; }
+.rail-search span { font: 10px var(--mono); color: var(--muted); }
+.nav-item.is-active, .rail .nav-item.is-active { background: var(--accent-soft); color: var(--text); }
+.nav-add { width: 20px; height: 20px; flex: 0 0 20px; border-color: transparent; border-radius: 5px; color: var(--faint); font-size: 14px; }
+.nav-add:hover { color: var(--text); border-color: var(--border-strong); background: var(--raised); }
+.nav-children { margin-left: 17px; padding-left: 9px; border-left: 1px solid var(--border-soft); }
+.nav-children .nav-child, .nav-res-item { font-size: 12px; }
+.rail footer { position: relative; margin-top: auto; border-top: 1px solid var(--border-soft); padding-top: 8px; }
+.rail footer .foot-sp { flex: 1; }
+.rail footer .more-menu { position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); display: flex; flex-direction: column; background: var(--raised2); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow); padding: 6px; }
+.rail footer .more-menu button { white-space: nowrap; }
+.content { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.content > section { display: none; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; }
+.content > section[data-test^="view-"] { display: flex; }
