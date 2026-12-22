@@ -162,6 +162,27 @@ const commandMatches = computed(() => {
   return views.concat(query ? taskRows : [])
 })
 
+function commandItems(): Array<{ key: string; main: string; sub: string; keyHint: string }> {
+  return commandMatches.value
+}
+
+function runCommand(item: { key: string; main: string }): void {
+  if (!item.key.startsWith('task-')) {
+    show(item.key)
+    closeCommand()
+    return
+  }
+  const task = tasks.value.find((row) => `task-${row.id.replace('#', '')}` === item.key)
+    ?? { id: '', title: item.main, status: '', meta: '', why: '' }
+  openTask(task)
+  closeCommand()
+}
+
+function closeCommand(): void {
+  commandOpen.value = false
+  commandText.value = ''
+}
+
 async function loadAuth(): Promise<void> {
   const response = await fetch('/api/auth/state')
   if (!response.ok) {
@@ -918,7 +939,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <button v-else class="mobile-rail-button" data-test="open-drawer" @click="drawerOpen = true">☰</button>
     <div v-if="commandOpen" class="dialog" data-test="command-dialog">
       <input v-model="commandText" data-test="command-input" placeholder="跳项目 / 找任务 / 开资源 / 新建" />
-      <button v-for="item in commandMatches" :key="item.key" :data-test="`command-${item.key}`" @click="item.key.startsWith('task-') ? show('task') : show(item.key)">{{ item.main }} <small>{{ item.sub }}</small></button>
+      <button v-for="item in commandItems()" :key="item.key" :data-test="`command-${item.key}`" @click="runCommand(item)">{{ item.main }} <small>{{ item.sub }}</small></button>
     </div>
     <div v-if="activeForm" class="dialog" data-test="form-dialog">
       <h3>{{ activeForm === 'session' ? '新建 Agent 会话' : activeForm === 'resource' ? '新建资源' : activeForm === 'task' ? '新建任务' : '新建' }}</h3>
