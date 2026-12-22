@@ -199,7 +199,7 @@ input, select, textarea { background: var(--surface); border: 1px solid var(--bo
   .message { left: 12px; right: 12px; bottom: 8px; transform: none; }
   .mobile-topbar { display: flex; position: fixed; top: 8px; left: 8px; right: 8px; z-index: 25; gap: 6px; }
   .mobile-topbar button { min-height: 40px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); box-shadow: 0 6px 18px #0008; }
-  .mobile-topbar .mobile-rail-button { position: static; flex: 0 0 40px; padding: 0; font-size: 18px; }
+  .mobile-topbar .mobile-rail-button { display: inline-flex; align-items: center; justify-content: center; position: static; flex: 0 0 40px; padding: 0; font-size: 18px; }
   .scrim { z-index: 20; padding: 0 }
   .board, .stat-row, .config-grid { grid-template-columns: 1fr }
   .sql-list { display: none }

@@ -3,6 +3,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::Json;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -220,6 +221,26 @@ impl ProjectState {
             stats,
             tasks,
         })
+    }
+
+    pub fn task_context(&self, task_id: &str) -> Result<HashMap<String, String>, AppError> {
+        let conn = self.lock()?;
+        let row: Option<(String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT fd_step, fd_review, fd_bugs, fd_report, fd_git_ref FROM project_tasks WHERE id = ?1",
+                params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?;
+        let (step, review, bugs, report, git_ref) =
+            row.ok_or(AppError::BadRequest("task not found"))?;
+        Ok(HashMap::from([
+            ("step".to_string(), step),
+            ("review".to_string(), review),
+            ("bugs".to_string(), bugs),
+            ("report".to_string(), report),
+            ("gitRef".to_string(), git_ref),
+        ]))
     }
 
     pub fn create(&self, request: ProjectCreateRequest) -> Result<Project, AppError> {

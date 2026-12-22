@@ -103,12 +103,18 @@ fn build_app(
         .route("/api/notifications", get(runtime::notifications))
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))
+        .layer(from_fn_with_state(state.clone(), AppState::require_login))
+        .with_state(runtime.clone());
+    let decision_router = Router::new()
         .route(
             "/api/projects/:name/tasks/:id/decision",
             post(runtime::decide_task),
         )
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
-        .with_state(runtime);
+        .with_state(runtime::DecisionState {
+            runtime,
+            projects: projects.clone(),
+        });
     let environment_router = Router::new()
         .route(
             "/api/environments",
@@ -164,6 +170,7 @@ fn build_app(
     Router::new()
         .merge(auth_router)
         .merge(runtime_router)
+        .merge(decision_router)
         .merge(environment_router)
         .merge(project_router)
         .route("/health", get(health))

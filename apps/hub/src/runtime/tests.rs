@@ -2,6 +2,7 @@
 mod route_tests {
     use super::super::routes::*;
     use super::super::state::*;
+    use crate::projects::ProjectState;
     use axum::body::Body;
     use axum::http::Request;
     use axum::routing::{get, post};
@@ -10,6 +11,14 @@ mod route_tests {
 
     fn app() -> (RuntimeState, Router) {
         let runtime = RuntimeState::new();
+        let projects =
+            ProjectState::from_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let decision_router = Router::new()
+            .route("/api/tasks/:id/decision", post(decide_task))
+            .with_state(DecisionState {
+                runtime: runtime.clone(),
+                projects,
+            });
         let router = Router::new()
             .route("/api/nodes", get(nodes))
             .route("/api/nodes/join", post(join))
@@ -27,8 +36,8 @@ mod route_tests {
             .route("/api/notifications", get(notifications))
             .route("/api/notifications/read-all", post(read_all))
             .route("/api/audit", get(audit))
-            .route("/api/tasks/:id/decision", post(decide_task))
-            .with_state(runtime.clone());
+            .with_state(runtime.clone())
+            .merge(decision_router);
         (runtime, router)
     }
 
@@ -234,6 +243,14 @@ mod route_tests {
         let context = notices[0].context.as_ref().unwrap();
         assert_eq!(context.get("step").map(String::as_str), Some("步骤3 开发"));
         assert_eq!(context.get("review").map(String::as_str), Some("第1轮"));
+        assert_eq!(
+            context.get("bugs").map(String::as_str),
+            Some("1（🔴 迁移幂等）")
+        );
+        assert_eq!(
+            context.get("report").map(String::as_str),
+            Some(".mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md")
+        );
         assert_eq!(context.get("gitRef").map(String::as_str), Some("77b78ad"));
         let audit = runtime.audit().unwrap();
         assert_eq!(audit.len(), 1);

@@ -4,6 +4,12 @@ use acp::{RegistryEntry, SessionSummary};
 use axum::extract::State;
 use axum::Json;
 use std::collections::HashMap;
+
+#[derive(Clone)]
+pub struct DecisionState {
+    pub runtime: RuntimeState,
+    pub projects: crate::projects::ProjectState,
+}
 pub async fn nodes(
     State(state): State<RuntimeState>,
 ) -> Result<Json<Vec<NodeProjection>>, AppError> {
@@ -146,7 +152,7 @@ pub async fn audit(State(state): State<RuntimeState>) -> Result<Json<Vec<AuditRe
 }
 
 pub async fn decide_task(
-    State(state): State<RuntimeState>,
+    State(state): State<DecisionState>,
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::Json(request): axum::Json<HashMap<String, String>>,
 ) -> Result<Json<OkResponse>, AppError> {
@@ -154,5 +160,8 @@ pub async fn decide_task(
         .get("decision")
         .ok_or(AppError::BadRequest("decision is required"))?;
     let reason = request.get("reason").map(String::as_str).unwrap_or("");
-    Ok(Json(state.decide_task(&id, decision, reason)?))
+    let context = Some(state.projects.task_context(&id)?);
+    Ok(Json(
+        state.runtime.decide_task(&id, decision, reason, context)?,
+    ))
 }

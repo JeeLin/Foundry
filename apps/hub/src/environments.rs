@@ -366,18 +366,33 @@ impl EnvironmentState {
         task_id: &str,
     ) -> Result<Resource, AppError> {
         let task_id = task_id.trim();
-        if task_id.is_empty() {
-            return Err(AppError::BadRequest("task id is required"));
+        if task_id.is_empty() || task_id.contains(',') {
+            return Err(AppError::BadRequest("invalid task id"));
         }
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
-        let updated = transaction.execute(
-            "UPDATE resources SET fd_task_grants = ?3 WHERE environment = ?1 AND id = ?2",
-            params![environment, id, task_id],
-        )?;
-        if updated == 0 {
+        let existing: Option<String> = transaction
+            .query_row(
+                "SELECT fd_task_grants FROM resources WHERE environment = ?1 AND id = ?2",
+                params![environment, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(existing) = existing else {
             return Err(AppError::BadRequest("resource not found"));
+        };
+        let mut grants: Vec<&str> = existing
+            .split(',')
+            .map(str::trim)
+            .filter(|grant| !grant.is_empty())
+            .collect();
+        if !grants.contains(&task_id) {
+            grants.push(task_id);
         }
+        transaction.execute(
+            "UPDATE resources SET fd_task_grants = ?3 WHERE environment = ?1 AND id = ?2",
+            params![environment, id, grants.join(",")],
+        )?;
         transaction.commit()?;
         Self::load(&conn, environment)?
             .resources
@@ -666,6 +681,22 @@ mod tests {
         assert!(!state
             .resource_access("主环境", sensitive.id, "#43")
             .unwrap());
+        let second = state.grant_resource("主环境", sensitive.id, "#43").unwrap();
+        assert_eq!(second.fd_task_grants, "#42,#43");
+        assert!(state
+            .resource_access("主环境", sensitive.id, "#42")
+            .unwrap());
+        assert!(state
+            .resource_access("主环境", sensitive.id, "#43")
+            .unwrap());
+        assert!(!state
+            .resource_access("主环境", sensitive.id, "#44")
+            .unwrap());
+        let deduped = state.grant_resource("主环境", sensitive.id, "#42").unwrap();
+        assert_eq!(deduped.fd_task_grants, "#42,#43");
+        assert!(state
+            .grant_resource("主环境", sensitive.id, "#45,#46")
+            .is_err());
         assert!(state.grant_resource("主环境", 999, "#42").is_err());
         assert!(state.grant_resource("主环境", sensitive.id, "").is_err());
         assert!(state.resource_access("主环境", 999, "#42").is_err());
