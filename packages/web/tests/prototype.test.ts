@@ -358,7 +358,7 @@ describe('prototype-aligned shell', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('已创建：redis-cache')
     await wrapper.get('[data-test="view-environments"] aside button').trigger('click')
-    await wrapper.get('[data-test="action-cancel"]').trigger('click')
+    expect(wrapper.find('[data-test="action-dialog"]').exists()).toBe(false)
     await wrapper.get('[data-test="rescan-agents"]').trigger('click')
     await wrapper.get('[data-test="sync-config"]').trigger('click')
     await flushPromises()

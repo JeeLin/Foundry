@@ -5,10 +5,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +16,6 @@ const COOKIE_NAME: &str = "foundry_session";
 #[derive(Clone)]
 pub struct AppState {
     conn: Arc<Mutex<Connection>>,
-    sessions: Arc<Mutex<HashMap<String, String>>>,
 }
 
 #[derive(Debug)]
@@ -80,6 +78,13 @@ fn hash_password(password: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(password.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+fn unix_seconds() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as i64,
+        Err(_) => 0,
+    }
 }
 
 fn random_token() -> String {
@@ -186,7 +191,6 @@ impl AppState {
         initialize(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -196,7 +200,6 @@ impl AppState {
         initialize(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -221,14 +224,22 @@ impl AppState {
     }
 
     fn session_valid(&self, token: Option<String>) -> bool {
-        match token {
-            Some(token) => self
-                .sessions
-                .lock()
-                .map(|sessions| sessions.contains_key(&token))
-                .unwrap_or(false),
-            None => false,
-        }
+        let Some(token) = token else {
+            return false;
+        };
+        let conn = match self.conn.lock() {
+            Ok(conn) => conn,
+            Err(_) => return false,
+        };
+        let found: Option<u8> = conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE token = ?1",
+                params![token],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        found.is_some()
     }
 
     pub fn state(&self, headers: &HeaderMap) -> Result<AuthStateResponse, AppError> {
@@ -271,11 +282,14 @@ impl AppState {
             return Err(AppError::BadRequest("invalid password"));
         }
         let token = random_token();
-        let mut sessions = self
-            .sessions
+        let conn = self
+            .conn
             .lock()
             .map_err(|error| AppError::Internal(error.to_string()))?;
-        sessions.insert(token.clone(), "admin".to_string());
+        conn.execute(
+            "INSERT OR REPLACE INTO sessions (token, created_at) VALUES (?1, ?2)",
+            params![token, unix_seconds()],
+        )?;
         Ok((set_cookie(&token)?, Json(OkResponse { ok: true })))
     }
 
@@ -300,11 +314,11 @@ impl AppState {
 
     pub fn logout(&self, headers: &HeaderMap) -> Result<HeaderMap, AppError> {
         if let Some(token) = cookie_value(headers, COOKIE_NAME) {
-            let mut sessions = self
-                .sessions
+            let conn = self
+                .conn
                 .lock()
                 .map_err(|error| AppError::Internal(error.to_string()))?;
-            sessions.remove(&token);
+            conn.execute("DELETE FROM sessions WHERE token = ?1", params![token])?;
         }
         let mut response_headers = set_cookie("")?;
         response_headers.insert(
@@ -526,6 +540,47 @@ mod tests {
             .unwrap();
         assert_eq!(hash, "legacy");
         drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn login_sessions_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("foundry-session-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("foundry.db");
+        let state = AppState::open(&path).unwrap();
+        let _setup = state
+            .setup(PasswordRequest {
+                password: "foundry2026".to_string(),
+                confirm: "foundry2026".to_string(),
+            })
+            .unwrap();
+        let (login_headers, _) = state
+            .login(PasswordRequest {
+                password: "foundry2026".to_string(),
+                confirm: String::new(),
+            })
+            .unwrap();
+        let cookie = login_headers
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(state.state(&headers(&cookie)).unwrap().authenticated);
+        drop(state);
+
+        let reopened = AppState::open(&path).unwrap();
+        assert!(reopened.state(&headers(&cookie)).unwrap().authenticated);
+        reopened.logout(&headers(&cookie)).unwrap();
+        assert!(!reopened.state(&headers(&cookie)).unwrap().authenticated);
+        drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

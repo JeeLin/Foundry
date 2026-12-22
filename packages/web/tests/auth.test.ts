@@ -14,6 +14,7 @@ describe('auth scenes', () => {
     const wrapper = mount(App)
     await flushPromises()
     expect(wrapper.find('[data-scene="setup-password"]').exists()).toBe(true)
+    expect(wrapper.find('[data-scene="setup-password"] .message').exists()).toBe(false)
   })
 
   it('shows login page when auth state request fails', async () => {
@@ -21,6 +22,7 @@ describe('auth scenes', () => {
     const wrapper = mount(App)
     await flushPromises()
     expect(wrapper.find('[data-scene="login"]').exists()).toBe(true)
+    expect(wrapper.find('[data-scene="login"] .message').exists()).toBe(false)
   })
 
   it('shows validation errors during setup', async () => {

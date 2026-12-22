@@ -439,12 +439,6 @@ function sendSshKey(key: string): void {
   message.value = `已发送按键：${key}`
 }
 
-function openAction(title: string, note: string): void {
-  actionTitle.value = title
-  actionNote.value = note
-  actionOpen.value = true
-}
-
 function closeAction(): void {
   actionOpen.value = false
 }
@@ -880,7 +874,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <input v-model="password" type="password" data-test="login-password" placeholder="密码" />
       <button class="primary" data-test="login-submit" @click="submitLogin">登录</button>
       <p class="hint">未设置密码时会自动进入首次启动引导。会话过期不会回到这里。</p>
-      <p class="message">{{ message }}</p>
+      <p v-if="message" class="message">{{ message }}</p>
     </div>
   </section>
 
@@ -895,7 +889,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <label>确认密码</label>
       <input v-model="confirm" type="password" data-test="setup-confirm" placeholder="确认密码" />
       <button class="primary" data-test="setup-submit" @click="submitSetup">设置并继续</button>
-      <p class="message">{{ message }}</p>
+      <p v-if="message" class="message">{{ message }}</p>
     </div>
   </section>
 
@@ -1061,7 +1055,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="env-page">
           <aside class="env-list">
             <div class="rail-sec">环境</div>
-            <button v-for="env in environments" :key="env.name" class="env-card" :class="{ on: env.name === environments[0].name }" @click="openAction('查看环境', env.name)"><span class="t"><span class="dot" :class="env.status === '在线' ? 'on' : 'off'"></span>{{ env.name }}</span><span class="d">{{ env.nodes }} 节点 · {{ env.agents }} Agent · {{ env.resourcesCount }} 资源</span><span class="v">{{ env.config }}</span></button>
+            <button v-for="env in environments" :key="env.name" class="env-card" :class="{ on: env.name === environments[0].name }" @click="show('environments')"><span class="t"><span class="dot" :class="env.status === '在线' ? 'on' : 'off'"></span>{{ env.name }}</span><span class="d">{{ env.nodes }} 节点 · {{ env.agents }} Agent · {{ env.resourcesCount }} 资源</span><span class="v">{{ env.config }}</span></button>
           </aside>
           <div class="env-detail">
             <div class="panel env-section"><h3>从这里开始</h3><p>项目必须选择环境；当前不支持没有环境的项目。按顺序完成四步，环境就能承接项目任务。</p><div class="setup-steps"><div class="setup-step done"><div class="step-n">01 · 已完成</div><div class="step-t">创建环境</div><div class="step-d">当前：{{ currentEnvironment()?.name ?? '未创建' }}</div></div><div class="setup-step current"><div class="step-n">02 · 下一步</div><div class="step-t">接入节点</div><div class="step-d">生成准入令牌，节点主动外联</div></div><div class="setup-step"><div class="step-n">03 · 待配置</div><div class="step-t">登记资源 / MCP</div><div class="step-d">SSH / SQL / Redis / S3 / Files</div></div><div class="setup-step"><div class="step-n">04 · 待同步</div><div class="step-t">同步环境配置</div><div class="step-d">模型提供商 · 技能 · 规则 · 上下文</div></div></div><div class="env-toc"><button data-test="toc-agents" @click="message = '已定位到 Agent 可用性'">查看 Agent</button><button @click="initToken">去接入节点</button><button @click="openForm('resource')">去登记资源</button><button @click="syncConfig">去同步配置</button><button @click="show('registry')">查看 Agent 注册表</button></div></div>
