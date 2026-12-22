@@ -28,6 +28,12 @@ pub struct ProjectTask {
     pub status: String,
     pub meta: String,
     pub why: String,
+    pub fd_step: String,
+    pub fd_review: String,
+    pub fd_bugs: String,
+    pub fd_report: String,
+    pub fd_git_ref: String,
+    pub fd_events: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -110,9 +116,21 @@ fn seed_projects(conn: &Connection) -> Result<(), AppError> {
             ),
         ];
         for (id, title, status, meta, why) in seed {
+            let (step, review, bugs, report, git_ref, events) = if id == "#42" {
+                (
+                    "步骤3 开发",
+                    "第1轮",
+                    "1（🔴 迁移幂等）",
+                    ".mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md",
+                    "77b78ad",
+                    "审批 · 等待决定",
+                )
+            } else {
+                ("", "", "", "", "", "")
+            };
             conn.execute(
-                "INSERT INTO project_tasks (id, title, status, meta, why) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, title, status, meta, why],
+                "INSERT INTO project_tasks (id, title, status, meta, why, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, title, status, meta, why, step, review, bugs, report, git_ref, events],
             )?;
         }
     }
@@ -177,8 +195,9 @@ impl ProjectState {
             pending_acceptance: query_count("待验收")?,
             recent_failed: query_count("失败")?,
         };
-        let mut stmt =
-            conn.prepare("SELECT id, title, status, meta, why FROM project_tasks ORDER BY rowid")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, status, meta, why, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events FROM project_tasks ORDER BY rowid",
+        )?;
         let tasks = stmt
             .query_map([], |row| {
                 Ok(ProjectTask {
@@ -187,6 +206,12 @@ impl ProjectState {
                     status: row.get(2)?,
                     meta: row.get(3)?,
                     why: row.get(4)?,
+                    fd_step: row.get(5)?,
+                    fd_review: row.get(6)?,
+                    fd_bugs: row.get(7)?,
+                    fd_report: row.get(8)?,
+                    fd_git_ref: row.get(9)?,
+                    fd_events: row.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -318,6 +343,17 @@ mod tests {
         assert_eq!(overview.stats.pending_acceptance, 1);
         assert_eq!(overview.stats.recent_failed, 1);
         assert_eq!(overview.tasks.len(), 6);
+        let task = overview
+            .tasks
+            .iter()
+            .find(|task| task.id == "#42")
+            .unwrap();
+        assert_eq!(task.fd_step, "步骤3 开发");
+        assert_eq!(task.fd_review, "第1轮");
+        assert_eq!(task.fd_bugs, "1（🔴 迁移幂等）");
+        assert_eq!(task.fd_report, ".mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md");
+        assert_eq!(task.fd_git_ref, "77b78ad");
+        assert_eq!(task.fd_events, "审批 · 等待决定");
         let created = state
             .create(ProjectCreateRequest {
                 name: "Docs".to_string(),

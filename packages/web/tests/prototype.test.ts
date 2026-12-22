@@ -17,7 +17,7 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { method?: string }) => {
     if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
     if (url === '/api/projects' && init?.method === 'POST') return json({ name: '新项目', environment: '主环境', archived: false })
-    if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 }, tasks: [{ id: '#42', title: '迁移脚本 schema 冲突', status: '失败', meta: '残留 worktree', why: '残留 worktree 导致旧 schema' }] })
+    if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 }, tasks: [{ id: '#42', title: '迁移脚本 schema 冲突', status: '失败', meta: '残留 worktree', why: '残留 worktree 导致旧 schema', fd_step: '步骤3 开发', fd_review: '第1轮', fd_bugs: '1（🔴 迁移幂等）', fd_report: '.mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md', fd_git_ref: '77b78ad', fd_events: '审批 · 等待决定' }] })
     if (url.startsWith('/api/projects/')) return json({ ok: true })
     return json({ ok: true })
   }))
@@ -115,6 +115,8 @@ describe('prototype-aligned shell', () => {
     expect(wrapper.text()).toContain('新任务')
     await wrapper.get('[data-test="task-card"]').trigger('click')
     expect(wrapper.find('[data-test="view-task"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="task-context"]').text()).toContain('mdflow · 步骤3 开发 · 第1轮 · Bugs 1（🔴 迁移幂等） · git 77b78ad')
+    expect(wrapper.find('[data-test="task-events"]').text()).toContain('审批 · 等待决定')
     await wrapper.get('[data-test="view-task"] button').trigger('click')
     await wrapper.get('[data-test="rail-projects"]').trigger('click')
     await wrapper.get('[data-test="archive-project"]').trigger('click')

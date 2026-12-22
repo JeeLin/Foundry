@@ -28,7 +28,7 @@ type Environment = {
 type Scene = 'auth' | 'setup-password' | 'guide' | 'app'
 type AdmissionToken = { token: string; revoked: boolean; used: boolean }
 type Project = { name: string; environment: string; archived: boolean }
-type ProjectTask = { id: string; title: string; status: string; meta: string; why: string }
+type ProjectTask = { id: string; title: string; status: string; meta: string; why: string; fd_step?: string; fd_review?: string; fd_bugs?: string; fd_report?: string; fd_git_ref?: string; fd_events?: string }
 type NoticeContext = { step: string; review: string; bugs: string; report: string; gitRef: string }
 type Notice = { kind: string; title: string; meta: string; context: NoticeContext; taskId: string }
 type ProjectOverview = {
@@ -882,7 +882,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
       <template v-else-if="view === 'task'">
         <div class="page-head" data-test="view-task"><h2>{{ activeTask ? `任务 ${activeTask.id} · ${activeTask.title}` : '任务详情' }}</h2><span>项目 Foundry Core · 环境 主环境 · 配置 v12</span><span class="sp"></span><button data-test="close-task" @click="show('projects')">关闭抽屉</button></div>
-        <div class="panel"><p>状态：{{ activeTask?.status ?? '失败' }}</p><p>约束：{{ activeTask?.meta ?? '仅 mac-mini · dsh' }}</p><p>验收：迁移幂等；测试全绿；写回失败原因</p><h3>时间线 / 因果链</h3><p>执行 #1 失败 · schema conflict</p><p>执行 #2 失败 · 同因：{{ activeTask?.why ?? '残留 worktree' }}</p><p>唯一操作面：换节点重派 / 改任务再跑 / 打开执行现场</p></div>
+        <div class="panel" data-test="task-context"><p>状态：{{ activeTask?.status ?? '失败' }}</p><p>约束：{{ activeTask?.meta ?? '仅 mac-mini · dsh' }}</p><p>验收：迁移幂等；测试全绿；写回失败原因</p><p v-if="activeTask?.fd_step">mdflow · {{ activeTask.fd_step }} · {{ activeTask.fd_review }} · Bugs {{ activeTask.fd_bugs }} · git {{ activeTask.fd_git_ref }}</p><p v-if="activeTask?.fd_report">报告 {{ activeTask.fd_report }}</p><h3>时间线 / 因果链</h3><p v-if="activeTask?.fd_events" data-test="task-events">{{ activeTask.fd_events }}</p><p>执行 #1 失败 · schema conflict</p><p>执行 #2 失败 · 同因：{{ activeTask?.why ?? '残留 worktree' }}</p><p>唯一操作面：换节点重派 / 改任务再跑 / 打开执行现场</p></div>
       </template>
 
       <template v-else-if="view === 'environments'">

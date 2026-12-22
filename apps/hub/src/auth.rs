@@ -139,7 +139,27 @@ pub fn initialize(conn: &mut Connection) -> Result<(), AppError> {
         "CREATE TABLE IF NOT EXISTS project_tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '')",
         [],
     )?;
-    conn.pragma_update(None, "user_version", 2)?;
+    for column in [
+        "fd_step",
+        "fd_review",
+        "fd_bugs",
+        "fd_report",
+        "fd_git_ref",
+        "fd_events",
+    ] {
+        conn.execute(
+            &format!("ALTER TABLE project_tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"),
+            [],
+        )
+        .or_else(|error| {
+            if error.to_string().contains("duplicate column name") {
+                Ok(0)
+            } else {
+                Err(error)
+            }
+        })?;
+    }
+    conn.pragma_update(None, "user_version", 3)?;
     Ok(())
 }
 
@@ -454,7 +474,25 @@ mod tests {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
+        for column in [
+            "fd_step",
+            "fd_review",
+            "fd_bugs",
+            "fd_report",
+            "fd_git_ref",
+            "fd_events",
+        ] {
+            let found: Option<u8> = conn
+                .query_row(
+                    &format!("SELECT 1 FROM pragma_table_info('project_tasks') WHERE name = ?1"),
+                    params![column],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert!(found.is_some(), "missing column {column}");
+        }
         let hash: String = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'password_hash'",
