@@ -142,11 +142,8 @@ function noticeContextText(context: NoticeContext): string {
 
 function openNoticeTask(notice: Notice): void {
   const task = tasks.value.find((item) => item.id === notice.taskId)
-  if (task) {
-    openTask(task)
-    return
-  }
-  show('task')
+    ?? { id: notice.taskId, title: notice.title, status: '待办', meta: notice.meta, why: notice.context.step }
+  openTask(task)
 }
 
 const activePane = computed(() => panes.value.find((pane) => pane.id === activePaneId.value) ?? panes.value[0])

@@ -326,7 +326,7 @@ describe('api projection fallbacks', () => {
         taskId: '#61',
         context: { step: '步骤4d 功能验收', review: '第1轮', bugs: '0', report: '.mdflow/milestones/v0.1.6-reports/round1/step4d-acceptance.md', gitRef: 'f479f0e' },
       },
-      { id: 2, kind: '失败', title: '节点更新失败', meta: '家庭实验室 · 系统', read: false },
+      { id: 2, kind: '审批', title: '任务 #99 需要审批', meta: '家庭实验室 · 敏感资源授权', read: false, taskId: '#99' },
     ]
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
@@ -343,7 +343,7 @@ describe('api projection fallbacks', () => {
     expect(wrapper.find('[data-test="view-task"]').text()).toContain('任务 #61')
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
     await wrapper.findAll('[data-test="notice-open"]')[1].trigger('click')
-    expect(wrapper.find('[data-test="view-task"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="view-task"]').text()).toContain('任务 #99 · 任务 #99 需要审批')
   })
 
   it('keeps prototype data when runtime APIs are unavailable', async () => {
