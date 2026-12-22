@@ -66,6 +66,7 @@ describe('App shell', () => {
     await wrapper.get('[data-test="simulate-expired"]').trigger('click')
     await wrapper.get('[data-test="renew-password"]').setValue('foundry2026')
     await wrapper.get('[data-test="renew-submit"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(false)
     await wrapper.get('[data-test="rail-more"]').trigger('click')
     await wrapper.get('[data-test="more-logout"]').trigger('click')

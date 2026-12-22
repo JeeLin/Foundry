@@ -1,6 +1,38 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
+  addRegistryBin,
+  addResource,
+  archiveProject as archiveProjectApi,
+  copyEnvironment as copyEnvironmentApi,
+  copyEnvironmentConfig,
+  createEnvironment as createEnvironmentApi,
+  createProject as createProjectApi,
+  createSession as createSessionApi,
+  createToken as createTokenApi,
+  decideTask as decideTaskApi,
+  getAuthState,
+  grantResource as grantResourceApi,
+  loadRuntimeData,
+  logout as logoutApi,
+  postAuth,
+  readAllNotifications,
+  requestRegistryScan,
+  resourceAccess,
+  resumeSession as resumeSessionApi,
+  revokeToken as revokeTokenApi,
+  syncEnvironment,
+  updateResource as updateResourceApi,
+  type AdmissionToken,
+  type Environment,
+  type Project,
+  type ProjectOverview,
+  type ProjectTask,
+  type Resource,
+  type RuntimeRegistry,
+  type RuntimeSession,
+} from './api'
+import {
   isSupportedView,
   pageRoutes,
   routeForCommand,
@@ -9,35 +41,10 @@ import {
   type ViewName,
 } from './model'
 
-type AuthState = { needs_setup: boolean; authenticated: boolean }
-type RequestOptions = { method?: string; headers?: Record<string, string>; body?: string }
-type Resource = { id: number; name: string; address: string; mcp: boolean; mode: string; fd_sensitive?: boolean; fd_task_grants?: string; kind?: string }
-type ConfigItem = { name: string; value: string; secret: boolean }
-type AgentConfig = { providers: ConfigItem[]; skills: ConfigItem[]; rules: ConfigItem[]; context: ConfigItem[] }
-type Environment = {
-  name: string
-  resources: Resource[]
-  config: AgentConfig
-  config_version: number
-  sync_status: string
-  synced_at: number
-  next_resource_id: number
-  nodes: string[]
-  agents: string[]
-  status?: string
-  resourcesCount?: number
-}
 type Scene = 'auth' | 'setup-password' | 'guide' | 'app'
-type AdmissionToken = { token: string; revoked: boolean; used: boolean }
-type Project = { name: string; environment: string; archived: boolean }
-type ProjectTask = { id: string; title: string; status: string; meta: string; why: string; fd_step?: string; fd_review?: string; fd_bugs?: string; fd_report?: string; fd_git_ref?: string; fd_events?: string }
+type AuthState = { needs_setup: boolean; authenticated: boolean }
 type NoticeContext = { step: string; review: string; bugs: string; report: string; gitRef: string }
 type Notice = { kind: string; title: string; meta: string; context: NoticeContext; taskId: string }
-type ProjectOverview = {
-  projects: Project[]
-  stats: { running: number; pending_decision: number; pending_acceptance: number; recent_failed: number }
-  tasks: ProjectTask[]
-}
 type AgentSession = { title: string; context: string; agent: string; updated: string; node: string; kind?: string }
 type Pane = { id: number; tabs: AgentSession[]; active: number }
 
@@ -61,8 +68,8 @@ const renewPassword = ref('')
 const contextExpanded = ref(false)
 const runtimeLoaded = ref(false)
 const runtimeNodes = ref<Array<{ name: string; status: string; agents: Array<{ name: string; status: string }> }>>([])
-const runtimeSessions = ref<Array<{ id: string; title: string; cwd: string }>>([])
-const runtimeRegistry = ref<Array<{ id: string; name: string; version: string; authMethods: string[] }>>([])
+const runtimeSessions = ref<RuntimeSession[]>([])
+const runtimeRegistry = ref<RuntimeRegistry[]>([])
 const runtimeNotifications = ref<Array<{ kind: string; title: string; meta: string; read: boolean; context?: Partial<NoticeContext>; taskId?: string }>>([])
 const runtimeAudit = ref<Array<{ object: string; action: string; source: string; result: string }>>([])
 const runtimeEnvironments = ref<Environment[]>([])
@@ -151,12 +158,7 @@ function openNoticeTask(notice: Notice): void {
 }
 
 async function submitTaskDecision(notice: Notice, decision: string): Promise<void> {
-  const result = await requestJson(`/api/tasks/${encodeURIComponent(notice.taskId)}/decision`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ decision, reason: notice.title }),
-  })
-  if (!result) return
+  if (!await callApi(() => decideTaskApi(currentEnvironment()?.name || environments[0].name, notice.taskId, decision, notice.title))) return
   message.value = `任务 ${notice.taskId} ${decision}已记录`
   await loadRuntime()
 }
@@ -196,82 +198,61 @@ function closeCommand(): void {
 }
 
 async function loadAuth(): Promise<void> {
-  const response = await fetch('/api/auth/state')
-  if (!response.ok) {
+  try {
+    const state = await getAuthState()
+    authState.needs_setup = state.needs_setup
+    authState.authenticated = state.authenticated
+    if (state.needs_setup) scene.value = 'setup-password'
+    else if (!state.authenticated) scene.value = 'auth'
+    else scene.value = 'app'
+  } catch {
     scene.value = 'auth'
-    return
   }
-  const state = (await response.json()) as AuthState
-  authState.needs_setup = state.needs_setup
-  authState.authenticated = state.authenticated
-  if (state.needs_setup) scene.value = 'setup-password'
-  else if (!state.authenticated) scene.value = 'auth'
-  else scene.value = 'app'
 }
 
 async function loadRuntime(): Promise<void> {
-  const paths = [
-    '/api/nodes',
-    '/api/sessions',
-    '/api/registry',
-    '/api/nodes/tokens',
-    '/api/notifications',
-    '/api/audit',
-    '/api/environments',
-    '/api/projects',
-  ]
-  const results = await Promise.all(paths.map(async (url) => {
-    try {
-      const response = await fetch(url)
-      if (!response.ok) return null
-      return await response.json()
-    } catch {
-      return null
+  try {
+    const data = await loadRuntimeData()
+    if (Array.isArray(data.nodes)) runtimeNodes.value = data.nodes
+    if (Array.isArray(data.tokens)) runtimeTokens.value = data.tokens
+    if (Array.isArray(data.registry)) runtimeRegistry.value = data.registry
+    if (Array.isArray(data.notifications)) runtimeNotifications.value = data.notifications
+    if (Array.isArray(data.audit)) runtimeAudit.value = data.audit
+    if (Array.isArray(data.environments) && data.environments.length > 0) runtimeEnvironments.value = data.environments
+    if (data.projects && typeof data.projects === 'object') {
+      if (Array.isArray(data.projects.projects)) runtimeProjects.value = data.projects.projects
+      if (data.projects.stats && typeof data.projects.stats === 'object') runtimeProjectStats.value = data.projects.stats
+      if (Array.isArray(data.projects.tasks)) runtimeTasks.value = data.projects.tasks
     }
-  }))
-  const [nodes, apiSessions, registry, apiTokens, notifications, audit, apiEnvironments, apiProjects] = results
-  if (!nodes || !apiSessions || !registry || !apiTokens || !notifications || !audit || !apiEnvironments || !apiProjects) return
-  if (Array.isArray(nodes)) runtimeNodes.value = nodes as typeof runtimeNodes.value
-  if (Array.isArray(apiTokens)) runtimeTokens.value = apiTokens as AdmissionToken[]
-  if (Array.isArray(registry)) runtimeRegistry.value = registry as typeof runtimeRegistry.value
-  if (Array.isArray(notifications)) runtimeNotifications.value = notifications as typeof runtimeNotifications.value
-  if (Array.isArray(audit)) runtimeAudit.value = audit as typeof runtimeAudit.value
-  if (Array.isArray(apiEnvironments) && apiEnvironments.length > 0) runtimeEnvironments.value = apiEnvironments as Environment[]
-  if (apiProjects && typeof apiProjects === 'object') {
-    const overview = apiProjects as ProjectOverview
-    if (Array.isArray(overview.projects)) runtimeProjects.value = overview.projects
-    if (overview.stats) runtimeProjectStats.value = overview.stats
-    if (Array.isArray(overview.tasks)) runtimeTasks.value = overview.tasks
+    if (Array.isArray(data.sessions)) runtimeSessions.value = data.sessions
+    if (Array.isArray(data.sessions) && data.sessions.length > 0) {
+      sessions.value = data.sessions.map((item) => ({
+        title: item.title,
+        context: item.cwd || 'ACP 会话',
+        agent: item.fd_agent || '自动选择',
+        updated: '刚刚',
+        node: item.fd_node || '未知节点',
+      }))
+    }
+    runtimeLoaded.value = true
+  } catch {
+    return
   }
-  if (Array.isArray(apiSessions)) runtimeSessions.value = apiSessions as typeof runtimeSessions.value
-  if (apiSessions.length > 0) {
-    sessions.value = (apiSessions as Array<{ title: string; cwd: string; fd_agent?: string; fd_node?: string }>).map((item) => ({
-      title: item.title,
-      context: item.cwd || 'ACP 会话',
-      agent: item.fd_agent || '自动选择',
-      updated: '刚刚',
-      node: item.fd_node || '未知节点',
-    }))
-  }
-  runtimeLoaded.value = true
 }
 
-async function postAuth(path: string, value: string, confirmValue = ''): Promise<boolean> {
-  const response = await fetch(path, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ password: value, confirm: confirmValue }),
-  })
-  if (!response.ok) {
+async function callAuth(path: '/api/auth/login' | '/api/auth/setup' | '/api/auth/renew', value: string, confirmValue = ''): Promise<boolean> {
+  try {
+    await postAuth(path, value, confirmValue)
+    return true
+  } catch {
     message.value = '操作失败，请检查密码'
     return false
   }
-  return true
 }
 
 async function submitLogin(): Promise<void> {
   message.value = ''
-  if (!await postAuth('/api/auth/login', password.value)) return
+  if (!await callAuth('/api/auth/login', password.value)) return
   authState.authenticated = true
   scene.value = 'app'
 }
@@ -283,7 +264,7 @@ async function submitSetup(): Promise<void> {
     return
   }
   message.value = ''
-  if (!await postAuth('/api/auth/setup', password.value, confirm.value)) return
+  if (!await callAuth('/api/auth/setup', password.value, confirm.value)) return
   scene.value = 'guide'
   setupStep.value = 0
 }
@@ -345,13 +326,14 @@ function currentEnvironment(): Environment | undefined {
   return runtimeEnvironments.value[0]
 }
 
-async function requestJson(path: string, init?: RequestOptions): Promise<unknown> {
-  const response = await fetch(path, init)
-  if (!response.ok) {
-    message.value = `操作失败：${response.status}`
+async function callApi<T>(call: () => Promise<T | null>): Promise<T | null> {
+  try {
+    return await call()
+  } catch (error) {
+    const status = typeof error === 'object' && error && 'status' in error ? error.status : 0
+    message.value = `操作失败：${status}`
     return null
   }
-  return response.json()
 }
 
 function syncRuntimeEnvironment(environment: unknown): void {
@@ -369,11 +351,7 @@ async function submitForm(): Promise<void> {
     return
   }
   if (activeForm.value === 'project') {
-    const result = await requestJson('/api/projects', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name, environment: currentEnvironment()?.name ?? runtimeEnvironments.value[0]?.name ?? '' }),
-    })
+    const result = await callApi(() => createProjectApi(name, currentEnvironment()?.name ?? runtimeEnvironments.value[0]?.name ?? ''))
     if (!result) return
     const project = result as Project
     runtimeProjects.value = [...runtimeProjects.value, project]
@@ -381,12 +359,16 @@ async function submitForm(): Promise<void> {
     message.value = `已创建：${name}`
     return
   }
+  if (activeForm.value === 'bin') {
+    const result = await callApi(() => addRegistryBin(name))
+    if (!result) return
+    await loadRuntime()
+    closeForm()
+    message.value = `已登记 bin：${name}`
+    return
+  }
   if (activeForm.value === 'environment') {
-    const result = await requestJson('/api/environments', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name }),
-    })
+    const result = await callApi(() => createEnvironmentApi(name))
     if (!result) return
     syncRuntimeEnvironment(result)
     closeForm()
@@ -397,11 +379,7 @@ async function submitForm(): Promise<void> {
     const environment = currentEnvironment()
     const source = environment?.name ?? environments[0].name
     const payload = { ...resourceForm, name: resourceForm.name || name }
-    const result = await requestJson(`/api/environments/${encodeURIComponent(source)}/resources`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const result = await callApi(() => addResource(source, payload))
     if (!result) return
     await loadRuntime()
     closeForm()
@@ -410,6 +388,11 @@ async function submitForm(): Promise<void> {
   }
   if (activeForm.value === 'session' || activeForm.value === 'tab') {
     const environment = formData.environment || currentEnvironment()?.name || runtimeEnvironments.value[0]?.name || '主环境'
+    if (activeForm.value === 'session' && runtimeLoaded.value && runtimeNodes.value.length > 0) {
+      const result = await callApi(() => createSessionApi(name, runtimeNodes.value[0]?.name ?? 'devbox', formData.agent === '自动选择' ? '' : formData.agent))
+      if (!result) return
+      await loadRuntime()
+    }
     const session: AgentSession = {
       title: name,
       context: `Foundry Core · ${environment}`,
@@ -430,7 +413,7 @@ async function submitForm(): Promise<void> {
 }
 
 async function scanRegistry(): Promise<void> {
-  const result = await requestJson('/api/registry/scan', { method: 'POST' })
+  const result = await callApi(() => requestRegistryScan())
   if (!result) return
   message.value = 'Registry 重新扫描已触发'
 }
@@ -488,11 +471,7 @@ async function copyEnvironment(): Promise<void> {
     message.value = '请输入新环境名称'
     return
   }
-  const result = await requestJson(`/api/environments/${encodeURIComponent(source)}/copy`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ name }),
-  })
+  const result = await callApi(() => copyEnvironmentApi(source, name))
   closeAction()
   if (!result) return
   syncRuntimeEnvironment(result)
@@ -505,27 +484,21 @@ async function syncConfig(): Promise<void> {
     message.value = '请先创建环境'
     return
   }
-  const result = await requestJson(`/api/environments/${encodeURIComponent(environment.name)}/sync`, {
-    method: 'POST',
-  })
+  const result = await callApi(() => syncEnvironment(environment.name))
   if (!result) return
   syncRuntimeEnvironment(result)
   message.value = `配置已同步：${(result as Environment)?.name ?? environment.name}`
 }
 
 async function initToken(): Promise<void> {
-  const result = await requestJson('/api/nodes/tokens', { method: 'POST' })
+  const result = await callApi(() => createTokenApi())
   if (!result) return
   runtimeTokens.value = [result as AdmissionToken]
   message.value = '已初始化新令牌，旧令牌已失效'
 }
 
 async function revokeToken(token: string): Promise<void> {
-  const result = await requestJson('/api/nodes/tokens/revoke', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ token }),
-  })
+  const result = await callApi(() => revokeTokenApi(token))
   if (!result) return
   runtimeTokens.value = []
   await loadRuntime()
@@ -534,11 +507,7 @@ async function revokeToken(token: string): Promise<void> {
 
 async function copyConfig(source: string): Promise<void> {
   const environment = currentEnvironment() ?? { name: environments[0].name } as Environment
-  const result = await requestJson(`/api/environments/${encodeURIComponent(environment.name)}/copy-config`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ source }),
-  })
+  const result = await callApi(() => copyEnvironmentConfig(environment.name, source))
   closeAction()
   if (!result) return
   syncRuntimeEnvironment(result)
@@ -555,6 +524,14 @@ function openConfigCopy(): void {
 }
 
 function openSession(session: AgentSession, newPane = false): void {
+  if (runtimeLoaded.value) {
+    const matched = runtimeSessions.value.find((item) => item.id === session.title || item.title === session.title)
+    if (matched) {
+      void callApi(() => resumeSessionApi(matched.id, session.node, session.agent)).then((result) => {
+        if (result) message.value = `已恢复会话：${session.title}`
+      })
+    }
+  }
   if (newPane) addPane()
   const pane = activePane.value
   const index = pane.tabs.findIndex((tab) => tab.title === session.title)
@@ -643,6 +620,7 @@ function railMenuItems(): Array<{ key: string; label: string }> {
     { key: 'toggle-mcp', label: '切换作为 MCP' },
     { key: 'toggle-mode', label: '切换 MCP 模式' },
     { key: 'view-grants', label: '查看授权' },
+    { key: 'grant-resource', label: '登记任务授权' },
     { key: 'remove-resource', label: '从环境移除' },
   ]
   if (menu.type === 'project-root') return [{ key: 'new-project', label: '新建项目' }, { key: 'open-projects', label: '打开项目看板' }]
@@ -676,11 +654,7 @@ async function runRailMenuAction(key: string): Promise<void> {
   }
   if (key === 'clone-resource') {
     const payload = { ...resourceForm, name: `${menu.resource!.name} 副本`, address: menu.resource!.address, kind: menu.resource!.kind ?? 'SSH', mcp: menu.resource!.mcp, mode: menu.resource!.mode, fd_sensitive: menu.resource!.fd_sensitive ?? false, fd_task_grants: menu.resource!.fd_task_grants ?? '' }
-    const result = await requestJson(`/api/environments/${encodeURIComponent(menu.environment!)}/resources/${menu.resource!.id}`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const result = await callApi(() => updateResourceApi(menu.environment!, menu.resource!.id, payload))
     if (result) {
       await loadRuntime()
       message.value = `${menu.resource!.name} clone-resource 已执行`
@@ -717,11 +691,7 @@ async function runRailMenuAction(key: string): Promise<void> {
       actionOpen.value = true
       return
     }
-    const result = await requestJson(`/api/environments/${encodeURIComponent(environment)}/resources/${resource.id}`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const result = await callApi(() => updateResourceApi(environment, resource.id, payload))
     if (result) {
       await loadRuntime()
       message.value = `已更新：${resource.name}`
@@ -733,9 +703,22 @@ async function runRailMenuAction(key: string): Promise<void> {
     return
   }
   if (resource && environment && key === 'view-grants') {
-    actionTitle.value = `查看授权 · ${resource.name}`
-    actionNote.value = `授权任务：${resource.fd_task_grants || '未授权'}`
-    actionOpen.value = true
+    const taskId = resource.fd_task_grants?.split(',')[0]?.trim() || ''
+    void callApi(() => resourceAccess(environment, resource.id, taskId)).then((access) => {
+      actionTitle.value = `查看授权 · ${resource.name}`
+      actionNote.value = access && typeof access === 'object' && 'allowed' in access
+        ? `授权任务：${taskId || '无'} · 访问：${(access as { allowed: boolean }).allowed ? '允许' : '拒绝'}`
+        : `授权任务：${resource.fd_task_grants || '未授权'}`
+      actionOpen.value = true
+    })
+    return
+  }
+  if (resource && environment && key === 'grant-resource') {
+    const result = await callApi(() => grantResourceApi(environment, resource.id, resource.fd_task_grants?.split(',')[0]?.trim() || '#42'))
+    if (result) {
+      await loadRuntime()
+      message.value = `已登记任务授权：${resource.name}`
+    }
     return
   }
   if (key === 'rename-project' && menu.project) {
@@ -823,13 +806,13 @@ function onGlobalKeydown(event: KeyboardEvent): void {
 }
 
 async function submitRenew(): Promise<void> {
-  if (!await postAuth('/api/auth/renew', renewPassword.value)) return
+  if (!await callAuth('/api/auth/renew', renewPassword.value)) return
   renewOpen.value = false
   message.value = '会话已续期'
 }
 
 async function confirmLogout(): Promise<void> {
-  await fetch('/api/auth/logout', { method: 'POST' })
+  await logoutApi()
   authState.authenticated = false
   logoutConfirmOpen.value = false
   scene.value = 'auth'
@@ -837,7 +820,7 @@ async function confirmLogout(): Promise<void> {
 
 async function markAllRead(): Promise<void> {
   if (runtimeLoaded.value) {
-    await fetch('/api/notifications/read-all', { method: 'POST' })
+    await callApi(() => readAllNotifications())
     await loadRuntime()
     return
   }
@@ -847,11 +830,7 @@ async function markAllRead(): Promise<void> {
 async function archiveProject(): Promise<void> {
   const target = projects.value[0]
   if (target) {
-    const result = await requestJson(`/api/projects/${encodeURIComponent(target.name)}/archive`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ archived: true }),
-    })
+    const result = await callApi(() => archiveProjectApi(target.name))
     if (!result) return
     await loadRuntime()
   }
@@ -1084,7 +1063,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </template>
 
       <template v-else-if="view === 'registry'">
-        <div class="page-head"><h2>Agent 注册表</h2><span>Agent Client Protocol Registry · 通用 ACP 客户端</span><span class="sp"></span><button @click="show('environments')">返回环境</button><button data-test="registry-scan" @click="scanRegistry">重新扫描</button></div>
+        <div class="page-head"><h2>Agent 注册表</h2><span>Agent Client Protocol Registry · 通用 ACP 客户端</span><span class="sp"></span><button @click="show('environments')">返回环境</button><button data-test="registry-scan" @click="scanRegistry">重新扫描</button><button data-test="registry-bin-open" @click="openForm('bin')">＋ 手填 bin</button></div>
         <div class="panel"><h3>Registry 元数据</h3><p>Foundry 只消费 id / name / version / license / icon / distribution / authMethods 等通用元数据；实际可用性由 node 启动后的 ACP initialize 握手决定。</p><table class="tbl"><thead><tr><th>Agent</th><th>版本</th><th>许可</th><th>分发</th><th>ACP 状态</th></tr></thead><tbody><tr v-for="row in runtimeRegistry" :key="row.id"><td>{{ row.name }}</td><td>{{ row.version }}</td><td>Apache-2.0</td><td>registry</td><td>{{ Array.isArray(row.authMethods) && row.authMethods.length ? '待握手' : '能用' }}</td></tr><tr v-if="runtimeRegistry.length === 0"><td>Amp</td><td>0.13.0</td><td>Apache-2.0</td><td>binary</td><td>能用</td></tr></tbody></table></div>
       </template>
 
@@ -1119,7 +1098,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </div>
     <div v-if="activeForm" class="dialog" data-test="form-dialog">
       <h3>{{ activeForm === 'session' ? '新建 Agent 会话' : activeForm === 'resource' ? `在「${formData.environment || currentEnvironment()?.name || environments[0]?.name}」中新建资源` : activeForm === 'task' ? '新建任务' : '新建' }}</h3>
-      <input v-model="formData.name" data-test="form-name" :placeholder="activeForm === 'resource' ? '资源名称' : '名称'" />
+      <input v-model="formData.name" data-test="form-name" :placeholder="activeForm === 'bin' ? 'bin 路径' : activeForm === 'resource' ? '资源名称' : '名称'" />
       <template v-if="activeForm === 'resource'">
         <input v-model="resourceForm.name" data-test="resource-name" placeholder="资源名称" />
         <input v-model="resourceForm.address" data-test="resource-address" placeholder="地址" />

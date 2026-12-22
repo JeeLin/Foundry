@@ -149,6 +149,7 @@ describe('prototype-aligned shell', () => {
     expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
     await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
     await wrapper.get('[data-test="rail-menu-view-grants"]').trigger('click')
+    await flushPromises()
     expect(wrapper.get('[data-test="action-dialog"]').text()).toContain('授权任务')
     await wrapper.get('[data-test="action-cancel"]').trigger('click')
     await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
@@ -556,10 +557,46 @@ describe('api projection fallbacks', () => {
     await wrapper.get('[data-test="registry-scan"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('Registry 重新扫描已触发')
+    await wrapper.get('[data-test="registry-bin-open"]').trigger('click')
+    await wrapper.get('[data-test="form-name"]').setValue('/usr/local/bin/amp')
+    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已登记 bin：/usr/local/bin/amp')
+
+    await wrapper.get('[data-test="add-session"]').trigger('click')
+    await wrapper.get('[data-test="form-name"]').setValue('API 新会话')
+    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已创建：API 新会话')
+
+    await wrapper.get('[data-test="rail-sessions"]').trigger('click')
+    const apiSessionRow = wrapper.findAll('[data-test="view-sessions"] tbody tr').find((row) => row.text().includes('API 会话'))
+    expect(apiSessionRow).toBeDefined()
+    await apiSessionRow?.get('[data-test="session-continue"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已恢复会话：API 会话')
+
+    const railResource = wrapper.findAll('[data-test="rail-resource"]').find((node) => node.text().includes('staging-mysql'))
+    expect(railResource).toBeDefined()
+    await railResource?.trigger('contextmenu', { clientX: 104, clientY: 214 })
+    await wrapper.get('[data-test="rail-menu-grant-resource"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已登记任务授权：staging-mysql')
   })
 })
 
 describe('api projection resilience', () => {
+  it('falls back when a runtime response is not JSON', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+      if (url === '/api/nodes') return new Response('bad', { status: 200, headers: { 'content-type': 'text/plain' } })
+      return json({ ok: true })
+    }))
+    const wrapper = await app()
+    await wrapper.get('[data-test="rail-notifications"]').trigger('click')
+    expect(wrapper.text()).toContain('任务 #61 需要审批')
+  })
+
   it('falls back when a runtime request throws', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
