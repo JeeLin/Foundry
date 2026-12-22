@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # True line-level coverage gate based on cargo-llvm-cov's text report.
 #
-# In this workspace cargo-llvm-cov 0.9.1 + Rust 1.99.0 emits summary counters
-# that disagree with its own line-level data (LF/LH gaps with no DA:0 records,
-# and duplicate build-script test binaries under --all-targets). This gate uses
-# the human-visible text report: every source line with an execution count must
-# have count > 0. Phantom summary gaps are reported, not treated as misses.
-set -u
+# cargo-llvm-cov's summary counters have been observed to disagree with its own
+# line-level data (LF/LH gaps with no DA:0 records, duplicate build-script test
+# binaries under --all-targets). This gate therefore parses the human-visible
+# text report, whose row format is `line|count|source`: every listed source line
+# must have count > 0 (100% line coverage). Summary counters are ignored.
+set -euo pipefail
 
 root="${FDHUB_COV_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
 cov_file="${TMPDIR:-/tmp}/foundry-cov-text-$$.txt"
-trap 'rm -f "$cov_file"' EXIT
+cov_log="${TMPDIR:-/tmp}/foundry-cov-log-$$.txt"
+trap 'rm -f "$cov_file" "$cov_log"' EXIT
 
-cd "$root" || exit 1
+cd "$root"
 
 # CI runs this script directly with an action-installed Rust/cargo-llvm-cov,
 # without mise. Locally, `mise run cov-gate` puts the pinned toolchain on PATH;
@@ -25,21 +26,30 @@ cargo_bin="${CARGO:-cargo}"
 # Wiping this dedicated target first makes the gate deterministic while leaving
 # the normal development build cache untouched.
 cov_target="${FDHUB_COV_TARGET_DIR:-${TMPDIR:-/tmp}/foundry-llvm-cov-target}"
+case "$cov_target" in
+  "" | "/")
+    echo "cov-gate FAIL: refusing to clean an empty or root coverage target" >&2
+    exit 2
+    ;;
+esac
+if [ "$cov_target" = "$root" ] || [ "${root#"$cov_target"/}" != "$root" ]; then
+  echo "cov-gate FAIL: refusing to clean coverage target that contains the repository: $cov_target" >&2
+  exit 2
+fi
 if [ -d "$cov_target" ]; then
   rm -rf "$cov_target"
 fi
 
-CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov clean --workspace >/dev/null 2>&1
-clean_rc=$?
-if [ "$clean_rc" -ne 0 ]; then
-  echo "cov-gate FAIL: cargo llvm-cov clean exited $clean_rc" >&2
-  exit "$clean_rc"
+if ! CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov clean --workspace >"$cov_log" 2>&1; then
+  echo "cov-gate FAIL: cargo llvm-cov clean failed; log:" >&2
+  tail -n 50 "$cov_log" >&2
+  exit 1
 fi
-CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov --workspace --all-targets --text --output-path "$cov_file" --fail-under-lines 0 >/dev/null 2>&1
-cov_rc=$?
-if [ "$cov_rc" -ne 0 ]; then
-  echo "cov-gate FAIL: cargo llvm-cov text report exited $cov_rc" >&2
-  exit "$cov_rc"
+if ! CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov --workspace --all-targets \
+  --text --output-path "$cov_file" --fail-under-lines 0 >"$cov_log" 2>&1; then
+  echo "cov-gate FAIL: cargo llvm-cov text report failed; log:" >&2
+  tail -n 50 "$cov_log" >&2
+  exit 1
 fi
 
 python3 - "$cov_file" <<'PY'
@@ -50,7 +60,9 @@ from collections import OrderedDict
 path = sys.argv[1]
 files = OrderedDict()
 current = None
-line_re = re.compile(r"^\s*(\d+)\|\s*(\d+)[^|]*\|(.*)$")
+# cargo-llvm-cov text rows are `line|count|source`; the source may itself
+# contain `|`, so only the first two columns are parsed.
+row_re = re.compile(r"^\s*(\d+)\|\s*(\d+)\|(.*)$")
 
 with open(path, encoding="utf-8", errors="replace") as fh:
     for raw in fh:
@@ -59,10 +71,10 @@ with open(path, encoding="utf-8", errors="replace") as fh:
             current = line[:-1]
             files.setdefault(current, {})
             continue
-        match = line_re.match(line)
+        match = row_re.match(line)
         if match and current is not None:
-            count = int(match.group(1))
-            ln = int(match.group(2))
+            ln = int(match.group(1))
+            count = int(match.group(2))
             files[current][ln] = max(files[current].get(ln, 0), count)
 
 uncovered = []
@@ -81,14 +93,10 @@ if total == 0:
     sys.exit(1)
 
 if uncovered:
-    print("cov-gate FAIL: uncovered lines:")
+    print(f"cov-gate FAIL: {len(uncovered)} uncovered lines ({covered}/{total} = {100.0 * covered / total:.2f}%):")
     for item in uncovered:
         print(f"  {item}")
     sys.exit(1)
 
-percent = 100.0 * covered / total
-print(
-    f"cov-gate PASS: line-level text report {covered}/{total} = {percent:.2f}% "
-    "(zero-count source lines = 0; summary counters ignored)"
-)
+print(f"cov-gate PASS: line-level text report {covered}/{total} = 100.00% (zero-count source lines = 0)")
 PY

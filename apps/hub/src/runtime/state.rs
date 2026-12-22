@@ -21,13 +21,11 @@ pub struct AdmissionToken {
 pub struct JoinRequest {
     pub token: String,
     pub node_name: String,
-    pub fingerprint: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HeartbeatRequest {
     pub node_name: String,
-    pub fingerprint: String,
     #[serde(default)]
     pub last_scan_epoch: u64,
 }
@@ -41,14 +39,12 @@ pub struct HeartbeatResponse {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AgentReportRequest {
     pub node_name: String,
-    pub fingerprint: String,
     pub agents: Vec<AgentProbe>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionReportRequest {
     pub node_name: String,
-    pub fingerprint: String,
     pub sessions: Vec<SessionSummary>,
 }
 
@@ -123,6 +119,9 @@ impl NodeRecord {
     }
 }
 
+const MAX_NOTIFICATIONS: usize = 500;
+const MAX_AUDIT: usize = 1000;
+
 #[derive(Default)]
 pub(crate) struct RuntimeInner {
     pub(crate) tokens: Vec<AdmissionToken>,
@@ -166,6 +165,9 @@ impl RuntimeState {
             at: unix_seconds(SystemTime::now()),
         };
         inner.audit.push(record);
+        if inner.audit.len() > MAX_AUDIT {
+            inner.audit.remove(0);
+        }
     }
 
     fn notify(inner: &mut RuntimeInner, kind: &str, title: &str, meta: &str) {
@@ -190,6 +192,9 @@ impl RuntimeState {
             context,
         };
         inner.notifications.push(record);
+        if inner.notifications.len() > MAX_NOTIFICATIONS {
+            inner.notifications.remove(0);
+        }
     }
 
     pub fn create_token(&self) -> Result<String, AppError> {
@@ -216,7 +221,7 @@ impl RuntimeState {
         Ok(OkResponse { ok: true })
     }
 
-    pub fn join(&self, request: JoinRequest) -> Result<OkResponse, AppError> {
+    pub fn join(&self, request: JoinRequest, fingerprint: &str) -> Result<OkResponse, AppError> {
         let mut inner = self.lock()?;
         let token = inner
             .tokens
@@ -227,42 +232,75 @@ impl RuntimeState {
             return Err(AppError::BadRequest("token unavailable"));
         }
         token.used = true;
-        let node = NodeRecord::new(request.node_name.clone(), request.fingerprint.clone());
-        inner.nodes.insert(request.fingerprint.clone(), node);
-        Self::notify(
-            &mut inner,
-            "系统",
-            &format!("节点 {} 已接入", request.node_name),
-            &format!("指纹 {}", request.fingerprint),
-        );
-        Self::record_audit(&mut inner, &request.node_name, "节点接入", "成功");
+        if let Some(node) = inner.nodes.get_mut(fingerprint) {
+            node.name = request.node_name;
+            node.last_seen = SystemTime::now();
+        } else {
+            let node = NodeRecord::new(request.node_name.clone(), fingerprint.to_string());
+            inner.nodes.insert(fingerprint.to_string(), node);
+            Self::notify(
+                &mut inner,
+                "系统",
+                &format!("节点 {} 已接入", request.node_name),
+                &format!("指纹 {fingerprint}"),
+            );
+            Self::record_audit(&mut inner, &request.node_name, "节点接入", "成功");
+        }
         Ok(OkResponse { ok: true })
     }
 
-    pub fn heartbeat(&self, request: HeartbeatRequest) -> Result<HeartbeatResponse, AppError> {
-        let mut inner = self.lock()?;
+    fn verified_node<'a>(
+        inner: &'a mut RuntimeInner,
+        fingerprint: &str,
+        node_name: &str,
+    ) -> Result<&'a mut NodeRecord, AppError> {
         let node = inner
             .nodes
-            .get_mut(&request.fingerprint)
+            .get_mut(fingerprint)
             .ok_or(AppError::BadRequest("unknown node"))?;
-        if node.name != request.node_name {
+        if node.name != node_name {
             return Err(AppError::BadRequest("node name mismatch"));
         }
         node.last_seen = SystemTime::now();
+        Ok(node)
+    }
+
+    pub fn heartbeat(
+        &self,
+        request: HeartbeatRequest,
+        fingerprint: &str,
+    ) -> Result<HeartbeatResponse, AppError> {
+        let mut inner = self.lock()?;
+        Self::verified_node(&mut inner, fingerprint, &request.node_name)?;
         Ok(HeartbeatResponse {
             ok: true,
             scan_epoch: inner.scan_epoch,
         })
     }
 
-    pub fn report_agents(&self, request: AgentReportRequest) -> Result<OkResponse, AppError> {
+    pub fn report_agents(
+        &self,
+        request: AgentReportRequest,
+        fingerprint: &str,
+    ) -> Result<OkResponse, AppError> {
         let mut inner = self.lock()?;
-        let node = inner
+        let previous = inner
             .nodes
-            .get_mut(&request.fingerprint)
-            .ok_or(AppError::BadRequest("unknown node"))?;
+            .get(fingerprint)
+            .map(|node| node.agents.clone())
+            .unwrap_or_default();
+        let node = Self::verified_node(&mut inner, fingerprint, &request.node_name)?;
         node.agents = request.agents.clone();
+        let mut fresh_failures = Vec::new();
         for agent in request.agents.iter().filter(|agent| agent.status != "能用") {
+            let unchanged = previous
+                .iter()
+                .any(|old| old.id == agent.id && old.status == agent.status);
+            if !unchanged {
+                fresh_failures.push(agent.clone());
+            }
+        }
+        for agent in fresh_failures {
             Self::notify(
                 &mut inner,
                 "失败",
@@ -274,12 +312,13 @@ impl RuntimeState {
         Ok(OkResponse { ok: true })
     }
 
-    pub fn report_sessions(&self, request: SessionReportRequest) -> Result<OkResponse, AppError> {
+    pub fn report_sessions(
+        &self,
+        request: SessionReportRequest,
+        fingerprint: &str,
+    ) -> Result<OkResponse, AppError> {
         let mut inner = self.lock()?;
-        let node = inner
-            .nodes
-            .get_mut(&request.fingerprint)
-            .ok_or(AppError::BadRequest("unknown node"))?;
+        let node = Self::verified_node(&mut inner, fingerprint, &request.node_name)?;
         node.sessions = request.sessions;
         Ok(OkResponse { ok: true })
     }
@@ -346,7 +385,12 @@ impl RuntimeState {
             .values()
             .flat_map(|node| node.sessions.clone())
             .collect();
-        rows.sort_by(|left, right| left.id.cmp(&right.id));
+        rows.sort_by(|left, right| {
+            left.id
+                .cmp(&right.id)
+                .then_with(|| left.fd_node.cmp(&right.fd_node))
+                .then_with(|| left.title.cmp(&right.title))
+        });
         Ok(rows)
     }
 
@@ -409,6 +453,9 @@ impl RuntimeState {
             at: unix_seconds(SystemTime::now()),
         };
         inner.audit.push(record);
+        if inner.audit.len() > MAX_AUDIT {
+            inner.audit.remove(0);
+        }
         Ok(OkResponse { ok: true })
     }
 
@@ -429,7 +476,11 @@ impl RuntimeState {
 }
 
 fn online(last_seen: SystemTime, now: SystemTime) -> bool {
-    now.duration_since(last_seen).unwrap_or(Duration::ZERO) < OFFLINE_AFTER
+    match now.duration_since(last_seen) {
+        Ok(age) => age < OFFLINE_AFTER,
+        // The clock moved backwards; treat the node as just seen.
+        Err(_) => true,
+    }
 }
 
 fn unix_seconds(value: SystemTime) -> u64 {
@@ -472,11 +523,13 @@ mod tests {
         let state = RuntimeState::new();
         let token = state.create_token().unwrap();
         state
-            .join(JoinRequest {
-                token,
-                node_name: "devbox".to_string(),
-                fingerprint: "fp".to_string(),
-            })
+            .join(
+                JoinRequest {
+                    token,
+                    node_name: "devbox".to_string(),
+                },
+                "fp",
+            )
             .unwrap();
         state
     }
@@ -492,42 +545,76 @@ mod tests {
         let request = JoinRequest {
             token: fresh.clone(),
             node_name: "devbox".to_string(),
-            fingerprint: "fp".to_string(),
         };
-        assert!(state.join(request.clone()).is_ok());
-        assert!(state.join(request).is_err());
+        assert!(state.join(request.clone(), "fp").is_ok());
+        assert!(state.join(request, "fp").is_err());
         assert!(state
-            .join(JoinRequest {
-                token: "unknown".to_string(),
-                node_name: "devbox".to_string(),
-                fingerprint: "fp2".to_string(),
-            })
+            .join(
+                JoinRequest {
+                    token: "unknown".to_string(),
+                    node_name: "devbox".to_string(),
+                },
+                "fp2"
+            )
             .is_err());
+    }
+
+    #[test]
+    fn rejoin_keeps_agents_and_sessions() {
+        let state = joined();
+        state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![probe("能用")],
+                },
+                "fp",
+            )
+            .unwrap();
+        let token = state.create_token().unwrap();
+        state
+            .join(
+                JoinRequest {
+                    token,
+                    node_name: "devbox".to_string(),
+                },
+                "fp",
+            )
+            .unwrap();
+        let nodes = state.nodes().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].agents.len(), 1);
     }
 
     #[test]
     fn heartbeat_requires_known_node_and_matching_name() {
         let state = joined();
         assert!(state
-            .heartbeat(HeartbeatRequest {
-                node_name: "devbox".to_string(),
-                fingerprint: "missing".to_string(),
-                last_scan_epoch: 0,
-            })
+            .heartbeat(
+                HeartbeatRequest {
+                    node_name: "devbox".to_string(),
+                    last_scan_epoch: 0,
+                },
+                "missing",
+            )
             .is_err());
         assert!(state
-            .heartbeat(HeartbeatRequest {
-                node_name: "other".to_string(),
-                fingerprint: "fp".to_string(),
-                last_scan_epoch: 0,
-            })
+            .heartbeat(
+                HeartbeatRequest {
+                    node_name: "other".to_string(),
+                    last_scan_epoch: 0,
+                },
+                "fp",
+            )
             .is_err());
         let response = state
-            .heartbeat(HeartbeatRequest {
-                node_name: "devbox".to_string(),
-                fingerprint: "fp".to_string(),
-                last_scan_epoch: 0,
-            })
+            .heartbeat(
+                HeartbeatRequest {
+                    node_name: "devbox".to_string(),
+                    last_scan_epoch: 0,
+                },
+                "fp",
+            )
             .unwrap();
         assert!(response.ok);
     }
@@ -536,25 +623,61 @@ mod tests {
     fn reports_nodes_registry_and_sessions() {
         let state = joined();
         assert!(state
-            .report_agents(AgentReportRequest {
-                node_name: "devbox".to_string(),
-                fingerprint: "missing".to_string(),
-                agents: Vec::new(),
-            })
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: Vec::new(),
+                },
+                "missing",
+            )
             .is_err());
         assert!(state
-            .report_agents(AgentReportRequest {
-                node_name: "devbox".to_string(),
-                fingerprint: "fp".to_string(),
-                agents: vec![probe("能用"), probe("起不来")],
-            })
-            .is_ok());
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "other".to_string(),
+                    agents: Vec::new(),
+                },
+                "fp",
+            )
+            .is_err());
         assert!(state
-            .report_sessions(SessionReportRequest {
-                node_name: "devbox".to_string(),
-                fingerprint: "missing".to_string(),
-                sessions: Vec::new(),
-            })
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![probe("能用"), probe("起不来")],
+                },
+                "fp",
+            )
+            .is_ok());
+        let failures = state.notifications().unwrap().len();
+        // Repeating the same failing status does not spam notifications.
+        assert!(state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![probe("能用"), probe("起不来")],
+                },
+                "fp",
+            )
+            .is_ok());
+        assert_eq!(state.notifications().unwrap().len(), failures);
+        assert!(state
+            .report_sessions(
+                SessionReportRequest {
+                    node_name: "devbox".to_string(),
+                    sessions: Vec::new(),
+                },
+                "missing",
+            )
+            .is_err());
+        assert!(state
+            .report_sessions(
+                SessionReportRequest {
+                    node_name: "other".to_string(),
+                    sessions: Vec::new(),
+                },
+                "fp",
+            )
             .is_err());
         let session = SessionSummary {
             id: "s1".to_string(),
@@ -565,11 +688,13 @@ mod tests {
             fd_status: None,
         };
         assert!(state
-            .report_sessions(SessionReportRequest {
-                node_name: "devbox".to_string(),
-                fingerprint: "fp".to_string(),
-                sessions: vec![session],
-            })
+            .report_sessions(
+                SessionReportRequest {
+                    node_name: "devbox".to_string(),
+                    sessions: vec![session],
+                },
+                "fp",
+            )
             .is_ok());
         let nodes = state.nodes().unwrap();
         assert_eq!(nodes.len(), 1);
@@ -594,7 +719,7 @@ mod tests {
     #[test]
     fn scan_and_manual_bin_flow() {
         let state = joined();
-        let path = std::env::temp_dir().join("foundry-test-bin");
+        let path = std::env::temp_dir().join(format!("foundry-test-bin-{}", std::process::id()));
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(b"#!/bin/sh\n").unwrap();
         drop(file);
@@ -605,11 +730,13 @@ mod tests {
         assert_eq!(state.manual_bins().unwrap(), vec![bin]);
         assert_eq!(state.request_scan().unwrap(), 1);
         let response = state
-            .heartbeat(HeartbeatRequest {
-                node_name: "devbox".to_string(),
-                fingerprint: "fp".to_string(),
-                last_scan_epoch: 0,
-            })
+            .heartbeat(
+                HeartbeatRequest {
+                    node_name: "devbox".to_string(),
+                    last_scan_epoch: 0,
+                },
+                "fp",
+            )
             .unwrap();
         assert_eq!(response.scan_epoch, 1);
         std::fs::remove_file(path).unwrap();
@@ -644,6 +771,27 @@ mod tests {
         let audit = state.audit().unwrap();
         assert_eq!(audit.len(), 3);
         assert_eq!(audit[0].object, "s1");
+    }
+
+    #[test]
+    fn notification_and_audit_history_is_capped() {
+        let state = RuntimeState::new();
+        for _ in 0..(MAX_NOTIFICATIONS + 1) {
+            state
+                .create_session(SessionCreateRequest {
+                    title: "会话".to_string(),
+                    node_name: "devbox".to_string(),
+                    agent: "opencode".to_string(),
+                })
+                .unwrap();
+        }
+        assert_eq!(state.notifications().unwrap().len(), MAX_NOTIFICATIONS);
+        for _ in 0..MAX_AUDIT {
+            state.decide_task("#42", "审批", "", None).unwrap();
+        }
+        assert_eq!(state.audit().unwrap().len(), MAX_AUDIT);
+        assert!(state.decide_task("#42", "未知", "", None).is_err());
+        assert!(state.decide_task("  ", "审批", "", None).is_err());
     }
 
     #[test]

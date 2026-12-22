@@ -65,79 +65,6 @@ pub struct ProjectState {
     conn: Arc<Mutex<Connection>>,
 }
 
-fn seed_projects(conn: &Connection) -> Result<(), AppError> {
-    let count: u64 = conn.query_row(
-        "SELECT COUNT(*) FROM projects WHERE archived = 0",
-        [],
-        |row| row.get(0),
-    )?;
-    if count == 0 {
-        conn.execute(
-            "INSERT INTO projects (name, environment, archived) VALUES (?1, ?2, 0)",
-            params!["Foundry Core", "主环境"],
-        )?;
-        conn.execute(
-            "INSERT INTO projects (name, environment, archived) VALUES (?1, ?2, 0)",
-            params!["Personal 站点", "家庭实验室"],
-        )?;
-    }
-    let task_count: u64 =
-        conn.query_row("SELECT COUNT(*) FROM project_tasks", [], |row| row.get(0))?;
-    if task_count == 0 {
-        let seed = [
-            (
-                "#58",
-                "接入 REX SQL 协议作为 MCP 工具",
-                "待办",
-                "约束 devbox",
-                "",
-            ),
-            ("#61", "任务模板：done_when 骨架", "待办", "任意节点", ""),
-            ("#60", "v0.12 时间线接入", "在跑", "mac-mini · dsh", ""),
-            (
-                "#59",
-                "修 session 导入 cwd 回退",
-                "在跑",
-                "devbox · opencode",
-                "",
-            ),
-            (
-                "#57",
-                "前端资源库抽屉",
-                "待验收",
-                "devbox · 等你看 diff",
-                "",
-            ),
-            (
-                "#42",
-                "迁移脚本 schema 冲突",
-                "失败",
-                "迁移幂等；测试全绿",
-                "残留 worktree 导致旧 schema",
-            ),
-        ];
-        for (id, title, status, meta, why) in seed {
-            let (step, review, bugs, report, git_ref, events) = if id == "#42" {
-                (
-                    "步骤3 开发",
-                    "第1轮",
-                    "1（🔴 迁移幂等）",
-                    ".mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md",
-                    "77b78ad",
-                    "审批 · 等待决定",
-                )
-            } else {
-                ("", "", "", "", "", "")
-            };
-            conn.execute(
-                "INSERT INTO project_tasks (id, title, status, meta, why, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![id, title, status, meta, why, step, review, bugs, report, git_ref, events],
-            )?;
-        }
-    }
-    Ok(())
-}
-
 impl ProjectState {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         if let Some(parent) = path.parent() {
@@ -146,7 +73,6 @@ impl ProjectState {
         }
         let mut conn = Connection::open(path)?;
         initialize(&mut conn)?;
-        seed_projects(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -156,7 +82,6 @@ impl ProjectState {
     pub fn from_connection(conn: Connection) -> Result<Self, AppError> {
         let mut conn = conn;
         initialize(&mut conn)?;
-        seed_projects(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -166,6 +91,18 @@ impl ProjectState {
         self.conn
             .lock()
             .map_err(|error| AppError::Internal(error.to_string()))
+    }
+
+    pub fn exists(&self, name: &str) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let found: Option<u8> = conn
+            .query_row(
+                "SELECT 1 FROM projects WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     pub fn overview_data(&self) -> Result<ProjectOverview, AppError> {
@@ -259,13 +196,24 @@ impl ProjectState {
         if existing.is_some() {
             return Err(AppError::BadRequest("project already exists"));
         }
+        let environment = request.environment.trim();
+        let environment_exists: Option<u8> = conn
+            .query_row(
+                "SELECT 1 FROM environments WHERE name = ?1",
+                params![environment],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if environment_exists.is_none() {
+            return Err(AppError::BadRequest("environment not found"));
+        }
         conn.execute(
             "INSERT INTO projects (name, environment, archived) VALUES (?1, ?2, 0)",
-            params![name, request.environment.trim()],
+            params![name, environment],
         )?;
         Ok(Project {
             name: name.to_string(),
-            environment: request.environment.trim().to_string(),
+            environment: environment.to_string(),
             archived: false,
         })
     }
@@ -284,6 +232,18 @@ impl ProjectState {
             )
             .optional()?;
         let (environment, archived) = current.ok_or(AppError::BadRequest("project not found"))?;
+        if next != name {
+            let duplicate: Option<u8> = conn
+                .query_row(
+                    "SELECT 1 FROM projects WHERE name = ?1",
+                    params![next],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if duplicate.is_some() {
+                return Err(AppError::BadRequest("project already exists"));
+            }
+        }
         conn.execute(
             "UPDATE projects SET name = ?1 WHERE name = ?2",
             params![next, name],
@@ -359,11 +319,28 @@ mod tests {
     fn project_crud_and_stats_keep_archive_state() {
         let state = state();
         let overview = state.overview_data().unwrap();
-        assert_eq!(overview.projects.len(), 2);
-        assert_eq!(overview.stats.running, 2);
-        assert_eq!(overview.stats.pending_acceptance, 1);
-        assert_eq!(overview.stats.recent_failed, 1);
-        assert_eq!(overview.tasks.len(), 6);
+        assert!(overview.projects.is_empty());
+        assert!(overview.tasks.is_empty());
+        {
+            let conn = state.conn.lock().unwrap();
+            conn.execute("INSERT INTO environments (name) VALUES ('主环境')", [])
+                .unwrap();
+            conn.execute("INSERT INTO environments (name) VALUES ('实验沙箱')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO project_tasks (id, title, status, meta, why, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events) VALUES ('#42', '迁移脚本 schema 冲突', '等你决定', '迁移幂等；测试全绿', '残留 worktree', '步骤3 开发', '第1轮', '1（🔴 迁移幂等）', '.mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md', '77b78ad', '审批 · 等待决定')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO project_tasks (id, title, status) VALUES ('#59', '修 session 导入 cwd 回退', '在跑')",
+                [],
+            )
+            .unwrap();
+        }
+        let overview = state.overview_data().unwrap();
+        assert_eq!(overview.stats.pending_decision, 1);
+        assert_eq!(overview.stats.running, 1);
         let task = overview.tasks.iter().find(|task| task.id == "#42").unwrap();
         assert_eq!(task.fd_step, "步骤3 开发");
         assert_eq!(task.fd_review, "第1轮");
@@ -374,6 +351,7 @@ mod tests {
         );
         assert_eq!(task.fd_git_ref, "77b78ad");
         assert_eq!(task.fd_events, "审批 · 等待决定");
+        assert!(!state.exists("Foundry Core").unwrap());
         let created = state
             .create(ProjectCreateRequest {
                 name: "Docs".to_string(),
@@ -382,10 +360,23 @@ mod tests {
             .unwrap();
         assert_eq!(created.name, "Docs");
         assert_eq!(created.environment, "主环境");
+        assert!(state.exists("Docs").unwrap());
         assert!(state
             .create(ProjectCreateRequest {
                 name: "Docs".to_string(),
                 environment: "实验沙箱".to_string(),
+            })
+            .is_err());
+        assert!(state
+            .create(ProjectCreateRequest {
+                name: "Orphan".to_string(),
+                environment: "不存在".to_string(),
+            })
+            .is_err());
+        assert!(state
+            .create(ProjectCreateRequest {
+                name: "  ".to_string(),
+                environment: "主环境".to_string(),
             })
             .is_err());
         let renamed = state
@@ -405,11 +396,33 @@ mod tests {
                 }
             )
             .is_err());
+        assert!(state
+            .rename(
+                "Docs V2",
+                ProjectRenameRequest {
+                    name: " ".to_string()
+                }
+            )
+            .is_err());
+        state
+            .create(ProjectCreateRequest {
+                name: "Other".to_string(),
+                environment: "主环境".to_string(),
+            })
+            .unwrap();
+        assert!(state
+            .rename(
+                "Docs V2",
+                ProjectRenameRequest {
+                    name: "Other".to_string()
+                }
+            )
+            .is_err());
         let archived = state
             .archive("Docs V2", ProjectArchiveRequest { archived: true })
             .unwrap();
         assert!(archived.archived);
-        assert_eq!(state.overview_data().unwrap().projects.len(), 2);
+        assert_eq!(state.overview_data().unwrap().projects.len(), 1);
         assert!(state
             .archive("Missing", ProjectArchiveRequest { archived: true })
             .is_err());

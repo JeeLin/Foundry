@@ -77,12 +77,16 @@ fn build_app(
         .route("/api/auth/renew", post(renew_token))
         .route("/api/auth/logout", post(logout))
         .with_state(state.clone());
-    let runtime_router = Router::new()
-        .route("/api/nodes", get(runtime::nodes))
+    // Node-facing ingest routes authenticate with the admission token and the
+    // node fingerprint inside the handlers; they must not require a web cookie.
+    let node_router = Router::new()
         .route("/api/nodes/join", post(runtime::join))
         .route("/api/nodes/heartbeat", post(runtime::heartbeat))
         .route("/api/nodes/agents", post(runtime::report_agents))
         .route("/api/nodes/sessions", post(runtime::report_sessions))
+        .with_state(runtime.clone());
+    let runtime_router = Router::new()
+        .route("/api/nodes", get(runtime::nodes))
         .route(
             "/api/nodes/tokens",
             get(runtime::list_tokens).post(runtime::create_token),
@@ -169,6 +173,7 @@ fn build_app(
         .with_state(projects);
     Router::new()
         .merge(auth_router)
+        .merge(node_router)
         .merge(runtime_router)
         .merge(decision_router)
         .merge(environment_router)
@@ -286,6 +291,34 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn node_ingest_route_does_not_require_web_login() {
+        let key = identity::KeyPair::from_bytes([5u8; 32]);
+        let body = r#"{"token":"bad","node_name":"n"}"#;
+        let response = build_app(
+            test_state(),
+            RuntimeState::new(),
+            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
+                .unwrap(),
+            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
+        )
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/nodes/join")
+                .header("content-type", "application/json")
+                .header("x-foundry-node-key", key.public_hex())
+                .header("x-foundry-node-signature", key.sign(body.as_bytes()))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        // A signed request reaches the handler (bad token = 400) instead of
+        // being stopped by the web cookie middleware (401).
+        assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]

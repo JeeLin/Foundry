@@ -1,9 +1,38 @@
 use super::state::*;
 use crate::auth::{AppError, OkResponse};
 use acp::{RegistryEntry, SessionSummary};
+use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::Json;
 use std::collections::HashMap;
+
+const NODE_KEY_HEADER: &str = "x-foundry-node-key";
+const NODE_SIGNATURE_HEADER: &str = "x-foundry-node-signature";
+
+/// Node requests prove possession of the ed25519 key behind the advertised
+/// fingerprint: the key is sent in a header and the signature covers the raw
+/// request body. The Hub never trusts a fingerprint from the payload.
+fn verified_node(headers: &HeaderMap, body: &Bytes) -> Result<String, AppError> {
+    let key = headers
+        .get(NODE_KEY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(AppError::Unauthorized("node key is required"))?;
+    let signature = headers
+        .get(NODE_SIGNATURE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(AppError::Unauthorized("node signature is required"))?;
+    let valid = identity::verify(key, body, signature)
+        .map_err(|_| AppError::Unauthorized("invalid node key or signature"))?;
+    if !valid {
+        return Err(AppError::Unauthorized("invalid node signature"));
+    }
+    identity::fingerprint_hex(key).map_err(|_| AppError::Unauthorized("invalid node key"))
+}
+
+fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, AppError> {
+    serde_json::from_slice(body).map_err(|_| AppError::BadRequest("invalid request body"))
+}
 
 #[derive(Clone)]
 pub struct DecisionState {
@@ -18,30 +47,40 @@ pub async fn nodes(
 
 pub async fn join(
     State(state): State<RuntimeState>,
-    Json(request): Json<JoinRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    Ok(Json(state.join(request)?))
+    let fingerprint = verified_node(&headers, &body)?;
+    Ok(Json(state.join(parse_body(&body)?, &fingerprint)?))
 }
 
 pub async fn heartbeat(
     State(state): State<RuntimeState>,
-    Json(request): Json<HeartbeatRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<HeartbeatResponse>, AppError> {
-    Ok(Json(state.heartbeat(request)?))
+    let fingerprint = verified_node(&headers, &body)?;
+    Ok(Json(state.heartbeat(parse_body(&body)?, &fingerprint)?))
 }
 
 pub async fn report_agents(
     State(state): State<RuntimeState>,
-    Json(request): Json<AgentReportRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    Ok(Json(state.report_agents(request)?))
+    let fingerprint = verified_node(&headers, &body)?;
+    Ok(Json(state.report_agents(parse_body(&body)?, &fingerprint)?))
 }
 
 pub async fn report_sessions(
     State(state): State<RuntimeState>,
-    Json(request): Json<SessionReportRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    Ok(Json(state.report_sessions(request)?))
+    let fingerprint = verified_node(&headers, &body)?;
+    Ok(Json(
+        state.report_sessions(parse_body(&body)?, &fingerprint)?,
+    ))
 }
 
 pub async fn list_tokens(
@@ -153,9 +192,12 @@ pub async fn audit(State(state): State<RuntimeState>) -> Result<Json<Vec<AuditRe
 
 pub async fn decide_task(
     State(state): State<DecisionState>,
-    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Path((project, id)): axum::extract::Path<(String, String)>,
     axum::Json(request): axum::Json<HashMap<String, String>>,
 ) -> Result<Json<OkResponse>, AppError> {
+    if !state.projects.exists(&project)? {
+        return Err(AppError::BadRequest("project not found"));
+    }
     let decision = request
         .get("decision")
         .ok_or(AppError::BadRequest("decision is required"))?;

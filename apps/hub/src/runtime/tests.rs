@@ -7,14 +7,31 @@ mod route_tests {
     use axum::http::Request;
     use axum::routing::{get, post};
     use axum::Router;
+    use identity::KeyPair;
     use tower::ServiceExt;
+
+    const NODE_KEY_HEADER: &str = "x-foundry-node-key";
+    const NODE_SIGNATURE_HEADER: &str = "x-foundry-node-signature";
 
     fn app() -> (RuntimeState, Router) {
         let runtime = RuntimeState::new();
-        let projects =
-            ProjectState::from_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::auth::initialize(&mut conn).unwrap();
+        conn.execute("INSERT INTO environments (name) VALUES ('主环境')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO projects (name, environment, archived) VALUES ('Foundry Core', '主环境', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_tasks (id, title, status, meta, why, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events) VALUES ('#42', '迁移脚本 schema 冲突', '等你决定', '迁移幂等；测试全绿', '残留 worktree', '步骤3 开发', '第1轮', '1（🔴 迁移幂等）', '.mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md', '77b78ad', '审批 · 等待决定')",
+            [],
+        )
+        .unwrap();
+        let projects = ProjectState::from_connection(conn).unwrap();
         let decision_router = Router::new()
-            .route("/api/tasks/:id/decision", post(decide_task))
+            .route("/api/projects/:name/tasks/:id/decision", post(decide_task))
             .with_state(DecisionState {
                 runtime: runtime.clone(),
                 projects,
@@ -41,6 +58,10 @@ mod route_tests {
         (runtime, router)
     }
 
+    fn key() -> KeyPair {
+        KeyPair::from_bytes([3u8; 32])
+    }
+
     async fn post_body(router: &Router, uri: &str, body: &str) -> axum::response::Response {
         router
             .clone()
@@ -56,6 +77,28 @@ mod route_tests {
             .unwrap()
     }
 
+    async fn signed_post(
+        router: &Router,
+        uri: &str,
+        body: &str,
+        key: &KeyPair,
+    ) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header(NODE_KEY_HEADER, key.public_hex())
+                    .header(NODE_SIGNATURE_HEADER, key.sign(body.as_bytes()))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
     async fn get_body(router: &Router, uri: &str) -> axum::response::Response {
         router
             .clone()
@@ -64,82 +107,163 @@ mod route_tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn node_routes_cover_join_and_projection() {
-        let (_runtime, router) = app();
-        let response = post_body(&router, "/api/nodes/tokens", "").await;
-        assert_eq!(response.status(), 200);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+    async fn json<T: serde::de::DeserializeOwned>(response: axum::response::Response) -> T {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let token: AdmissionToken = serde_json::from_slice(&body).unwrap();
-        let response = get_body(&router, &format!("/api/nodes/tokens?token={}", token.token)).await;
-        assert_eq!(response.status(), 200);
+        serde_json::from_slice(&bytes).unwrap()
+    }
 
-        let join = format!(
-            r#"{{"token":"{}","node_name":"devbox","fingerprint":"fp"}}"#,
-            token.token
-        );
+    async fn join_node(router: &Router, runtime: &RuntimeState, key: &KeyPair) {
+        let token = runtime.create_token().unwrap();
+        let body = format!(r#"{{"token":"{token}","node_name":"devbox"}}"#);
         assert_eq!(
-            post_body(&router, "/api/nodes/join", &join).await.status(),
+            signed_post(router, "/api/nodes/join", &body, key)
+                .await
+                .status(),
             200
         );
+    }
+
+    #[tokio::test]
+    async fn node_routes_cover_join_and_projection() {
+        let (runtime, router) = app();
+        let key = key();
+        let token = runtime.create_token().unwrap();
+        let join = format!(r#"{{"token":"{token}","node_name":"devbox"}}"#);
         assert_eq!(
-            post_body(&router, "/api/nodes/join", &join).await.status(),
+            signed_post(&router, "/api/nodes/join", &join, &key)
+                .await
+                .status(),
+            200
+        );
+        // The admission token is one-time.
+        assert_eq!(
+            signed_post(&router, "/api/nodes/join", &join, &key)
+                .await
+                .status(),
             400
         );
-        let response = get_body(&router, "/api/nodes").await;
-        assert_eq!(response.status(), 200);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let nodes: Vec<NodeProjection> = serde_json::from_slice(&body).unwrap();
+        let nodes: Vec<NodeProjection> = json(get_body(&router, "/api/nodes").await).await;
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "devbox");
+        assert_eq!(nodes[0].fingerprint, key.fingerprint());
+    }
+
+    #[tokio::test]
+    async fn node_requests_require_a_valid_signature() {
+        let (runtime, router) = app();
+        let key = key();
+        join_node(&router, &runtime, &key).await;
+        let body = r#"{"node_name":"devbox","last_scan_epoch":0}"#;
+        assert_eq!(
+            post_body(&router, "/api/nodes/heartbeat", body)
+                .await
+                .status(),
+            401
+        );
+        let bad_signature = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes/heartbeat")
+                    .header("content-type", "application/json")
+                    .header(NODE_KEY_HEADER, key.public_hex())
+                    .header(NODE_SIGNATURE_HEADER, "00".repeat(64))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_signature.status(), 401);
+        let other = KeyPair::from_bytes([4u8; 32]);
+        assert_eq!(
+            signed_post(&router, "/api/nodes/heartbeat", body, &other)
+                .await
+                .status(),
+            400
+        );
+        assert_eq!(
+            signed_post(
+                &router,
+                "/api/nodes/heartbeat",
+                r#"{"node_name":"other","last_scan_epoch":0}"#,
+                &key
+            )
+            .await
+            .status(),
+            400
+        );
+        assert_eq!(
+            signed_post(&router, "/api/nodes/heartbeat", "not-json", &key)
+                .await
+                .status(),
+            400
+        );
+        assert_eq!(
+            signed_post(&router, "/api/nodes/heartbeat", body, &key)
+                .await
+                .status(),
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn rejoin_keeps_existing_node_projection() {
+        let (runtime, router) = app();
+        let key = key();
+        join_node(&router, &runtime, &key).await;
+        assert_eq!(
+            signed_post(
+                &router,
+                "/api/nodes/agents",
+                r#"{"node_name":"devbox","agents":[{"id":"a","name":"Amp","status":"能用","fd_node":"devbox"}]}"#,
+                &key
+            )
+            .await
+            .status(),
+            200
+        );
+        join_node(&router, &runtime, &key).await;
+        let nodes: Vec<NodeProjection> = json(get_body(&router, "/api/nodes").await).await;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].agents.len(), 1);
     }
 
     #[tokio::test]
     async fn runtime_routes_cover_registry_sessions_and_events() {
         let (runtime, router) = app();
-        let token = runtime.create_token().unwrap();
+        let key = key();
+        join_node(&router, &runtime, &key).await;
         assert_eq!(
-            post_body(
-                &router,
-                "/api/nodes/join",
-                &format!(
-                    r#"{{"token":"{}","node_name":"devbox","fingerprint":"fp"}}"#,
-                    token
-                ),
-            )
-            .await
-            .status(),
-            200
-        );
-        assert_eq!(
-            post_body(
+            signed_post(
                 &router,
                 "/api/nodes/heartbeat",
-                r#"{"node_name":"devbox","fingerprint":"fp","last_scan_epoch":0}"#,
+                r#"{"node_name":"devbox","last_scan_epoch":0}"#,
+                &key
             )
             .await
             .status(),
             200
         );
         assert_eq!(
-            post_body(
+            signed_post(
                 &router,
                 "/api/nodes/agents",
-                r#"{"node_name":"devbox","fingerprint":"fp","agents":[{"id":"a","name":"Amp","status":"能用","fd_node":"devbox"}]}"#,
+                r#"{"node_name":"devbox","agents":[{"id":"a","name":"Amp","status":"能用","fd_node":"devbox"}]}"#,
+                &key
             )
             .await
             .status(),
             200
         );
         assert_eq!(
-            post_body(
+            signed_post(
                 &router,
                 "/api/nodes/sessions",
-                r#"{"node_name":"devbox","fingerprint":"fp","sessions":[{"id":"s1","title":"会话","cwd":"/tmp"}]}"#,
+                r#"{"node_name":"devbox","sessions":[{"id":"s1","title":"会话","cwd":"/tmp"}]}"#,
+                &key
             )
             .await
             .status(),
@@ -199,7 +323,7 @@ mod route_tests {
         assert_eq!(
             post_body(
                 &router,
-                "/api/tasks/%2342/decision",
+                "/api/projects/Foundry%20Core/tasks/%2342/decision",
                 r#"{"decision":"审批","reason":"允许使用 staging-mysql"}"#,
             )
             .await
@@ -209,7 +333,7 @@ mod route_tests {
         assert_eq!(
             post_body(
                 &router,
-                "/api/tasks/%2342/decision",
+                "/api/projects/Foundry%20Core/tasks/%2342/decision",
                 r#"{"decision":"未知","reason":""}"#,
             )
             .await
@@ -217,24 +341,29 @@ mod route_tests {
             400
         );
         assert_eq!(
-            post_body(&router, "/api/tasks/%2342/decision", r#"{"reason":""}"#,)
-                .await
-                .status(),
+            post_body(
+                &router,
+                "/api/projects/Foundry%20Core/tasks/%2342/decision",
+                r#"{"reason":""}"#,
+            )
+            .await
+            .status(),
             400
         );
     }
 
     #[tokio::test]
     async fn task_decision_writes_notification_and_audit() {
-        let (runtime, router) = app();
+        let (_runtime, router) = app();
         let response = post_body(
             &router,
-            "/api/tasks/%2342/decision",
+            "/api/projects/Foundry%20Core/tasks/%2342/decision",
             r#"{"decision":"拒绝","reason":"未授权访问敏感资源"}"#,
         )
         .await;
         assert_eq!(response.status(), 200);
-        let notices = runtime.notifications().unwrap();
+        let notices: Vec<NotificationRecord> =
+            json(get_body(&router, "/api/notifications").await).await;
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].kind, "拒绝");
         assert_eq!(notices[0].task_id, "#42");
@@ -252,12 +381,24 @@ mod route_tests {
             Some(".mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md")
         );
         assert_eq!(context.get("gitRef").map(String::as_str), Some("77b78ad"));
-        let audit = runtime.audit().unwrap();
+        let audit: Vec<AuditRecord> = json(get_body(&router, "/api/audit").await).await;
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].object, "#42");
         assert_eq!(audit[0].action, "task/拒绝");
         assert_eq!(audit[0].source, "页面");
         assert_eq!(audit[0].result, "成功");
+    }
+
+    #[tokio::test]
+    async fn task_decision_rejects_unknown_project() {
+        let (_runtime, router) = app();
+        let response = post_body(
+            &router,
+            "/api/projects/Missing/tasks/%2342/decision",
+            r#"{"decision":"审批","reason":""}"#,
+        )
+        .await;
+        assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]

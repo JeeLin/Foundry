@@ -225,6 +225,25 @@ impl EnvironmentState {
         Err(AppError::BadRequest("mode must be read-only or writable"))
     }
 
+    /// Grants are a comma-separated list of task ids. Normalize the list and
+    /// reject duplicates so authorization state stays unambiguous.
+    fn normalize_grants(raw: &str) -> Result<String, AppError> {
+        let mut grants: Vec<&str> = Vec::new();
+        for item in raw.split(',').map(str::trim) {
+            if item.is_empty() {
+                continue;
+            }
+            if item.len() > 128 || item.contains(char::is_control) {
+                return Err(AppError::BadRequest("invalid task id"));
+            }
+            if grants.contains(&item) {
+                return Err(AppError::BadRequest("duplicate task id in grants"));
+            }
+            grants.push(item);
+        }
+        Ok(grants.join(","))
+    }
+
     pub fn list(&self) -> Result<Vec<Environment>, AppError> {
         let conn = self.lock()?;
         let mut statement = conn.prepare("SELECT name FROM environments ORDER BY name")?;
@@ -275,6 +294,10 @@ impl EnvironmentState {
             "UPDATE config_items SET environment = ?2 WHERE environment = ?1",
             params![from, to],
         )?;
+        transaction.execute(
+            "UPDATE projects SET environment = ?2 WHERE environment = ?1",
+            params![from, to],
+        )?;
         transaction.commit()?;
         Self::load(&conn, &to)
     }
@@ -302,7 +325,7 @@ impl EnvironmentState {
             params![from, to],
         )?;
         transaction.execute(
-            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants) SELECT ?2, id, name, address, mcp, mode, fd_sensitive, fd_task_grants FROM resources WHERE environment = ?1",
+            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants) SELECT ?2, id, name, address, mcp, mode, fd_sensitive, '' FROM resources WHERE environment = ?1",
             params![from, to],
         )?;
         transaction.execute(
@@ -320,6 +343,7 @@ impl EnvironmentState {
     ) -> Result<Resource, AppError> {
         Self::validate_name(&request.name)?;
         Self::validate_mode(&request.mode)?;
+        let fd_task_grants = Self::normalize_grants(&request.fd_task_grants)?;
         let mut conn = self.lock()?;
         if !Self::exists(&conn, environment)? {
             return Err(AppError::BadRequest("environment not found"));
@@ -340,7 +364,7 @@ impl EnvironmentState {
                 request.mcp,
                 request.mode,
                 request.fd_sensitive,
-                request.fd_task_grants
+                fd_task_grants
             ],
         )?;
         transaction.execute(
@@ -355,7 +379,7 @@ impl EnvironmentState {
             mcp: request.mcp,
             mode: request.mode,
             fd_sensitive: request.fd_sensitive,
-            fd_task_grants: request.fd_task_grants,
+            fd_task_grants,
         })
     }
 
@@ -432,6 +456,7 @@ impl EnvironmentState {
     ) -> Result<Resource, AppError> {
         Self::validate_name(&request.name)?;
         Self::validate_mode(&request.mode)?;
+        let fd_task_grants = Self::normalize_grants(&request.fd_task_grants)?;
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
         let updated = transaction.execute(
@@ -444,7 +469,7 @@ impl EnvironmentState {
                 request.mcp,
                 request.mode,
                 request.fd_sensitive,
-                request.fd_task_grants
+                fd_task_grants
             ],
         )?;
         if updated == 0 {
@@ -462,7 +487,7 @@ impl EnvironmentState {
             mcp: request.mcp,
             mode: request.mode,
             fd_sensitive: request.fd_sensitive,
-            fd_task_grants: request.fd_task_grants,
+            fd_task_grants,
         })
     }
 
@@ -776,6 +801,93 @@ mod tests {
         assert_eq!(synced.sync_status, "已同步");
         assert!(synced.synced_at > 0);
         state.sync("缺失").unwrap_err();
+    }
+
+    #[test]
+    fn grants_are_normalized_and_not_copied_with_snapshots() {
+        let state = state();
+        state.create("主环境".to_string()).unwrap();
+        state
+            .add_resource(
+                "主环境",
+                ResourceRequest {
+                    fd_task_grants: " #42 , #43 ".to_string(),
+                    ..request()
+                },
+            )
+            .unwrap();
+        let resource = state
+            .add_resource(
+                "主环境",
+                ResourceRequest {
+                    fd_sensitive: true,
+                    fd_task_grants: "#42".to_string(),
+                    ..request()
+                },
+            )
+            .unwrap();
+        assert_eq!(resource.fd_task_grants, "#42");
+        state
+            .add_resource(
+                "主环境",
+                ResourceRequest {
+                    fd_task_grants: "#42,#42".to_string(),
+                    ..request()
+                },
+            )
+            .unwrap_err();
+        state
+            .update_resource(
+                "主环境",
+                resource.id,
+                ResourceRequest {
+                    fd_sensitive: true,
+                    fd_task_grants: "#42,#42".to_string(),
+                    ..request()
+                },
+            )
+            .unwrap_err();
+        let updated = state
+            .update_resource(
+                "主环境",
+                resource.id,
+                ResourceRequest {
+                    fd_sensitive: true,
+                    fd_task_grants: "#43".to_string(),
+                    ..request()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.fd_task_grants, "#43");
+        let copy = state.copy("主环境", "复制环境".to_string()).unwrap();
+        assert!(copy
+            .resources
+            .iter()
+            .all(|resource| resource.fd_task_grants.is_empty()));
+    }
+
+    #[test]
+    fn rename_moves_bound_projects() {
+        let state = state();
+        state.create("主环境".to_string()).unwrap();
+        {
+            let conn = state.lock().unwrap();
+            conn.execute(
+                "INSERT INTO projects (name, environment, archived) VALUES ('Demo', '主环境', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        state.rename("主环境", "新环境".to_string()).unwrap();
+        let conn = state.lock().unwrap();
+        let environment: String = conn
+            .query_row(
+                "SELECT environment FROM projects WHERE name = 'Demo'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(environment, "新环境");
     }
 
     #[test]

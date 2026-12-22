@@ -1,44 +1,77 @@
 #!/usr/bin/env bash
-# Foundry repository gates for v0.1.0.
-# Minimal adaptation of the old repository gate script: C1 dependency sources,
-# C2 forbidden production patterns, C4 bun-only frontend scripts.
-set -u
+# Foundry repository gates:
+#   C1 dependency sources are centralized in the workspace root Cargo.toml
+#   C2 no forbidden patterns in production Rust code
+#   C4 bun-only frontend scripts
+set -euo pipefail
 
 root="${FDHUB_CHECK_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
 failed=0
 
+rust_roots() {
+  local repo_root="$1"
+  local d
+  for d in apps crates; do
+    if [ -d "$repo_root/$d" ]; then
+      printf '%s\n' "$repo_root/$d"
+    fi
+  done
+}
+
 check_c1() {
   local repo_root="$1"
-  local hits
-  hits="$(find "$repo_root/apps" -type f -name Cargo.toml -print | sort | while IFS= read -r f; do
+  local roots hits
+  mapfile -t roots < <(rust_roots "$repo_root")
+  if [ "${#roots[@]}" -eq 0 ]; then
+    printf 'C1 FAIL: no Rust crate directories found under apps/ or crates/\n'
+    return 1
+  fi
+  if ! hits="$(find "${roots[@]}" -type f -name Cargo.toml -print | sort | while IFS= read -r f; do
     awk '
-      /^[[:space:]]*\[/ { section = $0; next }
-      section ~ /^\[(dev-|build-)?dependencies\][[:space:]]*$/ {
+      /^[[:space:]]*\[/ {
+        section = $0
+        is_dep = (section ~ /(^|\.|\[)(dev-|build-)?dependencies(\]|\.)/)
+        next
+      }
+      is_dep {
         probe = $0
         sub(/#.*/, "", probe)
-        if (probe ~ /(^|[[:space:]])(version|git|path|source)[[:space:]]*=/ ||
+        if (probe ~ /^[[:space:]]*$/) next
+        if (probe ~ /(^|[^A-Za-z0-9_-])(version|git|path|source)[[:space:]]*=/ ||
             probe ~ /^[[:space:]]*[A-Za-z0-9_.-]+[[:space:]]*=[[:space:]]*"/) {
           print FILENAME ":" FNR ":" $0
         }
       }
     ' "$f"
-  done)"
+  done)"; then
+    printf 'C1 FAIL: dependency scan errored\n'
+    return 1
+  fi
   if [ -n "$hits" ]; then
     printf 'C1 FAIL: child crates declare direct dependency sources:\n%s\n' "$hits"
     return 1
   fi
-  printf 'C1 PASS: no version/git/path/source in apps/**/Cargo.toml dependency sections\n'
+  printf 'C1 PASS: no version/git/path/source in apps/** or crates/** Cargo.toml dependency sections\n'
 }
 
 check_c2() {
   local repo_root="$1"
-  local hits
-  hits="$(find "$repo_root/apps" -type f -name '*.rs' -print | sort | while IFS= read -r f; do
+  local roots hits
+  mapfile -t roots < <(rust_roots "$repo_root")
+  if [ "${#roots[@]}" -eq 0 ]; then
+    printf 'C2 FAIL: no Rust crate directories found under apps/ or crates/\n'
+    return 1
+  fi
+  if ! hits="$(find "${roots[@]}" -type f -name '*.rs' -print | sort | while IFS= read -r f; do
     awk '
-      function brace_delta(line, a, i, ch, d) {
+      # Count braces in code only: drop string literals, attributes and comments.
+      function code_braces(line, a, i, ch, d) {
         a = line
-        gsub(/"([^"\\]|\\.)*"/, "", a)
-        sub(/#.*/, "", a)
+        gsub(/\"([^\"\\]|\\.)*\"/, "", a)
+        while (match(a, /#\[[^]]*\]/)) {
+          a = substr(a, 1, RSTART - 1) substr(a, RSTART + RLENGTH)
+        }
+        sub(/\/\/.*/, "", a)
         d = 0
         for (i = 1; i <= length(a); i++) {
           ch = substr(a, i, 1)
@@ -47,20 +80,42 @@ check_c2() {
         }
         return d
       }
-      BEGIN { skip_depth = 0 }
-      skip_depth > 0 { skip_depth += brace_delta($0); next }
-      /^[[:space:]]*#\[cfg\(test\)\]/ { skip_depth = 1; next }
-      /^[[:space:]]*mod[[:space:]]+tests[[:space:]]*;/ { next }
+      BEGIN { skip_depth = 0; skip_pending = 0 }
       {
+        if (skip_depth > 0) {
+          skip_depth += code_braces($0)
+          if (skip_depth <= 0) skip_depth = 0
+          next
+        }
+        if (skip_pending) {
+          skip_depth += code_braces($0)
+          if (skip_depth > 0) skip_pending = 0
+          else if (skip_depth < 0) skip_depth = 0
+          next
+        }
+        if ($0 ~ /^[[:space:]]*#\[cfg\(test\)\]/) {
+          rest = $0
+          sub(/^[[:space:]]*#\[cfg\(test\)\]/, "", rest)
+          skip_depth = code_braces(rest)
+          if (skip_depth <= 0) { skip_depth = 0; skip_pending = 1 }
+          next
+        }
+        if ($0 ~ /^[[:space:]]*mod[[:space:]]+tests[[:space:]]*;/) next
         probe = $0
-        sub(/#.*/, "", probe)
-        gsub(/"([^"\\]|\\.)*"/, "\"\"", probe)
-        if (probe ~ /(unwrap\(|expect\(|panic!|let[[:space:]]+_[[:space:]]*=|\[[^]]*\.\.[^]]*\])/) {
+        gsub(/\"([^\"\\]|\\.)*\"/, "\"\"", probe)
+        while (match(probe, /#\[[^]]*\]/)) {
+          probe = substr(probe, 1, RSTART - 1) substr(probe, RSTART + RLENGTH)
+        }
+        sub(/\/\/.*/, "", probe)
+        if (probe ~ /(unwrap\(|expect\(|panic!|panic\(|todo!|unimplemented!|let[[:space:]]+_[[:space:]]*=|["0-9A-Za-z_)\]]\[[^]]+\])/) {
           print FILENAME ":" FNR ":" $0
         }
       }
     ' "$f"
-  done)"
+  done)"; then
+    printf 'C2 FAIL: production pattern scan errored\n'
+    return 1
+  fi
   if [ -n "$hits" ]; then
     printf 'C2 FAIL: forbidden production patterns:\n%s\n' "$hits"
     return 1
@@ -75,8 +130,8 @@ check_c4() {
     printf 'C4 FAIL: packages/web/package.json missing\n'
     return 1
   fi
-  if grep -q 'npm run' "$package_json"; then
-    printf 'C4 FAIL: frontend scripts use npm run\n'
+  if grep -Eq '(npm|npx|yarn|pnpm)[[:space:]]' "$package_json"; then
+    printf 'C4 FAIL: frontend scripts must use bun instead of npm/npx/yarn/pnpm\n'
     return 1
   fi
   printf 'C4 PASS: frontend scripts use bun only\n'
