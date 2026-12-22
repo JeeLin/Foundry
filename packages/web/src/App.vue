@@ -630,25 +630,22 @@ function closeRailMenu(): void {
 }
 
 function railMenuItems(): Array<{ key: string; label: string }> {
-  const menu = railMenu.value
-  if (!menu) return []
-  switch (menu.type) {
-    case 'environment-root': return [{ key: 'new-environment', label: '新建环境' }, { key: 'open-environments', label: '打开环境管理' }]
-    case 'environment': return [{ key: 'open-environment', label: '打开环境' }, { key: 'sync-config', label: '同步配置' }, { key: 'init-token', label: '生成准入令牌' }]
-    case 'resource': return [
-      { key: 'edit-resource', label: '编辑资源' },
-      { key: 'open-resource', label: '在新面板打开' },
-      { key: 'clone-resource', label: '克隆连接' },
-      { key: 'toggle-mcp', label: '切换作为 MCP' },
-      { key: 'toggle-mode', label: '切换 MCP 模式' },
-      { key: 'view-grants', label: '查看授权' },
-      { key: 'remove-resource', label: '从环境移除' },
-    ]
-    case 'project-root': return [{ key: 'new-project', label: '新建项目' }, { key: 'open-projects', label: '打开项目看板' }]
-    case 'project': return [{ key: 'open-project', label: '打开项目' }, { key: 'rename-project', label: '重命名' }, { key: 'archive-project', label: '归档' }]
-    case 'session-root': return [{ key: 'new-session', label: '新 Agent 会话' }, { key: 'open-workspace', label: '打开工作区' }]
-    default: return []
-  }
+  const menu = railMenu.value!
+  if (menu.type === 'environment-root') return [{ key: 'new-environment', label: '新建环境' }, { key: 'open-environments', label: '打开环境管理' }]
+  if (menu.type === 'environment') return [{ key: 'open-environment', label: '打开环境' }, { key: 'sync-config', label: '同步配置' }, { key: 'init-token', label: '生成准入令牌' }]
+  if (menu.type === 'resource') return [
+    { key: 'edit-resource', label: '编辑资源' },
+    { key: 'open-resource', label: '在新面板打开' },
+    { key: 'clone-resource', label: '克隆连接' },
+    { key: 'toggle-mcp', label: '切换作为 MCP' },
+    { key: 'toggle-mode', label: '切换 MCP 模式' },
+    { key: 'view-grants', label: '查看授权' },
+    { key: 'remove-resource', label: '从环境移除' },
+  ]
+  if (menu.type === 'project-root') return [{ key: 'new-project', label: '新建项目' }, { key: 'open-projects', label: '打开项目看板' }]
+  if (menu.type === 'project') return [{ key: 'open-project', label: '打开项目' }, { key: 'rename-project', label: '重命名' }, { key: 'archive-project', label: '归档' }]
+  if (menu.type === 'session-root') return [{ key: 'new-session', label: '新 Agent 会话' }, { key: 'open-workspace', label: '打开工作区' }]
+  return [{ key: 'open-command', label: '打开命令面板' }]
 }
 
 function openResourcePane(resource: Resource): void {
@@ -666,8 +663,7 @@ function openResourcePane(resource: Resource): void {
 }
 
 async function runRailMenuAction(key: string): Promise<void> {
-  const menu = railMenu.value
-  if (!menu) return
+  const menu = railMenu.value!
   closeRailMenu()
   const environment = menu.environment
   const resource = menu.resource
@@ -675,11 +671,24 @@ async function runRailMenuAction(key: string): Promise<void> {
     openForm(key === 'new-session' ? 'session' : key.replace('new-', ''))
     return
   }
-  if (key === 'open-environments' || key === 'open-environment') {
+  if (key === 'clone-resource') {
+    const payload = { ...resourceForm, name: `${menu.resource!.name} 副本`, address: menu.resource!.address, kind: menu.resource!.kind ?? 'SSH', mcp: menu.resource!.mcp, mode: menu.resource!.mode, fd_sensitive: menu.resource!.fd_sensitive ?? false, fd_task_grants: menu.resource!.fd_task_grants ?? '' }
+    const result = await requestJson(`/api/environments/${encodeURIComponent(menu.environment!)}/resources/${menu.resource!.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (result) {
+      await loadRuntime()
+      message.value = `${menu.resource!.name} clone-resource 已执行`
+    }
+    return
+  }
+  if (['open-environments', 'open-environment'].includes(key)) {
     show('environments')
     return
   }
-  if (key === 'open-projects' || key === 'open-project') {
+  if (['open-projects', 'open-project'].includes(key)) {
     show('projects')
     return
   }
@@ -695,11 +704,10 @@ async function runRailMenuAction(key: string): Promise<void> {
     await initToken()
     return
   }
-  if (resource && environment && ['edit-resource', 'clone-resource', 'toggle-mcp', 'toggle-mode', 'remove-resource'].includes(key)) {
+  if (resource && environment && ['edit-resource', 'toggle-mcp', 'toggle-mode', 'remove-resource'].includes(key)) {
     const payload = { ...resourceForm, name: resource.name, address: resource.address, kind: resource.kind ?? 'SSH', mcp: resource.mcp, mode: resource.mode, fd_sensitive: resource.fd_sensitive ?? false, fd_task_grants: resource.fd_task_grants ?? '' }
     if (key === 'toggle-mcp') payload.mcp = !resource.mcp
     if (key === 'toggle-mode') payload.mode = resource.mode === '只读' ? '可写' : '只读'
-    if (key === 'clone-resource') payload.name = `${resource.name} 副本`
     if (key === 'remove-resource') {
       actionTitle.value = `从「${environment}」移除资源`
       actionNote.value = `${resource.name} 将从资源列表移除。`
@@ -713,7 +721,7 @@ async function runRailMenuAction(key: string): Promise<void> {
     })
     if (result) {
       await loadRuntime()
-      message.value = key === 'edit-resource' ? `已更新：${resource.name}` : `${resource.name} ${key} 已执行`
+      message.value = `已更新：${resource.name}`
     }
     return
   }
@@ -735,6 +743,10 @@ async function runRailMenuAction(key: string): Promise<void> {
   }
   if (key === 'archive-project') {
     archiveConfirmOpen.value = true
+    return
+  }
+  if (key === 'open-command') {
+    commandOpen.value = true
   }
 }
 
@@ -1108,9 +1120,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <template v-if="activeForm === 'resource'">
         <input v-model="resourceForm.name" data-test="resource-name" placeholder="资源名称" />
         <input v-model="resourceForm.address" data-test="resource-address" placeholder="地址" />
-        <select v-model="resourceForm.kind" data-test="resource-kind"><option>SSH</option><option>SQL</option><option>Redis</option><option>Files</option><option>S3</option></select>
+        <select v-model="resourceForm.kind" data-test="resource-kind"><option>SSH</option></select>
         <label class="check-row"><input v-model="resourceForm.mcp" type="checkbox" data-test="resource-mcp" />作为 MCP 暴露给 Agent</label>
         <label class="check-row"><input v-model="resourceForm.fd_sensitive" type="checkbox" data-test="resource-sensitive" />敏感资源，需任务授权</label>
+        <input v-model="resourceForm.fd_task_grants" data-test="resource-grants" placeholder="授权任务 ID，逗号分隔" />
         <select v-model="resourceForm.mode" data-test="resource-mode"><option>只读</option><option>可写</option></select>
       </template>
       <select v-if="activeForm === 'session' || activeForm === 'tab'" v-model="formData.environment" data-test="form-environment"><option value="">自动选择环境</option><option v-for="environment in environments" :key="environment.name" :value="environment.name">{{ environment.name }}</option></select>
@@ -1124,7 +1137,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <div v-if="renewOpen" class="dialog" data-test="renew-dialog"><h3>登录已过期</h3><input v-model="renewPassword" type="password" data-test="renew-password" /><button data-test="renew-submit" @click="submitRenew">续期</button></div>
     <div v-if="logoutConfirmOpen" class="dialog" data-test="logout-confirm"><p>退出后会回到登录页</p><button data-test="logout-submit" @click="confirmLogout">确认退出</button></div>
     <div v-if="railMenu" class="ctx-scrim" data-test="rail-menu-scrim" @click="closeRailMenu" @contextmenu.prevent="closeRailMenu"></div>
-    <div v-if="railMenu" class="ctx-menu on rail-context-menu" data-test="rail-context-menu" :style="{ left: `${railMenu.x}px`, top: `${railMenu.y}px` }" @contextmenu.prevent>
+    <div v-if="railMenu" class="ctx-menu on rail-context-menu" data-test="rail-context-menu" :style="{ left: `${railMenu.x}px`, top: `${railMenu.y}px` }" @click.stop>
       <button v-for="item in railMenuItems()" :key="item.key" :data-test="`rail-menu-${item.key}`" @click="runRailMenuAction(item.key)">{{ item.label }}</button>
     </div>
     <p v-if="message" class="message">{{ message }}</p>
