@@ -204,4 +204,8 @@ input, select, textarea { background: var(--surface); border: 1px solid var(--bo
   .tbl th, .tbl td { display: block; width: 100% }
   .tbl th { border-bottom: 0; padding-bottom: 2px }
   .tbl td { padding-top: 2px }
+  .notice { align-items: flex-start; flex-wrap: wrap }
+  .notice > div { min-width: 0; flex: 1 1 180px; gap: 3px }
+  .notice .meta { overflow-wrap: anywhere }
+  .notice button { margin-left: auto }
 }
