@@ -278,3 +278,34 @@ input, select, textarea { background: var(--surface); border: 1px solid var(--bo
 .content { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 .content > section { display: none; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; }
 .content > section[data-test^="view-"] { display: flex; }
+
+/* v0.1.8 workspace and sessions alignment */
+.ws-panes { flex: 1; min-height: 0; display: grid; gap: 10px; padding: 12px 18px; }
+.ws-panes.single { grid-template-columns: 1fr; }
+.ws-panes.multi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius); overflow: hidden; }
+.pane-tabs { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--border-soft); background: var(--bg-sunken); }
+.pane-tabs > button { padding: 5px 10px; border-radius: var(--radius-xs); color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.pane-tabs > button.active { background: var(--raised); color: var(--text); }
+.pane-tabs .sp { flex: 1; }
+.agent-context { border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--raised); padding: 8px 10px; margin: 10px 12px 8px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--text); }
+.agent-context .sp { flex: 1; }
+.agent-context button { border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--surface); color: var(--muted); padding: 4px 8px; font-size: 10.5px; }
+.agent-context-details { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 12px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-soft); font: 10.5px/1.5 var(--mono); color: var(--muted); }
+.events { flex: 1; min-height: 0; overflow: auto; padding: 0 14px; }
+.event { display: flex; gap: 10px; margin-bottom: 10px; font-size: 11.5px; line-height: 1.6; color: var(--body); }
+.event .who { width: 48px; flex: 0 0 48px; color: var(--faint); font: 10px var(--mono); padding-top: 2px; }
+.event .who.user { color: var(--accent-hover); }
+.event .who.agent { color: var(--success); }
+.event .who.tool { color: var(--warning); }
+.event .who.error { color: var(--danger); }
+.event .who.warn { color: var(--warning); }
+.chat-input { border-top: 1px solid var(--border-soft); padding: 8px 12px 10px; }
+.chat-input > div:first-child, .chat-input > div:last-child { display: flex; align-items: center; gap: 6px; }
+.chat-input > div:first-child button { border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--surface); color: var(--muted); font-size: 10.5px; padding: 4px 8px; }
+.chat-input > div:last-child { margin-top: 6px; font-size: 10px; color: var(--faint); }
+.chat-input textarea { width: 100%; min-height: 48px; margin: 6px 0 0; resize: vertical; background: var(--bg-sunken); border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--text); padding: 8px; font: inherit; }
+.sessions-page .panel { padding: 0; overflow: hidden; }
+.sessions-page .panel-head { padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+.sessions-page .tbl td { padding: 11px 12px; }
+.sessions-page .tbl .acts { display: flex; gap: 6px; justify-content: flex-end; }
