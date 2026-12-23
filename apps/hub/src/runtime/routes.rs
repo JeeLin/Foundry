@@ -132,7 +132,8 @@ pub async fn node_registry(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Vec<RegistryEntry>>, AppError> {
-    verified_node(&headers, uri.path().as_bytes())?;
+    let fingerprint = verified_node(&headers, uri.path().as_bytes())?;
+    state.require_joined_node(&fingerprint).await?;
     Ok(Json(state.registry().await?))
 }
 
@@ -141,7 +142,8 @@ pub async fn node_manual_bins(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Vec<String>>, AppError> {
-    verified_node(&headers, uri.path().as_bytes())?;
+    let fingerprint = verified_node(&headers, uri.path().as_bytes())?;
+    state.require_joined_node(&fingerprint).await?;
     Ok(Json(state.manual_bins().await?))
 }
 

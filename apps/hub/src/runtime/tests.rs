@@ -269,6 +269,26 @@ mod route_tests {
     }
 
     #[tokio::test]
+    async fn registry_reads_require_a_joined_node() {
+        let (_runtime, router) = app().await;
+        let key = key();
+        // A valid signature from a key that never joined must not expose the
+        // registry or the manual bin paths.
+        assert_eq!(
+            signed_get(&router, "/api/nodes/registry", &key)
+                .await
+                .status(),
+            401
+        );
+        assert_eq!(
+            signed_get(&router, "/api/nodes/registry/bins", &key)
+                .await
+                .status(),
+            401
+        );
+    }
+
+    #[tokio::test]
     async fn runtime_routes_cover_registry_sessions_and_events() {
         let (runtime, router) = app().await;
         let key = key();

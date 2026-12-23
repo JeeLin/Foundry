@@ -202,6 +202,19 @@ impl RuntimeState {
         Self { pool }
     }
 
+    /// Registry reads sign the request path instead of a body, so the handler
+    /// only has a fingerprint: it must belong to a node that already joined.
+    pub async fn require_joined_node(&self, fingerprint: &str) -> Result<(), AppError> {
+        let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM nodes WHERE fingerprint = ?1")
+            .bind(fingerprint)
+            .fetch_optional(&self.pool)
+            .await?;
+        match known {
+            Some(_) => Ok(()),
+            None => Err(AppError::Unauthorized("unknown node")),
+        }
+    }
+
     async fn notify(
         connection: &mut SqliteConnection,
         kind: &str,
