@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 
 const { scene, password, confirm, setupStep, message, passwordVisible, submitLogin, submitSetup, openGuideStep, completeGuideStep } = injectApp()
@@ -16,10 +17,7 @@ const { scene, password, confirm, setupStep, message, passwordVisible, submitLog
         <label for="login-password">管理密码</label>
         <div class="field-with-toggle auth-field">
           <input id="login-password" v-model="password" :type="passwordVisible.login ? 'text' : 'password'" data-test="login-password" placeholder="输入管理密码" autocomplete="current-password" />
-          <button type="button" class="eye" :aria-label="passwordVisible.login ? '隐藏密码' : '显示密码'" data-test="login-password-toggle" @click="passwordVisible.login = !passwordVisible.login">
-            <svg v-if="passwordVisible.login" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18" /><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8" /><path d="M9.4 5.3A9.7 9.7 0 0 1 12 5c5 0 9 4.5 9 7 0 1-.6 2.2-1.7 3.4M6.2 6.6C4.2 8 3 9.9 3 12c0 2.5 4 7 9 7 1.4 0 2.7-.4 3.9-1" /></svg>
-            <svg v-else viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12c0-2.5 4-7 9-7s9 4.5 9 7-4 7-9 7-9-4.5-9-7z" /><circle cx="12" cy="12" r="2.6" /></svg>
-          </button>
+          <EyeToggle :visible="passwordVisible.login" test="login-password-toggle" @toggle="passwordVisible.login = !passwordVisible.login" />
         </div>
         <button class="primary auth-submit" type="button" data-test="login-submit" @click="submitLogin"><span>登录</span><span class="auth-enter"><kbd>Enter</kbd><span class="arrow">→</span></span></button>
       </form>
@@ -36,12 +34,12 @@ const { scene, password, confirm, setupStep, message, passwordVisible, submitLog
       <label>管理密码</label>
       <div class="field-with-toggle">
         <input v-model="password" :type="passwordVisible.setup ? 'text' : 'password'" data-test="setup-password" placeholder="至少 8 位" autocomplete="new-password" />
-        <button type="button" class="eye" :aria-label="passwordVisible.setup ? '隐藏密码' : '显示密码'" data-test="setup-password-toggle" @click="passwordVisible.setup = !passwordVisible.setup">{{ passwordVisible.setup ? '隐藏' : '显示' }}</button>
+        <EyeToggle :visible="passwordVisible.setup" test="setup-password-toggle" @toggle="passwordVisible.setup = !passwordVisible.setup" />
       </div>
       <label>确认密码</label>
       <div class="field-with-toggle">
         <input v-model="confirm" :type="passwordVisible.confirm ? 'text' : 'password'" data-test="setup-confirm" placeholder="确认密码" autocomplete="new-password" />
-        <button type="button" class="eye" :aria-label="passwordVisible.confirm ? '隐藏密码' : '显示密码'" data-test="setup-confirm-toggle" @click="passwordVisible.confirm = !passwordVisible.confirm">{{ passwordVisible.confirm ? '隐藏' : '显示' }}</button>
+        <EyeToggle :visible="passwordVisible.confirm" test="setup-confirm-toggle" @toggle="passwordVisible.confirm = !passwordVisible.confirm" />
       </div>
       <button class="primary" data-test="setup-submit" @click="submitSetup">设置并继续</button>
       <p v-if="message" class="message">{{ message }}</p>

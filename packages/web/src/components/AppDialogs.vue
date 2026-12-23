@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 import AppDialog from './AppDialog.vue'
 
-const { shortcutKeys, shortcutsOpen, renewOpen, logoutConfirmOpen, renewPassword, formData, formTitles, resourceForm, resourceKinds, editingResource, passwordVisible, copyTarget, activeForm, actionTitle, actionNote, actionOpen, actionKind, actionInput, archiveConfirmOpen, environments, projects, closeForm, currentEnvironment, submitForm, submitFormAndOpen, closeAction, submitAction, submitRenew, deferRenew, confirmLogout, archiveProject } = injectApp()
+const { shortcutKeys, shortcutsOpen, renewOpen, logoutConfirmOpen, renewPassword, formData, formTitles, resourceForm, resourceKinds, editingResource, passwordVisible, copyTarget, activeForm, actionTitle, actionNote, actionOpen, actionKind, actionInput, archiveConfirmOpen, deleteConfirmOpen, deleteTarget, environments, projects, closeForm, currentEnvironment, submitForm, submitFormAndOpen, closeAction, submitAction, submitRenew, deferRenew, confirmLogout, archiveProject, confirmDelete } = injectApp()
 
 // Kind is metadata the Agent side reads to pick its tooling; Hub never connects.
 const resourceKindHints: Record<string, string> = {
@@ -67,6 +68,12 @@ const resourceKindHints: Record<string, string> = {
       <button class="danger" data-test="archive-submit" @click="archiveProject">确认归档</button>
     </template>
   </AppDialog>
+  <AppDialog :open="deleteConfirmOpen" kind="danger" :title="deleteTarget ? `删除${deleteTarget.kind === 'project' ? '项目' : '环境'} · ${deleteTarget.name}` : '确认删除'" :note="deleteTarget?.kind === 'project' ? '项目下的任务会一并删除；通知与审计历史保留。' : '环境的资源与配置会一并删除；仍有项目使用该环境时无法删除。'" test="delete-confirm" @close="deleteConfirmOpen = false">
+    <template #actions>
+      <button data-test="delete-cancel" @click="deleteConfirmOpen = false">取消</button>
+      <button class="danger" data-test="delete-submit" @click="confirmDelete">确认删除</button>
+    </template>
+  </AppDialog>
   <AppDialog :open="shortcutsOpen" kind="info" title="快捷键" note="常用导航、新建与资源打开操作都可由键盘完成；危险操作仍需二次确认。" test="shortcuts-dialog" @close="shortcutsOpen = false">
     <table class="tbl"><thead><tr><th>按键</th><th>动作</th><th>说明</th></tr></thead><tbody><tr v-for="item in shortcutKeys" :key="item.keys"><td class="mono">{{ item.keys }}</td><td>{{ item.action }}</td><td>{{ item.note }}</td></tr></tbody></table>
     <p class="hint">退出不可由快捷键触发，只能从底部「更多」→「退出」并确认。</p>
@@ -76,7 +83,7 @@ const resourceKindHints: Record<string, string> = {
   </AppDialog>
   <AppDialog :open="renewOpen" kind="warning" title="登录已过期" note="Web 会话已过期。输入管理密码继续当前工作；稍后可在设置中续期。" test="renew-dialog" close-test="renew-close" @close="deferRenew">
     <label>管理密码</label>
-    <div class="field-with-toggle"><input v-model="renewPassword" :type="passwordVisible.renew ? 'text' : 'password'" data-test="renew-password" placeholder="密码" autocomplete="current-password" /><button type="button" class="eye" :aria-label="passwordVisible.renew ? '隐藏密码' : '显示密码'" data-test="renew-password-toggle" @click="passwordVisible.renew = !passwordVisible.renew">{{ passwordVisible.renew ? '隐藏' : '显示' }}</button></div>
+    <div class="field-with-toggle"><input v-model="renewPassword" :type="passwordVisible.renew ? 'text' : 'password'" data-test="renew-password" placeholder="密码" autocomplete="current-password" /><EyeToggle :visible="passwordVisible.renew" test="renew-password-toggle" @toggle="passwordVisible.renew = !passwordVisible.renew" /></div>
     <p class="dialog-note">单用户自托管模式</p>
     <template #actions>
       <button data-test="renew-later" @click="deferRenew">稍后</button>

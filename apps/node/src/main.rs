@@ -183,8 +183,8 @@ pub fn parse_hub_url(hub: &str) -> String {
 /// request target, and what the signature has to cover.
 fn request_target(url: &str) -> String {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    match after_scheme.find('/') {
-        Some(index) => after_scheme[index..].to_string(),
+    match after_scheme.split_once('/') {
+        Some((_, rest)) => format!("/{rest}"),
         None => "/".to_string(),
     }
 }

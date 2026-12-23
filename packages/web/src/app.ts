@@ -3,6 +3,8 @@ import {
   addRegistryBin,
   addResource,
   archiveProject as archiveProjectApi,
+  deleteProject as deleteProjectApi,
+  deleteEnvironment as deleteEnvironmentApi,
   copyEnvironment as copyEnvironmentApi,
   copyEnvironmentConfig,
   createEnvironment as createEnvironmentApi,
@@ -149,6 +151,8 @@ export function useAppState() {
   const actionOpen = ref(false)
   const archiveConfirmOpen = ref(false)
   const archiveTarget = ref<Project | null>(null)
+  const deleteConfirmOpen = ref(false)
+  const deleteTarget = ref<{ kind: 'project' | 'environment'; name: string } | null>(null)
   const actionKind = ref('')
   const actionInput = ref('')
   const pendingResource = ref<{ environment: string; resource: Resource } | null>(null)
@@ -1010,7 +1014,7 @@ export function useAppState() {
   function railMenuItems(): Array<{ key: string; label: string }> {
     const menu = railMenu.value!
     if (menu.type === 'environment-root') return [{ key: 'new-environment', label: '新建环境' }, { key: 'open-environments', label: '打开环境管理' }]
-    if (menu.type === 'environment') return [{ key: 'open-environment', label: '打开环境' }, { key: 'sync-config', label: '同步配置' }, { key: 'init-token', label: '生成准入令牌' }]
+    if (menu.type === 'environment') return [{ key: 'open-environment', label: '打开环境' }, { key: 'sync-config', label: '同步配置' }, { key: 'init-token', label: '生成准入令牌' }, { key: 'delete-environment', label: '删除环境' }]
     if (menu.type === 'resource') return [
       { key: 'edit-resource', label: '编辑资源' },
       { key: 'open-resource', label: '在新面板打开' },
@@ -1022,7 +1026,7 @@ export function useAppState() {
       { key: 'remove-resource', label: '从环境移除' },
     ]
     if (menu.type === 'project-root') return [{ key: 'new-project', label: '新建项目' }, { key: 'open-projects', label: '打开项目看板' }]
-    if (menu.type === 'project') return [{ key: 'open-project', label: '打开项目' }, { key: 'rename-project', label: '重命名' }, { key: 'archive-project', label: '归档' }]
+    if (menu.type === 'project') return [{ key: 'open-project', label: '打开项目' }, { key: 'rename-project', label: '重命名' }, { key: 'archive-project', label: '归档' }, { key: 'delete-project', label: '删除项目' }]
     if (menu.type === 'session-root') return [{ key: 'new-session', label: '新 Agent 会话' }, { key: 'open-workspace', label: '打开工作区' }]
     return [{ key: 'open-command', label: '打开命令面板' }]
   }
@@ -1152,6 +1156,14 @@ export function useAppState() {
       openArchive(menu.project)
       return
     }
+    if (key === 'delete-environment' && environment) {
+      openDelete('environment', environment)
+      return
+    }
+    if (key === 'delete-project' && menu.project) {
+      openDelete('project', menu.project.name)
+      return
+    }
     if (key === 'open-command') {
       commandOpen.value = true
     }
@@ -1208,6 +1220,7 @@ export function useAppState() {
       activeForm.value = ''
       actionOpen.value = false
       archiveConfirmOpen.value = false
+      deleteConfirmOpen.value = false
       paneMenu.value = null
       sessionMenu.value = null
       railMenu.value = null
@@ -1282,6 +1295,25 @@ export function useAppState() {
     message.value = `项目已归档：${target.name}`
   }
 
+  function openDelete(kind: 'project' | 'environment', name: string): void {
+    deleteTarget.value = { kind, name }
+    deleteConfirmOpen.value = true
+  }
+
+  async function confirmDelete(): Promise<void> {
+    const target = deleteTarget.value
+    if (!target) return
+    const result = await callApi(() =>
+      target.kind === 'project' ? deleteProjectApi(target.name) : deleteEnvironmentApi(target.name),
+    )
+    if (!result) return
+    if (target.kind === 'environment' && selectedEnvironmentName.value === target.name) selectedEnvironmentName.value = ''
+    deleteConfirmOpen.value = false
+    deleteTarget.value = null
+    await loadRuntime()
+    message.value = `已删除${target.kind === 'project' ? '项目' : '环境'}：${target.name}`
+  }
+
   watch(() => view.value, (next) => {
     if (next === 'notifications' || next === 'audit' || next === 'environments' || next === 'registry' || next === 'projects') {
       void loadRuntime()
@@ -1348,6 +1380,8 @@ export function useAppState() {
     actionKind,
     actionInput,
     archiveConfirmOpen,
+    deleteConfirmOpen,
+    deleteTarget,
     configGroups,
     environments,
     projects,
@@ -1422,6 +1456,8 @@ export function useAppState() {
     markAllRead,
     archiveProject,
     openArchive,
+    openDelete,
+    confirmDelete,
   }
   provide(appContextKey, state)
   return state

@@ -46,18 +46,7 @@ async fn static_asset(method: Method, uri: Uri) -> Response {
     let path = if path.is_empty() { "index.html" } else { path };
     match WEB_DIST.get_file(path) {
         Some(file) => {
-            let mime = match path.rsplit('.').next() {
-                Some("html") => "text/html; charset=utf-8",
-                Some("js") => "text/javascript; charset=utf-8",
-                Some("css") => "text/css; charset=utf-8",
-                Some("json") => "application/json",
-                Some("svg") => "image/svg+xml",
-                Some("png") => "image/png",
-                Some("ico") => "image/x-icon",
-                Some("woff2") => "font/woff2",
-                Some("txt") => "text/plain; charset=utf-8",
-                _ => "application/octet-stream",
-            };
+            let mime = content_type(path);
             (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, mime)],
@@ -67,6 +56,23 @@ async fn static_asset(method: Method, uri: Uri) -> Response {
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// Content types for the asset kinds the web build actually emits. Anything
+/// else falls back to a generic binary type instead of guessing.
+fn content_type(path: &str) -> &'static str {
+    const TYPES: &[(&str, &str)] = &[
+        ("html", "text/html; charset=utf-8"),
+        ("js", "text/javascript; charset=utf-8"),
+        ("css", "text/css; charset=utf-8"),
+        ("svg", "image/svg+xml"),
+    ];
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    TYPES
+        .iter()
+        .find(|(candidate, _)| *candidate == extension)
+        .map(|(_, mime)| *mime)
+        .unwrap_or("application/octet-stream")
 }
 
 async fn auth_state(
@@ -169,7 +175,7 @@ fn build_app(
         )
         .route(
             "/api/environments/:name",
-            axum::routing::put(environments::rename),
+            axum::routing::put(environments::rename).delete(environments::delete),
         )
         .route("/api/environments/:name/copy", post(environments::copy))
         .route(
@@ -206,7 +212,7 @@ fn build_app(
         )
         .route(
             "/api/projects/:name",
-            axum::routing::put(projects::rename_handler),
+            axum::routing::put(projects::rename_handler).delete(projects::delete_handler),
         )
         .route(
             "/api/projects/:name/archive",
@@ -358,17 +364,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), 404);
+
+        let head = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200);
+        let rejected = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/not-a-page")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 405);
+    }
+
+    #[tokio::test]
+    async fn embedded_assets_are_served_with_their_content_type() {
+        for (extension, expected) in [
+            ("js", "text/javascript"),
+            ("css", "text/css"),
+            ("svg", "image/svg+xml"),
+        ] {
+            let path = embedded_file_with_extension(extension);
+            let Some(path) = path else { continue };
+            let response = test_app()
+                .await
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/{path}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            let content_type = response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(content_type.starts_with(expected), "{path}: {content_type}");
+        }
+    }
+
+    fn embedded_file_with_extension(extension: &str) -> Option<String> {
+        WEB_DIST
+            .files()
+            .find(|file| {
+                file.path().extension().and_then(|value| value.to_str()) == Some(extension)
+            })
+            .map(|file| file.path().to_string_lossy().into_owned())
     }
 
     #[tokio::test]
     async fn static_assets_ignore_files_added_to_the_runtime_directory() {
         let dir = WEB_DIST.path();
-        if dir.starts_with(env!("CARGO_MANIFEST_DIR")) {
-            // The fallback web dir lives in the source tree; never write there.
-            return;
-        }
         let probe = dir.join("__runtime_only_probe__.txt");
-        std::fs::write(&probe, b"runtime only").unwrap();
+        // The fallback web dir lives in the source tree; never write there.
+        let in_source_tree = dir.starts_with(env!("CARGO_MANIFEST_DIR"));
+        let probe_written = !in_source_tree && std::fs::write(&probe, b"runtime only").is_ok();
+        assert!(probe_written || in_source_tree, "probe write failed");
         let response = test_app()
             .await
             .oneshot(
@@ -379,7 +448,9 @@ mod tests {
             )
             .await
             .unwrap();
-        std::fs::remove_file(&probe).unwrap();
+        if probe_written {
+            std::fs::remove_file(&probe).unwrap();
+        }
         assert_eq!(response.status(), 404);
     }
 
@@ -899,6 +970,37 @@ mod tests {
                 None
             )
             .await,
+            200
+        );
+        assert_eq!(
+            send(&app, "DELETE", "/api/environments/missing", &cookie, None).await,
+            400
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/projects",
+                &cookie,
+                Some(r#"{"name":"uses-env","environment":"renamed"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(&app, "DELETE", "/api/environments/renamed", &cookie, None).await,
+            400
+        );
+        assert_eq!(
+            send(&app, "DELETE", "/api/projects/uses-env", &cookie, None).await,
+            200
+        );
+        assert_eq!(
+            send(&app, "DELETE", "/api/projects/uses-env", &cookie, None).await,
+            400
+        );
+        assert_eq!(
+            send(&app, "DELETE", "/api/environments/renamed", &cookie, None).await,
             200
         );
     }

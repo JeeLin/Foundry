@@ -546,6 +546,40 @@ impl EnvironmentState {
         })
     }
 
+    /// Deletes an environment together with its resources and config. It is
+    /// only allowed while no project points at it, so a project never keeps a
+    /// dangling environment name.
+    pub async fn delete(&self, environment: &str) -> Result<(), AppError> {
+        if !Self::exists(&self.pool, environment).await? {
+            return Err(AppError::BadRequest("environment not found"));
+        }
+        let used: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM projects WHERE environment = ?1 LIMIT 1")
+                .bind(environment)
+                .fetch_optional(&self.pool)
+                .await?;
+        if used.is_some() {
+            return Err(AppError::BadRequest(
+                "environment is used by a project; move or delete the project first",
+            ));
+        }
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("DELETE FROM resources WHERE environment = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM config_items WHERE environment = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM environments WHERE name = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
     pub async fn remove_resource(&self, environment: &str, id: u64) -> Result<(), AppError> {
         if !Self::exists(&self.pool, environment).await? {
             return Err(AppError::BadRequest("environment not found"));
@@ -736,6 +770,14 @@ pub async fn update_resource(
     Json(request): Json<ResourceRequest>,
 ) -> Result<Json<Resource>, AppError> {
     Ok(Json(state.update_resource(&name, id, request).await?))
+}
+
+pub async fn delete(
+    State(state): State<EnvironmentState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Result<Json<crate::auth::OkResponse>, AppError> {
+    state.delete(&name).await?;
+    Ok(Json(crate::auth::OkResponse { ok: true }))
 }
 
 pub async fn remove_resource(
@@ -1248,5 +1290,55 @@ mod tests {
         };
         state.update_config("源", config).await.unwrap();
         state.copy("源", "复制".to_string()).await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn delete_removes_resources_and_config_only_when_unused() {
+        let state = state().await;
+        state.create(create_request("主环境")).await.unwrap();
+        let resource = state.add_resource("主环境", request()).await.unwrap();
+        state
+            .update_config(
+                "主环境",
+                AgentConfig {
+                    providers: vec![ConfigItem {
+                        name: "p".to_string(),
+                        value: "v".to_string(),
+                        secret: false,
+                    }],
+                    skills: Vec::new(),
+                    rules: Vec::new(),
+                    context: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO projects (name, environment) VALUES ('demo', '主环境')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let blocked = state.delete("主环境").await.unwrap_err();
+        assert!(matches!(blocked, AppError::BadRequest(_)));
+        sqlx::query("DELETE FROM projects")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state.delete("主环境").await.unwrap();
+        assert!(state.list().await.unwrap().is_empty());
+        let resources: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM resources WHERE environment = ?1")
+                .bind("主环境")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(resources, 0, "resource {} should be gone", resource.id);
+        let config: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM config_items WHERE environment = ?1")
+                .bind("主环境")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(config, 0);
+        assert!(state.delete("主环境").await.is_err());
     }
 }

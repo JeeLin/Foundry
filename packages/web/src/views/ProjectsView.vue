@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { injectApp } from '../app-context'
 
-const { runtimeProjectStats, environments, projects, tasks, selectedProjectName, selectedEnvironmentName, openProjects, show, openForm, openTask, currentEnvironment, selectEnvironment, openArchive } = injectApp()
+const { runtimeProjectStats, environments, projects, tasks, selectedProjectName, selectedEnvironmentName, openProjects, show, openForm, openTask, currentEnvironment, selectEnvironment, openArchive, openDelete } = injectApp()
 
 const project = computed(() => projects.value.find((item) => item.name === selectedProjectName.value) ?? null)
 const visibleTasks = computed(() => (project.value ? tasks.value.filter((task) => task.project === project.value?.name) : tasks.value))
@@ -31,6 +31,7 @@ function openProjectEnvironment(): void {
       <button data-test="project-back" @click="openProjects()">← 全部项目</button>
       <button data-test="new-task" @click="openForm('task')">＋ 新建任务</button>
       <button data-test="archive-project" @click="openArchive(project)">归档项目</button>
+      <button class="danger" data-test="delete-project" @click="openDelete('project', project.name)">删除项目</button>
     </template>
     <template v-else>
       <h2>项目</h2><span>{{ projects.length }} 个项目 · {{ environments.length }} 个可用环境</span><span class="sp"></span><button data-test="new-project" @click="openForm('project')">＋ 新建项目</button><button data-test="new-task" @click="openForm('task')">＋ 新建任务</button><button data-test="archive-project" @click="openArchive()">归档项目</button>

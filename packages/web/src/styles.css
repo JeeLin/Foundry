@@ -38,7 +38,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .mark { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--accent); color: var(--accent-on); font: 700 13px var(--mono); }
 
-button { border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-xs); padding: 6px 11px; font-size: 12px; line-height: 1.2; }
+button { border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-xs); padding: 6px 11px; font-size: 12px; }
 button:hover { border-color: var(--border-strong); color: var(--text) }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-on) }
 button.primary:hover { background: var(--accent-press); border-color: var(--accent-press); color: var(--accent-on) }
@@ -109,8 +109,7 @@ input[type="checkbox"], input[type="radio"] { padding: 0; border: 0; background:
 .auth-field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .auth-field input { border: 0; background: none; padding: 9px 10px; font-family: var(--mono); }
 .auth-field input:focus { outline: none; }
-.auth-field .eye { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-radius: var(--radius-xs); color: var(--muted); }
-.auth-field .eye:hover { color: var(--text); background: var(--raised); }
+
 .auth-submit { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; padding: 9px 12px; font-weight: 500; }
 .auth-enter { display: inline-flex; align-items: center; gap: 6px; opacity: .85; }
 .auth-enter kbd { border-color: color-mix(in srgb, var(--accent-on) 35%, transparent); background: transparent; color: inherit; }
@@ -127,8 +126,8 @@ input[type="checkbox"], input[type="radio"] { padding: 0; border: 0; background:
 .stepper .on { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
 .field-with-toggle { display: flex; align-items: center; gap: 6px; }
 .field-with-toggle input { flex: 1; min-width: 0; }
-.field-with-toggle .eye { flex: 0 0 auto; padding: 7px 9px; color: var(--muted); font-size: 11px; }
-.field-with-toggle .eye:hover { color: var(--text) }
+.field-with-toggle .eye { display: grid; place-items: center; width: 30px; height: 30px; flex: 0 0 auto; padding: 0; border-radius: var(--radius-xs); color: var(--muted); }
+.field-with-toggle .eye:hover { color: var(--text); background: var(--raised); }
 .auth-actions { display: flex; gap: 8px; margin-top: 16px; }
 .auth-actions button { flex: 1; justify-content: center; }
 .guide-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }

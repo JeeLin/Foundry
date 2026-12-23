@@ -355,6 +355,26 @@ impl ProjectState {
         })
     }
 
+    /// Deletes a project and its tasks. Notifications and audit rows keep
+    /// their history; only the project board entries disappear.
+    pub async fn delete(&self, name: &str) -> Result<(), AppError> {
+        let mut tx = self.pool.begin().await?;
+        let removed = sqlx::query("DELETE FROM projects WHERE name = ?1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if removed == 0 {
+            return Err(AppError::BadRequest("project not found"));
+        }
+        sqlx::query("DELETE FROM project_tasks WHERE project = ?1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn archive(
         &self,
         name: &str,
@@ -426,6 +446,14 @@ pub async fn archive_handler(
     Json(request): Json<ProjectArchiveRequest>,
 ) -> Result<Json<Project>, AppError> {
     Ok(Json(state.archive(&name, request).await?))
+}
+
+pub async fn delete_handler(
+    State(state): State<ProjectState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<crate::auth::OkResponse>, AppError> {
+    state.delete(&name).await?;
+    Ok(Json(crate::auth::OkResponse { ok: true }))
 }
 
 #[cfg(test)]
@@ -658,5 +686,41 @@ mod tests {
             .archive("Missing", ProjectArchiveRequest { archived: true })
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_removes_project_and_its_tasks() {
+        let state = state().await;
+        sqlx::query("INSERT INTO environments (name) VALUES ('主环境')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state
+            .create(ProjectCreateRequest {
+                name: "Docs".to_string(),
+                environment: "主环境".to_string(),
+            })
+            .await
+            .unwrap();
+        state
+            .create_task(
+                "Docs",
+                TaskCreateRequest {
+                    title: "t".to_string(),
+                    meta: String::new(),
+                    acceptance: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(state.delete("Missing").await.is_err());
+        state.delete("Docs").await.unwrap();
+        assert!(!state.exists("Docs").await.unwrap());
+        let tasks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM project_tasks WHERE project = 'Docs'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(tasks, 0);
     }
 }

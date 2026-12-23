@@ -529,6 +529,62 @@ describe('failed writes keep the page usable', () => {
     expect(wrapper.get('[data-test="toast"]').text()).toContain('已移除：devbox shell')
   })
 
+  it('deletes a project only after confirmation', async () => {
+    const deletes: string[] = []
+    stubFetch((url, init) => {
+      if (init?.method === 'DELETE') {
+        deletes.push(url)
+        return json({ ok: true })
+      }
+      return undefined
+    })
+    const wrapper = await app()
+    await wrapper.get('[data-test="rail-project"]').trigger('click')
+    await wrapper.get('[data-test="delete-project"]').trigger('click')
+    expect(wrapper.get('[data-test="delete-confirm"]').text()).toContain('删除项目 · Foundry Core')
+    await wrapper.get('[data-test="delete-cancel"]').trigger('click')
+    expect(deletes).toEqual([])
+    await wrapper.get('[data-test="delete-project"]').trigger('click')
+    await wrapper.get('[data-test="dialog-close"]').trigger('click')
+    expect(deletes).toEqual([])
+    await wrapper.get('[data-test="delete-project"]').trigger('click')
+    await wrapper.get('[data-test="delete-submit"]').trigger('click')
+    await flushPromises()
+    expect(deletes).toEqual(['/api/projects/Foundry%20Core'])
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已删除项目：Foundry Core')
+    await wrapper.get('[data-test="rail-project"]').trigger('contextmenu', { clientX: 10, clientY: 10 })
+    await wrapper.get('[data-test="rail-menu-delete-project"]').trigger('click')
+    await wrapper.get('[data-test="delete-submit"]').trigger('click')
+    await flushPromises()
+    expect(deletes).toEqual(['/api/projects/Foundry%20Core', '/api/projects/Foundry%20Core'])
+  })
+
+  it('deletes the current environment and reports hub refusals', async () => {
+    let attempts = 0
+    stubFetch((url, init) => {
+      if (init?.method === 'DELETE' && url.startsWith('/api/environments/')) {
+        attempts += 1
+        if (attempts === 1) return json({ error: 'environment is used by a project' }, 400)
+        return json({ ok: true })
+      }
+      return undefined
+    })
+    const wrapper = await app()
+    await wrapper.get('[data-test="rail-environments"]').trigger('click')
+    await wrapper.get('[data-test="rail-environment"]').trigger('contextmenu', { clientX: 10, clientY: 10 })
+    await wrapper.get('[data-test="rail-menu-delete-environment"]').trigger('click')
+    expect(wrapper.get('[data-test="delete-confirm"]').text()).toContain('删除环境 · 主环境')
+    await wrapper.get('[data-test="dialog-close"]').trigger('click')
+    await wrapper.get('[data-test="delete-environment"]').trigger('click')
+    await wrapper.get('[data-test="delete-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('environment is used by a project')
+    await wrapper.get('[data-test="delete-submit"]').trigger('click')
+    await flushPromises()
+    expect(attempts).toBe(2)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已删除环境：主环境')
+  })
+
   it('renames the project the menu was opened on', async () => {
     const renames: Array<{ url: string; body: unknown }> = []
     stubFetch((url, init) => {

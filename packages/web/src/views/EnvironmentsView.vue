@@ -2,8 +2,13 @@
 import { ref } from 'vue'
 import { injectApp } from '../app-context'
 
-const { runtimeNodes, runtimeEnvironments, runtimeTokens, admissionPrompt, copyAdmissionPrompt, configGroups, environments, show, openForm, currentEnvironment, environmentOnline, selectEnvironment, setupSteps, addConfigItem, prepareEnvironmentCopy, syncConfig, initToken, revokeToken, openConfigCopy, openRailMenu, scanRegistry } = injectApp()
+const { runtimeNodes, runtimeEnvironments, runtimeTokens, admissionPrompt, copyAdmissionPrompt, configGroups, environments, show, openForm, currentEnvironment, environmentOnline, selectEnvironment, setupSteps, addConfigItem, prepareEnvironmentCopy, syncConfig, initToken, revokeToken, openConfigCopy, openRailMenu, scanRegistry, openDelete } = injectApp()
 const agentsSection = ref<HTMLElement | null>(null)
+
+function deleteCurrentEnvironment() {
+  const name = currentEnvironment()?.name
+  if (name) openDelete('environment', name)
+}
 
 function scrollToAgents() {
   agentsSection.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -11,7 +16,7 @@ function scrollToAgents() {
 </script>
 
 <template>
-  <div class="page-head" data-test="view-environments"><h2>环境</h2><span>最大管理项：节点 / 资源 MCP / 配置同步 · 接入边界</span><span class="sp"></span><button data-test="open-registry" @click="show('registry')">Agent 注册表</button><button data-test="copy-environment" @click="prepareEnvironmentCopy">复制当前环境</button><button data-test="new-environment" @click="openForm('environment')">＋ 新建环境</button></div>
+  <div class="page-head" data-test="view-environments"><h2>环境</h2><span>最大管理项：节点 / 资源 MCP / 配置同步 · 接入边界</span><span class="sp"></span><button data-test="open-registry" @click="show('registry')">Agent 注册表</button><button data-test="copy-environment" @click="prepareEnvironmentCopy">复制当前环境</button><button data-test="new-environment" @click="openForm('environment')">＋ 新建环境</button><button class="danger" data-test="delete-environment" @click="deleteCurrentEnvironment">删除当前环境</button></div>
   <div class="env-page">
     <aside class="env-list">
       <div class="rail-sec">环境</div>

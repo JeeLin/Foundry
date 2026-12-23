@@ -174,6 +174,14 @@ export function createProject(name: string, environment: string): Promise<Projec
   return jsonBody('POST', '/api/projects', { name, environment })
 }
 
+export function deleteProject(name: string): Promise<unknown> {
+  return request(`/api/projects/${segment(name)}`, { method: 'DELETE' })
+}
+
+export function deleteEnvironment(name: string): Promise<unknown> {
+  return request(`/api/environments/${segment(name)}`, { method: 'DELETE' })
+}
+
 export function archiveProject(name: string): Promise<unknown> {
   return jsonBody('PUT', `/api/projects/${segment(name)}/archive`, { archived: true })
 }
