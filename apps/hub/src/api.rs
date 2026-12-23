@@ -1,0 +1,109 @@
+//! Shared HTTP-facing types. They live outside `auth` so the persistence and
+//! runtime layers can use them without depending on the authentication module.
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Serialize;
+
+#[derive(Debug)]
+pub enum AppError {
+    BadRequest(&'static str),
+    Unauthorized(&'static str),
+    Internal(String),
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppError::BadRequest(message) | AppError::Unauthorized(message) => {
+                formatter.write_str(message)
+            }
+            AppError::Internal(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<sqlx::Error> for AppError {
+    fn from(value: sqlx::Error) -> Self {
+        AppError::Internal(value.to_string())
+    }
+}
+
+impl From<sqlx::migrate::MigrateError> for AppError {
+    fn from(value: sqlx::migrate::MigrateError) -> Self {
+        AppError::Internal(value.to_string())
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let error = ErrorResponse {
+            error: self.to_string(),
+        };
+        (status, Json(error)).into_response()
+    }
+}
+
+#[derive(Serialize)]
+pub struct OkResponse {
+    pub ok: bool,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header;
+
+    #[tokio::test]
+    async fn app_error_converts_to_response() {
+        let bad = AppError::BadRequest("bad").into_response();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            axum::body::to_bytes(bad.into_body(), 1024).await.unwrap(),
+            r#"{"error":"bad"}"#
+        );
+        let unauthorized = AppError::Unauthorized("login required").into_response();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            axum::body::to_bytes(unauthorized.into_body(), 1024)
+                .await
+                .unwrap(),
+            r#"{"error":"login required"}"#
+        );
+        let internal = AppError::Internal("oops".to_string()).into_response();
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            axum::body::to_bytes(internal.into_body(), 1024)
+                .await
+                .unwrap(),
+            r#"{"error":"oops"}"#
+        );
+    }
+
+    #[test]
+    fn ok_response_serializes_as_a_flag() {
+        assert_eq!(
+            serde_json::to_string(&OkResponse { ok: true }).unwrap(),
+            r#"{"ok":true}"#
+        );
+    }
+}

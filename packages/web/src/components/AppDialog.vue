@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-export type DialogKind = 'info' | 'warning' | 'confirm' | 'danger'
+type DialogKind = 'info' | 'warning' | 'confirm' | 'danger'
 
 const props = withDefaults(defineProps<{
   open: boolean

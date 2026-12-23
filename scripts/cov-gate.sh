@@ -25,12 +25,20 @@ cargo_bin="${CARGO:-cargo}"
 # artifacts can make the merged --text report emit phantom zero-count lines.
 # Wiping this dedicated target first makes the gate deterministic while leaving
 # the normal development build cache untouched.
-cov_target="${FDHUB_COV_TARGET_DIR:-${TMPDIR:-/tmp}/foundry-llvm-cov-target}"
+# `-` rather than `:-`: an explicitly empty override is a mistake to reject,
+# not a request for the default.
+cov_target="${FDHUB_COV_TARGET_DIR-${TMPDIR:-/tmp}/foundry-llvm-cov-target}"
 # Normalize first: trailing slashes and `..` must not slip past the prefix match.
 root_real="$(realpath -m -- "$root")"
+# An empty value would make realpath itself fail under `set -e`, hiding the
+# guard message, so reject it before normalizing.
+if [ -z "$cov_target" ]; then
+  echo "cov-gate FAIL: refusing to clean an empty coverage target" >&2
+  exit 2
+fi
 cov_target_real="$(realpath -m -- "$cov_target")"
 case "$cov_target_real" in
-  "" | "/")
+  "/")
     echo "cov-gate FAIL: refusing to clean an empty or root coverage target" >&2
     exit 2
     ;;
@@ -40,28 +48,41 @@ if [ "$cov_target_real" = "$root_real" ] || [ "${root_real#"$cov_target_real"/}"
   exit 2
 fi
 cov_target="$cov_target_real"
+# Only ever delete a directory this script created: a marker file proves it.
+# Without this, FDHUB_COV_TARGET_DIR=/tmp would pass the checks above and be
+# removed wholesale.
+marker=".foundry-cov-target"
 if [ -d "$cov_target" ]; then
+  if [ ! -f "$cov_target/$marker" ]; then
+    echo "cov-gate FAIL: refusing to clean $cov_target: no $marker marker; delete it manually or pick another FDHUB_COV_TARGET_DIR" >&2
+    exit 2
+  fi
   rm -rf "$cov_target"
 fi
+mkdir -p "$cov_target"
+touch "$cov_target/$marker"
 
 if ! CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov clean --workspace >"$cov_log" 2>&1; then
   echo "cov-gate FAIL: cargo llvm-cov clean failed; log:" >&2
   tail -n 50 "$cov_log" >&2
   exit 1
 fi
-if ! CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov --workspace --all-targets \
-  --text --output-path "$cov_file" --fail-under-lines 0 >"$cov_log" 2>&1; then
-  echo "cov-gate FAIL: cargo llvm-cov text report failed; log:" >&2
-  tail -n 50 "$cov_log" >&2
-  exit 1
-fi
-
-python3 - "$cov_file" <<'PY'
+run_cov() {
+  local label="$1"
+  shift
+  if ! CARGO_TARGET_DIR="$cov_target" "$cargo_bin" llvm-cov "$@" \
+    --text --output-path "$cov_file" --fail-under-lines 0 >"$cov_log" 2>&1; then
+    echo "cov-gate FAIL: cargo llvm-cov text report failed ($label); log:" >&2
+    tail -n 50 "$cov_log" >&2
+    exit 1
+  fi
+  python3 - "$cov_file" "$label" <<'PY'
 import re
 import sys
 from collections import OrderedDict
 
 path = sys.argv[1]
+label = sys.argv[2]
 files = OrderedDict()
 current = None
 # cargo-llvm-cov text rows are `line|count|source`; the source may itself
@@ -93,14 +114,20 @@ for name, lines in files.items():
             uncovered.append(f"{name}:{ln}")
 
 if total == 0:
-    print("cov-gate FAIL: no executable lines found")
+    print(f"cov-gate FAIL: no executable lines found ({label})")
     sys.exit(1)
 
 if uncovered:
-    print(f"cov-gate FAIL: {len(uncovered)} uncovered lines ({covered}/{total} = {100.0 * covered / total:.2f}%):")
+    print(f"cov-gate FAIL: {len(uncovered)} uncovered lines ({covered}/{total} = {100.0 * covered / total:.2f}%, {label}):")
     for item in uncovered:
         print(f"  {item}")
     sys.exit(1)
 
-print(f"cov-gate PASS: line-level text report {covered}/{total} = 100.00% (zero-count source lines = 0)")
+print(f"cov-gate PASS ({label}): line-level text report {covered}/{total} = 100.00% (zero-count source lines = 0)")
 PY
+}
+
+# The shipped binary embeds the frontend, so that configuration must be fully
+# covered; the default configuration (API-only Hub) is checked separately.
+run_cov "all features" --workspace --all-targets --all-features
+run_cov "hub without embed-web" -p foundry-hub --all-targets --no-default-features

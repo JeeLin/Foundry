@@ -26,6 +26,8 @@ jobs:
         run: cargo fmt --check
       - name: lint
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: lint embedded web
+        run: cargo clippy -p foundry-hub --all-targets --features embed-web -- -D warnings
       - name: test-doc
         run: bash scripts/test-doc.sh
 
@@ -61,7 +63,7 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - name: build fdhub
-        run: FD_WEB_DIST_DIR=packages/web/dist cargo build --release -p foundry-hub
+        run: FD_WEB_DIST_DIR=packages/web/dist cargo build --release -p foundry-hub --features embed-web
       - name: collect dist
         run: mkdir -p dist && cp target/release/foundry-hub dist/fdhub
       - uses: actions/upload-artifact@v4

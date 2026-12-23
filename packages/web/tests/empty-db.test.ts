@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
+import { TOAST_MS } from '../src/app'
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -28,7 +29,7 @@ describe('empty database state', () => {
       // be satisfied by the action directly before it.
       const expectToast = async (text: string): Promise<void> => {
         expect(wrapper.get('[data-test="toast"]').text()).toContain(text)
-        vi.advanceTimersByTime(4000)
+        vi.advanceTimersByTime(TOAST_MS)
         await flushPromises()
         expect(wrapper.find('[data-test="toast"]').exists()).toBe(false)
       }
@@ -59,6 +60,15 @@ describe('empty database state', () => {
       await wrapper.get('[data-test="action-submit"]').trigger('click')
       await expectToast('请先创建环境')
 
+      await wrapper.get('[data-test="rail-projects"]').trigger('click')
+      await wrapper.get('[data-test="new-project"]').trigger('click')
+      await wrapper.get('[data-test="form-name"]').setValue('空库项目')
+      await wrapper.get('[data-test="form-submit"]').trigger('click')
+      await expectToast('请先创建环境')
+      const projectPosts = vi.mocked(fetch).mock.calls.filter(([url, init]) => url === '/api/projects' && (init as { method?: string } | undefined)?.method === 'POST')
+      expect(projectPosts).toHaveLength(0)
+      await wrapper.get('[data-test="form-cancel"]').trigger('click')
+
       await wrapper.get('[data-test="rail-notifications"]').trigger('click')
       expect(wrapper.get('[data-test="view-notifications"]').text()).not.toContain('任务 #61 需要审批')
       await wrapper.get('[data-test="rail-more"]').trigger('click')
@@ -69,24 +79,6 @@ describe('empty database state', () => {
       await wrapper.get('[data-test="form-name"]').setValue('空库会话')
       await wrapper.get('[data-test="form-submit"]').trigger('click')
       await expectToast('请先接入节点')
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('hides the toast automatically after the timeout', async () => {
-    vi.useFakeTimers()
-    try {
-      stubEmptyApi()
-      const wrapper = mount(App)
-      await flushPromises()
-      await wrapper.get('[data-test="rail-environments"]').trigger('click')
-      await wrapper.get('[data-test="copy-environment"]').trigger('click')
-      expect(wrapper.find('[data-test="toast"]').exists()).toBe(true)
-      vi.advanceTimersByTime(4000)
-      await flushPromises()
-      expect(wrapper.find('[data-test="toast"]').exists()).toBe(false)
-      wrapper.unmount()
     } finally {
       vi.useRealTimers()
     }

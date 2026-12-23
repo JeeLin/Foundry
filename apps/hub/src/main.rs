@@ -1,23 +1,31 @@
+mod api;
 mod auth;
+mod commands;
 mod db;
 mod environments;
+mod history;
 mod projects;
 mod runtime;
+mod status;
 
-use auth::{AppError, AppState, PasswordRequest};
+use api::{AppError, OkResponse};
+use auth::{AppState, PasswordRequest};
+#[cfg(feature = "embed-web")]
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+#[cfg(feature = "embed-web")]
 use include_dir::{include_dir, Dir};
 use runtime::RuntimeState;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(feature = "embed-web")]
 const WEB_DIST: Dir = include_dir!("$FD_WEB_DIST");
 
 async fn log_request(request: Request, next: Next) -> Response {
@@ -35,13 +43,19 @@ async fn health() -> &'static str {
     "ok"
 }
 
-/// Serves the frontend from the assets embedded at compile time. Reading the
-/// same directory from disk at runtime would break as soon as the binary runs
-/// on a machine without the build tree.
+/// Serves the frontend from the assets embedded at compile time when the
+/// `embed-web` feature is on. Reading the same directory from disk at runtime
+/// would break as soon as the binary runs on a machine without the build tree.
 async fn static_asset(method: Method, uri: Uri) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
+    serve_asset(uri)
+}
+
+#[cfg(feature = "embed-web")]
+fn serve_asset(uri: Uri) -> Response {
+    use axum::http::header;
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
     match WEB_DIST.get_file(path) {
@@ -58,8 +72,23 @@ async fn static_asset(method: Method, uri: Uri) -> Response {
     }
 }
 
+/// No frontend was embedded in this build: say so instead of a bare 404.
+#[cfg(not(feature = "embed-web"))]
+fn serve_asset(uri: Uri) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        format!(
+            "{} is not available: this Hub build does not embed the web frontend \
+             (enable the embed-web feature)",
+            uri.path()
+        ),
+    )
+        .into_response()
+}
+
 /// Content types for the asset kinds the web build actually emits. Anything
 /// else falls back to a generic binary type instead of guessing.
+#[cfg(feature = "embed-web")]
 fn content_type(path: &str) -> &'static str {
     const TYPES: &[(&str, &str)] = &[
         ("html", "text/html; charset=utf-8"),
@@ -85,22 +114,15 @@ async fn auth_state(
 async fn setup_password(
     State(state): State<Arc<AppState>>,
     Json(request): Json<PasswordRequest>,
-) -> Result<(HeaderMap, Json<auth::OkResponse>), AppError> {
+) -> Result<(HeaderMap, Json<OkResponse>), AppError> {
     state.setup(request).await
 }
 
 async fn login(
     State(state): State<Arc<AppState>>,
     Json(request): Json<PasswordRequest>,
-) -> Result<(HeaderMap, Json<auth::OkResponse>), AppError> {
+) -> Result<(HeaderMap, Json<OkResponse>), AppError> {
     state.login(request).await
-}
-
-async fn renew_token(
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<PasswordRequest>,
-) -> Result<(HeaderMap, Json<auth::OkResponse>), AppError> {
-    state.renew(request).await
 }
 
 async fn logout(
@@ -120,7 +142,9 @@ fn build_app(
         .route("/api/auth/state", get(auth_state))
         .route("/api/auth/setup", post(setup_password))
         .route("/api/auth/login", post(login))
-        .route("/api/auth/renew", post(renew_token))
+        // Renewal re-authenticates with the password and issues a fresh
+        // session, which is exactly what login does.
+        .route("/api/auth/renew", post(login))
         .route("/api/auth/logout", post(logout))
         .with_state(state.clone());
     // Node-facing ingest routes authenticate with the admission token and the
@@ -161,11 +185,10 @@ fn build_app(
     let decision_router = Router::new()
         .route(
             "/api/projects/:name/tasks/:id/decision",
-            post(runtime::decide_task),
+            post(projects::decide_task_handler),
         )
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
-        .with_state(runtime::DecisionState {
-            runtime,
+        .with_state(projects::DecisionState {
             projects: projects.clone(),
         });
     let environment_router = Router::new()
@@ -277,6 +300,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use protocol::{NODE_KEY_HEADER, NODE_SIGNATURE_HEADER};
     use tower::ServiceExt;
 
     async fn test_state() -> Arc<AppState> {
@@ -307,6 +331,7 @@ mod tests {
         assert_eq!(response.status(), 200);
     }
 
+    #[cfg(feature = "embed-web")]
     #[tokio::test]
     async fn index_route_returns_embedded_html() {
         let response = test_app()
@@ -324,6 +349,7 @@ mod tests {
         assert!(content_type.starts_with("text/html"), "{content_type}");
     }
 
+    #[cfg(feature = "embed-web")]
     #[tokio::test]
     async fn static_assets_come_from_the_embedded_directory() {
         let response = test_app()
@@ -391,6 +417,7 @@ mod tests {
         assert_eq!(rejected.status(), 405);
     }
 
+    #[cfg(feature = "embed-web")]
     #[tokio::test]
     async fn embedded_assets_are_served_with_their_content_type() {
         for (extension, expected) in [
@@ -421,6 +448,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "embed-web")]
     fn embedded_file_with_extension(extension: &str) -> Option<String> {
         WEB_DIST
             .files()
@@ -430,6 +458,7 @@ mod tests {
             .map(|file| file.path().to_string_lossy().into_owned())
     }
 
+    #[cfg(feature = "embed-web")]
     #[tokio::test]
     async fn static_assets_ignore_files_added_to_the_runtime_directory() {
         let dir = WEB_DIST.path();
@@ -454,6 +483,36 @@ mod tests {
         assert_eq!(response.status(), 404);
     }
 
+    #[cfg(not(feature = "embed-web"))]
+    #[tokio::test]
+    async fn static_routes_report_the_missing_web_build() {
+        let response = test_app()
+            .await
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("does not embed the web frontend"), "{text}");
+        assert!(text.contains("embed-web"), "{text}");
+
+        let rejected = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/not-a-page")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 405);
+    }
+
     #[tokio::test]
     async fn auth_state_route_returns_needs_setup() {
         let response = test_app()
@@ -467,6 +526,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(state["needs_setup"], true);
+        assert_eq!(state["authenticated"], false);
     }
 
     #[tokio::test]
@@ -500,9 +565,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/nodes/join")
                     .header("content-type", "application/json")
-                    .header("x-foundry-node-key", key.public_hex())
+                    .header(NODE_KEY_HEADER, key.public_hex())
                     .header(
-                        "x-foundry-node-signature",
+                        NODE_SIGNATURE_HEADER,
                         key.sign(&protocol::signing_payload(
                             "POST",
                             "/api/nodes/join",
@@ -735,9 +800,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/nodes/join")
                     .header("content-type", "application/json")
-                    .header("x-foundry-node-key", key.public_hex())
+                    .header(NODE_KEY_HEADER, key.public_hex())
                     .header(
-                        "x-foundry-node-signature",
+                        NODE_SIGNATURE_HEADER,
                         key.sign(&protocol::signing_payload(
                             "POST",
                             "/api/nodes/join",
@@ -767,9 +832,9 @@ mod tests {
                     .method("POST")
                     .uri(uri)
                     .header("content-type", "application/json")
-                    .header("x-foundry-node-key", key.public_hex())
+                    .header(NODE_KEY_HEADER, key.public_hex())
                     .header(
-                        "x-foundry-node-signature",
+                        NODE_SIGNATURE_HEADER,
                         key.sign(&protocol::signing_payload("POST", uri, body.as_bytes())),
                     )
                     .body(Body::from(body.to_string()))
@@ -892,17 +957,26 @@ mod tests {
             .await,
             200
         );
-        assert_eq!(
-            send(
-                &app,
-                "GET",
-                "/api/environments/renamed/resources/1/access?task=42",
-                &cookie,
-                None
-            )
-            .await,
-            200
-        );
+        let (status, access): (u16, serde_json::Value) = send_json(
+            &app,
+            "GET",
+            "/api/environments/renamed/resources/1/access?task=42",
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(access["allowed"], true);
+        let (status, access): (u16, serde_json::Value) = send_json(
+            &app,
+            "GET",
+            "/api/environments/renamed/resources/1/access?task=other",
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(access["allowed"], false);
         assert_eq!(
             send(
                 &app,
@@ -1105,10 +1179,19 @@ mod tests {
             send(&app, "GET", "/api/nodes/tokens", &cookie, None).await,
             200
         );
-        assert_eq!(
-            send(&app, "POST", "/api/nodes/tokens", &cookie, None).await,
-            200
-        );
+        let (status, created): (u16, serde_json::Value) =
+            send_json(&app, "POST", "/api/nodes/tokens", &cookie, None).await;
+        assert_eq!(status, 200);
+        let token = created["token"].as_str().unwrap_or_default().to_string();
+        assert!(!token.is_empty());
+        let (_, listed): (u16, Vec<serde_json::Value>) =
+            send_json(&app, "GET", "/api/nodes/tokens", &cookie, None).await;
+        // The list masks tokens but still shows the new one's prefix.
+        let masked = listed
+            .iter()
+            .filter_map(|entry| entry["token"].as_str())
+            .any(|entry| token.starts_with(entry.trim_end_matches('…')));
+        assert!(masked, "{listed:?}");
     }
 
     #[test]

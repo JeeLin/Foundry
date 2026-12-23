@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { injectApp } from '../app-context'
+import { DEFAULT_RESOURCE_KIND } from '../model'
 
-const { view, railOpen, moreOpen, shortcutsOpen, logoutConfirmOpen, commandOpen, runtimeProjectStats, sessionMenu, resourceIcon, environments, projects, sessions, noticeList, show, openForm, selectEnvironment, environmentOnline, openProject, openProjects, openSession, openSessionMenu, closeSessionMenu, cancelLongPress, openSessionMenuLongPress, openRailMenu, openResourcePane } = injectApp()
+const { view, railOpen, moreOpen, shortcutsOpen, logoutConfirmOpen, commandOpen, runtimeProjectStats, sessionMenu, sessionMenuItems, runSessionMenuAction, resourceIcon, environments, projects, sessions, noticeList, show, openForm, selectEnvironment, environmentOnline, openProject, openProjects, openSession, openSessionMenu, cancelLongPress, openSessionMenuLongPress, openRailMenu, openResourcePane } = injectApp()
 </script>
 
 <template>
@@ -15,7 +16,7 @@ const { view, railOpen, moreOpen, shortcutsOpen, logoutConfirmOpen, commandOpen,
           <template v-for="env in environments" :key="env.name">
             <button class="nav-child" data-test="rail-environment" data-menu="environment" @click="selectEnvironment(env.name)" @contextmenu.prevent="openRailMenu('environment', env.name, $event, { environment: env.name })"><span class="t"><span class="dot" :class="environmentOnline(env) ? 'on' : 'off'"></span>{{ env.name }}</span><span class="d">{{ environmentOnline(env) ? `${env.resources?.length ?? 0} 资源` : '离线' }}</span></button>
             <div v-if="env.resources?.length" class="nav-subchildren">
-              <div v-for="resource in env.resources" :key="`${env.name}-${resource.id}`" class="nav-res-item" data-test="rail-resource" data-menu="resource" @click="openResourcePane(resource, env.name)" @contextmenu.prevent="openRailMenu('resource', resource.name, $event, { environment: env.name, resource })"><span class="ic">{{ resourceIcon(resource) }}</span><span class="t">{{ resource.name }}</span><span class="kind">{{ resource.fd_kind || 'SSH' }}</span></div>
+              <div v-for="resource in env.resources" :key="`${env.name}-${resource.id}`" class="nav-res-item" data-test="rail-resource" data-menu="resource" @click="openResourcePane(resource, env.name)" @contextmenu.prevent="openRailMenu('resource', resource.name, $event, { environment: env.name, resource })"><span class="ic">{{ resourceIcon(resource) }}</span><span class="t">{{ resource.name }}</span><span class="kind">{{ resource.fd_kind || DEFAULT_RESOURCE_KIND }}</span></div>
             </div>
           </template>
         </div>
@@ -29,12 +30,11 @@ const { view, railOpen, moreOpen, shortcutsOpen, logoutConfirmOpen, commandOpen,
       <section class="nav-group session-group">
         <div class="nav-item" :class="{ 'is-active': view === 'sessions' || view === 'workspace' }" data-test="rail-session-root" data-menu="session-root" @contextmenu.prevent="openRailMenu('session-root', '最近会话', $event)"><span class="ico">W</span><span class="t"><button data-test="rail-sessions" @click="show('sessions')">最近会话</button></span><span class="badge">{{ sessions.length }}</span><button class="nav-add" data-test="add-session" @click="openForm('session')">＋</button></div>
         <div class="nav-children session-list">
-          <div v-for="(session, index) in sessions" :key="session.title" class="nav-child-wrap">
+          <div v-for="(session, index) in sessions" :key="session.id" class="nav-child-wrap">
             <button class="nav-child" data-test="rail-session" @click="openSession(session)" @contextmenu.prevent="openSessionMenu(session, index)" @touchstart.passive="openSessionMenuLongPress(session, index)" @touchend.passive="cancelLongPress" @touchmove.passive="cancelLongPress"><span class="t">{{ session.title }}</span><span class="time">{{ session.status }}</span></button>
             <button class="nav-menu-button" data-test="rail-session-menu" @click="openSessionMenu(session, index)" @contextmenu.prevent="openSessionMenu(session, index)">⋯</button>
             <div v-if="sessionMenu?.index === index" class="ctx-menu on" data-test="session-context-menu">
-              <button data-test="session-menu-continue" @click="openSession(session); closeSessionMenu()">继续</button>
-              <button data-test="session-menu-new-pane" @click="openSession(session, true); closeSessionMenu()">新分栏打开</button>
+              <button v-for="item in sessionMenuItems()" :key="item.key" :data-test="`session-menu-${item.key}`" @click="runSessionMenuAction(item.key)">{{ item.label }}</button>
             </div>
           </div>
         </div>

@@ -30,6 +30,25 @@ pub const COMMAND_CONFIG_SYNC: &str = "配置同步";
 pub const COMMAND_START_SESSION: &str = "启动会话";
 pub const COMMAND_RESUME_SESSION: &str = "恢复会话";
 
+/// Agent probe verdicts reported by a node. The Hub compares against
+/// [`PROBE_READY`] to decide whether an agent can be offered, so both sides
+/// must read the strings from here.
+pub const PROBE_READY: &str = "能用";
+pub const PROBE_NOT_FOUND: &str = "没找到";
+pub const PROBE_FAILED: &str = "起不来";
+
+/// Payload of the session commands: the Hub names the session and the agent,
+/// the node resolves the binary and runs ACP there.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionCommand {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub agent: String,
+}
+
 use serde::{Deserialize, Serialize};
 
 /// Wire requests shared by the Hub and the node. The node only ever reaches
@@ -89,4 +108,16 @@ pub struct AgentReportRequest {
 pub struct SessionReportRequest {
     pub node_name: String,
     pub sessions: Vec<acp::SessionSummary>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_verdicts_are_the_wire_vocabulary() {
+        assert_eq!(PROBE_READY, "能用");
+        assert_eq!(PROBE_NOT_FOUND, "没找到");
+        assert_eq!(PROBE_FAILED, "起不来");
+    }
 }

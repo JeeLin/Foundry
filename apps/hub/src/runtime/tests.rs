@@ -2,16 +2,14 @@
 mod route_tests {
     use super::super::routes::*;
     use super::super::state::*;
-    use crate::projects::ProjectState;
+    use crate::projects::{decide_task_handler, DecisionState, ProjectState};
     use axum::body::Body;
     use axum::http::Request;
     use axum::routing::{get, post};
     use axum::Router;
     use identity::KeyPair;
+    use protocol::{NODE_KEY_HEADER, NODE_SIGNATURE_HEADER};
     use tower::ServiceExt;
-
-    const NODE_KEY_HEADER: &str = "x-foundry-node-key";
-    const NODE_SIGNATURE_HEADER: &str = "x-foundry-node-signature";
 
     async fn app() -> (RuntimeState, Router) {
         let pool = crate::db::open_in_memory().await.unwrap();
@@ -26,11 +24,11 @@ mod route_tests {
         .unwrap();
         let projects = ProjectState::from_pool(pool);
         let decision_router = Router::new()
-            .route("/api/projects/:name/tasks/:id/decision", post(decide_task))
-            .with_state(DecisionState {
-                runtime: runtime.clone(),
-                projects,
-            });
+            .route(
+                "/api/projects/:name/tasks/:id/decision",
+                post(decide_task_handler),
+            )
+            .with_state(DecisionState { projects });
         let router = Router::new()
             .route("/api/nodes", get(nodes))
             .route("/api/nodes/join", post(join))
@@ -57,6 +55,20 @@ mod route_tests {
 
     fn key() -> KeyPair {
         KeyPair::from_bytes([3u8; 32])
+    }
+
+    fn other_key() -> KeyPair {
+        KeyPair::from_bytes([4u8; 32])
+    }
+
+    /// A request with explicit headers, for the cases that must send a wrong
+    /// key or signature instead of a correctly signed one.
+    fn raw_request(method: &str, uri: &str, headers: &[(&str, &str)], body: &str) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
     }
 
     async fn post_body(router: &Router, uri: &str, body: &str) -> axum::response::Response {
@@ -165,7 +177,7 @@ mod route_tests {
             200
         );
         // For an unregistered key the same token stays one-time.
-        let stranger = KeyPair::from_bytes([4u8; 32]);
+        let stranger = other_key();
         assert_eq!(
             signed_post(&router, "/api/nodes/join", &join, &stranger)
                 .await
@@ -192,35 +204,35 @@ mod route_tests {
         );
         let bad_signature = router
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/nodes/heartbeat")
-                    .header("content-type", "application/json")
-                    .header(NODE_KEY_HEADER, key.public_hex())
-                    .header(NODE_SIGNATURE_HEADER, "00".repeat(64))
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
+            .oneshot(raw_request(
+                "POST",
+                "/api/nodes/heartbeat",
+                &[
+                    ("content-type", "application/json"),
+                    (NODE_KEY_HEADER, &key.public_hex()),
+                    (NODE_SIGNATURE_HEADER, &"00".repeat(64)),
+                ],
+                body,
+            ))
             .await
             .unwrap();
         assert_eq!(bad_signature.status(), 401);
         let malformed_key = router
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/nodes/heartbeat")
-                    .header("content-type", "application/json")
-                    .header(NODE_KEY_HEADER, "not-a-key")
-                    .header(NODE_SIGNATURE_HEADER, "00")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
+            .oneshot(raw_request(
+                "POST",
+                "/api/nodes/heartbeat",
+                &[
+                    ("content-type", "application/json"),
+                    (NODE_KEY_HEADER, "not-a-key"),
+                    (NODE_SIGNATURE_HEADER, "00"),
+                ],
+                body,
+            ))
             .await
             .unwrap();
         assert_eq!(malformed_key.status(), 401);
-        let other = KeyPair::from_bytes([4u8; 32]);
+        let other = other_key();
         assert_eq!(
             signed_post(&router, "/api/nodes/heartbeat", body, &other)
                 .await
@@ -246,6 +258,31 @@ mod route_tests {
         );
         assert_eq!(
             signed_post(&router, "/api/nodes/heartbeat", body, &key)
+                .await
+                .status(),
+            200
+        );
+        // A GET has no body, so the path is the only thing binding it: a
+        // signature over an empty payload must not authorize the request.
+        let body_only = router
+            .clone()
+            .oneshot(raw_request(
+                "GET",
+                "/api/nodes/registry",
+                &[
+                    (NODE_KEY_HEADER, &key.public_hex()),
+                    (
+                        NODE_SIGNATURE_HEADER,
+                        &key.sign(&protocol::signing_payload("GET", "", b"")),
+                    ),
+                ],
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(body_only.status(), 401);
+        assert_eq!(
+            signed_get(&router, "/api/nodes/registry", &key)
                 .await
                 .status(),
             200

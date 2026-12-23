@@ -15,16 +15,20 @@ pub fn fingerprint_for(public_key: &VerifyingKey) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Fingerprint of a hex-encoded ed25519 public key.
-pub fn fingerprint_hex(public_key_hex: &str) -> Result<String, String> {
+/// Decode a hex-encoded ed25519 public key, rejecting bad hex, bad lengths
+/// and points that are not on the curve.
+fn parse_verifying_key(public_key_hex: &str) -> Result<VerifyingKey, String> {
     let bytes =
         hex::decode(public_key_hex).map_err(|error| format!("invalid public key: {error}"))?;
     let bytes: [u8; 32] = bytes
         .try_into()
         .map_err(|_| "invalid public key length".to_string())?;
-    let key =
-        VerifyingKey::from_bytes(&bytes).map_err(|error| format!("invalid public key: {error}"))?;
-    Ok(fingerprint_for(&key))
+    VerifyingKey::from_bytes(&bytes).map_err(|error| format!("invalid public key: {error}"))
+}
+
+/// Fingerprint of a hex-encoded ed25519 public key.
+pub fn fingerprint_hex(public_key_hex: &str) -> Result<String, String> {
+    Ok(fingerprint_for(&parse_verifying_key(public_key_hex)?))
 }
 
 impl KeyPair {
@@ -60,13 +64,7 @@ impl KeyPair {
 
 /// Verify a hex-encoded ed25519 signature against a hex-encoded public key.
 pub fn verify(public_key_hex: &str, message: &[u8], signature_hex: &str) -> Result<bool, String> {
-    let public_bytes =
-        hex::decode(public_key_hex).map_err(|error| format!("invalid public key: {error}"))?;
-    let public_bytes: [u8; 32] = public_bytes
-        .try_into()
-        .map_err(|_| "invalid public key length".to_string())?;
-    let key = VerifyingKey::from_bytes(&public_bytes)
-        .map_err(|error| format!("invalid public key: {error}"))?;
+    let key = parse_verifying_key(public_key_hex)?;
     let signature_bytes =
         hex::decode(signature_hex).map_err(|error| format!("invalid signature: {error}"))?;
     let signature = Signature::from_slice(&signature_bytes)

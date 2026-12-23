@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { injectApp } from '../app-context'
 import AppDialog from '../components/AppDialog.vue'
+import { TASK_ACTION_MERGE, TASK_ACTION_REASSIGN, TASK_ACTION_RERUN, TASK_DECISION_APPROVE, TASK_DECISION_REJECT } from '../model'
 
 const { activeTask, drawerOpen, taskActionOpen, taskActionKind, taskActionForm, decideTask, closeTask, submitTaskAction, openTaskAction, applyTaskAction, openTaskSite } = injectApp()
 </script>
@@ -34,18 +35,18 @@ const { activeTask, drawerOpen, taskActionOpen, taskActionKind, taskActionForm, 
       <div class="panel">
         <h3>唯一操作面</h3>
         <div class="acts">
-          <button data-test="task-reassign" @click="openTaskAction('换节点重派')">换节点重派</button>
-          <button data-test="task-edit" @click="openTaskAction('改任务再跑')">改任务再跑</button>
+          <button data-test="task-reassign" @click="openTaskAction(TASK_ACTION_REASSIGN)">换节点重派</button>
+          <button data-test="task-edit" @click="openTaskAction(TASK_ACTION_RERUN)">改任务再跑</button>
           <button data-test="task-open-site" @click="openTaskSite">打开执行现场</button>
-          <button class="primary" data-test="task-merge" @click="applyTaskAction('合入')">合入</button>
-          <button v-if="activeTask" data-test="task-approve" @click="decideTask(activeTask.id, activeTask.title, '审批')">审批</button>
-          <button v-if="activeTask" data-test="task-reject" @click="decideTask(activeTask.id, activeTask.title, '拒绝')">拒绝</button>
+          <button class="primary" data-test="task-merge" @click="applyTaskAction(TASK_ACTION_MERGE)">合入</button>
+          <button v-if="activeTask" data-test="task-approve" @click="decideTask(activeTask.id, activeTask.title, TASK_DECISION_APPROVE)">审批</button>
+          <button v-if="activeTask" data-test="task-reject" @click="decideTask(activeTask.id, activeTask.title, TASK_DECISION_REJECT)">拒绝</button>
         </div>
       </div>
     </div>
   </aside>
   <AppDialog :open="taskActionOpen" kind="confirm" :title="taskActionKind" test="task-action-dialog" @close="taskActionOpen = false">
-    <template v-if="taskActionKind === '换节点重派'">
+    <template v-if="taskActionKind === TASK_ACTION_REASSIGN">
       <input v-model="taskActionForm.node" data-test="task-action-node" placeholder="目标节点" />
     </template>
     <template v-else>

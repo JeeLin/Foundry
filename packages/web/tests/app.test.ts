@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
+import { openRenewDialog } from './helpers'
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -37,6 +38,9 @@ describe('App shell', () => {
     expect(wrapper.find('[data-test="view-settings"]').exists()).toBe(true)
     await wrapper.get('[data-test="rail-more"]').trigger('click')
     await wrapper.get('[data-test="more-shortcuts"]').trigger('click')
+    expect(wrapper.find('[data-test="shortcuts-dialog"]').exists()).toBe(true)
+    await wrapper.get('[data-test="shortcuts-close"]').trigger('click')
+    expect(wrapper.find('[data-test="shortcuts-dialog"]').exists()).toBe(false)
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
     expect(wrapper.find('[data-test="view-notifications"]').exists()).toBe(true)
     await wrapper.get('[data-test="rail-brand"]').trigger('click')
@@ -48,7 +52,7 @@ describe('App shell', () => {
     await flushPromises()
     await wrapper.get('[data-test="open-drawer"]').trigger('click')
     expect(wrapper.find('[data-test="drawer-scrim"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="view-task"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="rail"]').classes()).toContain('open')
     await wrapper.get('[data-test="drawer-scrim"]').trigger('click')
     expect(wrapper.find('[data-test="drawer-scrim"]').exists()).toBe(false)
     await wrapper.get('[data-test="open-drawer"]').trigger('click')
@@ -62,9 +66,7 @@ describe('App shell', () => {
   it('renews token in place and confirms logout', async () => {
     const wrapper = mount(App)
     await flushPromises()
-    await wrapper.get('[data-test="rail-more"]').trigger('click')
-    await wrapper.get('[data-test="more-settings"]').trigger('click')
-    await wrapper.get('[data-test="simulate-expired"]').trigger('click')
+    await openRenewDialog(wrapper)
     await wrapper.get('[data-test="renew-password"]').setValue('foundry2026')
     await wrapper.get('[data-test="renew-submit"]').trigger('click')
     await flushPromises()
@@ -105,13 +107,14 @@ describe('App shell', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p' }))
     await flushPromises()
     expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e' }))
     await flushPromises()
-    expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
   })
 
   it('handles keyboard shortcuts and ignores typing context', async () => {
-    const wrapper = mount(App)
+    const wrapper = mount(App, { attachTo: document.body })
     await flushPromises()
     window.dispatchEvent(new KeyboardEvent('keydown', { key: '?' }))
     await flushPromises()
@@ -119,9 +122,11 @@ describe('App shell', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await flushPromises()
     expect(wrapper.find('[data-test="shortcuts-dialog"]').exists()).toBe(false)
-    const input = wrapper.get('[data-test="open-command-rail"]').element
+    await wrapper.get('[data-test="open-command-rail"]').trigger('click')
+    const input = wrapper.get('[data-test="command-input"]').element
     input.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }))
     await flushPromises()
     expect(wrapper.find('[data-test="shortcuts-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

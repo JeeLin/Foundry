@@ -11,9 +11,9 @@ const { sessions, openForm, openSession, openSessionMenu } = injectApp()
     <table class="tbl">
       <thead><tr><th>会话</th><th>上下文</th><th>Agent</th><th>状态</th><th>操作</th></tr></thead>
       <tbody>
-        <tr v-for="session in sessions" :key="session.title">
+        <tr v-for="(session, index) in sessions" :key="session.id">
           <td>{{ session.title }}</td><td>{{ session.context }}</td><td>{{ session.agent }}</td><td>{{ session.status }}</td>
-          <td><button data-test="session-continue" @click="openSession(session)">继续</button><button data-test="session-new-pane" @click="openSession(session, true)">新分栏打开</button><button data-test="session-row-menu" @click="openSessionMenu(session, sessions.indexOf(session))">⋯</button></td>
+          <td><button data-test="session-continue" @click="openSession(session)">继续</button><button data-test="session-new-pane" @click="openSession(session, true)">新分栏打开</button><button data-test="session-row-menu" @click="openSessionMenu(session, index)">⋯</button></td>
         </tr>
         <tr v-if="sessions.length === 0"><td colspan="5">暂无会话；节点接入后 ACP 会话会出现在这里</td></tr>
       </tbody>

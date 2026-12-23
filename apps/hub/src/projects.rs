@@ -1,9 +1,20 @@
-use crate::auth::AppError;
+use crate::api::{AppError, OkResponse};
+use crate::history::{notify, record_audit};
 use axum::extract::{Path as AxumPath, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
+
+/// Task-board statuses. They are persisted and shown verbatim, so a typo in a
+/// literal would silently create a status no filter or count ever matches.
+const STATUS_TODO: &str = "待办";
+const STATUS_RUNNING: &str = "在跑";
+const STATUS_DONE: &str = "完成";
+
+/// The task projection and the row mapper read columns by position, so the
+/// column list lives in exactly one place.
+const TASK_COLUMNS: &str = "id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Project {
@@ -118,25 +129,26 @@ impl ProjectState {
 
     /// Task mutations are addressed as `/api/projects/{name}/tasks/{id}`; the
     /// path project must own the task, otherwise project B could act on A's.
-    pub async fn ensure_owned(&self, project: &str, task_id: &str) -> Result<(), AppError> {
-        let owner: Option<String> =
-            sqlx::query_scalar("SELECT project FROM project_tasks WHERE id = ?1")
-                .bind(task_id)
-                .fetch_optional(&self.pool)
-                .await?;
-        match owner {
-            None => Err(AppError::BadRequest("task not found")),
-            Some(owner) if owner != project => {
-                Err(AppError::BadRequest("task does not belong to this project"))
-            }
-            Some(_) => Ok(()),
+    /// The successful path is one query: the task row already carries its
+    /// project, so no separate ownership lookup is needed.
+    pub async fn task_owned(&self, project: &str, task_id: &str) -> Result<ProjectTask, AppError> {
+        match self.task(task_id).await {
+            Ok(task) if task.project == project => Ok(task),
+            Ok(_) => match self.exists(project).await? {
+                true => Err(AppError::BadRequest("task does not belong to this project")),
+                false => Err(AppError::BadRequest("project not found")),
+            },
+            Err(_) => match self.exists(project).await? {
+                true => Err(AppError::BadRequest("task not found")),
+                false => Err(AppError::BadRequest("project not found")),
+            },
         }
     }
 
     pub async fn task(&self, task_id: &str) -> Result<ProjectTask, AppError> {
-        let row = sqlx::query(
-            "SELECT id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project FROM project_tasks WHERE id = ?1",
-        )
+        let row = sqlx::query(&format!(
+            "SELECT {TASK_COLUMNS} FROM project_tasks WHERE id = ?1"
+        ))
         .bind(task_id)
         .fetch_optional(&self.pool)
         .await?
@@ -156,21 +168,16 @@ impl ProjectState {
         if title.is_empty() {
             return Err(AppError::BadRequest("task title is required"));
         }
-        let next: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(CAST(SUBSTR(id, 2) AS INTEGER)), 0) + 1 FROM project_tasks WHERE id LIKE '#%'",
+        // Allocate and insert in one statement: a separate MAX() read lets two
+        // concurrent creates pick the same id, and the loser hits the primary key.
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO project_tasks (id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project) SELECT '#' || (COALESCE(MAX(CAST(SUBSTR(id, 2) AS INTEGER)), 0) + 1), ?1, '待办', ?2, '', ?3, '', '', '', '', '', '创建 · 待派发', ?4 FROM project_tasks WHERE id LIKE '#%' RETURNING id",
         )
-        .fetch_one(&self.pool)
-        .await?;
-        let id = format!("#{next}");
-        sqlx::query(
-            "INSERT INTO project_tasks (id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project) VALUES (?1, ?2, '待办', ?3, '', ?4, '', '', '', '', '', '创建 · 待派发', ?5)",
-        )
-        .bind(&id)
         .bind(title)
         .bind(request.meta.trim())
         .bind(request.acceptance.trim())
         .bind(project)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
         self.task(&id).await
     }
@@ -181,20 +188,26 @@ impl ProjectState {
         request: TaskActionRequest,
     ) -> Result<ProjectTask, AppError> {
         let current = self.task(task_id).await?;
-        let (status, event) = match request.action.as_str() {
+        // The match decides everything the action changes, so no later branch
+        // has to re-compare the action string.
+        let (status, event, constraint) = match request.action.as_str() {
             "换节点重派" => {
                 let node = request.node.trim();
                 if node.is_empty() {
                     return Err(AppError::BadRequest("node is required"));
                 }
-                ("待办", format!("重派 · {node}"))
+                (
+                    STATUS_TODO,
+                    format!("重派 · {node}"),
+                    Some(format!("约束 {node}")),
+                )
             }
-            "改任务再跑" => ("在跑", "改任务再跑".to_string()),
-            "合入" => ("完成", "合入".to_string()),
+            "改任务再跑" => (STATUS_RUNNING, "改任务再跑".to_string(), None),
+            "合入" => (STATUS_DONE, "合入".to_string(), None),
             _ => return Err(AppError::BadRequest("invalid task action")),
         };
-        let meta = if request.action == "换节点重派" {
-            format!("约束 {}", request.node.trim())
+        let meta = if let Some(constraint) = constraint {
+            constraint
         } else if request.meta.trim().is_empty() {
             current.meta.clone()
         } else {
@@ -219,6 +232,44 @@ impl ProjectState {
             .execute(&self.pool)
             .await?;
         self.task(task_id).await
+    }
+
+    /// Records a task decision as a notification and an audit entry. The task
+    /// is loaded once; its projection fields double as the notification
+    /// context, so no second lookup by id is needed.
+    pub async fn decide_task(
+        &self,
+        project: &str,
+        task_id: &str,
+        decision: &str,
+        reason: &str,
+    ) -> Result<OkResponse, AppError> {
+        let task = self.task_owned(project, task_id).await?;
+        let valid = matches!(decision, "审批" | "拒绝" | "完成" | "失败");
+        if !valid {
+            return Err(AppError::BadRequest("invalid task decision"));
+        }
+        let mut tx = self.pool.begin().await?;
+        let title = format!("任务 {} {decision}", task.id);
+        notify(
+            &mut tx,
+            decision,
+            &title,
+            reason,
+            &task.id,
+            Some(&Self::task_context(&task)),
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            &task.id,
+            &format!("task/{decision}"),
+            "页面",
+            "成功",
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(OkResponse { ok: true })
     }
 
     pub async fn overview_data(&self) -> Result<ProjectOverview, AppError> {
@@ -248,9 +299,9 @@ impl ProjectState {
             pending_acceptance: count("待验收").await?,
             recent_failed: count("失败").await?,
         };
-        let tasks = sqlx::query(
-            "SELECT id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project FROM project_tasks ORDER BY rowid",
-        )
+        let tasks = sqlx::query(&format!(
+            "SELECT {TASK_COLUMNS} FROM project_tasks ORDER BY rowid"
+        ))
         .fetch_all(&self.pool)
         .await?
         .iter()
@@ -263,21 +314,14 @@ impl ProjectState {
         })
     }
 
-    pub async fn task_context(&self, task_id: &str) -> Result<HashMap<String, String>, AppError> {
-        let row = sqlx::query(
-            "SELECT fd_step, fd_review, fd_bugs, fd_report, fd_git_ref FROM project_tasks WHERE id = ?1",
-        )
-        .bind(task_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let row = row.ok_or(AppError::BadRequest("task not found"))?;
-        Ok(HashMap::from([
-            ("step".to_string(), row.get(0)),
-            ("review".to_string(), row.get(1)),
-            ("bugs".to_string(), row.get(2)),
-            ("report".to_string(), row.get(3)),
-            ("gitRef".to_string(), row.get(4)),
-        ]))
+    pub fn task_context(task: &ProjectTask) -> HashMap<String, String> {
+        HashMap::from([
+            ("step".to_string(), task.fd_step.clone()),
+            ("review".to_string(), task.fd_review.clone()),
+            ("bugs".to_string(), task.fd_bugs.clone()),
+            ("report".to_string(), task.fd_report.clone()),
+            ("gitRef".to_string(), task.fd_git_ref.clone()),
+        ])
     }
 
     pub async fn create(&self, request: ProjectCreateRequest) -> Result<Project, AppError> {
@@ -325,15 +369,8 @@ impl ProjectState {
         let current = current.ok_or(AppError::BadRequest("project not found"))?;
         let environment: String = current.get(0);
         let archived: i64 = current.get(1);
-        if next != name {
-            let duplicate: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM projects WHERE name = ?1")
-                    .bind(next)
-                    .fetch_optional(&self.pool)
-                    .await?;
-            if duplicate.is_some() {
-                return Err(AppError::BadRequest("project already exists"));
-            }
+        if next != name && self.exists(next).await? {
+            return Err(AppError::BadRequest("project already exists"));
         }
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE projects SET name = ?1 WHERE name = ?2")
@@ -425,11 +462,30 @@ pub async fn task_action_handler(
     AxumPath((name, id)): AxumPath<(String, String)>,
     Json(request): Json<TaskActionRequest>,
 ) -> Result<Json<ProjectTask>, AppError> {
-    if !state.exists(&name).await? {
-        return Err(AppError::BadRequest("project not found"));
-    }
-    state.ensure_owned(&name, &id).await?;
+    state.task_owned(&name, &id).await?;
     Ok(Json(state.task_action(&id, request).await?))
+}
+
+#[derive(Clone)]
+pub struct DecisionState {
+    pub projects: ProjectState,
+}
+
+pub async fn decide_task_handler(
+    State(state): State<DecisionState>,
+    AxumPath((project, id)): AxumPath<(String, String)>,
+    Json(request): Json<HashMap<String, String>>,
+) -> Result<Json<OkResponse>, AppError> {
+    let decision = request
+        .get("decision")
+        .ok_or(AppError::BadRequest("decision is required"))?;
+    let reason = request.get("reason").map(String::as_str).unwrap_or("");
+    Ok(Json(
+        state
+            .projects
+            .decide_task(&project, &id, decision, reason)
+            .await?,
+    ))
 }
 
 pub async fn rename_handler(
@@ -451,9 +507,9 @@ pub async fn archive_handler(
 pub async fn delete_handler(
     State(state): State<ProjectState>,
     AxumPath(name): AxumPath<String>,
-) -> Result<Json<crate::auth::OkResponse>, AppError> {
+) -> Result<Json<crate::api::OkResponse>, AppError> {
     state.delete(&name).await?;
-    Ok(Json(crate::auth::OkResponse { ok: true }))
+    Ok(Json(crate::api::OkResponse { ok: true }))
 }
 
 #[cfg(test)]
@@ -524,9 +580,9 @@ mod tests {
         assert_eq!(created.fd_acceptance, "验收条件");
         assert_eq!(created.fd_events, "创建 · 待派发");
         assert_eq!(created.project, "Core");
-        assert!(state.ensure_owned("Core", "#10").await.is_ok());
-        assert!(state.ensure_owned("Other", "#10").await.is_err());
-        assert!(state.ensure_owned("Core", "#99").await.is_err());
+        assert!(state.task_owned("Core", "#10").await.is_ok());
+        assert!(state.task_owned("Other", "#10").await.is_err());
+        assert!(state.task_owned("Core", "#99").await.is_err());
         let overview = state.overview_data().await.unwrap();
         let listed = overview.tasks.iter().find(|task| task.id == "#10").unwrap();
         assert_eq!(listed.project, "Core");
@@ -561,12 +617,10 @@ mod tests {
         assert_eq!(legacy.fd_events, "合入");
     }
 
-    #[tokio::test]
-    async fn project_crud_and_stats_keep_archive_state() {
+    /// A state with two environments and a projected task, so each test below
+    /// starts from the same board without repeating the seed SQL.
+    async fn seeded() -> ProjectState {
         let state = state().await;
-        let overview = state.overview_data().await.unwrap();
-        assert!(overview.projects.is_empty());
-        assert!(overview.tasks.is_empty());
         for environment in ["主环境", "实验沙箱"] {
             sqlx::query("INSERT INTO environments (name) VALUES (?1)")
                 .bind(environment)
@@ -581,6 +635,65 @@ mod tests {
         .execute(&state.pool)
         .await
         .unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn decisions_require_the_owning_project_and_a_known_decision() {
+        let state = seeded().await;
+        // A task that belongs to another project is not addressable through it.
+        assert!(state.decide_task("Other", "#42", "审批", "").await.is_err());
+        sqlx::query("INSERT INTO projects (name, environment) VALUES ('Core', '主环境')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .decide_task("Core", "#42", "审批", "")
+                .await
+                .err()
+                .map(|error| error.to_string()),
+            Some("task does not belong to this project".to_string())
+        );
+        assert!(state
+            .decide_task("Missing", "#42", "审批", "")
+            .await
+            .is_err());
+        assert!(state.decide_task("Docs", "#99", "审批", "").await.is_err());
+        assert!(state.decide_task("Docs", "#42", "未知", "").await.is_err());
+        state
+            .decide_task("Docs", "#42", "审批", "允许")
+            .await
+            .unwrap();
+        let notice = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT kind, task_id, meta FROM notifications",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            notice,
+            ("审批".to_string(), "#42".to_string(), "允许".to_string())
+        );
+        let audit: (String, String, String, String) =
+            sqlx::query_as("SELECT object, action, source, result FROM audit")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            audit,
+            (
+                "#42".to_string(),
+                "task/审批".to_string(),
+                "页面".to_string(),
+                "成功".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn overview_projects_mdflow_fields_and_counts_stats() {
+        let state = seeded().await;
         let overview = state.overview_data().await.unwrap();
         assert_eq!(overview.stats.pending_decision, 1);
         assert_eq!(overview.stats.running, 1);
@@ -594,6 +707,11 @@ mod tests {
         );
         assert_eq!(task.fd_git_ref, "77b78ad");
         assert_eq!(task.fd_events, "审批 · 等待决定");
+    }
+
+    #[tokio::test]
+    async fn project_create_validates_name_and_environment() {
+        let state = seeded().await;
         assert!(!state.exists("Foundry Core").await.unwrap());
         let created = state
             .create(ProjectCreateRequest {
@@ -626,6 +744,18 @@ mod tests {
             })
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn rename_moves_tasks_and_archive_hides_the_project() {
+        let state = seeded().await;
+        state
+            .create(ProjectCreateRequest {
+                name: "Docs".to_string(),
+                environment: "主环境".to_string(),
+            })
+            .await
+            .unwrap();
         let renamed = state
             .rename(
                 "Docs",

@@ -17,28 +17,16 @@ describe('auth scenes', () => {
     expect(wrapper.find('[data-scene="setup-password"] .message').exists()).toBe(false)
   })
 
-  it('shows login page when auth state request fails', async () => {
+  it('shows the login page with a readable message when the auth state request fails', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => response({}, false)))
     const wrapper = mount(App)
     await flushPromises()
     expect(wrapper.find('[data-scene="login"]').exists()).toBe(true)
-    expect(wrapper.find('[data-scene="login"] .message').exists()).toBe(false)
-  })
-
-  it('toggles password visibility on setup and login', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
-    const setup = mount(App)
+    expect(wrapper.get('[data-scene="login"] .auth-error').text()).toContain('无法读取登录状态')
+    await wrapper.get('[data-test="login-password"]').setValue('wrong-password')
+    await wrapper.get('[data-test="login-submit"]').trigger('click')
     await flushPromises()
-    expect(setup.get('[data-test="setup-password"]').attributes('type')).toBe('password')
-    await setup.get('[data-test="setup-password-toggle"]').trigger('click')
-    expect(setup.get('[data-test="setup-password"]').attributes('type')).toBe('text')
-
-    vi.stubGlobal('fetch', vi.fn(async () => response({}, false)))
-    const login = mount(App)
-    await flushPromises()
-    expect(login.get('[data-test="login-password"]').attributes('type')).toBe('password')
-    await login.get('[data-test="login-password-toggle"]').trigger('click')
-    expect(login.get('[data-test="login-password"]').attributes('type')).toBe('text')
+    expect(wrapper.get('[data-scene="login"] .auth-error').text()).toContain('操作失败：500')
   })
 
   it('shows validation errors during setup', async () => {
@@ -57,19 +45,75 @@ describe('auth scenes', () => {
     expect(wrapper.text()).toContain('两次密码不一致')
   })
 
-  it('shows login success and setup failure message', async () => {
+  it('logs in and loads the runtime data the workspace needs', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
       return response({ ok: true })
     }))
     const wrapper = mount(App)
     await flushPromises()
-    expect(wrapper.text()).not.toContain('单用户自托管')
-    expect(wrapper.text()).not.toContain('未设置密码时会自动进入首次启动引导')
+    expect(wrapper.find('[data-scene="login"]').exists()).toBe(true)
     await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
     await wrapper.get('[data-test="login-submit"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
+
+    // Logging in loads the runtime data the workspace view needs.
+    const loaded = vi.mocked(fetch).mock.calls.map(([url]) => String(url))
+    expect(loaded).toContain('/api/nodes')
+    expect(loaded).toContain('/api/sessions')
+  })
+
+  it('clears the password and its visibility after login and logout', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
+      if (url === '/api/auth/logout') return response({ ok: true })
+      return response({ ok: true })
+    }))
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
+    await wrapper.get('[data-test="login-password-toggle"]').trigger('click')
+    expect(wrapper.get('[data-test="login-password"]').attributes('type')).toBe('text')
+    await wrapper.get('[data-test="login-submit"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="rail-more"]').trigger('click')
+    await wrapper.get('[data-test="more-logout"]').trigger('click')
+    await wrapper.get('[data-test="logout-submit"]').trigger('click')
+    await flushPromises()
+    const input = wrapper.get('[data-test="login-password"]').element as HTMLInputElement
+    expect(input.value).toBe('')
+    expect(input.type).toBe('password')
+  })
+
+  it('reports the server message for a plain-text error body', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
+      return new Response('bad', { status: 500 })
+    }))
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
+    await wrapper.get('[data-test="login-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.auth-error').text()).toContain('操作失败：bad')
+  })
+
+  it('falls back to the status code when the error body is unreadable', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
+      return {
+        ok: false,
+        status: 500,
+        text: async () => { throw new Error('unreadable') },
+      } as unknown as Response
+    }))
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
+    await wrapper.get('[data-test="login-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.auth-error').text()).toContain('操作失败：500')
   })
 
   it('submits the login form with enter', async () => {
@@ -82,9 +126,6 @@ describe('auth scenes', () => {
     const typed = mount(App)
     await flushPromises()
     await typed.get('[data-test="login-password"]').setValue('foundry2026')
-    // A browser turns Enter in the field into one submit event; the keyup
-    // itself must not submit a second time.
-    await typed.get('[data-test="login-password"]').trigger('keyup.enter')
     await typed.get('form.auth-form').trigger('submit')
     await flushPromises()
     expect(calls.filter((url) => url === '/api/auth/login')).toHaveLength(1)

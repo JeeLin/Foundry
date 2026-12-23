@@ -16,10 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - PC and mobile frontend views brought closer to the final design prototype across shell, rail, workspace, sessions, environments, projects, tasks, notifications, audit, settings, and auth scenes.
 - Frontend API calls now live in `packages/web/src/api.ts` instead of inline request construction in `App.vue`.
+- Frontend state split into composables (`use-keyboard`, `use-panes`, `use-forms`) and shared helpers; sessions are identified by id instead of title.
+- Hub internals split into `api`, `commands`, `history` and `status` modules with shared resource, status and command helpers.
+- Node entry point split into `main.rs` and `tests.rs`; shared wire types and probe verdicts moved to `protocol`.
+- The frontend is embedded only when the new `embed-web` Cargo feature is enabled (off by default; release builds enable it).
 
 ### Fixed
 - Restored frontend API linkage for manual registry bin entry, session creation/resume, and resource grant/access.
 - Fixed round-one acceptance findings for v0.1.8 and kept Rust and frontend line coverage at 100%.
+- Hub: unique node names, atomic admission tokens, late command reports ignored, per-environment sync supersede, queued payload rewrite on rename, complete environment copies, secret config copy refusal, transactional resource id allocation, 0600 database file and transactional legacy adoption.
+- Node: hard ACP request deadline, correct child-exit detection, shared request timeout, probe verdicts and session reply handling, tighter node key permissions.
+- Web: credentials cleared after auth transitions, double submits guarded, copy-title writes to the clipboard, per-pane context expansion, saved-query loading.
+- Policy gates: the C2 scanner understands raw strings and skips separate test modules; the coverage target directory is marker-guarded.
 
 ## [0.1.7] - 2026-12-22
 

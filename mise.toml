@@ -10,7 +10,7 @@ rust = "1.100.1"
 
 [tasks.lint]
 description = "Rust workspace clippy with warnings denied"
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+run = "cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p foundry-hub --all-targets --features embed-web -- -D warnings"
 
 [tasks.fmt]
 description = "Rust formatting check"
@@ -63,4 +63,4 @@ depends = ["dev-hub", "dev-web"]
 [tasks.build]
 description = "Build embedded web assets first, then Rust workspace"
 depends = ["web-build"]
-run = "cargo build --workspace"
+run = "cargo build --workspace --features foundry-hub/embed-web"

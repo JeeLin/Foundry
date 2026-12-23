@@ -1,17 +1,18 @@
 use super::state::*;
-use crate::auth::{AppError, OkResponse};
+use crate::api::{AppError, OkResponse};
 use acp::{RegistryEntry, SessionSummary};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method};
 use axum::Json;
 use protocol::{NODE_KEY_HEADER, NODE_SIGNATURE_HEADER};
-use std::collections::HashMap;
 
 /// Node requests prove possession of the ed25519 key behind the advertised
 /// fingerprint: the key is sent in a header and the signature covers method,
-/// request target and body (see `protocol::signing_payload`). The Hub never
-/// trusts a fingerprint from the payload.
+/// request target and body (see `protocol::signing_payload`). POSTs sign the
+/// raw body; registry reads have no body, so they sign the empty slice and the
+/// path alone binds the request. The Hub never trusts a fingerprint from the
+/// payload.
 fn verified_node(
     headers: &HeaderMap,
     method: &Method,
@@ -39,10 +40,16 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, AppErro
     serde_json::from_slice(body).map_err(|_| AppError::BadRequest("invalid request body"))
 }
 
-#[derive(Clone)]
-pub struct DecisionState {
-    pub runtime: RuntimeState,
-    pub projects: crate::projects::ProjectState,
+/// Verifies the node signature over the raw body and parses it. Every POST
+/// report from a node needs both, in this order, so the pair lives here
+/// instead of being repeated in each handler.
+fn verified_body<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    body: &Bytes,
+) -> Result<(String, T), AppError> {
+    let fingerprint = verified_node(headers, &Method::POST, uri.path(), body)?;
+    Ok((fingerprint, parse_body(body)?))
 }
 pub async fn nodes(
     State(state): State<RuntimeState>,
@@ -56,8 +63,8 @@ pub async fn join(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
-    Ok(Json(state.join(parse_body(&body)?, &fingerprint).await?))
+    let (fingerprint, request) = verified_body(&headers, &uri, &body)?;
+    Ok(Json(state.join(request, &fingerprint).await?))
 }
 
 pub async fn heartbeat(
@@ -66,10 +73,8 @@ pub async fn heartbeat(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<HeartbeatResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
-    Ok(Json(
-        state.heartbeat(parse_body(&body)?, &fingerprint).await?,
-    ))
+    let (fingerprint, request) = verified_body(&headers, &uri, &body)?;
+    Ok(Json(state.heartbeat(request, &fingerprint).await?))
 }
 
 pub async fn report_commands(
@@ -78,12 +83,8 @@ pub async fn report_commands(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
-    Ok(Json(
-        state
-            .report_commands(parse_body(&body)?, &fingerprint)
-            .await?,
-    ))
+    let (fingerprint, request) = verified_body(&headers, &uri, &body)?;
+    Ok(Json(state.report_commands(request, &fingerprint).await?))
 }
 
 pub async fn report_agents(
@@ -92,12 +93,8 @@ pub async fn report_agents(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
-    Ok(Json(
-        state
-            .report_agents(parse_body(&body)?, &fingerprint)
-            .await?,
-    ))
+    let (fingerprint, request) = verified_body(&headers, &uri, &body)?;
+    Ok(Json(state.report_agents(request, &fingerprint).await?))
 }
 
 pub async fn report_sessions(
@@ -106,12 +103,8 @@ pub async fn report_sessions(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
-    Ok(Json(
-        state
-            .report_sessions(parse_body(&body)?, &fingerprint)
-            .await?,
-    ))
+    let (fingerprint, request) = verified_body(&headers, &uri, &body)?;
+    Ok(Json(state.report_sessions(request, &fingerprint).await?))
 }
 
 pub async fn list_tokens(
@@ -217,26 +210,4 @@ pub async fn read_all(State(state): State<RuntimeState>) -> Result<Json<OkRespon
 
 pub async fn audit(State(state): State<RuntimeState>) -> Result<Json<Vec<AuditRecord>>, AppError> {
     Ok(Json(state.audit().await?))
-}
-
-pub async fn decide_task(
-    State(state): State<DecisionState>,
-    axum::extract::Path((project, id)): axum::extract::Path<(String, String)>,
-    axum::Json(request): axum::Json<HashMap<String, String>>,
-) -> Result<Json<OkResponse>, AppError> {
-    if !state.projects.exists(&project).await? {
-        return Err(AppError::BadRequest("project not found"));
-    }
-    state.projects.ensure_owned(&project, &id).await?;
-    let decision = request
-        .get("decision")
-        .ok_or(AppError::BadRequest("decision is required"))?;
-    let reason = request.get("reason").map(String::as_str).unwrap_or("");
-    let context = Some(state.projects.task_context(&id).await?);
-    Ok(Json(
-        state
-            .runtime
-            .decide_task(&id, decision, reason, context)
-            .await?,
-    ))
 }

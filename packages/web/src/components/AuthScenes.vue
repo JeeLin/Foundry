@@ -1,8 +1,19 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 
-const { scene, password, confirm, setupStep, message, passwordVisible, submitLogin, submitSetup, openGuideStep, completeGuideStep } = injectApp()
+const { scene, password, confirm, message, passwordVisible, submitLogin, submitSetup, openGuideStep, completeGuideStep, environments, projects, runtimeNodes } = injectApp()
+
+const guideRows = computed(() => {
+  const rows = [
+    { index: 0, title: '创建第一个环境', detail: '环境是最大管理项，资源放在环境下；当前不支持没有环境的项目', action: '去创建', test: 'guide-environment', done: environments.value.length > 0 },
+    { index: 1, title: '创建第一个项目', detail: '项目选择可用环境；任务和通知都挂在项目下', action: '去创建', test: 'guide-project', done: projects.value.length > 0 },
+    { index: 2, title: '接入节点', detail: '在环境页生成一次性准入令牌，节点主动外联', action: '看令牌', test: 'guide-node', done: runtimeNodes.value.length > 0 },
+  ]
+  const current = rows.findIndex((row) => !row.done)
+  return rows.map((row, index) => ({ ...row, current: index === current }))
+})
 </script>
 
 <template>
@@ -53,9 +64,7 @@ const { scene, password, confirm, setupStep, message, passwordVisible, submitLog
       <h1>密码已设置</h1>
       <p class="desc">Web 管理密码已写入；当前会话已登录，不需要再去登录页。</p>
       <div class="guide-list">
-        <div class="guide-row" :class="{ current: setupStep === 0, done: setupStep > 0 }"><b>创建第一个环境</b><span>环境是最大管理项，资源放在环境下；当前不支持没有环境的项目</span><button data-test="guide-environment" @click="openGuideStep(0)">去创建</button></div>
-        <div class="guide-row" :class="{ current: setupStep === 1, done: setupStep > 1 }"><b>创建第一个项目</b><span>项目选择可用环境；任务和通知都挂在项目下</span><button data-test="guide-project" @click="openGuideStep(1)">去创建</button></div>
-        <div class="guide-row" :class="{ current: setupStep === 2, done: setupStep > 2 }"><b>接入节点</b><span>在环境页生成一次性准入令牌，节点主动外联</span><button data-test="guide-node" @click="openGuideStep(2)">看令牌</button></div>
+        <div v-for="row in guideRows" :key="row.index" class="guide-row" :class="{ current: row.current, done: row.done }"><b>{{ row.title }}</b><span>{{ row.detail }}</span><button :data-test="row.test" @click="openGuideStep(row.index)">{{ row.action }}</button></div>
       </div>
       <div class="auth-actions"><button data-test="guide-later" @click="openGuideStep(2)">稍后再说 · 去环境</button><button class="primary" data-test="guide-next" @click="completeGuideStep">进入工作区</button></div>
     </div>

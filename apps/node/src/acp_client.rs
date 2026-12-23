@@ -1,7 +1,7 @@
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
 use protocol::{
-    DEFAULT_INITIALIZE_TIMEOUT_MS, INITIALIZE, PROTOCOL_VERSION, SESSION_LIST, SESSION_NEW,
-    SESSION_RESUME,
+    DEFAULT_INITIALIZE_TIMEOUT_MS, INITIALIZE, PROBE_FAILED, PROBE_NOT_FOUND, PROBE_READY,
+    PROTOCOL_VERSION, SESSION_LIST, SESSION_NEW, SESSION_RESUME,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -23,6 +23,10 @@ const OUTPUT_QUEUE_LINES: usize = 256;
 /// process spawned by the agent can inherit its stdout pipe and keep it open
 /// long after the agent itself exited, so the join must not be unbounded.
 const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Deadline for one ACP request after the handshake. The handshake has its own
+/// protocol-level timeout, but a wedged agent must not hang the node either.
+const ACP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn output_queue() -> (mpsc::SyncSender<String>, mpsc::Receiver<String>) {
     mpsc::sync_channel(OUTPUT_QUEUE_LINES)
@@ -166,7 +170,9 @@ impl AcpProcess {
     /// Whether the agent process already exited. The owner uses this to drop
     /// dead sessions instead of keeping their process handles forever.
     pub fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        // An error means the child can no longer be waited on (it was reaped
+        // elsewhere), so it is gone as well; only Ok(None) means still running.
+        !matches!(self.child.try_wait(), Ok(None))
     }
 
     fn ensure_initialized(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -182,9 +188,7 @@ impl AcpProcess {
 
     pub fn session_list(&mut self) -> Result<Vec<SessionSummary>, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
-        let response =
-            self.request(&RpcRequest::new(SESSION_LIST, None), Duration::from_secs(5))?;
-        let rpc: RpcResponse = serde_json::from_value(response)?;
+        let rpc = self.call(SESSION_LIST, None)?;
         if let Some(error) = rpc.error {
             return Err(format!("session/list failed: {}", error.message).into());
         }
@@ -197,12 +201,8 @@ impl AcpProcess {
 
     pub fn session_new(&mut self, cwd: &str) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
-        let request = RpcRequest::new(
-            SESSION_NEW,
-            Some(serde_json::json!({ "cwd": cwd, "mcpServers": [] })),
-        );
-        let value = self.request(&request, Duration::from_secs(5))?;
-        Ok(serde_json::from_value(value)?)
+        let params = serde_json::json!({ "cwd": cwd, "mcpServers": [] });
+        self.call(SESSION_NEW, Some(params))
     }
 
     pub fn session_resume(
@@ -210,11 +210,19 @@ impl AcpProcess {
         session_id: &str,
     ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
-        let request = RpcRequest::new(
-            SESSION_RESUME,
-            Some(serde_json::json!({ "sessionId": session_id })),
-        );
-        let value = self.request(&request, Duration::from_secs(5))?;
+        let params = serde_json::json!({ "sessionId": session_id });
+        self.call(SESSION_RESUME, Some(params))
+    }
+
+    /// One request/response round trip, parsed into its RPC envelope. A
+    /// transport failure is an `Err`; an agent-level error stays in the
+    /// envelope so each caller can decide how to report it.
+    fn call(
+        &mut self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
+        let value = self.request(&RpcRequest::new(method, params), ACP_REQUEST_TIMEOUT)?;
         Ok(serde_json::from_value(value)?)
     }
 
@@ -231,6 +239,11 @@ impl AcpProcess {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
+            // recv_timeout(0) is try_recv: an agent that keeps emitting
+            // unmatched lines would otherwise never let the deadline fire.
+            if remaining.is_zero() {
+                return Err("agent response timed out".into());
+            }
             let line = match self.lines.recv_timeout(remaining) {
                 Ok(line) => line,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -301,16 +314,26 @@ fn probe(id: &str, name: &str, status: &str, node: &str, reason: Option<String>)
 }
 
 /// EntryScan for an entry that cannot run: no binary path, or a path that is
-/// not a file. Both cases show the same "没找到" verdict to the user.
+/// not a file. Both cases show the same not-found verdict to the user.
 fn not_found(entry: &RegistryEntry, node: &str) -> EntryScan {
     EntryScan {
         probe: probe(
             &entry.id,
             &entry.name,
-            "没找到",
+            PROBE_NOT_FOUND,
             node,
             Some("binary not found".to_string()),
         ),
+        sessions: Vec::new(),
+        error: None,
+    }
+}
+
+/// EntryScan for an entry that exists but cannot be used: the process failed
+/// to start, the handshake failed, or the agent rejected the handshake.
+fn failed(entry: &RegistryEntry, node: &str, reason: Option<String>) -> EntryScan {
+    EntryScan {
+        probe: probe(&entry.id, &entry.name, PROBE_FAILED, node, reason),
         sessions: Vec::new(),
         error: None,
     }
@@ -322,19 +345,7 @@ pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str) -> Entr
     };
     let mut process = match AcpProcess::start(bin) {
         Ok(process) => process,
-        Err(error) => {
-            return EntryScan {
-                probe: probe(
-                    &entry.id,
-                    &entry.name,
-                    "起不来",
-                    node,
-                    Some(error.to_string()),
-                ),
-                sessions: Vec::new(),
-                error: None,
-            }
-        }
+        Err(error) => return failed(entry, node, Some(error.to_string())),
     };
     match process.initialize() {
         Ok(response) if response.error.is_none() => {
@@ -351,33 +362,13 @@ pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str) -> Entr
                 Err(list_error) => error = Some(list_error.to_string()),
             }
             EntryScan {
-                probe: probe(&entry.id, &entry.name, "能用", node, None),
+                probe: probe(&entry.id, &entry.name, PROBE_READY, node, None),
                 sessions,
                 error,
             }
         }
-        Ok(response) => EntryScan {
-            probe: probe(
-                &entry.id,
-                &entry.name,
-                "起不来",
-                node,
-                response.error.map(|error| error.message),
-            ),
-            sessions: Vec::new(),
-            error: None,
-        },
-        Err(error) => EntryScan {
-            probe: probe(
-                &entry.id,
-                &entry.name,
-                "起不来",
-                node,
-                Some(error.to_string()),
-            ),
-            sessions: Vec::new(),
-            error: None,
-        },
+        Ok(response) => failed(entry, node, response.error.map(|error| error.message)),
+        Err(error) => failed(entry, node, Some(error.to_string())),
     }
 }
 
@@ -457,18 +448,18 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn missing_binary_is_not_found() {
         let scan = scan_entry(None, &entry(), "devbox");
-        assert_eq!(scan.probe.status, "没找到");
+        assert_eq!(scan.probe.status, PROBE_NOT_FOUND);
         assert_eq!(scan.probe.fd_node, "devbox");
         assert!(scan.sessions.is_empty());
         let scan = scan_entry(Some(Path::new("missing-agent")), &entry(), "devbox");
-        assert_eq!(scan.probe.status, "没找到");
+        assert_eq!(scan.probe.status, PROBE_NOT_FOUND);
     }
 
     #[test]
     fn failed_start_is_reported() {
         let path = script("not executable\n");
         let result = scan_entry(Some(&path), &entry(), "devbox");
-        assert_eq!(result.probe.status, "起不来");
+        assert_eq!(result.probe.status, PROBE_FAILED);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -479,10 +470,10 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             r#"    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"nope\"}}" ;;"#,
         );
         let scan = scan_entry(Some(&ok), &entry(), "devbox");
-        assert_eq!(scan.probe.status, "能用");
+        assert_eq!(scan.probe.status, PROBE_READY);
         assert!(scan.error.is_none());
         let failed = scan_entry(Some(&err), &entry(), "devbox");
-        assert_eq!(failed.probe.status, "起不来");
+        assert_eq!(failed.probe.status, PROBE_FAILED);
         assert_eq!(failed.probe.fd_reason.as_deref(), Some("nope"));
         std::fs::remove_file(ok).unwrap();
         std::fs::remove_file(err).unwrap();
@@ -492,7 +483,41 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     fn initialize_bad_json_is_reported() {
         let path = script("#!/bin/sh\nread line\nprintf '%s\\n' 'not-json'\n");
         let scan = scan_entry(Some(&path), &entry(), "devbox");
-        assert_eq!(scan.probe.status, "起不来");
+        assert_eq!(scan.probe.status, PROBE_FAILED);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn request_timeout_is_a_hard_deadline_while_output_keeps_coming() {
+        // The agent never stops emitting unmatched lines. Without the
+        // deadline check the request would wait forever, so a five-second
+        // wait for the result tells the two behaviors apart.
+        // Huge lines keep the queue non-empty: parsing one takes longer than
+        // producing the next, so the old code never saw an empty queue and
+        // never reached its Timeout branch.
+        let path = script(
+            "#!/bin/sh\n\
+             line=$(head -c 1048576 /dev/zero | tr '\\0' 'a')\n\
+             while :; do printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"text\":\"%s\"}}\\n' \"$line\"; done\n",
+        );
+        let mut process = AcpProcess::start(&path).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let result = process
+                .request(
+                    &RpcRequest::new(SESSION_LIST, None),
+                    Duration::from_millis(100),
+                )
+                .map_err(|error| error.to_string());
+            sender.send(result).ok();
+        });
+        let error = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the request must honor its deadline while output keeps coming")
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -500,7 +525,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     fn initialize_timeout_is_reported() {
         let path = script("#!/bin/sh\nread line\nsleep 3\n");
         let scan = scan_entry(Some(&path), &entry(), "devbox");
-        assert_eq!(scan.probe.status, "起不来");
+        assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
             .fd_reason
@@ -514,7 +539,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     fn unsupported_protocol_version_is_rejected() {
         let path = one_shot(r#""result":{"protocolVersion":99}"#);
         let scan = scan_entry(Some(&path), &entry(), "devbox");
-        assert_eq!(scan.probe.status, "起不来");
+        assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
             .fd_reason
@@ -528,7 +553,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     fn missing_protocol_version_is_rejected() {
         let path = one_shot(r#""result":{}"#);
         let scan = scan_entry(Some(&path), &entry(), "devbox");
-        assert_eq!(scan.probe.status, "起不来");
+        assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
             .fd_reason
@@ -554,7 +579,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             "{INIT_OK}\n    *'\"session/list\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{}}}}\" ;;"
         ));
         let scan = scan_entry(Some(&empty), &entry(), "devbox");
-        assert_eq!(scan.probe.status, "能用");
+        assert_eq!(scan.probe.status, PROBE_READY);
         assert!(scan
             .error
             .as_deref()
@@ -702,9 +727,26 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             vec!["one\n", "two\n"]
         );
 
+        // A gone receiver must stop the pump after the first line instead of
+        // reading the rest of the stream.
+        struct CountingSource(usize);
+        impl std::io::Read for CountingSource {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                // A pump that keeps reading past a gone receiver underflows
+                // this counter and panics, failing the test instead of hanging.
+                self.0 -= 1;
+                buffer[..2].copy_from_slice(b"x\n");
+                Ok(2)
+            }
+        }
         let (sender, receiver) = output_queue();
         drop(receiver);
-        pump(std::io::Cursor::new(b"one\n"), sender);
+        let mut source = CountingSource(3);
+        pump(std::io::BufReader::new(&mut source), sender);
+        assert_eq!(
+            source.0, 2,
+            "the pump kept reading after the receiver was gone"
+        );
     }
 
     struct FailingReader;
@@ -780,6 +822,20 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
         assert_eq!(reaped, pid);
         drop(process);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_exited_is_true_when_the_child_was_reaped_elsewhere() {
+        let path = script("#!/bin/sh\nexit 0\n");
+        let mut process = AcpProcess::start(&path).unwrap();
+        let pid = process.child.id() as libc::pid_t;
+        let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        assert_eq!(reaped, pid);
+        // try_wait now fails with ECHILD: a process that can no longer be
+        // waited on is gone, so it must not be kept as a live session.
+        assert!(process.has_exited());
         std::fs::remove_file(path).unwrap();
     }
 

@@ -1,6 +1,7 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
+import { contextMenuAt, projectOverview, projectStats } from './helpers'
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -27,7 +28,7 @@ beforeEach(() => {
     if (url === '/api/sessions') return json(sessionRows)
     if (url === '/api/nodes/tokens' && !init?.method) return json([{ id: 1, token: 'fdjoin_default', revoked: false, used: false }])
     if (url === '/api/projects' && init?.method === 'POST') return json({ name: '新项目', environment: '主环境', archived: false })
-    if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 }, tasks: [{ id: '#42', title: '迁移脚本 schema 冲突', status: '失败', meta: '残留 worktree', why: '残留 worktree 导致旧 schema', fd_step: '步骤3 开发', fd_review: '第1轮', fd_bugs: '1（🔴 迁移幂等）', fd_report: '.mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md', fd_git_ref: '77b78ad', fd_events: '审批 · 等待决定' }] })
+    if (url === '/api/projects') return json(projectOverview())
     if (url.startsWith('/api/projects/')) return json({ ok: true })
     if (url === '/api/environments') return json(defaultEnvironments)
     return json({ ok: true })
@@ -37,7 +38,7 @@ beforeEach(() => {
 const defaultEnvironments = [
   {
     name: '主环境',
-    resources: [{ id: 1, name: 'devbox shell', address: 'devbox', mcp: false, mode: '只读', kind: 'SSH' }, { id: 2, name: 'staging-mysql', address: 'mysql://db', mcp: true, mode: '只读', fd_sensitive: true, fd_task_grants: '#61', kind: 'SQL' }],
+    resources: [{ id: 1, name: 'devbox shell', address: 'devbox', mcp: false, mode: '只读' }, { id: 2, name: 'staging-mysql', address: 'mysql://db', mcp: true, mode: '只读', fd_sensitive: true, fd_task_grants: '#61' }],
     config: { providers: [], skills: [], rules: [], context: [] },
     config_version: 12,
     sync_status: '3/6 待同步',
@@ -48,7 +49,7 @@ const defaultEnvironments = [
   },
   {
     name: '家庭实验室',
-    resources: [{ id: 1, name: 'nas-s3', address: 's3://nas', mcp: true, mode: '只读', kind: 'S3' }, { id: 2, name: 'build-runner', address: 'build-runner', mcp: false, mode: '只读', kind: 'SSH' }],
+    resources: [{ id: 1, name: 'nas-s3', address: 's3://nas', mcp: true, mode: '只读' }, { id: 2, name: 'build-runner', address: 'build-runner', mcp: false, mode: '只读' }],
     config: { providers: [], skills: [], rules: [], context: [] },
     config_version: 11,
     sync_status: '已同步',
@@ -88,9 +89,9 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="command-input"]').setValue('')
     await wrapper.get('[data-test="open-drawer"]').trigger('click')
     expect(wrapper.get('[data-test="rail"]').classes()).toContain('open')
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'q' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await flushPromises()
-    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(false)
     const command = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true })
     window.dispatchEvent(command)
     await flushPromises()
@@ -163,7 +164,7 @@ describe('prototype-aligned shell', () => {
     expect(wrapper.findAll('[data-test="close-pane"]').length).toBeGreaterThanOrEqual(2)
   })
 
-  it('opens rail context menus at the click position and applies actions', async () => {
+  it('positions the rail menu at the click and opens environment creation', async () => {
     const wrapper = await app()
     await wrapper.get('[data-test="rail-environment-root"]').trigger('contextmenu', { clientX: 88, clientY: 142 })
     await wrapper.get('[data-test="rail-context-menu"]').trigger('contextmenu')
@@ -177,46 +178,55 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="rail-environment-root"]').trigger('contextmenu', { clientX: 88, clientY: 142 })
     await wrapper.get('[data-test="rail-menu-new-environment"]').trigger('click')
     expect(wrapper.get('[data-test="form-dialog"]').text()).toContain('新建')
+  })
 
+  it('applies environment menu actions', async () => {
+    const wrapper = await app()
     const env = wrapper.get('[data-test="rail-environment"]')
+    await env.trigger('click')
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
     await env.trigger('contextmenu', { clientX: 96, clientY: 186 })
     expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('生成准入令牌')
-
-    const resource = wrapper.get('[data-test="rail-resource"]')
-    await resource.trigger('click')
-    expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
-    await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
-    expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('切换作为 MCP')
-    await wrapper.get('[data-test="rail-menu-clone-resource"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('已克隆：devbox shell 副本')
-
-    await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
-    await wrapper.get('[data-test="rail-menu-toggle-mcp"]').trigger('click')
-    await flushPromises()
-    await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
-    await wrapper.get('[data-test="rail-menu-toggle-mode"]').trigger('click')
-    await flushPromises()
-    await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
-    await wrapper.get('[data-test="rail-menu-open-resource"]').trigger('click')
-    expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
-    await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
-    await wrapper.get('[data-test="rail-menu-view-grants"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-test="action-dialog"]').text()).toContain('授权任务')
-    await wrapper.get('[data-test="action-cancel"]').trigger('click')
-    await resource.trigger('contextmenu', { clientX: 104, clientY: 214 })
-    await wrapper.get('[data-test="rail-menu-remove-resource"]').trigger('click')
-    expect(wrapper.get('[data-test="action-dialog"]').text()).toContain('从')
-    await wrapper.get('[data-test="action-cancel"]').trigger('click')
-
-    await env.trigger('contextmenu', { clientX: 96, clientY: 186 })
     await wrapper.get('[data-test="rail-menu-sync-config"]').trigger('click')
     await flushPromises()
     await env.trigger('contextmenu', { clientX: 96, clientY: 186 })
     await wrapper.get('[data-test="rail-menu-init-token"]').trigger('click')
     await flushPromises()
+  })
 
+  it('applies resource menu actions', async () => {
+    const wrapper = await app()
+    const resource = wrapper.get('[data-test="rail-resource"]')
+    await resource.trigger('click')
+    expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
+    await resource.trigger('contextmenu', contextMenuAt)
+    expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('切换作为 MCP')
+    await wrapper.get('[data-test="rail-menu-clone-resource"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已克隆：devbox shell 副本')
+
+    await resource.trigger('contextmenu', contextMenuAt)
+    await wrapper.get('[data-test="rail-menu-toggle-mcp"]').trigger('click')
+    await flushPromises()
+    await resource.trigger('contextmenu', contextMenuAt)
+    await wrapper.get('[data-test="rail-menu-toggle-mode"]').trigger('click')
+    await flushPromises()
+    await resource.trigger('contextmenu', contextMenuAt)
+    await wrapper.get('[data-test="rail-menu-open-resource"]').trigger('click')
+    expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
+    await resource.trigger('contextmenu', contextMenuAt)
+    await wrapper.get('[data-test="rail-menu-view-grants"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="action-dialog"]').text()).toContain('授权任务')
+    await wrapper.get('[data-test="action-cancel"]').trigger('click')
+    await resource.trigger('contextmenu', contextMenuAt)
+    await wrapper.get('[data-test="rail-menu-remove-resource"]').trigger('click')
+    expect(wrapper.get('[data-test="action-dialog"]').text()).toContain('从')
+    await wrapper.get('[data-test="action-cancel"]').trigger('click')
+  })
+
+  it('applies project menu actions', async () => {
+    const wrapper = await app()
     await wrapper.get('[data-test="rail-project-root"]').trigger('contextmenu', { clientX: 72, clientY: 260 })
     expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('打开项目看板')
     const project = wrapper.get('[data-test="rail-project"]')
@@ -226,15 +236,21 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="rail-menu-open-project"]').trigger('click')
     expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
     await wrapper.get('[data-test="rail-projects"]').trigger('click')
+    await wrapper.get('[data-test="rail-project"]').trigger('click')
+    expect(wrapper.find('[data-test="project-detail"]').exists()).toBe(true)
     await project.trigger('contextmenu', { clientX: 80, clientY: 286 })
     await wrapper.get('[data-test="rail-menu-rename-project"]').trigger('click')
     expect(wrapper.get('[data-test="action-dialog"]').text()).toContain('重命名项目')
     await wrapper.get('[data-test="action-cancel"]').trigger('click')
     await project.trigger('contextmenu', { clientX: 80, clientY: 286 })
+    expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('归档')
     await wrapper.get('[data-test="rail-menu-archive-project"]').trigger('click')
-    expect(wrapper.get('[data-test="archive-confirm"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="archive-confirm"]').exists()).toBe(true)
     await wrapper.findAll('[data-test="archive-confirm"] button')[0].trigger('click')
+  })
 
+  it('applies session menu actions and opens commands from the blank rail', async () => {
+    const wrapper = await app()
     await wrapper.get('[data-test="rail-session-root"]').trigger('contextmenu', { clientX: 64, clientY: 330 })
     await wrapper.get('[data-test="rail-menu-open-workspace"]').trigger('click')
     expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
@@ -245,10 +261,8 @@ describe('prototype-aligned shell', () => {
 
     await wrapper.get('[data-test="rail-project-root"]').trigger('contextmenu', { clientX: 72, clientY: 260 })
     expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('打开项目看板')
-
-    await project.trigger('contextmenu', { clientX: 80, clientY: 286 })
+    await wrapper.get('[data-test="rail-project"]').trigger('contextmenu', { clientX: 80, clientY: 286 })
     expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('归档')
-
     await wrapper.get('[data-test="rail-session-root"]').trigger('contextmenu', { clientX: 64, clientY: 330 })
     expect(wrapper.get('[data-test="rail-context-menu"]').text()).toContain('新 Agent 会话')
     const blank = wrapper.get('[data-test="rail"]')
@@ -303,8 +317,14 @@ describe('prototype-aligned shell', () => {
     await activePane.findAll('[data-test="pane-tab"]')[0].trigger('contextmenu')
     await wrapper.get('[data-test="pane-menu-close-others"]').trigger('click')
     expect(activePane.findAll('[data-test="pane-tab"]')).toHaveLength(1)
-    await activePane.findAll('[data-test="pane-tab"]')[0].trigger('contextmenu')
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    const copiedTab = activePane.findAll('[data-test="pane-tab"]')[0]
+    const copiedTitle = copiedTab.text()
+    await copiedTab.trigger('contextmenu')
     await wrapper.get('[data-test="pane-menu-copy-title"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(copiedTitle)
     expect(wrapper.text()).toContain('已复制标题')
     await activePane.findAll('[data-test="pane-tab"]')[0].trigger('contextmenu')
     await wrapper.get('[data-test="pane-menu-new-connection"]').trigger('click')
@@ -320,8 +340,12 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     expect(wrapper.find('[data-test="sql-pane"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-test="sql-saved-query"]')).toHaveLength(3)
-    await wrapper.get('[data-test="sql-saved-query"]').trigger('click')
+    const editor = () => (wrapper.get('[data-test="sql-editor"]').element as HTMLTextAreaElement).value
     await wrapper.get('[data-test="sql-editor"]').setValue('select id from tasks;')
+    // Picking a saved query loads it into the editor instead of only styling the row.
+    await wrapper.findAll('[data-test="sql-saved-query"]')[1].trigger('click')
+    expect(editor()).toContain("where status = 'failed'")
+    expect(wrapper.get('[data-test="sql-saved-query"]').classes()).not.toContain('on')
     await wrapper.get('[data-test="sql-run"]').trigger('click')
     expect(wrapper.text()).toContain('只读查询：仅允许 SELECT / SHOW / EXPLAIN；DELETE / UPDATE / DROP 等多语句与写操作被拒绝')
     expect(wrapper.text()).not.toContain('只读查询已执行')
@@ -330,7 +354,9 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="sql-run"]').trigger('click')
     expect(wrapper.text()).toContain('没有可运行的查询')
     await wrapper.get('[data-test="sql-save"]').trigger('click')
-    expect(wrapper.text()).toContain('已保存到当前 SQL 资源')
+    // No persistence API exists, so saving must not claim the query was stored.
+    expect(wrapper.text()).toContain('保存接口尚未接入')
+    expect(wrapper.text()).not.toContain('已保存到当前 SQL 资源')
   })
 
   it('opens context menus with long press, cancels short touch and closes sessions', async () => {
@@ -343,13 +369,25 @@ describe('prototype-aligned shell', () => {
       vi.advanceTimersByTime(500)
       expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(false)
       await session.trigger('touchstart')
+      await session.trigger('touchmove')
+      vi.advanceTimersByTime(500)
+      expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(false)
+      await session.trigger('touchstart')
       vi.advanceTimersByTime(500)
       await flushPromises()
       expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(true)
+      const closeOverlays = async (): Promise<void> => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+        await flushPromises()
+      }
+      await closeOverlays()
+      expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(false)
       await wrapper.get('[data-test="rail-session-menu"]').trigger('contextmenu')
       expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(true)
+      await closeOverlays()
       await session.trigger('contextmenu')
       expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(true)
+      await closeOverlays()
       await wrapper.get('[data-test="rail-session-menu"]').trigger('click')
       expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(true)
       await wrapper.get('[data-test="session-menu-continue"]').trigger('click')
@@ -372,10 +410,14 @@ describe('prototype-aligned shell', () => {
       expect(wrapper.find('[data-test="pane-tab-context-menu"]').exists()).toBe(true)
       await wrapper.get('[data-test="pane-menu-close-current"]').trigger('click')
       expect(wrapper.find('[data-test="pane-tab-context-menu"]').exists()).toBe(false)
+      await closeOverlays()
+      expect(wrapper.find('[data-test="pane-tab-context-menu"]').exists()).toBe(false)
       await wrapper.get('[data-test="pane-tab-menu"]').trigger('contextmenu')
       expect(wrapper.find('[data-test="pane-tab-context-menu"]').exists()).toBe(true)
+      await closeOverlays()
       await paneTab.trigger('contextmenu')
       expect(wrapper.find('[data-test="pane-tab-context-menu"]').exists()).toBe(true)
+      await closeOverlays()
       await wrapper.get('[data-test="pane-tab-menu"]').trigger('click')
       expect(wrapper.find('[data-test="pane-tab-context-menu"]').exists()).toBe(true)
     } finally {
@@ -444,15 +486,18 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="form-cancel"]').trigger('click')
     expect(wrapper.find('[data-test="form-dialog"]').exists()).toBe(false)
     const byText = (text: string) => wrapper.findAll('[data-test="view-environments"] button').filter((button) => button.text() === text).at(-1)
+    // The table of contents only navigates: it must not create tokens or sync.
+    const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView')
     await byText('去接入节点')!.trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('已生成新令牌')
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(wrapper.get('[data-test="nodes-section"]').element)
+    expect(wrapper.get('[data-test="toast"]').text()).not.toContain('已生成新令牌')
     await byText('去登记资源')!.trigger('click')
-    expect(wrapper.get('[data-test="form-dialog"]').text()).toContain('新建资源')
-    await wrapper.get('[data-test="form-cancel"]').trigger('click')
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(wrapper.get('[data-test="resources-section"]').element)
+    expect(wrapper.find('[data-test="form-dialog"]').exists()).toBe(false)
     await byText('去同步配置')!.trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('配置已下发')
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(wrapper.get('[data-test="config-section"]').element)
     await byText('查看 Agent 注册表')!.trigger('click')
     expect(wrapper.find('[data-test="view-registry"]').exists()).toBe(true)
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
@@ -484,7 +529,6 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="command-projects"]').trigger('click')
     expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
-    await wrapper.findAll('[data-test="view-notifications"] button').at(-1)?.trigger('click')
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
     await wrapper.get('[data-test="open-command-rail"]').trigger('click')
     await wrapper.get('[data-test="command-input"]').setValue('')
@@ -500,12 +544,6 @@ describe('prototype-aligned shell', () => {
     expect(document.documentElement.dataset.theme).toBe('eye')
     await wrapper.get('[data-test="theme-light"]').trigger('click')
     expect(document.documentElement.dataset.theme).toBe('light')
-    await wrapper.get('[data-test="simulate-expired"]').trigger('click')
-    expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(true)
-    await wrapper.get('[data-test="renew-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="renew-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(false)
     await wrapper.get('[data-test="settings-admission"]').trigger('click')
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
     await wrapper.get('[data-test="rail-brand"]').trigger('click')
@@ -544,7 +582,7 @@ describe('api projection fallbacks', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/notifications') return json(notices)
-      if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 }, tasks: [{ id: '#61', title: '使用 staging-mysql', status: '待办', meta: '敏感资源授权', why: '等待审批' }] })
+      if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: projectStats(), tasks: [{ id: '#61', title: '使用 staging-mysql', status: '待办', meta: '敏感资源授权', why: '等待审批' }] })
       if (url === '/api/environments') return json(defaultEnvironments)
       return json({ ok: true })
     }))
@@ -576,7 +614,7 @@ describe('api projection fallbacks', () => {
         posts.push(init.body ?? '')
         return json({ name: '新环境', purpose: '团队日常开发', admission: '手动批准', resources: [], config: { providers: [], skills: [], rules: [], context: [] }, config_version: 1, sync_status: '待同步', synced_at: 0, next_resource_id: 1, nodes: [], agents: [] })
       }
-      if (url === '/api/projects') return json({ projects: [], stats: { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 }, tasks: [] })
+      if (url === '/api/projects') return json({ projects: [], stats: projectStats(), tasks: [] })
       if (url === '/api/environments') return json([])
       return json({ ok: true })
     }))
@@ -602,9 +640,9 @@ describe('api projection fallbacks', () => {
       }
       if (url === '/api/notifications') return json([
         { id: 1, kind: '审批', title: '任务 #61 需要审批', meta: '主环境', read, taskId: '#61' },
-        { id: 2, kind: '完成', title: '任务 #42 已完成', meta: '主环境', read: true },
+        { id: 2, kind: '完成', title: '任务 #42 已完成', meta: '主环境', read: true, taskId: '#42' },
       ])
-      if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 }, tasks: [] })
+      if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: projectStats(), tasks: [] })
       if (url === '/api/environments') return json(defaultEnvironments)
       return json({ ok: true })
     }))
@@ -644,12 +682,23 @@ describe('api projection fallbacks', () => {
     expect(wrapper.text()).toContain('暂无 Registry 元数据')
   })
 
-  it('renders runtime data from API responses', async () => {
+  function stubRuntimeApi(): void {
     const nodes = [{ name: 'devbox', status: '在线', agents: [{ name: 'Amp', status: '能用' }] }]
     const sessions = [{ id: 's1', title: 'API 会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' }]
     const registry = [{ id: 'amp', name: 'API Amp', version: '1.0', description: 'd', repository: 'r', license: 'Apache-2.0', icon: 'A', distribution: 'binary', authMethods: ['none'] }]
     const notifications = [{ id: 1, kind: '系统', title: '节点 devbox 已接入', meta: 'fp', read: false }]
     const audit = [{ id: 1, object: 'devbox', action: '节点接入', source: 'node', result: '成功', at: 1 }]
+    const environments = [{
+      name: '运行环境',
+      resources: [{ id: 1, name: 'staging-mysql', address: 'mysql://api', mcp: true, mode: '只读', fd_task_grants: '#61' }, { id: 2, name: 'api-db', address: 'mysql://api2', mcp: true, mode: '只读' }],
+      config: { providers: [], skills: [], rules: [], context: [] },
+      config_version: 1,
+      sync_status: '待同步',
+      synced_at: 0,
+      next_resource_id: 2,
+      nodes: [],
+      agents: [],
+    }]
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/nodes') return json(nodes)
@@ -662,17 +711,10 @@ describe('api projection fallbacks', () => {
       if (url === '/api/environments') return json(environments)
       return json({ ok: true })
     }))
-    const environments = [{
-      name: '运行环境',
-      resources: [{ id: 1, name: 'staging-mysql', address: 'mysql://api', mcp: true, mode: '只读', fd_task_grants: '#61' }, { id: 2, name: 'api-db', address: 'mysql://api2', mcp: true, mode: '只读' }],
-      config: { providers: [], skills: [], rules: [], context: [] },
-      config_version: 1,
-      sync_status: '待同步',
-      synced_at: 0,
-      next_resource_id: 2,
-      nodes: [],
-      agents: [],
-    }]
+  }
+
+  it('projects API environments and sessions into the shell', async () => {
+    stubRuntimeApi()
     const wrapper = await app()
     expect(wrapper.text()).toContain('API 会话')
     expect(wrapper.text()).toContain('运行环境')
@@ -688,19 +730,31 @@ describe('api projection fallbacks', () => {
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('已创建环境：新建运行环境')
+  })
+
+  it('shows notifications and audit records from the API', async () => {
+    stubRuntimeApi()
+    const wrapper = await app()
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
     expect(wrapper.text()).toContain('节点 devbox 已接入')
-    await wrapper.get('[data-test="notice-open"]').trigger('click')
-    expect(wrapper.find('[data-test="view-task"]').exists()).toBe(true)
+    // A system notice carries no task, so it offers no task button.
+    expect(wrapper.find('[data-test="notice-open"]').exists()).toBe(false)
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
     await wrapper.get('[data-test="read-all"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-test="rail-more"]').trigger('click')
     await wrapper.get('[data-test="more-audit"]').trigger('click')
     expect(wrapper.text()).toContain('节点接入')
+  })
+
+  it('writes resources, tokens, config and registry entries through the API', async () => {
+    stubRuntimeApi()
+    const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
     expect(wrapper.text()).toContain('api-db')
-    await wrapper.findAll('button').find((button) => button.text().includes('从其他环境复制配置'))?.trigger('click')
+    const copyConfigButton = wrapper.findAll('button').find((button) => button.text().includes('从其他环境复制配置'))
+    if (!copyConfigButton) throw new Error('config copy button is missing')
+    await copyConfigButton.trigger('click')
     await wrapper.get('[data-test="copy-source"]').setValue('运行环境')
     await wrapper.get('[data-test="action-cancel"]').trigger('click')
     await wrapper.get('[data-test="new-resource"]').trigger('click')
@@ -718,7 +772,8 @@ describe('api projection fallbacks', () => {
     await wrapper.findAll('[data-test="add-config"]')[0].trigger('click')
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
     const configCopyButton = wrapper.findAll('button').find((button) => button.text().includes('从其他环境复制配置'))
-    await configCopyButton?.trigger('click')
+    if (!configCopyButton) throw new Error('config copy button is missing')
+    await configCopyButton.trigger('click')
     await flushPromises()
     await wrapper.get('[data-test="open-registry"]').trigger('click')
     expect(wrapper.text()).toContain('API Amp')
@@ -730,7 +785,11 @@ describe('api projection fallbacks', () => {
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('已登记 bin：/usr/local/bin/amp')
+  })
 
+  it('creates and resumes sessions and grants a resource task', async () => {
+    stubRuntimeApi()
+    const wrapper = await app()
     await wrapper.get('[data-test="add-session"]').trigger('click')
     await wrapper.get('[data-test="form-name"]').setValue('API 新会话')
     await wrapper.get('[data-test="form-submit"]').trigger('click')
@@ -739,14 +798,14 @@ describe('api projection fallbacks', () => {
 
     await wrapper.get('[data-test="rail-sessions"]').trigger('click')
     const apiSessionRow = wrapper.findAll('[data-test="view-sessions"] tbody tr').find((row) => row.text().includes('API 会话'))
-    expect(apiSessionRow).toBeDefined()
-    await apiSessionRow?.get('[data-test="session-continue"]').trigger('click')
+    if (!apiSessionRow) throw new Error('API session row is missing')
+    await apiSessionRow.get('[data-test="session-continue"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('已恢复会话：API 会话')
 
     const railResource = wrapper.findAll('[data-test="rail-resource"]').find((node) => node.text().includes('staging-mysql'))
-    expect(railResource).toBeDefined()
-    await railResource?.trigger('contextmenu', { clientX: 104, clientY: 214 })
+    if (!railResource) throw new Error('staging-mysql rail resource is missing')
+    await railResource.trigger('contextmenu', contextMenuAt)
     await wrapper.get('[data-test="rail-menu-grant-resource"]').trigger('click')
     expect(wrapper.get('[data-test="action-dialog"]').text()).toContain('登记任务授权')
     await wrapper.get('[data-test="action-grant-task"]').setValue('#61')
@@ -754,9 +813,7 @@ describe('api projection fallbacks', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('已登记任务授权：staging-mysql')
   })
-})
 
-describe('api projection resilience', () => {
   it('reports an error when a runtime response is not JSON', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
@@ -783,27 +840,36 @@ describe('api projection resilience', () => {
 })
 
 describe('environment action error paths', () => {
-  it('reports failed API writes and keeps the current view', async () => {
-    const duplicate = new Response(JSON.stringify({ error: 'environment already exists' }), { status: 400, headers: { 'content-type': 'application/json' } })
+  it('reports each failed API write and keeps the current view', async () => {
+    const failure = (error: string): Response => new Response(JSON.stringify({ error }), { status: 500, headers: { 'content-type': 'application/json' } })
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { method?: string }) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
-      if (url === '/api/environments' && init?.method === 'POST') return duplicate.clone()
+      if (url === '/api/environments' && init?.method === 'POST') return failure('environment already exists')
       if (url === '/api/environments') return json(defaultEnvironments)
       if (url === '/api/nodes/tokens' && !init?.method) return json([])
-      if (url.endsWith('/resources')) return new Response(JSON.stringify({ error: 'resource write failed' }), { status: 500, headers: { 'content-type': 'application/json' } })
-      if (url.endsWith('/sync') || url.endsWith('/copy') || url.endsWith('/copy-config') || url.includes('/tokens')) {
-        return new Response('bad', { status: 500 })
-      }
+      if (url.endsWith('/resources')) return failure('resource write failed')
+      if (url.endsWith('/sync')) return failure('sync failed')
+      if (url.endsWith('/copy-config')) return failure('copy-config failed')
+      if (url.endsWith('/copy')) return failure('copy failed')
+      if (url.endsWith('/agent-config')) return failure('config failed')
+      if (url.includes('/tokens')) return failure('token failed')
       return json({ ok: true })
     }))
     const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
+    const expectToast = (text: string): void => {
+      expect(wrapper.get('[data-test="toast"]').text()).toContain(text)
+    }
+    const expectStillOnEnvironments = (): void => {
+      expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
+    }
 
     await wrapper.get('[data-test="new-environment"]').trigger('click')
     await wrapper.get('[data-test="form-name"]').setValue('bad-env')
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('操作失败：environment already exists')
+    expectToast('操作失败：environment already exists')
+    await wrapper.get('[data-test="form-cancel"]').trigger('click')
 
     await wrapper.get('[data-test="new-resource"]').trigger('click')
     await wrapper.get('[data-test="resource-name"]').setValue('bad-resource')
@@ -812,31 +878,48 @@ describe('environment action error paths', () => {
     await wrapper.get('[data-test="resource-mode"]').setValue('只读')
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('操作失败：resource write failed')
+    expectToast('操作失败：resource write failed')
+    await wrapper.get('[data-test="form-cancel"]').trigger('click')
 
     await wrapper.get('[data-test="copy-environment"]').trigger('click')
     await wrapper.get('[data-test="copy-name"]').setValue('')
     await wrapper.get('[data-test="action-submit"]').trigger('click')
-    expect(wrapper.text()).toContain('请输入新环境名称')
+    expectToast('请输入新环境名称')
     await wrapper.get('[data-test="copy-name"]').setValue('copy-env')
     await wrapper.get('[data-test="action-submit"]').trigger('click')
     await flushPromises()
+    expectToast('copy failed')
+    expectStillOnEnvironments()
+    await wrapper.get('[data-test="action-cancel"]').trigger('click')
 
     await wrapper.get('[data-test="sync-config"]').trigger('click')
     await flushPromises()
-    // Successful token init/revoke and config copy paths are covered by the
-    // runtime-data test, where the generic OK response is accepted.
-    const configButtons = wrapper.findAll('.config-card button')
-    for (const button of configButtons) await button.trigger('click')
-    await wrapper.get('[data-test="rail-environments"]').trigger('click')
+    expectToast('sync failed')
+    expectStillOnEnvironments()
+
     const configCardButton = wrapper.findAll('[data-test="view-environments"] button').find((button) => button.text().includes('从其他环境复制配置'))
-    await configCardButton?.trigger('click')
+    if (!configCardButton) throw new Error('config copy button is missing')
+    await configCardButton.trigger('click')
+    await wrapper.get('[data-test="action-submit"]').trigger('click')
     await flushPromises()
+    expectToast('copy-config failed')
+    expectStillOnEnvironments()
+    await wrapper.get('[data-test="action-cancel"]').trigger('click')
+
     await wrapper.get('[data-test="add-config"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-scene="app"]').exists()).toBe(true)
+    expectToast('config failed')
+    expectStillOnEnvironments()
+
+    await wrapper.get('[data-test="init-token"]').trigger('click')
+    await flushPromises()
+    expectToast('token failed')
+    expectStillOnEnvironments()
   })
 
+})
+
+describe('environment action success paths', () => {
   it('exercises successful token and config write paths', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { method?: string }) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
@@ -866,8 +949,8 @@ describe('environment action error paths', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('令牌已撤销')
     const configCopyButton = wrapper.findAll('button').find((button) => button.text().includes('从其他环境复制配置'))
-    expect(configCopyButton).toBeDefined()
-    await configCopyButton?.trigger('click')
+    if (!configCopyButton) throw new Error('config copy button is missing')
+    await configCopyButton.trigger('click')
     await wrapper.get('[data-test="action-submit"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('已复制配置')

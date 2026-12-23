@@ -9,10 +9,10 @@ const { railOpen, commandOpen, commandText, commandItems, runCommand, show } = i
   <div class="mobile-topbar" data-test="mobile-topbar">
     <button class="mobile-rail-button" data-test="open-drawer" @click="railOpen = !railOpen">{{ railOpen ? '×' : '☰' }}</button>
     <button data-test="mobile-quick-search" @click="commandOpen = true; railOpen = false">搜索</button>
-    <button data-test="mobile-quick-environments" @click="show('environments'); railOpen = false">环境</button>
-    <button data-test="mobile-quick-projects" @click="show('projects'); railOpen = false">项目</button>
-    <button data-test="mobile-quick-sessions" @click="show('sessions'); railOpen = false">会话</button>
-    <button data-test="mobile-quick-notifications" @click="show('notifications'); railOpen = false">通知</button>
+    <button data-test="mobile-quick-environments" @click="show('environments')">环境</button>
+    <button data-test="mobile-quick-projects" @click="show('projects')">项目</button>
+    <button data-test="mobile-quick-sessions" @click="show('sessions')">会话</button>
+    <button data-test="mobile-quick-notifications" @click="show('notifications')">通知</button>
   </div>
   <div v-if="commandOpen" class="cmd-wrap">
     <div class="cmd-panel on" data-test="command-dialog">

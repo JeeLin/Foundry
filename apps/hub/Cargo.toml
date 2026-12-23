@@ -10,9 +10,8 @@ build = "build.rs"
 acp.workspace = true
 axum.workspace = true
 hex.workspace = true
-hmac.workspace = true
 identity.workspace = true
-include_dir.workspace = true
+include_dir = { workspace = true, optional = true }
 logging.workspace = true
 pbkdf2.workspace = true
 protocol.workspace = true
@@ -23,6 +22,11 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[features]
+# Serves the built frontend from the binary. Off by default so the Hub can be
+# built and tested without a frontend build; release builds turn it on.
+embed-web = ["dep:include_dir"]
 
 [dev-dependencies]
 tower.workspace = true

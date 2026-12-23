@@ -1,4 +1,11 @@
-use crate::auth::{random_token, unix_seconds, AppError, OkResponse};
+use crate::api::{AppError, OkResponse};
+use crate::auth::{random_token, unix_seconds};
+use crate::commands::enqueue_command;
+use crate::history::{notify, record_audit};
+use crate::status::{
+    COMMAND_DELIVERED, COMMAND_FAILED, COMMAND_PENDING, NODE_OFFLINE, NODE_ONLINE, SYNC_DONE,
+    SYNC_FAILED,
+};
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
 pub use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
@@ -12,8 +19,6 @@ use std::path::Path;
 use std::time::Duration;
 
 const OFFLINE_AFTER: Duration = Duration::from_secs(30);
-const MAX_NOTIFICATIONS: i64 = 500;
-const MAX_AUDIT: i64 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmissionToken {
@@ -165,31 +170,6 @@ fn internal<E: std::fmt::Display>(error: E) -> AppError {
     AppError::Internal(error.to_string())
 }
 
-pub(crate) fn now_seconds() -> i64 {
-    unix_seconds()
-}
-
-/// Queue a command for a node. The node receives it on its next heartbeat,
-/// executes it, and reports the result to `/api/nodes/commands`.
-pub async fn enqueue_command(
-    connection: &mut SqliteConnection,
-    node_name: &str,
-    kind: &str,
-    payload: &str,
-) -> Result<(), AppError> {
-    let now = now_seconds();
-    sqlx::query(
-        "INSERT INTO node_commands (node_name, kind, payload, status, result, created_at, updated_at) VALUES (?1, ?2, ?3, '待下发', '', ?4, ?4)",
-    )
-    .bind(node_name)
-    .bind(kind)
-    .bind(payload)
-    .bind(now)
-    .execute(&mut *connection)
-    .await?;
-    Ok(())
-}
-
 /// Hub runtime state persisted in SQLite: admission tokens, nodes, the agent
 /// registry, notifications and audit survive a Hub restart.
 #[derive(Clone)]
@@ -215,61 +195,17 @@ impl RuntimeState {
         }
     }
 
-    async fn notify(
-        connection: &mut SqliteConnection,
-        kind: &str,
-        title: &str,
-        meta: &str,
-        task_id: &str,
-        context: Option<&HashMap<String, String>>,
-    ) -> Result<(), AppError> {
-        let context = match context {
-            Some(value) => Some(serde_json::to_string(value).map_err(internal)?),
-            None => None,
-        };
-        sqlx::query(
-            "INSERT INTO notifications (kind, title, meta, read, task_id, context) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
-        )
-        .bind(kind)
-        .bind(title)
-        .bind(meta)
-        .bind(task_id)
-        .bind(context)
-        .execute(&mut *connection)
-        .await?;
-        sqlx::query(
-            "DELETE FROM notifications WHERE id <= (SELECT id FROM notifications ORDER BY id DESC LIMIT 1 OFFSET ?1)",
-        )
-        .bind(MAX_NOTIFICATIONS)
-        .execute(&mut *connection)
-        .await?;
-        Ok(())
-    }
-
-    async fn record_audit(
-        connection: &mut SqliteConnection,
-        object: &str,
-        action: &str,
-        source: &str,
-        result: &str,
-    ) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO audit (object, action, source, result, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(object)
-        .bind(action)
-        .bind(source)
-        .bind(result)
-        .bind(now_seconds())
-        .execute(&mut *connection)
-        .await?;
-        sqlx::query(
-            "DELETE FROM audit WHERE id <= (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?1)",
-        )
-        .bind(MAX_AUDIT)
-        .execute(&mut *connection)
-        .await?;
-        Ok(())
+    /// Starts a transaction and checks that the signing key belongs to a joined
+    /// node with the claimed name. Every node report begins this way, so the
+    /// two steps cannot drift apart.
+    async fn verified_tx(
+        &self,
+        fingerprint: &str,
+        node_name: &str,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, AppError> {
+        let mut tx = self.pool.begin().await?;
+        Self::verify_node(&mut tx, fingerprint, node_name).await?;
+        Ok(tx)
     }
 
     async fn verify_node(
@@ -287,7 +223,7 @@ impl RuntimeState {
             Some(name) if name != node_name => Err(AppError::BadRequest("node name mismatch")),
             Some(_) => {
                 sqlx::query("UPDATE nodes SET last_seen = ?1 WHERE fingerprint = ?2")
-                    .bind(now_seconds())
+                    .bind(unix_seconds())
                     .bind(fingerprint)
                     .execute(&mut *connection)
                     .await?;
@@ -350,34 +286,61 @@ impl RuntimeState {
         if existing.is_some() {
             // The signature already proves this node owns the registered key,
             // so a restart must not spend another one-time admission token.
+            // The name, however, routes commands: it must stay unique.
+            let taken: Option<String> =
+                sqlx::query_scalar("SELECT fingerprint FROM nodes WHERE name = ?1")
+                    .bind(&request.node_name)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if taken.as_deref().is_some_and(|owner| owner != fingerprint) {
+                return Err(AppError::BadRequest(
+                    "node name is already used by another node",
+                ));
+            }
             sqlx::query("UPDATE nodes SET name = ?1, last_seen = ?2 WHERE fingerprint = ?3")
                 .bind(&request.node_name)
-                .bind(now_seconds())
+                .bind(unix_seconds())
                 .bind(fingerprint)
                 .execute(&mut *tx)
                 .await?;
         } else {
-            let token = sqlx::query_as::<_, (i64, bool, bool)>(
-                "SELECT id, revoked, used FROM admission_tokens WHERE token = ?1",
+            // Consume the token in one conditional statement: a check
+            // followed by a separate update lets two concurrent joins both
+            // pass the check.
+            let consumed = sqlx::query(
+                "UPDATE admission_tokens SET used = 1 WHERE token = ?1 AND used = 0 AND revoked = 0",
             )
             .bind(&request.token)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(AppError::BadRequest("invalid token"))?;
-            if token.1 || token.2 {
-                return Err(AppError::BadRequest("token unavailable"));
+            .execute(&mut *tx)
+            .await?;
+            if consumed.rows_affected() == 0 {
+                let known: Option<i64> =
+                    sqlx::query_scalar("SELECT id FROM admission_tokens WHERE token = ?1")
+                        .bind(&request.token)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                return Err(AppError::BadRequest(match known {
+                    Some(_) => "token unavailable",
+                    None => "invalid token",
+                }));
             }
-            sqlx::query("UPDATE admission_tokens SET used = 1 WHERE id = ?1")
-                .bind(token.0)
-                .execute(&mut *tx)
-                .await?;
+            let taken: Option<String> =
+                sqlx::query_scalar("SELECT fingerprint FROM nodes WHERE name = ?1")
+                    .bind(&request.node_name)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if taken.is_some() {
+                return Err(AppError::BadRequest(
+                    "node name is already used by another node",
+                ));
+            }
             sqlx::query("INSERT INTO nodes (fingerprint, name, last_seen) VALUES (?1, ?2, ?3)")
                 .bind(fingerprint)
                 .bind(&request.node_name)
-                .bind(now_seconds())
+                .bind(unix_seconds())
                 .execute(&mut *tx)
                 .await?;
-            Self::notify(
+            notify(
                 &mut tx,
                 "系统",
                 &format!("节点 {} 已接入", request.node_name),
@@ -386,7 +349,7 @@ impl RuntimeState {
                 None,
             )
             .await?;
-            Self::record_audit(&mut tx, &request.node_name, "节点接入", "node", "成功").await?;
+            record_audit(&mut tx, &request.node_name, "节点接入", "node", "成功").await?;
         }
         tx.commit().await?;
         Ok(OkResponse { ok: true })
@@ -397,14 +360,13 @@ impl RuntimeState {
         request: HeartbeatRequest,
         fingerprint: &str,
     ) -> Result<HeartbeatResponse, AppError> {
-        let mut tx = self.pool.begin().await?;
-        Self::verify_node(&mut tx, fingerprint, &request.node_name).await?;
+        let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
         let scan_epoch: i64 =
             sqlx::query_scalar("SELECT value FROM runtime_meta WHERE key = 'scan_epoch'")
                 .fetch_one(&mut *tx)
                 .await?;
         let rows = sqlx::query_as::<_, (i64, String, String)>(
-            "SELECT id, kind, payload FROM node_commands WHERE node_name = ?1 AND status = '待下发' ORDER BY id LIMIT 20",
+            &format!("SELECT id, kind, payload FROM node_commands WHERE node_name = ?1 AND status = '{COMMAND_PENDING}' ORDER BY id LIMIT 20"),
         )
         .bind(&request.node_name)
         .fetch_all(&mut *tx)
@@ -415,9 +377,9 @@ impl RuntimeState {
             .collect();
         if let Some(last) = commands.last() {
             sqlx::query(
-                "UPDATE node_commands SET status = '已下发', updated_at = ?1 WHERE node_name = ?2 AND status = '待下发' AND id <= ?3",
+                &format!("UPDATE node_commands SET status = '{COMMAND_DELIVERED}', updated_at = ?1 WHERE node_name = ?2 AND status = '{COMMAND_PENDING}' AND id <= ?3"),
             )
-            .bind(now_seconds())
+            .bind(unix_seconds())
             .bind(&request.node_name)
             .bind(last.id)
             .execute(&mut *tx)
@@ -436,31 +398,35 @@ impl RuntimeState {
         request: CommandResultRequest,
         fingerprint: &str,
     ) -> Result<OkResponse, AppError> {
-        let mut tx = self.pool.begin().await?;
-        Self::verify_node(&mut tx, fingerprint, &request.node_name).await?;
+        let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
         for result in &request.results {
-            let row: Option<(String, String)> = sqlx::query_as(
-                "SELECT kind, payload FROM node_commands WHERE id = ?1 AND node_name = ?2",
+            let row: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT kind, payload, status FROM node_commands WHERE id = ?1 AND node_name = ?2",
             )
             .bind(result.id)
             .bind(&request.node_name)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some((kind, payload)) = row else {
+            let Some((kind, payload, status)) = row else {
                 continue;
             };
-            let status = if result.ok { "完成" } else { "失败" };
+            // A superseded command can still be reported late by the node;
+            // its result must not overwrite the state of the newer round.
+            if status != COMMAND_PENDING && status != COMMAND_DELIVERED {
+                continue;
+            }
+            let status = if result.ok { "完成" } else { COMMAND_FAILED };
             sqlx::query(
                 "UPDATE node_commands SET status = ?1, result = ?2, updated_at = ?3 WHERE id = ?4",
             )
             .bind(status)
             .bind(&result.detail)
-            .bind(now_seconds())
+            .bind(unix_seconds())
             .bind(result.id)
             .execute(&mut *tx)
             .await?;
             Self::apply_command_result(&mut tx, &kind, &payload, result).await?;
-            Self::record_audit(
+            record_audit(
                 &mut tx,
                 &request.node_name,
                 &kind,
@@ -476,6 +442,22 @@ impl RuntimeState {
     /// A command result is the only place where the Hub learns whether an
     /// action it queued actually happened, so the visible state is updated here
     /// and never optimistically when the command is queued.
+    /// A command for an unknown node would sit in the queue forever, so the
+    /// request fails up front instead of reporting success.
+    async fn require_node(
+        connection: &mut SqliteConnection,
+        node_name: &str,
+    ) -> Result<(), AppError> {
+        let known: Option<String> = sqlx::query_scalar("SELECT name FROM nodes WHERE name = ?1")
+            .bind(node_name)
+            .fetch_optional(&mut *connection)
+            .await?;
+        match known {
+            Some(_) => Ok(()),
+            None => Err(AppError::BadRequest("node not found")),
+        }
+    }
+
     async fn apply_command_result(
         connection: &mut SqliteConnection,
         kind: &str,
@@ -498,9 +480,9 @@ impl RuntimeState {
                 // report may flip the environment to synced, and a failure
                 // reported by any node wins over success from another one.
                 sqlx::query(
-                    "UPDATE environments SET sync_status = '已同步', synced_at = ?1 WHERE name = ?2 AND NOT EXISTS (SELECT 1 FROM node_commands WHERE kind = ?5 AND payload = ?3 AND id != ?4 AND status IN ('待下发', '已下发', '失败'))",
+                    &format!("UPDATE environments SET sync_status = '{SYNC_DONE}', synced_at = ?1 WHERE name = ?2 AND NOT EXISTS (SELECT 1 FROM node_commands WHERE kind = ?5 AND payload = ?3 AND id != ?4 AND status IN ('{COMMAND_PENDING}', '{COMMAND_DELIVERED}', '{COMMAND_FAILED}'))"),
                 )
-                .bind(now_seconds())
+                .bind(unix_seconds())
                 .bind(&environment)
                 .bind(payload_text)
                 .bind(result.id)
@@ -508,11 +490,13 @@ impl RuntimeState {
                 .execute(&mut *connection)
                 .await?;
             } else {
-                sqlx::query("UPDATE environments SET sync_status = '同步失败' WHERE name = ?1")
-                    .bind(&environment)
-                    .execute(&mut *connection)
-                    .await?;
-                Self::notify(
+                sqlx::query(&format!(
+                    "UPDATE environments SET sync_status = '{SYNC_FAILED}' WHERE name = ?1"
+                ))
+                .bind(&environment)
+                .execute(&mut *connection)
+                .await?;
+                notify(
                     connection,
                     "失败",
                     &format!("环境 {environment} 配置同步失败"),
@@ -530,7 +514,7 @@ impl RuntimeState {
                 (false, true) => "已恢复",
                 (false, false) => "恢复失败",
             };
-            Self::notify(
+            notify(
                 connection,
                 if result.ok { "完成" } else { "失败" },
                 &format!(
@@ -578,7 +562,7 @@ impl RuntimeState {
             }
         }
         for agent in fresh_failures {
-            Self::notify(
+            notify(
                 &mut tx,
                 "失败",
                 &format!("Agent {} {}", agent.name, agent.status),
@@ -587,7 +571,7 @@ impl RuntimeState {
                 None,
             )
             .await?;
-            Self::record_audit(
+            record_audit(
                 &mut tx,
                 &agent.name,
                 "ACP initialize",
@@ -605,8 +589,7 @@ impl RuntimeState {
         request: SessionReportRequest,
         fingerprint: &str,
     ) -> Result<OkResponse, AppError> {
-        let mut tx = self.pool.begin().await?;
-        Self::verify_node(&mut tx, fingerprint, &request.node_name).await?;
+        let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
         let body = serde_json::to_string(&request.sessions).map_err(internal)?;
         sqlx::query("UPDATE nodes SET sessions = ?1 WHERE fingerprint = ?2")
             .bind(body)
@@ -630,9 +613,9 @@ impl RuntimeState {
                 name: row.name,
                 fingerprint: row.fingerprint,
                 status: if online(row.last_seen as u64, now) {
-                    "在线".to_string()
+                    NODE_ONLINE.to_string()
                 } else {
-                    "离线".to_string()
+                    NODE_OFFLINE.to_string()
                 },
                 last_seen: row.last_seen as u64,
                 agents,
@@ -717,6 +700,7 @@ impl RuntimeState {
         request: SessionCreateRequest,
     ) -> Result<OkResponse, AppError> {
         let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &request.node_name).await?;
         let sequence: i64 = sqlx::query_scalar(
             "UPDATE runtime_meta SET value = value + 1 WHERE key = 'session_seq' RETURNING value",
         )
@@ -735,7 +719,7 @@ impl RuntimeState {
             &payload.to_string(),
         )
         .await?;
-        Self::record_audit(&mut tx, &session_id, "会话创建", "页面", "成功").await?;
+        record_audit(&mut tx, &session_id, "会话创建", "页面", "成功").await?;
         tx.commit().await?;
         Ok(OkResponse { ok: true })
     }
@@ -745,6 +729,7 @@ impl RuntimeState {
         request: SessionResumeRequest,
     ) -> Result<OkResponse, AppError> {
         let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &request.fd_node).await?;
         let payload = serde_json::json!({
             "session_id": request.session_id,
             "agent": request.fd_agent,
@@ -756,7 +741,7 @@ impl RuntimeState {
             &payload.to_string(),
         )
         .await?;
-        Self::record_audit(
+        record_audit(
             &mut tx,
             &request.session_id,
             "session/resume",
@@ -791,36 +776,6 @@ impl RuntimeState {
             });
         }
         Ok(records)
-    }
-
-    pub async fn decide_task(
-        &self,
-        task_id: &str,
-        decision: &str,
-        reason: &str,
-        context: Option<HashMap<String, String>>,
-    ) -> Result<OkResponse, AppError> {
-        let valid = matches!(decision, "审批" | "拒绝" | "完成" | "失败");
-        if !valid {
-            return Err(AppError::BadRequest("invalid task decision"));
-        }
-        let task_id = task_id.trim();
-        if task_id.is_empty() {
-            return Err(AppError::BadRequest("task id is required"));
-        }
-        let mut tx = self.pool.begin().await?;
-        let title = format!("任务 {task_id} {decision}");
-        Self::notify(&mut tx, decision, &title, reason, task_id, context.as_ref()).await?;
-        Self::record_audit(
-            &mut tx,
-            task_id,
-            &format!("task/{decision}"),
-            "页面",
-            "成功",
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(OkResponse { ok: true })
     }
 
     pub async fn read_all(&self) -> Result<OkResponse, AppError> {
@@ -858,6 +813,7 @@ fn online(last_seen: u64, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::{MAX_AUDIT, MAX_NOTIFICATIONS};
     use std::io::Write;
 
     fn entry() -> RegistryEntry {
@@ -968,6 +924,23 @@ mod tests {
             )
             .await
             .unwrap();
+        state
+            .report_sessions(
+                SessionReportRequest {
+                    node_name: "devbox".to_string(),
+                    sessions: vec![SessionSummary {
+                        id: "s1".to_string(),
+                        title: "会话".to_string(),
+                        cwd: "/tmp".to_string(),
+                        fd_node: None,
+                        fd_agent: None,
+                        fd_status: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
         let unused = state.create_token().await.unwrap();
         // A restart is authenticated by the registered key, so it must not
         // spend another one-time admission token.
@@ -984,75 +957,232 @@ mod tests {
         let nodes = state.nodes().await.unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].agents.len(), 1);
+        let sessions = state.sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "s1");
         let tokens = state.tokens().await.unwrap();
         let fresh = tokens.iter().find(|token| token.id == unused.id).unwrap();
         assert!(!fresh.used);
+        // The name routes commands, so a second node cannot claim it.
+        let other = state.create_token().await.unwrap();
+        let hijack = state
+            .join(
+                JoinRequest {
+                    token: other.token,
+                    node_name: "devbox".to_string(),
+                },
+                "other-fp",
+            )
+            .await;
+        assert_eq!(
+            hijack.err().map(|error| error.to_string()),
+            Some("node name is already used by another node".to_string())
+        );
+        // A reconnect cannot rename itself onto another node's name either.
+        let second = state.create_token().await.unwrap();
+        state
+            .join(
+                JoinRequest {
+                    token: second.token,
+                    node_name: "laptop".to_string(),
+                },
+                "fp2",
+            )
+            .await
+            .unwrap();
+        let rename = state
+            .join(
+                JoinRequest {
+                    token: String::new(),
+                    node_name: "laptop".to_string(),
+                },
+                "fp",
+            )
+            .await;
+        assert_eq!(
+            rename.err().map(|error| error.to_string()),
+            Some("node name is already used by another node".to_string())
+        );
+        assert_eq!(state.nodes().await.unwrap().len(), 2);
+
+        let session = SessionSummary {
+            id: "s1".to_string(),
+            title: "会话".to_string(),
+            cwd: "/tmp".to_string(),
+            fd_node: None,
+            fd_agent: None,
+            fd_status: None,
+        };
+        state
+            .report_sessions(
+                SessionReportRequest {
+                    node_name: "devbox".to_string(),
+                    sessions: vec![session],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.sessions().await.unwrap().len(), 1);
+
+        // Commands for an unknown node would queue forever, so they fail now.
+        let create = state
+            .create_session(SessionCreateRequest {
+                title: "无处可去".to_string(),
+                node_name: "nope".to_string(),
+                agent: "opencode".to_string(),
+            })
+            .await;
+        assert_eq!(
+            create.err().map(|error| error.to_string()),
+            Some("node not found".to_string())
+        );
+        let resume = state
+            .resume_session(SessionResumeRequest {
+                session_id: "s1".to_string(),
+                fd_node: "nope".to_string(),
+                fd_agent: "opencode".to_string(),
+            })
+            .await;
+        assert_eq!(
+            resume.err().map(|error| error.to_string()),
+            Some("node not found".to_string())
+        );
+    }
+
+    fn heartbeat(node: &str) -> HeartbeatRequest {
+        HeartbeatRequest {
+            node_name: node.to_string(),
+            last_scan_epoch: 0,
+        }
     }
 
     #[tokio::test]
     async fn heartbeat_requires_known_node_and_matching_name() {
         let state = joined().await;
         assert!(state
-            .heartbeat(
-                HeartbeatRequest {
-                    node_name: "devbox".to_string(),
-                    last_scan_epoch: 0,
-                },
-                "missing",
-            )
+            .heartbeat(heartbeat("devbox"), "missing")
             .await
             .is_err());
-        assert!(state
-            .heartbeat(
-                HeartbeatRequest {
-                    node_name: "other".to_string(),
-                    last_scan_epoch: 0,
-                },
-                "fp",
-            )
-            .await
-            .is_err());
-        let response = state
-            .heartbeat(
-                HeartbeatRequest {
-                    node_name: "devbox".to_string(),
-                    last_scan_epoch: 0,
-                },
-                "fp",
-            )
-            .await
-            .unwrap();
+        assert!(state.heartbeat(heartbeat("other"), "fp").await.is_err());
+        let response = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert!(response.ok);
     }
 
-    #[tokio::test]
-    async fn heartbeat_delivers_commands_and_results_update_visible_state() {
+    /// A joined node plus one environment: the starting point for the command
+    /// delivery tests below.
+    async fn joined_with_environment() -> RuntimeState {
         let state = joined().await;
         sqlx::query("INSERT INTO environments (name) VALUES ('主环境')")
             .execute(&state.pool)
             .await
             .unwrap();
+        state
+    }
+
+    async fn queue(state: &RuntimeState, node: &str, kind: &str, payload: &str) {
         let mut connection = state.pool.acquire().await.unwrap();
-        enqueue_command(
-            &mut connection,
-            "devbox",
-            "配置同步",
-            r#"{"environment":"主环境"}"#,
-        )
-        .await
-        .unwrap();
-        enqueue_command(&mut connection, "devbox", "未知命令", "{}")
+        enqueue_command(&mut connection, node, kind, payload)
             .await
             .unwrap();
-        drop(connection);
-        let heartbeat = || HeartbeatRequest {
-            node_name: "devbox".to_string(),
-            last_scan_epoch: 0,
-        };
-        let delivered = state.heartbeat(heartbeat(), "fp").await.unwrap();
+    }
+
+    async fn report(state: &RuntimeState, results: Vec<CommandResult>) {
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results,
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn sync_status(state: &RuntimeState) -> String {
+        sqlx::query_scalar("SELECT sync_status FROM environments WHERE name = '主环境'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn notification_titles(state: &RuntimeState) -> Vec<String> {
+        state
+            .notifications()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|notice| notice.title)
+            .collect()
+    }
+
+    /// Queues the start and resume commands a session round produces.
+    async fn session_round(state: &RuntimeState, title: &str, session_id: &str) {
+        state
+            .create_session(SessionCreateRequest {
+                title: title.to_string(),
+                node_name: "devbox".to_string(),
+                agent: "opencode".to_string(),
+            })
+            .await
+            .unwrap();
+        state
+            .resume_session(SessionResumeRequest {
+                session_id: session_id.to_string(),
+                fd_node: "devbox".to_string(),
+                fd_agent: "opencode".to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn finished_commands_are_bounded_but_pending_ones_survive() {
+        let state = joined().await;
+        let mut connection = state.pool.acquire().await.unwrap();
+        // One pending command, then more finished ones than the limit allows.
+        enqueue_command(&mut connection, "devbox", "配置同步", "{}")
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            enqueue_command(&mut connection, "devbox", "配置同步", "{}")
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE node_commands SET status = '完成' WHERE id > 1")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        crate::history::trim_commands(&mut connection, 2)
+            .await
+            .unwrap();
+        let remaining: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, status FROM node_commands ORDER BY id")
+                .fetch_all(&mut *connection)
+                .await
+                .unwrap();
+        // The pending command is never removed, and only the newest finished
+        // commands inside the limit stay.
+        assert_eq!(
+            remaining,
+            vec![
+                (1, COMMAND_PENDING.to_string()),
+                (4, "完成".to_string()),
+                (5, "完成".to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_delivers_commands_once_and_results_update_visible_state() {
+        let state = joined_with_environment().await;
+        queue(&state, "devbox", "配置同步", r#"{"environment":"主环境"}"#).await;
+        queue(&state, "devbox", "未知命令", "{}").await;
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert_eq!(delivered.commands.len(), 2);
         assert!(state
-            .heartbeat(heartbeat(), "fp")
+            .heartbeat(heartbeat("devbox"), "fp")
             .await
             .unwrap()
             .commands
@@ -1067,38 +1197,28 @@ mod tests {
             )
             .await
             .is_err());
-        state
-            .report_commands(
-                CommandResultRequest {
-                    node_name: "devbox".to_string(),
-                    results: vec![
-                        CommandResult {
-                            id: 999,
-                            ok: true,
-                            detail: String::new(),
-                        },
-                        CommandResult {
-                            id: delivered.commands[0].id,
-                            ok: true,
-                            detail: "applied".to_string(),
-                        },
-                        CommandResult {
-                            id: delivered.commands[1].id,
-                            ok: false,
-                            detail: "unknown".to_string(),
-                        },
-                    ],
+        report(
+            &state,
+            vec![
+                CommandResult {
+                    id: 999,
+                    ok: true,
+                    detail: String::new(),
                 },
-                "fp",
-            )
-            .await
-            .unwrap();
-        let sync_status: String =
-            sqlx::query_scalar("SELECT sync_status FROM environments WHERE name = '主环境'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(sync_status, "已同步");
+                CommandResult {
+                    id: delivered.commands[0].id,
+                    ok: true,
+                    detail: "applied".to_string(),
+                },
+                CommandResult {
+                    id: delivered.commands[1].id,
+                    ok: false,
+                    detail: "unknown".to_string(),
+                },
+            ],
+        )
+        .await;
+        assert_eq!(sync_status(&state).await, "已同步");
         let statuses: Vec<String> =
             sqlx::query_scalar("SELECT status FROM node_commands ORDER BY id")
                 .fetch_all(&state.pool)
@@ -1109,139 +1229,99 @@ mod tests {
         assert_eq!(audit.len(), 3);
         assert_eq!(audit[0].action, "未知命令");
         assert_eq!(audit[1].action, "配置同步");
+    }
 
-        let mut connection = state.pool.acquire().await.unwrap();
-        enqueue_command(
-            &mut connection,
-            "devbox",
-            "配置同步",
-            r#"{"environment":"主环境"}"#,
+    #[tokio::test]
+    async fn a_failed_sync_report_marks_the_environment() {
+        let state = joined_with_environment().await;
+        queue(&state, "devbox", "配置同步", r#"{"environment":"主环境"}"#).await;
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
+        report(
+            &state,
+            vec![CommandResult {
+                id: delivered.commands[0].id,
+                ok: false,
+                detail: "write failed".to_string(),
+            }],
         )
-        .await
-        .unwrap();
-        drop(connection);
-        let delivered = state.heartbeat(heartbeat(), "fp").await.unwrap();
-        state
-            .report_commands(
-                CommandResultRequest {
-                    node_name: "devbox".to_string(),
-                    results: vec![CommandResult {
-                        id: delivered.commands[0].id,
-                        ok: false,
-                        detail: "write failed".to_string(),
-                    }],
-                },
-                "fp",
-            )
+        .await;
+        assert_eq!(sync_status(&state).await, "同步失败");
+        assert!(notification_titles(&state)
             .await
-            .unwrap();
-        let sync_status: String =
-            sqlx::query_scalar("SELECT sync_status FROM environments WHERE name = '主环境'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(sync_status, "同步失败");
+            .iter()
+            .any(|title| title.contains("配置同步失败")));
+    }
 
-        state
-            .create_session(SessionCreateRequest {
-                title: "新会话".to_string(),
-                node_name: "devbox".to_string(),
-                agent: "opencode".to_string(),
-            })
+    #[tokio::test]
+    async fn a_late_report_for_a_superseded_round_is_ignored() {
+        let state = joined_with_environment().await;
+        queue(&state, "devbox", "配置同步", r#"{"environment":"主环境"}"#).await;
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
+        sqlx::query("UPDATE environments SET sync_status = '已同步' WHERE name = '主环境'")
+            .execute(&state.pool)
             .await
             .unwrap();
-        state
-            .resume_session(SessionResumeRequest {
-                session_id: "s1".to_string(),
-                fd_node: "devbox".to_string(),
-                fd_agent: "opencode".to_string(),
-            })
+        sqlx::query("UPDATE node_commands SET status = '已取代' WHERE id = ?1")
+            .bind(delivered.commands[0].id)
+            .execute(&state.pool)
             .await
             .unwrap();
-        let delivered = state.heartbeat(heartbeat(), "fp").await.unwrap();
+        report(
+            &state,
+            vec![CommandResult {
+                id: delivered.commands[0].id,
+                ok: false,
+                detail: "late".to_string(),
+            }],
+        )
+        .await;
+        assert_eq!(sync_status(&state).await, "已同步");
+    }
+
+    #[tokio::test]
+    async fn session_commands_report_start_and_resume_outcomes() {
+        let state = joined_with_environment().await;
+        session_round(&state, "新会话", "s1").await;
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert_eq!(delivered.commands.len(), 2);
-        state
-            .report_commands(
-                CommandResultRequest {
-                    node_name: "devbox".to_string(),
-                    results: delivered
-                        .commands
-                        .iter()
-                        .map(|command| CommandResult {
-                            id: command.id,
-                            ok: false,
-                            detail: "agent missing".to_string(),
-                        })
-                        .collect(),
-                },
-                "fp",
-            )
-            .await
-            .unwrap();
-        let titles: Vec<String> = state
-            .notifications()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|notice| notice.title)
-            .collect();
-        assert!(titles.iter().any(|title| title.contains("配置同步失败")));
+        report(
+            &state,
+            delivered
+                .commands
+                .iter()
+                .map(|command| CommandResult {
+                    id: command.id,
+                    ok: false,
+                    detail: "agent missing".to_string(),
+                })
+                .collect(),
+        )
+        .await;
+        let titles = notification_titles(&state).await;
         assert!(titles.iter().any(|title| title.contains("启动失败")));
         assert!(titles.iter().any(|title| title.contains("恢复失败")));
 
-        state
-            .create_session(SessionCreateRequest {
-                title: "第二个会话".to_string(),
-                node_name: "devbox".to_string(),
-                agent: "opencode".to_string(),
-            })
-            .await
-            .unwrap();
-        state
-            .resume_session(SessionResumeRequest {
-                session_id: "s2".to_string(),
-                fd_node: "devbox".to_string(),
-                fd_agent: "opencode".to_string(),
-            })
-            .await
-            .unwrap();
-        let pending: Vec<String> = state
-            .notifications()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|notice| notice.title)
-            .collect();
+        session_round(&state, "第二个会话", "s2").await;
+        let pending = notification_titles(&state).await;
         assert!(!pending
             .iter()
             .any(|title| title.contains("已启动") || title.contains("已恢复")));
-        let delivered = state.heartbeat(heartbeat(), "fp").await.unwrap();
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert_eq!(delivered.commands.len(), 2);
-        state
-            .report_commands(
-                CommandResultRequest {
-                    node_name: "devbox".to_string(),
-                    results: delivered
-                        .commands
-                        .iter()
-                        .map(|command| CommandResult {
-                            id: command.id,
-                            ok: true,
-                            detail: "done".to_string(),
-                        })
-                        .collect(),
-                },
-                "fp",
-            )
-            .await
-            .unwrap();
-        let titles: Vec<String> = state
-            .notifications()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|notice| notice.title)
-            .collect();
+        report(
+            &state,
+            delivered
+                .commands
+                .iter()
+                .map(|command| CommandResult {
+                    id: command.id,
+                    ok: true,
+                    detail: "done".to_string(),
+                })
+                .collect(),
+        )
+        .await;
+        let titles = notification_titles(&state).await;
         assert!(titles
             .iter()
             .any(|title| title.contains("第二个会话 已启动")));
@@ -1306,16 +1386,7 @@ mod tests {
         .unwrap();
         drop(connection);
         for (node, fingerprint) in [("devbox", "fp"), ("box2", "fp2")] {
-            state
-                .heartbeat(
-                    HeartbeatRequest {
-                        node_name: node.to_string(),
-                        last_scan_epoch: 0,
-                    },
-                    fingerprint,
-                )
-                .await
-                .unwrap();
+            state.heartbeat(heartbeat(node), fingerprint).await.unwrap();
         }
         let report = |node: &str, fingerprint: &str, id: i64, ok: bool| {
             let state = state.clone();
@@ -1361,16 +1432,12 @@ mod tests {
             .await
             .unwrap();
         let environments = crate::environments::EnvironmentState::from_pool(state.pool.clone());
-        let heartbeat = || HeartbeatRequest {
-            node_name: "devbox".to_string(),
-            last_scan_epoch: 0,
-        };
         environments.sync("环境").await.unwrap();
-        state.heartbeat(heartbeat(), "fp").await.unwrap();
+        state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         // The node took command 1 but never reported it; a new sync round must
         // not let that in-flight command keep the environment out of 已同步.
         environments.sync("环境").await.unwrap();
-        state.heartbeat(heartbeat(), "fp").await.unwrap();
+        state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         state
             .report_commands(
                 CommandResultRequest {
@@ -1492,7 +1559,7 @@ mod tests {
     async fn offline_nodes_are_projected() {
         let state = joined().await;
         sqlx::query("UPDATE nodes SET last_seen = ?1")
-            .bind(now_seconds() - OFFLINE_AFTER.as_secs() as i64 - 1)
+            .bind(unix_seconds() - OFFLINE_AFTER.as_secs() as i64 - 1)
             .execute(&state.pool)
             .await
             .unwrap();
@@ -1515,16 +1582,7 @@ mod tests {
         assert!(state.add_manual_bin(bin.clone()).await.is_ok());
         assert_eq!(state.manual_bins().await.unwrap(), vec![bin]);
         assert_eq!(state.request_scan().await.unwrap(), 1);
-        let response = state
-            .heartbeat(
-                HeartbeatRequest {
-                    node_name: "devbox".to_string(),
-                    last_scan_epoch: 0,
-                },
-                "fp",
-            )
-            .await
-            .unwrap();
+        let response = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert_eq!(response.scan_epoch, 1);
         std::fs::remove_file(path).unwrap();
     }
@@ -1567,19 +1625,23 @@ mod tests {
     #[tokio::test]
     async fn notification_and_audit_history_is_capped() {
         let state = state().await;
+        let mut tx = state.pool.begin().await.unwrap();
         for _ in 0..(MAX_NOTIFICATIONS + 1) {
-            state.decide_task("#42", "审批", "", None).await.unwrap();
+            notify(&mut tx, "系统", "t", "", "", None).await.unwrap();
         }
+        tx.commit().await.unwrap();
         assert_eq!(
             state.notifications().await.unwrap().len(),
             MAX_NOTIFICATIONS as usize
         );
+        let mut tx = state.pool.begin().await.unwrap();
         for _ in 0..=MAX_AUDIT {
-            state.decide_task("#42", "审批", "", None).await.unwrap();
+            record_audit(&mut tx, "o", "a", "页面", "成功")
+                .await
+                .unwrap();
         }
+        tx.commit().await.unwrap();
         assert_eq!(state.audit().await.unwrap().len(), MAX_AUDIT as usize);
-        assert!(state.decide_task("#42", "未知", "", None).await.is_err());
-        assert!(state.decide_task("  ", "审批", "", None).await.is_err());
     }
 
     #[tokio::test]

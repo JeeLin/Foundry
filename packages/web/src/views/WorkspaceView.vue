@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { injectApp } from '../app-context'
+import { paneKind } from '../model'
 
-const { message, sqlEditor, activeSavedQuery, contextExpanded, paneMenu, paneMenuAnchor, panes, openForm, runReadOnlySql, sendSshKey, cancelLongPress, openPaneMenu, openPaneMenuLongPress, closePaneMenu, closePaneTab, closePaneTabsRight, closePaneTabsOthers, copyPaneTabTitle, addPane, closePane } = injectApp()
+const { message, sqlEditor, activeSavedQuery, savedQueries, loadSavedQuery, saveSqlDraft, expandedPanes, toggleContext, paneMenu, paneMenuAnchor, panes, openForm, runReadOnlySql, sendSshKey, cancelLongPress, openPaneMenu, openActivePaneMenu, openPaneMenuLongPress, closePaneMenu, closePaneTab, closePaneTabsRight, closePaneTabsOthers, copyPaneTabTitle, addPane, closePane } = injectApp()
 </script>
 
 <template>
@@ -9,8 +10,8 @@ const { message, sqlEditor, activeSavedQuery, contextExpanded, paneMenu, paneMen
   <div class="ws-panes" :class="panes.length > 1 ? 'multi' : 'single'">
     <article v-for="pane in panes" :key="pane.id" class="pane">
       <div class="pane-tabs">
-        <button v-for="(tab, index) in pane.tabs" :key="`${tab.title}-${index}`" :class="{ active: index === pane.active }" data-test="pane-tab" @click="pane.active = index" @contextmenu.prevent="openPaneMenu(pane.id, index, $event)" @touchstart.passive="openPaneMenuLongPress(pane.id, index, $event)" @touchend.passive="cancelLongPress" @touchmove.passive="cancelLongPress">{{ tab.title }}</button>
-        <button data-test="pane-tab-menu" @click="openPaneMenu(pane.id, pane.active, $event)" @contextmenu.prevent="openPaneMenu(pane.id, pane.active, $event)">⋯</button>
+        <button v-for="(tab, index) in pane.tabs" :key="tab.id" :class="{ active: index === pane.active }" data-test="pane-tab" @click="pane.active = index" @contextmenu.prevent="openPaneMenu(pane.id, index, $event)" @touchstart.passive="openPaneMenuLongPress(pane.id, index, $event)" @touchend.passive="cancelLongPress" @touchmove.passive="cancelLongPress">{{ tab.title }}</button>
+        <button data-test="pane-tab-menu" @click="openActivePaneMenu(pane, $event)" @contextmenu.prevent="openActivePaneMenu(pane, $event)">⋯</button>
         <div v-if="paneMenu?.paneId === pane.id" class="ctx-menu on pane-tab-context" data-test="pane-tab-context-menu" :style="paneMenuAnchor">
           <button data-test="pane-menu-close-current" @click="closePaneTab(pane, paneMenu.tabIndex)">关闭当前</button>
           <button data-test="pane-menu-close-right" @click="closePaneTabsRight(pane, paneMenu.tabIndex)">关闭右侧</button>
@@ -22,14 +23,14 @@ const { message, sqlEditor, activeSavedQuery, contextExpanded, paneMenu, paneMen
         <span class="sp"></span>
         <button v-if="panes.length > 1" data-test="close-pane" @click="closePane(pane.id)">×</button>
       </div>
-      <template v-for="tab in [pane.tabs[pane.active]]" :key="`content-${pane.id}-${tab?.title ?? 'empty'}`">
+      <template v-for="tab in [pane.tabs[pane.active]]" :key="`content-${pane.id}-${tab?.id ?? 'empty'}`">
         <template v-if="tab">
-          <template v-if="tab.kind === 'SQL' || tab.kind === 'MySQL'">
+          <template v-if="paneKind(tab.kind) === 'sql'">
             <div class="sql-wrap" data-test="sql-pane">
-              <div class="sql-bar"><span class="dot run"></span><b>{{ tab.title }} · 已保存查询</b><span class="sp"></span><span class="chip">只读保护：仅 SELECT / SHOW / EXPLAIN</span><button data-test="sql-run" @click="message = runReadOnlySql(sqlEditor)">只读运行</button><button data-test="sql-save" @click="message = '已保存到当前 SQL 资源'">保存</button></div>
+              <div class="sql-bar"><span class="dot run"></span><b>{{ tab.title }} · 已保存查询</b><span class="sp"></span><span class="chip">只读保护：仅 SELECT / SHOW / EXPLAIN</span><button data-test="sql-run" @click="message = runReadOnlySql(sqlEditor)">只读运行</button><button data-test="sql-save" @click="message = saveSqlDraft()">保存</button></div>
               <div class="sql-body">
                 <div class="sql-list">
-                  <button v-for="query in ['在线任务状态','最近失败任务','节点心跳']" :key="query" class="sql-query" :class="{ on: activeSavedQuery === query }" data-test="sql-saved-query" @click="activeSavedQuery = query">{{ query }}</button>
+                  <button v-for="(text, query) in savedQueries" :key="query" class="sql-query" :class="{ on: activeSavedQuery === query }" data-test="sql-saved-query" @click="loadSavedQuery(query)">{{ query }}</button>
                 </div>
                 <div class="sql-main">
                   <textarea v-model="sqlEditor" class="sql-editor" data-test="sql-editor" spellcheck="false"></textarea>
@@ -38,7 +39,7 @@ const { message, sqlEditor, activeSavedQuery, contextExpanded, paneMenu, paneMen
               </div>
             </div>
           </template>
-          <template v-else-if="tab.kind === 'SSH' || tab.kind === 'Redis' || tab.kind === 'Files' || tab.kind === 'S3'">
+          <template v-else-if="paneKind(tab.kind) === 'terminal'">
             <div class="term" data-test="ssh-pane">
               <div><span class="p">{{ tab.title }}$</span> <span class="cursor"></span></div>
               <div class="dim">— {{ tab.context }} · {{ tab.node }} —</div>
@@ -50,8 +51,8 @@ const { message, sqlEditor, activeSavedQuery, contextExpanded, paneMenu, paneMen
           <template v-else>
             <div class="agent-context">
               <span class="dot run"></span><b>{{ tab.title }}</b><span>agent: {{ tab.agent }}</span><span>node: {{ tab.node }}</span><span class="sp"></span>
-              <button data-test="toggle-context" @click="contextExpanded = !contextExpanded">{{ contextExpanded ? '收起上下文' : '展开上下文' }}</button>
-              <div v-if="contextExpanded" class="agent-context-details">会话 {{ tab.title }} · {{ tab.context }} · 节点 {{ tab.node }}</div>
+              <button data-test="toggle-context" @click="toggleContext(pane.id)">{{ expandedPanes.has(pane.id) ? '收起上下文' : '展开上下文' }}</button>
+              <div v-if="expandedPanes.has(pane.id)" class="agent-context-details">会话 {{ tab.title }} · {{ tab.context }} · 节点 {{ tab.node }}</div>
             </div>
             <div class="events">
               <div class="event"><span class="who">warn</span><span>权限确认必须在节点本机完成，Hub 不中转确认结果。</span></div>

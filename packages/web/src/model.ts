@@ -1,3 +1,37 @@
+/// Task statuses in board order; the board, the stats and the task views all
+/// use this list instead of repeating status strings.
+export const taskStatuses = ['待办', '在跑', '等你决定', '待验收', '失败', '完成'] as const
+
+/// Domain values shared by the API defaults, the app state and the views.
+export const AUTO_AGENT = '自动选择'
+export const ADMISSION_ONE_TIME = '一次性令牌'
+export const ADMISSION_MANUAL = '手动批准'
+export const DEFAULT_RESOURCE_KIND = 'SSH'
+/// How long a half-typed chord such as `g` waits for its second key.
+export const CHORD_MS = 1200
+export const MCP_READ_ONLY = '只读'
+export const MCP_READ_WRITE = '可写'
+export const TASK_ACTION_REASSIGN = '换节点重派'
+export const TASK_ACTION_RERUN = '改任务再跑'
+export const TASK_ACTION_MERGE = '合入'
+export const TASK_DECISION_APPROVE = '审批'
+export const TASK_DECISION_REJECT = '拒绝'
+
+/// How a tab's resource kind is rendered: SQL editor, terminal, or agent chat.
+export type PaneKind = 'sql' | 'terminal' | 'agent'
+export const resourceKinds = [DEFAULT_RESOURCE_KIND, 'SQL', 'MySQL', 'Redis', 'S3', 'Files'] as const
+const paneKinds: Record<typeof resourceKinds[number], PaneKind> = {
+  SSH: 'terminal',
+  SQL: 'sql',
+  MySQL: 'sql',
+  Redis: 'terminal',
+  S3: 'terminal',
+  Files: 'terminal',
+}
+export function paneKind(kind: string | undefined): PaneKind {
+  return kind && kind in paneKinds ? paneKinds[kind as typeof resourceKinds[number]] : 'agent'
+}
+
 export type ViewName =
   | 'workspace'
   | 'projects'

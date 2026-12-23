@@ -211,7 +211,7 @@ Agent 会话界面：
 ### 4.1 工程与质量基线
 
 - `[x]` 干净 `main` 的 Rust workspace、Vue 3 + Bun 前端骨架、基础目录与文档地图。
-- `[x]` 本地前端 Vite 仅用于调试，Hub 默认 `8080`，生产前端编译期嵌入 `FD_WEB_DIST` 的构建约束。
+- `[x]` 本地前端 Vite 仅用于调试，Hub 默认 `8080`，生产前端编译期嵌入 `FD_WEB_DIST`（`embed-web` feature，默认关闭、发布开启）的构建约束。
 - `[x]` Rust / 前端 100% 行覆盖率门禁、`mise run ci` 逐项记录、Rust 门禁通过 `mise exec --` 执行。
 - `[待规划]` `.mdflow/milestones/` 里程碑流程落盘与状态投影。
 
@@ -314,7 +314,7 @@ Agent 会话界面：
 - Vue 3 + Bun 前端骨架。
 - SQLite WAL / busy_timeout。
 - 单一 dev Hub bind 真相源。
-- 编译期嵌入 `FD_WEB_DIST`。
+- 编译期嵌入 `FD_WEB_DIST`（`embed-web` feature，默认关闭）。
 - Rust / 前端 100% 行覆盖率门禁。
 - `mise run ci` 逐项命令、阈值、实际值记录。
 

@@ -1,7 +1,8 @@
+use crate::api::{AppError, OkResponse};
+use crate::db::SESSION_TTL_SECS;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -12,7 +13,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const COOKIE_NAME: &str = "foundry_session";
-const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 const PASSWORD_SCHEME: &str = "pbkdf2-sha256";
 const MAX_PASSWORD_ITERATIONS: u32 = 10_000_000;
 #[cfg(not(test))]
@@ -23,52 +23,6 @@ const PASSWORD_ITERATIONS: u32 = 1_000;
 #[derive(Clone)]
 pub struct AppState {
     pool: SqlitePool,
-}
-
-#[derive(Debug)]
-pub enum AppError {
-    BadRequest(&'static str),
-    Unauthorized(&'static str),
-    Internal(String),
-}
-
-impl std::fmt::Display for AppError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AppError::BadRequest(message) | AppError::Unauthorized(message) => {
-                formatter.write_str(message)
-            }
-            AppError::Internal(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for AppError {}
-
-impl From<sqlx::Error> for AppError {
-    fn from(value: sqlx::Error) -> Self {
-        AppError::Internal(value.to_string())
-    }
-}
-
-impl From<sqlx::migrate::MigrateError> for AppError {
-    fn from(value: sqlx::migrate::MigrateError) -> Self {
-        AppError::Internal(value.to_string())
-    }
-}
-
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
-        let status = match &self {
-            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        let error = ErrorResponse {
-            error: self.to_string(),
-        };
-        (status, Json(error)).into_response()
-    }
 }
 
 #[derive(Serialize)]
@@ -82,16 +36,6 @@ pub struct PasswordRequest {
     pub password: String,
     #[serde(default)]
     pub confirm: String,
-}
-
-#[derive(Serialize)]
-pub struct OkResponse {
-    pub ok: bool,
-}
-
-#[derive(Serialize)]
-struct ErrorResponse {
-    error: String,
 }
 
 enum PasswordCheck {
@@ -286,14 +230,18 @@ impl AppState {
         if request.password != request.confirm {
             return Err(AppError::BadRequest("passwords do not match"));
         }
-        if self.password_hash().await?.is_some() {
+        let hash = hash_password_async(request.password.clone()).await?;
+        // Conditional insert: two concurrent setups cannot both pass a
+        // separate existence check and then race on the primary key.
+        let inserted = sqlx::query(
+            "INSERT INTO settings (key, value) SELECT 'password_hash', ?1 WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'password_hash')",
+        )
+        .bind(hash)
+        .execute(&self.pool)
+        .await?;
+        if inserted.rows_affected() == 0 {
             return Err(AppError::BadRequest("password is already set"));
         }
-        let hash = hash_password_async(request.password.clone()).await?;
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('password_hash', ?1)")
-            .bind(hash)
-            .execute(&self.pool)
-            .await?;
         Ok((self.issue_session().await?, Json(OkResponse { ok: true })))
     }
 
@@ -335,13 +283,6 @@ impl AppState {
             }
         }
         Ok((self.issue_session().await?, Json(OkResponse { ok: true })))
-    }
-
-    pub async fn renew(
-        &self,
-        request: PasswordRequest,
-    ) -> Result<(HeaderMap, Json<OkResponse>), AppError> {
-        self.login(request).await
     }
 
     pub async fn require_login(
@@ -460,13 +401,14 @@ mod tests {
         assert!(invalid.is_err());
 
         let (renew_headers, _) = app
-            .renew(PasswordRequest {
+            .login(PasswordRequest {
                 password: "foundry2026".to_string(),
                 confirm: String::new(),
             })
             .await
             .unwrap();
-        assert!(renew_headers.contains_key(header::SET_COOKIE));
+        let renewed = cookie_of(&renew_headers);
+        assert!(app.state(&headers(&renewed)).await.unwrap().authenticated);
 
         let logout_headers = app.logout(&headers(&cookie)).await.unwrap();
         assert!(logout_headers
@@ -573,38 +515,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_error_converts_to_response() {
-        let bad = AppError::BadRequest("bad").into_response();
-        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            bad.headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("application/json")
-        );
-        assert_eq!(
-            axum::body::to_bytes(bad.into_body(), 1024).await.unwrap(),
-            r#"{"error":"bad"}"#
-        );
-        let unauthorized = AppError::Unauthorized("login required").into_response();
-        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            axum::body::to_bytes(unauthorized.into_body(), 1024)
-                .await
-                .unwrap(),
-            r#"{"error":"login required"}"#
-        );
-        let internal = AppError::Internal("oops".to_string()).into_response();
-        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            axum::body::to_bytes(internal.into_body(), 1024)
-                .await
-                .unwrap(),
-            r#"{"error":"oops"}"#
-        );
-    }
-
-    #[tokio::test]
     async fn legacy_hash_rejects_wrong_password() {
         let app = state().await;
         sqlx::query("INSERT INTO settings (key, value) VALUES ('password_hash', ?1)")
@@ -658,17 +568,11 @@ mod tests {
         std::env::remove_var("FDHUB_DATA_DIR");
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("foundry-{tag}-{}", std::process::id()));
-        let cleared = std::fs::remove_dir_all(&dir).is_ok();
-        assert!(cleared || !dir.exists(), "cannot clear {dir:?}");
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[tokio::test]
-    async fn open_upgrades_legacy_database_schema() {
-        let dir = temp_dir("migrate");
+    /// Opens a pre-SQLx database that has an old sessions/resource shape and
+    /// `user_version = 5`, so every upgrade test starts from the same legacy
+    /// file and asserts one concern.
+    async fn opened_legacy_database(tag: &str) -> (PathBuf, AppState) {
+        let dir = db::temp_dir(tag);
         let path = dir.join("foundry.db");
         let options = SqliteConnectOptions::new()
             .filename(&path)
@@ -691,8 +595,23 @@ mod tests {
         .await
         .unwrap();
         legacy.close().await;
+        (dir, AppState::from_pool(db::open(&path).await.unwrap()))
+    }
 
-        let state = AppState::from_pool(db::open(&path).await.unwrap());
+    async fn column_exists(state: &AppState, table: &str, column: &str) -> bool {
+        let found: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"
+        ))
+        .bind(column)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        found == 1
+    }
+
+    #[tokio::test]
+    async fn open_creates_every_baseline_table_for_a_legacy_database() {
+        let (dir, state) = opened_legacy_database("migrate-tables").await;
         for table in [
             "settings",
             "sessions",
@@ -716,7 +635,14 @@ mod tests {
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(applied, 6);
+        assert_eq!(applied, 7);
+        state.pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_adds_the_task_projection_columns_for_a_legacy_database() {
+        let (dir, state) = opened_legacy_database("migrate-task-columns").await;
         for column in [
             "fd_step",
             "fd_review",
@@ -725,24 +651,23 @@ mod tests {
             "fd_git_ref",
             "fd_events",
         ] {
-            let found: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pragma_table_info('project_tasks') WHERE name = ?1",
-            )
-            .bind(column)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-            assert_eq!(found, 1, "missing column {column}");
+            assert!(
+                column_exists(&state, "project_tasks", column).await,
+                "missing column {column}"
+            );
         }
+        state.pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_rebuilds_integer_grants_as_text_and_keeps_the_values() {
+        let (dir, state) = opened_legacy_database("migrate-grants").await;
         for column in ["fd_kind", "fd_username", "fd_credential_ref"] {
-            let found: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pragma_table_info('resources') WHERE name = ?1",
-            )
-            .bind(column)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-            assert_eq!(found, 1, "missing column {column}");
+            assert!(
+                column_exists(&state, "resources", column).await,
+                "missing column {column}"
+            );
         }
         let grants_type: String = sqlx::query_scalar(
             "SELECT type FROM pragma_table_info('resources') WHERE name = 'fd_task_grants'",
@@ -757,6 +682,13 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(grants, "#42,#43");
+        state.pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_preserves_legacy_sessions_and_settings() {
+        let (dir, state) = opened_legacy_database("migrate-preserve").await;
         let expires: i64 =
             sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token = 'legacy-token'")
                 .fetch_one(&state.pool)
@@ -775,7 +707,7 @@ mod tests {
 
     #[tokio::test]
     async fn login_sessions_survive_reopen() {
-        let dir = temp_dir("session");
+        let dir = db::temp_dir("session");
         let path = dir.join("foundry.db");
         let state = AppState::from_pool(db::open(&path).await.unwrap());
         let _setup = state
