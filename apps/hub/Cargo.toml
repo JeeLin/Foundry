@@ -13,14 +13,16 @@ hex.workspace = true
 hmac.workspace = true
 identity.workspace = true
 include_dir.workspace = true
+logging.workspace = true
 pbkdf2.workspace = true
+protocol.workspace = true
 rand.workspace = true
-rusqlite.workspace = true
+sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-tower-http.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

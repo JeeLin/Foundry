@@ -3,21 +3,18 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use hmac::Hmac;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use sqlx::SqlitePool;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 const COOKIE_NAME: &str = "foundry_session";
 const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 const PASSWORD_SCHEME: &str = "pbkdf2-sha256";
 const MAX_PASSWORD_ITERATIONS: u32 = 10_000_000;
-const SCHEMA_VERSION: u32 = 5;
-
 #[cfg(not(test))]
 const PASSWORD_ITERATIONS: u32 = 600_000;
 #[cfg(test)]
@@ -25,7 +22,7 @@ const PASSWORD_ITERATIONS: u32 = 1_000;
 
 #[derive(Clone)]
 pub struct AppState {
-    conn: Arc<Mutex<Connection>>,
+    pool: SqlitePool,
 }
 
 #[derive(Debug)]
@@ -48,20 +45,29 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
-impl From<rusqlite::Error> for AppError {
-    fn from(value: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for AppError {
+    fn from(value: sqlx::Error) -> Self {
+        AppError::Internal(value.to_string())
+    }
+}
+
+impl From<sqlx::migrate::MigrateError> for AppError {
+    fn from(value: sqlx::migrate::MigrateError) -> Self {
         AppError::Internal(value.to_string())
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message.to_string()),
-            AppError::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message.to_string()),
-            AppError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
+        let status = match &self {
+            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(ErrorResponse { error: message })).into_response()
+        let error = ErrorResponse {
+            error: self.to_string(),
+        };
+        (status, Json(error)).into_response()
     }
 }
 
@@ -94,24 +100,43 @@ enum PasswordCheck {
     Invalid,
 }
 
-fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Result<[u8; 32], AppError> {
-    let mut output = [0u8; 32];
-    pbkdf2::pbkdf2::<Hmac<Sha256>>(password, salt, iterations, &mut output)
-        .map_err(|error| AppError::Internal(format!("password hash failed: {error}")))?;
-    Ok(output)
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    pbkdf2::pbkdf2_hmac_array::<Sha256, 32>(password, salt, iterations)
 }
 
-fn hash_password(password: &str) -> Result<String, AppError> {
+fn hash_password(password: &str) -> String {
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
-    let hash = pbkdf2_sha256(password.as_bytes(), &salt, PASSWORD_ITERATIONS)?;
-    Ok(format!(
+    let hash = pbkdf2_sha256(password.as_bytes(), &salt, PASSWORD_ITERATIONS);
+    format!(
         "{}${}${}${}",
         PASSWORD_SCHEME,
         PASSWORD_ITERATIONS,
         hex::encode(salt),
         hex::encode(hash)
-    ))
+    )
+}
+
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, AppError> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => Ok(value),
+        Err(error) => Err(AppError::Internal(format!("blocking task failed: {error}"))),
+    }
+}
+
+/// Key stretching deliberately burns CPU for hundreds of milliseconds; it must
+/// not run on the async runtime or every other request stalls behind it.
+async fn hash_password_async(password: String) -> Result<String, AppError> {
+    run_blocking(move || hash_password(&password)).await
+}
+
+async fn verify_password_async(
+    stored: String,
+    password: String,
+) -> Result<PasswordCheck, AppError> {
+    run_blocking(move || verify_password(&stored, &password)).await?
 }
 
 fn legacy_hash(password: &str) -> String {
@@ -131,6 +156,10 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+fn invalid_hash() -> AppError {
+    AppError::Internal("stored password hash is invalid".to_string())
+}
+
 fn verify_password(stored: &str, password: &str) -> Result<PasswordCheck, AppError> {
     let prefix = format!("{PASSWORD_SCHEME}$");
     if let Some(rest) = stored.strip_prefix(&prefix) {
@@ -139,23 +168,17 @@ fn verify_password(stored: &str, password: &str) -> Result<PasswordCheck, AppErr
             .next()
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|value| (1..=MAX_PASSWORD_ITERATIONS).contains(value))
-            .ok_or_else(|| AppError::Internal("stored password hash is invalid".to_string()))?;
-        let salt = parts
-            .next()
-            .ok_or_else(|| AppError::Internal("stored password hash is invalid".to_string()))?;
-        let expected = parts
-            .next()
-            .ok_or_else(|| AppError::Internal("stored password hash is invalid".to_string()))?;
+            .ok_or_else(invalid_hash)?;
+        let salt = parts.next().ok_or_else(invalid_hash)?;
+        let expected = parts.next().ok_or_else(invalid_hash)?;
         if parts.next().is_some() {
-            return Err(AppError::Internal(
-                "stored password hash is invalid".to_string(),
-            ));
+            return Err(invalid_hash());
         }
         let salt = hex::decode(salt)
             .map_err(|error| AppError::Internal(format!("stored salt is invalid: {error}")))?;
         let expected = hex::decode(expected)
             .map_err(|error| AppError::Internal(format!("stored hash is invalid: {error}")))?;
-        let actual = pbkdf2_sha256(password.as_bytes(), &salt, iterations)?;
+        let actual = pbkdf2_sha256(password.as_bytes(), &salt, iterations);
         return Ok(if constant_time_eq(&actual, &expected) {
             PasswordCheck::Valid
         } else {
@@ -170,17 +193,17 @@ fn verify_password(stored: &str, password: &str) -> Result<PasswordCheck, AppErr
     })
 }
 
-fn unix_seconds() -> i64 {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs() as i64,
-        Err(_) => 0,
-    }
+pub(crate) fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
-    bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
+    hex::encode(bytes)
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -206,216 +229,55 @@ fn session_cookie(token: &str, max_age: i64) -> Result<HeaderMap, AppError> {
     Ok(headers)
 }
 
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, AppError> {
-    let found: Option<u8> = conn
-        .query_row(
-            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
-            params![table, column],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(found.is_some())
-}
-
-fn migrate_sessions(conn: &Connection) -> Result<(), AppError> {
-    if table_has_column(conn, "sessions", "expires_at")? {
-        return Ok(());
-    }
-    conn.execute_batch(&format!(
-        "ALTER TABLE sessions RENAME TO sessions_legacy;
-         CREATE TABLE sessions (
-             token TEXT PRIMARY KEY,
-             created_at INTEGER NOT NULL,
-             expires_at INTEGER NOT NULL
-         );
-         INSERT INTO sessions (token, created_at, expires_at)
-           SELECT token,
-                  CASE WHEN CAST(created_at AS INTEGER) > 0
-                       THEN CAST(created_at AS INTEGER)
-                       ELSE strftime('%s', 'now') END,
-                  CASE WHEN CAST(created_at AS INTEGER) > 0
-                       THEN CAST(created_at AS INTEGER)
-                       ELSE strftime('%s', 'now') END + {SESSION_TTL_SECS}
-           FROM sessions_legacy;
-         DROP TABLE sessions_legacy;"
-    ))?;
-    Ok(())
-}
-
-fn migrate_resources(conn: &Connection) -> Result<(), AppError> {
-    if !table_has_column(conn, "resources", "fd_sensitive")? {
-        conn.execute(
-            "ALTER TABLE resources ADD COLUMN fd_sensitive INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
-    }
-    if !table_has_column(conn, "resources", "fd_task_grants")? {
-        conn.execute(
-            "ALTER TABLE resources ADD COLUMN fd_task_grants TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-        return Ok(());
-    }
-    let declared: String = conn.query_row(
-        "SELECT type FROM pragma_table_info('resources') WHERE name = 'fd_task_grants'",
-        [],
-        |row| row.get(0),
-    )?;
-    if declared.eq_ignore_ascii_case("TEXT") {
-        return Ok(());
-    }
-    // The column used to be declared INTEGER; grants are a comma-separated id
-    // list, so rebuild the table with TEXT affinity and drop the old 0 default.
-    conn.execute_batch(
-        "ALTER TABLE resources RENAME TO resources_legacy;
-         CREATE TABLE resources (
-             environment TEXT NOT NULL,
-             id INTEGER NOT NULL,
-             name TEXT NOT NULL,
-             address TEXT NOT NULL,
-             mcp INTEGER NOT NULL DEFAULT 0,
-             mode TEXT NOT NULL DEFAULT '只读',
-             fd_sensitive INTEGER NOT NULL DEFAULT 0,
-             fd_task_grants TEXT NOT NULL DEFAULT '',
-             PRIMARY KEY (environment, id)
-         );
-         INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants)
-           SELECT environment, id, name, address, mcp, mode, fd_sensitive,
-                  CASE WHEN CAST(fd_task_grants AS TEXT) IN ('', '0') THEN ''
-                       ELSE CAST(fd_task_grants AS TEXT) END
-           FROM resources_legacy;
-         DROP TABLE resources_legacy;",
-    )?;
-    Ok(())
-}
-
-fn migrate_task_columns(conn: &Connection) -> Result<(), AppError> {
-    for column in [
-        "fd_step",
-        "fd_review",
-        "fd_bugs",
-        "fd_report",
-        "fd_git_ref",
-        "fd_events",
-    ] {
-        if !table_has_column(conn, "project_tasks", column)? {
-            conn.execute(
-                &format!("ALTER TABLE project_tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"),
-                [],
-            )?;
-        }
-    }
-    Ok(())
-}
-
-pub fn initialize(conn: &mut Connection) -> Result<(), AppError> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "busy_timeout", "5000")?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-        [],
-    )?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
-        [],
-    )?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS environments (name TEXT PRIMARY KEY, config_version INTEGER NOT NULL DEFAULT 1, sync_status TEXT NOT NULL DEFAULT '待同步', synced_at INTEGER NOT NULL DEFAULT 0, next_resource_id INTEGER NOT NULL DEFAULT 1)",
-        [],
-    )?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS resources (environment TEXT NOT NULL, id INTEGER NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, mcp INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT '只读', fd_sensitive INTEGER NOT NULL DEFAULT 0, fd_task_grants TEXT NOT NULL DEFAULT '', PRIMARY KEY (environment, id))",
-        [],
-    )?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS config_items (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, group_name TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0)",
-        [],
-    )?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, environment TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0)",
-        [],
-    )?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS project_tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '')",
-        [],
-    )?;
-    migrate_sessions(conn)?;
-    migrate_resources(conn)?;
-    migrate_task_columns(conn)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    Ok(())
-}
-
 impl AppState {
-    pub fn open(path: &Path) -> Result<Self, AppError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| AppError::Internal(error.to_string()))?;
-        }
-        let mut conn = Connection::open(path)?;
-        initialize(&mut conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+    pub fn from_pool(pool: SqlitePool) -> Self {
+        Self { pool }
     }
 
-    #[cfg(test)]
-    pub fn from_connection(conn: Connection) -> Result<Self, AppError> {
-        let mut conn = conn;
-        initialize(&mut conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+    pub fn default_data_dir() -> PathBuf {
+        std::env::var_os("FDHUB_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("data"))
     }
 
     pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("FDHUB_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("data"));
-        base.join("foundry.db")
+        Self::default_data_dir().join("foundry.db")
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
-        self.conn
-            .lock()
-            .map_err(|error| AppError::Internal(error.to_string()))
+    async fn password_hash(&self) -> Result<Option<String>, AppError> {
+        Ok(
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'password_hash'")
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
-    fn password_hash(&self) -> Result<Option<String>, AppError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = 'password_hash'")?;
-        let mut rows = stmt.query([])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(row.get(0)?)),
-            None => Ok(None),
-        }
-    }
-
-    fn session_valid(&self, token: Option<String>) -> Result<bool, AppError> {
+    async fn session_valid(&self, token: Option<String>) -> Result<bool, AppError> {
         let Some(token) = token else {
             return Ok(false);
         };
-        let conn = self.lock()?;
-        let found: Option<u8> = conn
-            .query_row(
-                "SELECT 1 FROM sessions WHERE token = ?1 AND expires_at > ?2",
-                params![token, unix_seconds()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let found: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM sessions WHERE token = ?1 AND expires_at > ?2")
+                .bind(token)
+                .bind(unix_seconds())
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(found.is_some())
     }
 
-    pub fn state(&self, headers: &HeaderMap) -> Result<AuthStateResponse, AppError> {
-        let needs_setup = self.password_hash()?.is_none();
+    pub async fn state(&self, headers: &HeaderMap) -> Result<AuthStateResponse, AppError> {
+        let needs_setup = self.password_hash().await?.is_none();
         let token = cookie_value(headers, COOKIE_NAME);
         Ok(AuthStateResponse {
             needs_setup,
-            authenticated: self.session_valid(token)?,
+            authenticated: self.session_valid(token).await?,
         })
     }
 
-    pub fn setup(&self, request: PasswordRequest) -> Result<Json<OkResponse>, AppError> {
+    pub async fn setup(
+        &self,
+        request: PasswordRequest,
+    ) -> Result<(HeaderMap, Json<OkResponse>), AppError> {
         if request.password.len() < 8 {
             return Err(AppError::BadRequest(
                 "password must be at least 8 characters",
@@ -424,58 +286,62 @@ impl AppState {
         if request.password != request.confirm {
             return Err(AppError::BadRequest("passwords do not match"));
         }
-        if self.password_hash()?.is_some() {
+        if self.password_hash().await?.is_some() {
             return Err(AppError::BadRequest("password is already set"));
         }
-        let hash = hash_password(&request.password)?;
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('password_hash', ?1)",
-            params![hash],
-        )?;
-        Ok(Json(OkResponse { ok: true }))
+        let hash = hash_password_async(request.password.clone()).await?;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('password_hash', ?1)")
+            .bind(hash)
+            .execute(&self.pool)
+            .await?;
+        Ok((self.issue_session().await?, Json(OkResponse { ok: true })))
     }
 
-    pub fn login(
+    async fn issue_session(&self) -> Result<HeaderMap, AppError> {
+        let token = random_token();
+        let now = unix_seconds();
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= ?1")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("INSERT INTO sessions (token, created_at, expires_at) VALUES (?1, ?2, ?3)")
+            .bind(&token)
+            .bind(now)
+            .bind(now + SESSION_TTL_SECS)
+            .execute(&self.pool)
+            .await?;
+        session_cookie(&token, SESSION_TTL_SECS)
+    }
+
+    pub async fn login(
         &self,
         request: PasswordRequest,
     ) -> Result<(HeaderMap, Json<OkResponse>), AppError> {
         let stored = self
-            .password_hash()?
+            .password_hash()
+            .await?
             .ok_or(AppError::BadRequest("password is not set"))?;
-        match verify_password(&stored, &request.password)? {
+        match verify_password_async(stored, request.password.clone()).await? {
             PasswordCheck::Valid => {}
             PasswordCheck::ValidLegacy => {
-                let upgraded = hash_password(&request.password)?;
-                let conn = self.lock()?;
-                conn.execute(
-                    "UPDATE settings SET value = ?1 WHERE key = 'password_hash'",
-                    params![upgraded],
-                )?;
+                let upgraded = hash_password_async(request.password.clone()).await?;
+                sqlx::query("UPDATE settings SET value = ?1 WHERE key = 'password_hash'")
+                    .bind(upgraded)
+                    .execute(&self.pool)
+                    .await?;
             }
             PasswordCheck::Invalid => {
                 return Err(AppError::BadRequest("invalid password"));
             }
         }
-        let token = random_token();
-        let now = unix_seconds();
-        let conn = self.lock()?;
-        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?;
-        conn.execute(
-            "INSERT INTO sessions (token, created_at, expires_at) VALUES (?1, ?2, ?3)",
-            params![token, now, now + SESSION_TTL_SECS],
-        )?;
-        Ok((
-            session_cookie(&token, SESSION_TTL_SECS)?,
-            Json(OkResponse { ok: true }),
-        ))
+        Ok((self.issue_session().await?, Json(OkResponse { ok: true })))
     }
 
-    pub fn renew(
+    pub async fn renew(
         &self,
         request: PasswordRequest,
     ) -> Result<(HeaderMap, Json<OkResponse>), AppError> {
-        self.login(request)
+        self.login(request).await
     }
 
     pub async fn require_login(
@@ -484,16 +350,18 @@ impl AppState {
         next: Next,
     ) -> Result<axum::response::Response, AppError> {
         let token = cookie_value(request.headers(), COOKIE_NAME);
-        if !state.session_valid(token)? {
+        if !state.session_valid(token).await? {
             return Err(AppError::Unauthorized("login required"));
         }
         Ok(next.run(request).await)
     }
 
-    pub fn logout(&self, headers: &HeaderMap) -> Result<HeaderMap, AppError> {
+    pub async fn logout(&self, headers: &HeaderMap) -> Result<HeaderMap, AppError> {
         if let Some(token) = cookie_value(headers, COOKIE_NAME) {
-            let conn = self.lock()?;
-            conn.execute("DELETE FROM sessions WHERE token = ?1", params![token])?;
+            sqlx::query("DELETE FROM sessions WHERE token = ?1")
+                .bind(token)
+                .execute(&self.pool)
+                .await?;
         }
         session_cookie("", 0)
     }
@@ -502,10 +370,12 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::OptionalExtension;
+    use crate::db;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::sync::Mutex;
 
-    fn state() -> AppState {
-        AppState::from_connection(Connection::open_in_memory().unwrap()).unwrap()
+    async fn state() -> AppState {
+        AppState::from_pool(db::open_in_memory().await.unwrap())
     }
 
     fn headers(cookie: &str) -> HeaderMap {
@@ -526,43 +396,51 @@ mod tests {
             .to_string()
     }
 
-    #[test]
-    fn setup_login_renew_and_logout_flow() {
-        let app = state();
+    #[tokio::test]
+    async fn setup_login_renew_and_logout_flow() {
+        let app = state().await;
         let empty = HeaderMap::new();
-        assert!(app.state(&empty).unwrap().needs_setup);
-        assert!(!app.state(&empty).unwrap().authenticated);
+        assert!(app.state(&empty).await.unwrap().needs_setup);
+        assert!(!app.state(&empty).await.unwrap().authenticated);
 
         let request = PasswordRequest {
             password: "foundry2026".to_string(),
             confirm: "foundry2026".to_string(),
         };
-        let _response = app.setup(request).unwrap();
-        assert!(!app.state(&empty).unwrap().needs_setup);
+        let (setup_headers, _) = app.setup(request).await.unwrap();
+        let setup_cookie = cookie_of(&setup_headers);
+        assert!(
+            app.state(&headers(&setup_cookie))
+                .await
+                .unwrap()
+                .authenticated
+        );
+        assert!(!app.state(&empty).await.unwrap().needs_setup);
 
         let bad = PasswordRequest {
             password: "short".to_string(),
             confirm: "short".to_string(),
         };
-        assert!(app.setup(bad).is_err());
+        assert!(app.setup(bad).await.is_err());
 
         let mismatch = PasswordRequest {
             password: "foundry2026".to_string(),
             confirm: "different1".to_string(),
         };
-        assert!(app.setup(mismatch).is_err());
+        assert!(app.setup(mismatch).await.is_err());
 
         let already = PasswordRequest {
             password: "another-pass".to_string(),
             confirm: "another-pass".to_string(),
         };
-        assert!(app.setup(already).is_err());
+        assert!(app.setup(already).await.is_err());
 
         let (login_headers, _) = app
             .login(PasswordRequest {
                 password: "foundry2026".to_string(),
                 confirm: String::new(),
             })
+            .await
             .unwrap();
         assert!(login_headers
             .get(header::SET_COOKIE)
@@ -571,12 +449,14 @@ mod tests {
             .unwrap()
             .contains("Max-Age="));
         let cookie = cookie_of(&login_headers);
-        assert!(app.state(&headers(&cookie)).unwrap().authenticated);
+        assert!(app.state(&headers(&cookie)).await.unwrap().authenticated);
 
-        let invalid = app.login(PasswordRequest {
-            password: "wrong-password".to_string(),
-            confirm: String::new(),
-        });
+        let invalid = app
+            .login(PasswordRequest {
+                password: "wrong-password".to_string(),
+                confirm: String::new(),
+            })
+            .await;
         assert!(invalid.is_err());
 
         let (renew_headers, _) = app
@@ -584,122 +464,112 @@ mod tests {
                 password: "foundry2026".to_string(),
                 confirm: String::new(),
             })
+            .await
             .unwrap();
         assert!(renew_headers.contains_key(header::SET_COOKIE));
 
-        let logout_headers = app.logout(&headers(&cookie)).unwrap();
+        let logout_headers = app.logout(&headers(&cookie)).await.unwrap();
         assert!(logout_headers
             .get(header::SET_COOKIE)
             .unwrap()
             .to_str()
             .unwrap()
             .contains("Max-Age=0"));
-        assert!(!app.state(&headers(&cookie)).unwrap().authenticated);
+        assert!(!app.state(&headers(&cookie)).await.unwrap().authenticated);
     }
 
-    #[test]
-    fn login_without_setup_returns_error() {
-        let app = state();
-        let result = app.login(PasswordRequest {
-            password: "anything1".to_string(),
-            confirm: String::new(),
-        });
+    #[tokio::test]
+    async fn login_without_setup_returns_error() {
+        let app = state().await;
+        let result = app
+            .login(PasswordRequest {
+                password: "anything1".to_string(),
+                confirm: String::new(),
+            })
+            .await;
         assert!(result.is_err());
     }
 
-    #[test]
-    fn logout_without_cookie_clears_cookie() {
-        let app = state();
-        let headers = app.logout(&HeaderMap::new()).unwrap();
+    #[tokio::test]
+    async fn logout_without_cookie_clears_cookie() {
+        let app = state().await;
+        let headers = app.logout(&HeaderMap::new()).await.unwrap();
         assert!(headers.contains_key(header::SET_COOKIE));
     }
 
-    #[test]
-    fn expired_sessions_are_rejected() {
-        let app = state();
+    #[tokio::test]
+    async fn expired_sessions_are_rejected() {
+        let app = state().await;
         assert!(app
             .setup(PasswordRequest {
                 password: "foundry2026".to_string(),
                 confirm: "foundry2026".to_string(),
             })
+            .await
             .is_ok());
-        {
-            let conn = app.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO sessions (token, created_at, expires_at) VALUES ('stale', 1, 2)",
-                [],
-            )
+        sqlx::query("INSERT INTO sessions (token, created_at, expires_at) VALUES ('stale', 1, 2)")
+            .execute(&app.pool)
+            .await
             .unwrap();
-        }
         assert!(
             !app.state(&headers("foundry_session=stale"))
+                .await
                 .unwrap()
                 .authenticated
         );
     }
 
-    #[test]
-    fn legacy_password_hash_is_upgraded_on_login() {
-        let app = state();
-        {
-            let conn = app.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('password_hash', ?1)",
-                params![legacy_hash("foundry2026")],
-            )
+    #[tokio::test]
+    async fn legacy_password_hash_is_upgraded_on_login() {
+        let app = state().await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('password_hash', ?1)")
+            .bind(legacy_hash("foundry2026"))
+            .execute(&app.pool)
+            .await
             .unwrap();
-        }
         assert!(app
             .login(PasswordRequest {
                 password: "foundry2026".to_string(),
                 confirm: String::new(),
             })
+            .await
             .is_ok());
-        let stored = app.password_hash().unwrap().unwrap();
+        let stored = app.password_hash().await.unwrap().unwrap();
         assert!(stored.starts_with(&format!("{PASSWORD_SCHEME}$")));
     }
 
-    #[test]
-    fn malformed_stored_hash_is_an_error() {
-        let app = state();
+    #[tokio::test]
+    async fn malformed_stored_hash_is_an_error() {
+        let app = state().await;
         for stored in [
             "pbkdf2-sha256$not-a-number$aa$bb",
+            "pbkdf2-sha256$1000",
             "pbkdf2-sha256$1000$aa",
+            "pbkdf2-sha256$1000$aa$bb",
             "pbkdf2-sha256$1000$aa$bb$cc",
             "pbkdf2-sha256$1000$zz$bb",
             "pbkdf2-sha256$1000$aa$zz",
             "pbkdf2-sha256$0$aa$bb",
         ] {
-            let conn = app.conn.lock().unwrap();
-            conn.execute("DELETE FROM settings WHERE key = 'password_hash'", [])
+            sqlx::query("DELETE FROM settings WHERE key = 'password_hash'")
+                .execute(&app.pool)
+                .await
                 .unwrap();
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('password_hash', ?1)",
-                params![stored],
-            )
-            .unwrap();
-            drop(conn);
+            sqlx::query("INSERT INTO settings (key, value) VALUES ('password_hash', ?1)")
+                .bind(stored)
+                .execute(&app.pool)
+                .await
+                .unwrap();
             assert!(
                 app.login(PasswordRequest {
                     password: "foundry2026".to_string(),
                     confirm: String::new(),
                 })
+                .await
                 .is_err(),
                 "stored hash {stored} should be rejected"
             );
         }
-    }
-
-    #[test]
-    fn poisoned_lock_is_reported() {
-        let app = state();
-        let clone = app.clone();
-        let handle = std::thread::spawn(move || {
-            let _guard = clone.conn.lock().unwrap();
-            panic!("poison");
-        });
-        assert!(handle.join().is_err());
-        assert!(app.state(&HeaderMap::new()).is_err());
     }
 
     #[tokio::test]
@@ -734,6 +604,40 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn legacy_hash_rejects_wrong_password() {
+        let app = state().await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('password_hash', ?1)")
+            .bind(legacy_hash("foundry2026"))
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let result = app
+            .login(PasswordRequest {
+                password: "not-the-password".to_string(),
+                confirm: String::new(),
+            })
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn blocking_task_failure_is_reported_as_internal_error() {
+        let error = run_blocking(|| panic!("boom")).await.unwrap_err();
+        assert!(matches!(error, AppError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_cookie_is_ignored() {
+        let app = state().await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_bytes(b"foundry_session=\xff").unwrap(),
+        );
+        assert!(!app.state(&headers).await.unwrap().authenticated);
+    }
+
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -756,52 +660,39 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("foundry-{tag}-{}", std::process::id()));
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
+        let cleared = std::fs::remove_dir_all(&dir).is_ok();
+        assert!(cleared || !dir.exists(), "cannot clear {dir:?}");
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    #[test]
-    fn open_upgrades_legacy_database_schema() {
+    #[tokio::test]
+    async fn open_upgrades_legacy_database_schema() {
         let dir = temp_dir("migrate");
         let path = dir.join("foundry.db");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute(
-                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-                [],
-            )
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let legacy = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
             .unwrap();
-            conn.execute(
-                "CREATE TABLE sessions (token TEXT PRIMARY KEY, created_at TEXT NOT NULL)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "CREATE TABLE resources (environment TEXT NOT NULL, id INTEGER NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, mcp INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT '只读', fd_sensitive INTEGER NOT NULL DEFAULT 0, fd_task_grants INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (environment, id))",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO resources (environment, id, name, address, fd_task_grants) VALUES ('主环境', 1, 'db', 'mysql://db', '#42,#43')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO sessions (token, created_at) VALUES ('legacy-token', '1000')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('password_hash', 'legacy')",
-                [],
-            )
-            .unwrap();
-        }
-        let state = AppState::open(&path).unwrap();
-        let conn = state.conn.lock().unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE sessions (token TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+             CREATE TABLE resources (environment TEXT NOT NULL, id INTEGER NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, mcp INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT '只读', fd_sensitive INTEGER NOT NULL DEFAULT 0, fd_task_grants INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (environment, id));
+             INSERT INTO resources (environment, id, name, address, fd_task_grants) VALUES ('主环境', 1, 'db', 'mysql://db', '#42,#43');
+             INSERT INTO sessions (token, created_at) VALUES ('legacy-token', '1000');
+             INSERT INTO settings (key, value) VALUES ('password_hash', 'legacy');
+             PRAGMA user_version = 5;",
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+        legacy.close().await;
+
+        let state = AppState::from_pool(db::open(&path).await.unwrap());
         for table in [
             "settings",
             "sessions",
@@ -811,20 +702,21 @@ mod tests {
             "projects",
             "project_tasks",
         ] {
-            let found: Option<u8> = conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                    params![table],
-                    |row| row.get(0),
-                )
-                .optional()
-                .unwrap();
-            assert!(found.is_some(), "missing table {table}");
-        }
-        let version: u32 = conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            let found: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            )
+            .bind(table)
+            .fetch_one(&state.pool)
+            .await
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+            assert_eq!(found, 1, "missing table {table}");
+        }
+        let applied: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(applied, 6);
         for column in [
             "fd_step",
             "fd_review",
@@ -833,87 +725,94 @@ mod tests {
             "fd_git_ref",
             "fd_events",
         ] {
-            let found: Option<u8> = conn
-                .query_row(
-                    "SELECT 1 FROM pragma_table_info('project_tasks') WHERE name = ?1",
-                    params![column],
-                    |row| row.get(0),
-                )
-                .optional()
-                .unwrap();
-            assert!(found.is_some(), "missing column {column}");
+            let found: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('project_tasks') WHERE name = ?1",
+            )
+            .bind(column)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+            assert_eq!(found, 1, "missing column {column}");
         }
-        let grants_type: String = conn
-            .query_row(
-                "SELECT type FROM pragma_table_info('resources') WHERE name = 'fd_task_grants'",
-                [],
-                |row| row.get(0),
+        for column in ["fd_kind", "fd_username", "fd_credential_ref"] {
+            let found: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('resources') WHERE name = ?1",
             )
+            .bind(column)
+            .fetch_one(&state.pool)
+            .await
             .unwrap();
+            assert_eq!(found, 1, "missing column {column}");
+        }
+        let grants_type: String = sqlx::query_scalar(
+            "SELECT type FROM pragma_table_info('resources') WHERE name = 'fd_task_grants'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
         assert_eq!(grants_type, "TEXT");
-        let grants: String = conn
-            .query_row(
-                "SELECT fd_task_grants FROM resources WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let grants: String =
+            sqlx::query_scalar("SELECT fd_task_grants FROM resources WHERE id = 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         assert_eq!(grants, "#42,#43");
-        let expires: i64 = conn
-            .query_row(
-                "SELECT expires_at FROM sessions WHERE token = 'legacy-token'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let expires: i64 =
+            sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token = 'legacy-token'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         assert_eq!(expires, 1000 + SESSION_TTL_SECS);
-        let hash: String = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'password_hash'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let hash: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'password_hash'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         assert_eq!(hash, "legacy");
-        drop(conn);
+        state.pool.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn login_sessions_survive_reopen() {
+    #[tokio::test]
+    async fn login_sessions_survive_reopen() {
         let dir = temp_dir("session");
         let path = dir.join("foundry.db");
-        let state = AppState::open(&path).unwrap();
+        let state = AppState::from_pool(db::open(&path).await.unwrap());
         let _setup = state
             .setup(PasswordRequest {
                 password: "foundry2026".to_string(),
                 confirm: "foundry2026".to_string(),
             })
+            .await
             .unwrap();
         let (login_headers, _) = state
             .login(PasswordRequest {
                 password: "foundry2026".to_string(),
                 confirm: String::new(),
             })
+            .await
             .unwrap();
         let cookie = cookie_of(&login_headers);
-        assert!(state.state(&headers(&cookie)).unwrap().authenticated);
-        drop(state);
+        assert!(state.state(&headers(&cookie)).await.unwrap().authenticated);
+        state.pool.close().await;
 
-        let reopened = AppState::open(&path).unwrap();
-        assert!(reopened.state(&headers(&cookie)).unwrap().authenticated);
-        reopened.logout(&headers(&cookie)).unwrap();
-        assert!(!reopened.state(&headers(&cookie)).unwrap().authenticated);
-        drop(reopened);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn open_creates_database_file() {
-        let dir = temp_dir("auth");
-        let path = dir.join("nested/foundry.db");
-        let _state = AppState::open(&path).unwrap();
-        assert!(path.is_file());
+        let reopened = AppState::from_pool(db::open(&path).await.unwrap());
+        assert!(
+            reopened
+                .state(&headers(&cookie))
+                .await
+                .unwrap()
+                .authenticated
+        );
+        reopened.logout(&headers(&cookie)).await.unwrap();
+        assert!(
+            !reopened
+                .state(&headers(&cookie))
+                .await
+                .unwrap()
+                .authenticated
+        );
+        reopened.pool.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

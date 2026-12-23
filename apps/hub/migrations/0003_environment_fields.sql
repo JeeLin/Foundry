@@ -1,0 +1,2 @@
+ALTER TABLE environments ADD COLUMN purpose TEXT NOT NULL DEFAULT '';
+ALTER TABLE environments ADD COLUMN admission TEXT NOT NULL DEFAULT '一次性令牌';

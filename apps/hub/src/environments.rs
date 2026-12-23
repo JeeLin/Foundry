@@ -1,12 +1,10 @@
-use crate::auth::{initialize, AppError};
+use crate::auth::AppError;
 use axum::extract::State;
 use axum::Json;
-use rusqlite::{params, Connection, OptionalExtension};
+use protocol::COMMAND_CONFIG_SYNC;
 use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Resource {
@@ -17,6 +15,9 @@ pub struct Resource {
     pub mode: String,
     pub fd_sensitive: bool,
     pub fd_task_grants: String,
+    pub fd_kind: String,
+    pub fd_username: String,
+    pub fd_credential_ref: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub struct AgentConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Environment {
     pub name: String,
+    pub purpose: String,
+    pub admission: String,
     pub resources: Vec<Resource>,
     pub config: AgentConfig,
     pub config_version: u64,
@@ -50,6 +53,14 @@ pub struct Environment {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct EnvironmentCreateRequest {
     pub name: String,
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default = "default_admission")]
+    pub admission: String,
+}
+
+fn default_admission() -> String {
+    "一次性令牌".to_string()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -74,6 +85,12 @@ pub struct ResourceRequest {
     pub fd_sensitive: bool,
     #[serde(default)]
     pub fd_task_grants: String,
+    #[serde(default)]
+    pub fd_kind: String,
+    #[serde(default)]
+    pub fd_username: String,
+    #[serde(default)]
+    pub fd_credential_ref: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -92,65 +109,37 @@ pub struct ConfigCopyRequest {
 
 #[derive(Clone)]
 pub struct EnvironmentState {
-    conn: Arc<Mutex<Connection>>,
+    pool: SqlitePool,
 }
 
 impl EnvironmentState {
-    pub fn open(path: &Path) -> Result<Self, AppError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| AppError::Internal(error.to_string()))?;
-        }
-        let mut conn = Connection::open(path)?;
-        initialize(&mut conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+    pub fn from_pool(pool: SqlitePool) -> Self {
+        Self { pool }
     }
 
-    #[cfg(test)]
-    pub fn from_connection(conn: Connection) -> Result<Self, AppError> {
-        let mut conn = conn;
-        initialize(&mut conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
-    }
-
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
-        self.conn
-            .lock()
-            .map_err(|error| AppError::Internal(error.to_string()))
-    }
-
-    fn exists(conn: &Connection, name: &str) -> Result<bool, AppError> {
-        let found: Option<u8> = conn
-            .query_row(
-                "SELECT 1 FROM environments WHERE name = ?1",
-                params![name],
-                |row| row.get(0),
-            )
-            .optional()?;
+    async fn exists(pool: &SqlitePool, name: &str) -> Result<bool, AppError> {
+        let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM environments WHERE name = ?1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
         Ok(found.is_some())
     }
 
-    fn load_config(conn: &Connection, name: &str) -> Result<AgentConfig, AppError> {
+    async fn load_config(pool: &SqlitePool, name: &str) -> Result<AgentConfig, AppError> {
         let mut config = AgentConfig::default();
-        let mut statement = conn.prepare(
+        let rows = sqlx::query(
             "SELECT group_name, name, value, secret FROM config_items WHERE environment = ?1 ORDER BY id",
-        )?;
-        let rows = statement.query_map(params![name], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                ConfigItem {
-                    name: row.get(1)?,
-                    value: row.get(2)?,
-                    secret: row.get(3)?,
-                },
-            ))
-        })?;
+        )
+        .bind(name)
+        .fetch_all(pool)
+        .await?;
         for row in rows {
-            let (group, item) = row?;
+            let group: String = row.get(0);
+            let item = ConfigItem {
+                name: row.get(1),
+                value: row.get(2),
+                secret: row.get::<i64, _>(3) != 0,
+            };
             match group.as_str() {
                 "provider" => config.providers.push(item),
                 "skill" => config.skills.push(item),
@@ -162,52 +151,73 @@ impl EnvironmentState {
         Ok(config)
     }
 
-    fn load_resources(conn: &Connection, name: &str) -> Result<Vec<Resource>, AppError> {
-        let mut statement = conn.prepare(
-            "SELECT id, name, address, mcp, mode, fd_sensitive, fd_task_grants FROM resources WHERE environment = ?1 ORDER BY id",
-        )?;
-        let rows = statement.query_map(params![name], |row| {
-            Ok(Resource {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                address: row.get(2)?,
-                mcp: row.get(3)?,
-                mode: row.get(4)?,
-                fd_sensitive: row.get::<_, u8>(5)? == 1,
-                fd_task_grants: row.get(6)?,
-            })
-        })?;
+    async fn load_resources(pool: &SqlitePool, name: &str) -> Result<Vec<Resource>, AppError> {
+        let rows = sqlx::query(
+            "SELECT id, name, address, mcp, mode, fd_sensitive, fd_task_grants, fd_kind, fd_username, fd_credential_ref FROM resources WHERE environment = ?1 ORDER BY id",
+        )
+        .bind(name)
+        .fetch_all(pool)
+        .await?;
         let mut resources = Vec::new();
         for row in rows {
-            resources.push(row?);
+            resources.push(Resource {
+                id: row.get::<i64, _>(0) as u64,
+                name: row.get(1),
+                address: row.get(2),
+                mcp: row.get::<i64, _>(3) != 0,
+                mode: row.get(4),
+                fd_sensitive: row.get::<i64, _>(5) == 1,
+                fd_task_grants: row.get(6),
+                fd_kind: row.get(7),
+                fd_username: row.get(8),
+                fd_credential_ref: row.get(9),
+            });
         }
         Ok(resources)
     }
 
-    fn load(conn: &Connection, name: &str) -> Result<Environment, AppError> {
-        let row = conn.query_row(
-            "SELECT name, config_version, sync_status, synced_at, next_resource_id FROM environments WHERE name = ?1",
-            params![name],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, u64>(3)?,
-                    row.get::<_, u64>(4)?,
-                ))
-            },
-        )?;
+    /// Nodes and agents are fleet-wide in this version: an environment selects
+    /// the configuration a project runs with, not which machines serve it.
+    async fn fleet(pool: &SqlitePool) -> Result<(Vec<String>, Vec<String>), AppError> {
+        let nodes: Vec<String> = sqlx::query_scalar("SELECT name FROM nodes ORDER BY name")
+            .fetch_all(pool)
+            .await?;
+        let reports: Vec<String> = sqlx::query_scalar("SELECT agents FROM nodes ORDER BY name")
+            .fetch_all(pool)
+            .await?;
+        let mut agents: Vec<String> = Vec::new();
+        for report in reports {
+            let probes: Vec<acp::AgentProbe> = serde_json::from_str(&report)
+                .map_err(|error| AppError::Internal(format!("invalid agent report: {error}")))?;
+            for probe in probes {
+                if !agents.contains(&probe.name) {
+                    agents.push(probe.name);
+                }
+            }
+        }
+        Ok((nodes, agents))
+    }
+
+    async fn load(pool: &SqlitePool, name: &str) -> Result<Environment, AppError> {
+        let row = sqlx::query(
+            "SELECT name, config_version, sync_status, synced_at, next_resource_id, purpose, admission FROM environments WHERE name = ?1",
+        )
+        .bind(name)
+        .fetch_one(pool)
+        .await?;
+        let (nodes, agents) = Self::fleet(pool).await?;
         Ok(Environment {
-            name: row.0,
-            resources: Self::load_resources(conn, name)?,
-            config: Self::load_config(conn, name)?,
-            config_version: row.1,
-            sync_status: row.2,
-            synced_at: row.3,
-            next_resource_id: row.4,
-            nodes: Vec::new(),
-            agents: Vec::new(),
+            name: row.get(0),
+            purpose: row.get(5),
+            admission: row.get(6),
+            resources: Self::load_resources(pool, name).await?,
+            config: Self::load_config(pool, name).await?,
+            config_version: row.get::<i64, _>(1) as u64,
+            sync_status: row.get(2),
+            synced_at: row.get::<i64, _>(3) as u64,
+            next_resource_id: row.get::<i64, _>(4) as u64,
+            nodes,
+            agents,
         })
     }
 
@@ -218,6 +228,15 @@ impl EnvironmentState {
         Ok(())
     }
 
+    fn validate_admission(admission: &str) -> Result<(), AppError> {
+        if admission == "一次性令牌" || admission == "手动批准" {
+            return Ok(());
+        }
+        Err(AppError::BadRequest(
+            "admission must be a one-time token or manual approval",
+        ))
+    }
+
     fn validate_mode(mode: &str) -> Result<(), AppError> {
         if mode == "只读" || mode == "可写" {
             return Ok(());
@@ -225,14 +244,21 @@ impl EnvironmentState {
         Err(AppError::BadRequest("mode must be read-only or writable"))
     }
 
+    /// Parse a stored or submitted grant list: comma-separated task ids with
+    /// surrounding whitespace dropped and empty items ignored. Every place that
+    /// reads grants goes through this so the semantics stay identical.
+    fn grant_list(raw: &str) -> Vec<&str> {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect()
+    }
+
     /// Grants are a comma-separated list of task ids. Normalize the list and
     /// reject duplicates so authorization state stays unambiguous.
     fn normalize_grants(raw: &str) -> Result<String, AppError> {
         let mut grants: Vec<&str> = Vec::new();
-        for item in raw.split(',').map(str::trim) {
-            if item.is_empty() {
-                continue;
-            }
+        for item in Self::grant_list(raw) {
             if item.len() > 128 || item.contains(char::is_control) {
                 return Err(AppError::BadRequest("invalid task id"));
             }
@@ -244,99 +270,113 @@ impl EnvironmentState {
         Ok(grants.join(","))
     }
 
-    pub fn list(&self) -> Result<Vec<Environment>, AppError> {
-        let conn = self.lock()?;
-        let mut statement = conn.prepare("SELECT name FROM environments ORDER BY name")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut names = Vec::new();
-        for row in rows {
-            names.push(row?);
-        }
+    pub async fn list(&self) -> Result<Vec<Environment>, AppError> {
+        let names = sqlx::query_scalar::<_, String>("SELECT name FROM environments ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
         let mut environments = Vec::new();
         for name in names {
-            environments.push(Self::load(&conn, &name)?);
+            environments.push(Self::load(&self.pool, &name).await?);
         }
         Ok(environments)
     }
 
-    pub fn create(&self, name: String) -> Result<Environment, AppError> {
-        Self::validate_name(&name)?;
-        let conn = self.lock()?;
-        if Self::exists(&conn, &name)? {
+    pub async fn create(&self, request: EnvironmentCreateRequest) -> Result<Environment, AppError> {
+        Self::validate_name(&request.name)?;
+        Self::validate_admission(&request.admission)?;
+        if Self::exists(&self.pool, &request.name).await? {
             return Err(AppError::BadRequest("environment already exists"));
         }
-        conn.execute(
-            "INSERT INTO environments (name, config_version, sync_status, synced_at, next_resource_id) VALUES (?1, 1, '待同步', 0, 1)",
-            params![name],
-        )?;
-        Self::load(&conn, &name)
+        sqlx::query(
+            "INSERT INTO environments (name, config_version, sync_status, synced_at, next_resource_id, purpose, admission) VALUES (?1, 1, '待同步', 0, 1, ?2, ?3)",
+        )
+        .bind(&request.name)
+        .bind(&request.purpose)
+        .bind(&request.admission)
+        .execute(&self.pool)
+        .await?;
+        Self::load(&self.pool, &request.name).await
     }
 
-    pub fn rename(&self, from: &str, to: String) -> Result<Environment, AppError> {
+    pub async fn rename(&self, from: &str, to: String) -> Result<Environment, AppError> {
         Self::validate_name(&to)?;
-        let mut conn = self.lock()?;
-        if !Self::exists(&conn, from)? {
+        if !Self::exists(&self.pool, from).await? {
             return Err(AppError::BadRequest("environment not found"));
         }
-        if to != from && Self::exists(&conn, &to)? {
+        if to != from && Self::exists(&self.pool, &to).await? {
             return Err(AppError::BadRequest("environment already exists"));
         }
-        let transaction = conn.transaction()?;
-        transaction.execute(
-            "UPDATE environments SET name = ?2 WHERE name = ?1",
-            params![from, to],
-        )?;
-        transaction.execute(
-            "UPDATE resources SET environment = ?2 WHERE environment = ?1",
-            params![from, to],
-        )?;
-        transaction.execute(
-            "UPDATE config_items SET environment = ?2 WHERE environment = ?1",
-            params![from, to],
-        )?;
-        transaction.execute(
-            "UPDATE projects SET environment = ?2 WHERE environment = ?1",
-            params![from, to],
-        )?;
-        transaction.commit()?;
-        Self::load(&conn, &to)
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("UPDATE environments SET name = ?2 WHERE name = ?1")
+            .bind(from)
+            .bind(&to)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE resources SET environment = ?2 WHERE environment = ?1")
+            .bind(from)
+            .bind(&to)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE config_items SET environment = ?2 WHERE environment = ?1")
+            .bind(from)
+            .bind(&to)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE projects SET environment = ?2 WHERE environment = ?1")
+            .bind(from)
+            .bind(&to)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Self::load(&self.pool, &to).await
     }
 
-    pub fn copy(&self, from: &str, to: String) -> Result<Environment, AppError> {
+    pub async fn copy(&self, from: &str, to: String) -> Result<Environment, AppError> {
         Self::validate_name(&to)?;
-        let mut conn = self.lock()?;
-        if !Self::exists(&conn, from)? {
+        if !Self::exists(&self.pool, from).await? {
             return Err(AppError::BadRequest("environment not found"));
         }
-        if Self::exists(&conn, &to)? {
+        if Self::exists(&self.pool, &to).await? {
             return Err(AppError::BadRequest("environment already exists"));
         }
-        let secret_count: u64 = conn.query_row(
+        let secret_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM config_items WHERE environment = ?1 AND secret = 1",
-            params![from],
-            |row| row.get(0),
-        )?;
+        )
+        .bind(from)
+        .fetch_one(&self.pool)
+        .await?;
         if secret_count > 0 {
             return Err(AppError::BadRequest("secret values are not copied"));
         }
-        let transaction = conn.transaction()?;
-        transaction.execute(
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
             "INSERT INTO environments (name, config_version, sync_status, synced_at, next_resource_id) SELECT ?2, 1, '待同步', 0, next_resource_id FROM environments WHERE name = ?1",
-            params![from, to],
-        )?;
-        transaction.execute(
-            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants) SELECT ?2, id, name, address, mcp, mode, fd_sensitive, '' FROM resources WHERE environment = ?1",
-            params![from, to],
-        )?;
-        transaction.execute(
+        )
+        .bind(from)
+        .bind(&to)
+        .execute(&mut *transaction)
+        .await?;
+        // Task grants are authorizations for tasks in the source environment, so a
+        // snapshot copy keeps the resource identity but never propagates them.
+        sqlx::query(
+            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants, fd_kind, fd_username, fd_credential_ref) SELECT ?2, id, name, address, mcp, mode, fd_sensitive, '', fd_kind, fd_username, fd_credential_ref FROM resources WHERE environment = ?1",
+        )
+        .bind(from)
+        .bind(&to)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
             "INSERT INTO config_items (environment, group_name, name, value, secret) SELECT ?2, group_name, name, value, secret FROM config_items WHERE environment = ?1",
-            params![from, to],
-        )?;
-        transaction.commit()?;
-        Self::load(&conn, &to)
+        )
+        .bind(from)
+        .bind(&to)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Self::load(&self.pool, &to).await
     }
 
-    pub fn add_resource(
+    pub async fn add_resource(
         &self,
         environment: &str,
         request: ResourceRequest,
@@ -344,46 +384,53 @@ impl EnvironmentState {
         Self::validate_name(&request.name)?;
         Self::validate_mode(&request.mode)?;
         let fd_task_grants = Self::normalize_grants(&request.fd_task_grants)?;
-        let mut conn = self.lock()?;
-        if !Self::exists(&conn, environment)? {
+        if !Self::exists(&self.pool, environment).await? {
             return Err(AppError::BadRequest("environment not found"));
         }
-        let id: u64 = conn.query_row(
-            "SELECT next_resource_id FROM environments WHERE name = ?1",
-            params![environment],
-            |row| row.get(0),
-        )?;
-        let transaction = conn.transaction()?;
-        transaction.execute(
-            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                environment,
-                id,
-                request.name,
-                request.address,
-                request.mcp,
-                request.mode,
-                request.fd_sensitive,
-                fd_task_grants
-            ],
-        )?;
-        transaction.execute(
+        let id: i64 =
+            sqlx::query_scalar("SELECT next_resource_id FROM environments WHERE name = ?1")
+                .bind(environment)
+                .fetch_one(&self.pool)
+                .await?;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants, fd_kind, fd_username, fd_credential_ref) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .bind(environment)
+        .bind(id)
+        .bind(&request.name)
+        .bind(&request.address)
+        .bind(request.mcp)
+        .bind(&request.mode)
+        .bind(request.fd_sensitive)
+        .bind(&fd_task_grants)
+        .bind(&request.fd_kind)
+        .bind(&request.fd_username)
+        .bind(&request.fd_credential_ref)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
             "UPDATE environments SET next_resource_id = next_resource_id + 1, sync_status = '待同步' WHERE name = ?1",
-            params![environment],
-        )?;
-        transaction.commit()?;
+        )
+        .bind(environment)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
         Ok(Resource {
-            id,
+            id: id as u64,
             name: request.name,
             address: request.address,
             mcp: request.mcp,
             mode: request.mode,
             fd_sensitive: request.fd_sensitive,
             fd_task_grants,
+            fd_kind: request.fd_kind,
+            fd_username: request.fd_username,
+            fd_credential_ref: request.fd_credential_ref,
         })
     }
 
-    pub fn grant_resource(
+    pub async fn grant_resource(
         &self,
         environment: &str,
         id: u64,
@@ -393,62 +440,64 @@ impl EnvironmentState {
         if task_id.is_empty() || task_id.contains(',') {
             return Err(AppError::BadRequest("invalid task id"));
         }
-        let mut conn = self.lock()?;
-        let transaction = conn.transaction()?;
-        let existing: Option<String> = transaction
-            .query_row(
-                "SELECT fd_task_grants FROM resources WHERE environment = ?1 AND id = ?2",
-                params![environment, id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let mut transaction = self.pool.begin().await?;
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT fd_task_grants FROM resources WHERE environment = ?1 AND id = ?2",
+        )
+        .bind(environment)
+        .bind(id as i64)
+        .fetch_optional(&mut *transaction)
+        .await?;
         let Some(existing) = existing else {
             return Err(AppError::BadRequest("resource not found"));
         };
-        let mut grants: Vec<&str> = existing
-            .split(',')
-            .map(str::trim)
-            .filter(|grant| !grant.is_empty())
-            .collect();
+        let mut grants: Vec<&str> = Self::grant_list(&existing);
         if !grants.contains(&task_id) {
             grants.push(task_id);
         }
-        transaction.execute(
-            "UPDATE resources SET fd_task_grants = ?3 WHERE environment = ?1 AND id = ?2",
-            params![environment, id, grants.join(",")],
-        )?;
-        transaction.commit()?;
-        Self::load(&conn, environment)?
+        sqlx::query("UPDATE resources SET fd_task_grants = ?3 WHERE environment = ?1 AND id = ?2")
+            .bind(environment)
+            .bind(id as i64)
+            .bind(grants.join(","))
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Self::load(&self.pool, environment)
+            .await?
             .resources
             .into_iter()
             .find(|resource| resource.id == id)
             .ok_or(AppError::BadRequest("resource not found"))
     }
 
-    pub fn resource_access(
+    pub async fn resource_access(
         &self,
         environment: &str,
         id: u64,
         task_id: &str,
     ) -> Result<bool, AppError> {
-        let conn = self.lock()?;
-        let row: Option<(u8, String)> = conn
-            .query_row(
-                "SELECT fd_sensitive, fd_task_grants FROM resources WHERE environment = ?1 AND id = ?2",
-                params![environment, id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let row = sqlx::query(
+            "SELECT fd_sensitive, fd_task_grants FROM resources WHERE environment = ?1 AND id = ?2",
+        )
+        .bind(environment)
+        .bind(id as i64)
+        .fetch_optional(&self.pool)
+        .await?;
         match row {
             None => Err(AppError::BadRequest("resource not found")),
-            Some((1, grants)) => Ok(grants
-                .split(',')
-                .any(|granted| granted.trim() == task_id && !task_id.is_empty())),
-            Some(_) => Ok(true),
+            Some(row) => {
+                let sensitive: i64 = row.get(0);
+                let grants: String = row.get(1);
+                if sensitive == 1 {
+                    Ok(Self::grant_list(&grants).contains(&task_id.trim()))
+                } else {
+                    Ok(true)
+                }
+            }
         }
     }
 
-    pub fn update_resource(
+    pub async fn update_resource(
         &self,
         environment: &str,
         id: u64,
@@ -457,29 +506,32 @@ impl EnvironmentState {
         Self::validate_name(&request.name)?;
         Self::validate_mode(&request.mode)?;
         let fd_task_grants = Self::normalize_grants(&request.fd_task_grants)?;
-        let mut conn = self.lock()?;
-        let transaction = conn.transaction()?;
-        let updated = transaction.execute(
-            "UPDATE resources SET name = ?3, address = ?4, mcp = ?5, mode = ?6, fd_sensitive = ?7, fd_task_grants = ?8 WHERE environment = ?1 AND id = ?2",
-            params![
-                environment,
-                id,
-                request.name,
-                request.address,
-                request.mcp,
-                request.mode,
-                request.fd_sensitive,
-                fd_task_grants
-            ],
-        )?;
+        let mut transaction = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE resources SET name = ?3, address = ?4, mcp = ?5, mode = ?6, fd_sensitive = ?7, fd_task_grants = ?8, fd_kind = ?9, fd_username = ?10, fd_credential_ref = ?11 WHERE environment = ?1 AND id = ?2",
+        )
+        .bind(environment)
+        .bind(id as i64)
+        .bind(&request.name)
+        .bind(&request.address)
+        .bind(request.mcp)
+        .bind(&request.mode)
+        .bind(request.fd_sensitive)
+        .bind(&fd_task_grants)
+        .bind(&request.fd_kind)
+        .bind(&request.fd_username)
+        .bind(&request.fd_credential_ref)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
         if updated == 0 {
             return Err(AppError::BadRequest("resource not found"));
         }
-        transaction.execute(
-            "UPDATE environments SET sync_status = '待同步' WHERE name = ?1",
-            params![environment],
-        )?;
-        transaction.commit()?;
+        sqlx::query("UPDATE environments SET sync_status = '待同步' WHERE name = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
         Ok(Resource {
             id,
             name: request.name,
@@ -488,18 +540,43 @@ impl EnvironmentState {
             mode: request.mode,
             fd_sensitive: request.fd_sensitive,
             fd_task_grants,
+            fd_kind: request.fd_kind,
+            fd_username: request.fd_username,
+            fd_credential_ref: request.fd_credential_ref,
         })
     }
 
-    fn write_config(
-        conn: &Connection,
+    pub async fn remove_resource(&self, environment: &str, id: u64) -> Result<(), AppError> {
+        if !Self::exists(&self.pool, environment).await? {
+            return Err(AppError::BadRequest("environment not found"));
+        }
+        let mut transaction = self.pool.begin().await?;
+        let removed = sqlx::query("DELETE FROM resources WHERE environment = ?1 AND id = ?2")
+            .bind(environment)
+            .bind(id as i64)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        if removed == 0 {
+            return Err(AppError::BadRequest("resource not found"));
+        }
+        sqlx::query("UPDATE environments SET sync_status = '待同步' WHERE name = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn write_config(
+        executor: &mut sqlx::SqliteConnection,
         environment: &str,
         config: &AgentConfig,
     ) -> Result<(), AppError> {
-        conn.execute(
-            "DELETE FROM config_items WHERE environment = ?1",
-            params![environment],
-        )?;
+        sqlx::query("DELETE FROM config_items WHERE environment = ?1")
+            .bind(environment)
+            .execute(&mut *executor)
+            .await?;
         for (group, items) in [
             ("provider", &config.providers),
             ("skill", &config.skills),
@@ -507,81 +584,126 @@ impl EnvironmentState {
             ("context", &config.context),
         ] {
             for item in items {
-                conn.execute(
+                sqlx::query(
                     "INSERT INTO config_items (environment, group_name, name, value, secret) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![environment, group, item.name, item.value, item.secret],
-                )?;
+                )
+                .bind(environment)
+                .bind(group)
+                .bind(&item.name)
+                .bind(&item.value)
+                .bind(item.secret)
+                .execute(&mut *executor)
+                .await?;
             }
         }
         Ok(())
     }
 
-    pub fn update_config(
+    pub async fn update_config(
         &self,
         environment: &str,
         config: AgentConfig,
     ) -> Result<Environment, AppError> {
-        let mut conn = self.lock()?;
-        if !Self::exists(&conn, environment)? {
+        if !Self::exists(&self.pool, environment).await? {
             return Err(AppError::BadRequest("environment not found"));
         }
-        let transaction = conn.transaction()?;
-        Self::write_config(&transaction, environment, &config)?;
-        transaction.execute(
+        let mut transaction = self.pool.begin().await?;
+        Self::write_config(&mut transaction, environment, &config).await?;
+        sqlx::query(
             "UPDATE environments SET config_version = config_version + 1, sync_status = '待同步' WHERE name = ?1",
-            params![environment],
-        )?;
-        transaction.commit()?;
-        Self::load(&conn, environment)
+        )
+        .bind(environment)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Self::load(&self.pool, environment).await
     }
 
-    pub fn copy_config(&self, environment: &str, source: String) -> Result<Environment, AppError> {
-        let mut conn = self.lock()?;
-        if !Self::exists(&conn, &source)? {
+    pub async fn copy_config(
+        &self,
+        environment: &str,
+        source: String,
+    ) -> Result<Environment, AppError> {
+        if !Self::exists(&self.pool, &source).await? {
             return Err(AppError::BadRequest("source environment not found"));
         }
-        if !Self::exists(&conn, environment)? {
+        if !Self::exists(&self.pool, environment).await? {
             return Err(AppError::BadRequest("environment not found"));
         }
-        let config = Self::load_config(&conn, &source)?;
-        let transaction = conn.transaction()?;
-        Self::write_config(&transaction, environment, &config)?;
-        transaction.execute(
+        let config = Self::load_config(&self.pool, &source).await?;
+        let mut transaction = self.pool.begin().await?;
+        Self::write_config(&mut transaction, environment, &config).await?;
+        sqlx::query(
             "UPDATE environments SET config_version = config_version + 1, sync_status = '待同步' WHERE name = ?1",
-            params![environment],
-        )?;
-        transaction.commit()?;
-        Self::load(&conn, environment)
+        )
+        .bind(environment)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Self::load(&self.pool, environment).await
     }
 
-    pub fn sync(&self, environment: &str) -> Result<Environment, AppError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| AppError::Internal(error.to_string()))?
-            .as_secs();
-        let conn = self.lock()?;
-        let updated = conn.execute(
-            "UPDATE environments SET sync_status = '已同步', synced_at = ?2 WHERE name = ?1",
-            params![environment, now],
-        )?;
-        if updated == 0 {
+    /// Queue the environment configuration for every connected node. The
+    /// status stays `已下发` until a node reports back that it applied it, so
+    /// the page never claims a sync that did not happen.
+    pub async fn sync(&self, environment: &str) -> Result<Environment, AppError> {
+        if !Self::exists(&self.pool, environment).await? {
             return Err(AppError::BadRequest("environment not found"));
         }
-        Self::load(&conn, environment)
+        let current = Self::load(&self.pool, environment).await?;
+        let nodes: Vec<String> = sqlx::query_scalar("SELECT name FROM nodes ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        if nodes.is_empty() {
+            return Err(AppError::BadRequest(
+                "no connected node to deliver the configuration to",
+            ));
+        }
+        let mut transaction = self.pool.begin().await?;
+        // A new sync round supersedes every unfinished command from the
+        // previous round (including delivered-but-unreported ones), so a lost
+        // node report cannot keep the environment out of `已同步` forever.
+        sqlx::query(
+            "UPDATE node_commands SET status = '已取代', updated_at = ?1 WHERE kind = ?2 AND status IN ('待下发', '已下发', '失败')",
+        )
+        .bind(crate::runtime::now_seconds())
+        .bind(COMMAND_CONFIG_SYNC)
+        .execute(&mut *transaction)
+        .await?;
+        for node in &nodes {
+            let payload = serde_json::json!({
+                "environment": current.name,
+                "config_version": current.config_version,
+                "config": current.config,
+            });
+            crate::runtime::enqueue_command(
+                &mut transaction,
+                node,
+                COMMAND_CONFIG_SYNC,
+                &payload.to_string(),
+            )
+            .await?;
+        }
+        sqlx::query("UPDATE environments SET sync_status = '已下发' WHERE name = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Self::load(&self.pool, environment).await
     }
 }
 
 pub async fn list(
     State(state): State<EnvironmentState>,
 ) -> Result<Json<Vec<Environment>>, AppError> {
-    Ok(Json(state.list()?))
+    Ok(Json(state.list().await?))
 }
 
 pub async fn create(
     State(state): State<EnvironmentState>,
     Json(request): Json<EnvironmentCreateRequest>,
 ) -> Result<Json<Environment>, AppError> {
-    Ok(Json(state.create(request.name)?))
+    Ok(Json(state.create(request).await?))
 }
 
 pub async fn rename(
@@ -589,7 +711,7 @@ pub async fn rename(
     axum::extract::Path(name): axum::extract::Path<String>,
     Json(request): Json<EnvironmentRenameRequest>,
 ) -> Result<Json<Environment>, AppError> {
-    Ok(Json(state.rename(&name, request.name)?))
+    Ok(Json(state.rename(&name, request.name).await?))
 }
 
 pub async fn copy(
@@ -597,7 +719,7 @@ pub async fn copy(
     axum::extract::Path(name): axum::extract::Path<String>,
     Json(request): Json<EnvironmentCopyRequest>,
 ) -> Result<Json<Environment>, AppError> {
-    Ok(Json(state.copy(&name, request.name)?))
+    Ok(Json(state.copy(&name, request.name).await?))
 }
 
 pub async fn add_resource(
@@ -605,7 +727,7 @@ pub async fn add_resource(
     axum::extract::Path(name): axum::extract::Path<String>,
     Json(request): Json<ResourceRequest>,
 ) -> Result<Json<Resource>, AppError> {
-    Ok(Json(state.add_resource(&name, request)?))
+    Ok(Json(state.add_resource(&name, request).await?))
 }
 
 pub async fn update_resource(
@@ -613,7 +735,15 @@ pub async fn update_resource(
     axum::extract::Path((name, id)): axum::extract::Path<(String, u64)>,
     Json(request): Json<ResourceRequest>,
 ) -> Result<Json<Resource>, AppError> {
-    Ok(Json(state.update_resource(&name, id, request)?))
+    Ok(Json(state.update_resource(&name, id, request).await?))
+}
+
+pub async fn remove_resource(
+    State(state): State<EnvironmentState>,
+    axum::extract::Path((name, id)): axum::extract::Path<(String, u64)>,
+) -> Result<Json<crate::auth::OkResponse>, AppError> {
+    state.remove_resource(&name, id).await?;
+    Ok(Json(crate::auth::OkResponse { ok: true }))
 }
 
 pub async fn grant_resource(
@@ -621,7 +751,9 @@ pub async fn grant_resource(
     axum::extract::Path((name, id)): axum::extract::Path<(String, u64)>,
     Json(request): Json<ResourceGrantRequest>,
 ) -> Result<Json<Resource>, AppError> {
-    Ok(Json(state.grant_resource(&name, id, &request.task_id)?))
+    Ok(Json(
+        state.grant_resource(&name, id, &request.task_id).await?,
+    ))
 }
 
 pub async fn resource_access(
@@ -630,7 +762,7 @@ pub async fn resource_access(
     axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let task_id = query.get("task").map(String::as_str).unwrap_or("");
-    let allowed = state.resource_access(&name, id, task_id)?;
+    let allowed = state.resource_access(&name, id, task_id).await?;
     Ok(Json(serde_json::json!({ "allowed": allowed })))
 }
 
@@ -639,7 +771,7 @@ pub async fn update_config(
     axum::extract::Path(name): axum::extract::Path<String>,
     Json(request): Json<AgentConfig>,
 ) -> Result<Json<Environment>, AppError> {
-    Ok(Json(state.update_config(&name, request)?))
+    Ok(Json(state.update_config(&name, request).await?))
 }
 
 pub async fn copy_config(
@@ -647,22 +779,30 @@ pub async fn copy_config(
     axum::extract::Path(name): axum::extract::Path<String>,
     Json(request): Json<ConfigCopyRequest>,
 ) -> Result<Json<Environment>, AppError> {
-    Ok(Json(state.copy_config(&name, request.source)?))
+    Ok(Json(state.copy_config(&name, request.source).await?))
 }
 
 pub async fn sync(
     State(state): State<EnvironmentState>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Result<Json<Environment>, AppError> {
-    Ok(Json(state.sync(&name)?))
+    Ok(Json(state.sync(&name).await?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn state() -> EnvironmentState {
-        EnvironmentState::from_connection(Connection::open_in_memory().unwrap()).unwrap()
+    async fn state() -> EnvironmentState {
+        EnvironmentState::from_pool(crate::db::open_in_memory().await.unwrap())
+    }
+
+    fn create_request(name: &str) -> EnvironmentCreateRequest {
+        EnvironmentCreateRequest {
+            name: name.to_string(),
+            purpose: String::new(),
+            admission: "一次性令牌".to_string(),
+        }
     }
 
     fn request() -> ResourceRequest {
@@ -673,19 +813,39 @@ mod tests {
             mode: "只读".to_string(),
             fd_sensitive: false,
             fd_task_grants: String::new(),
+            fd_kind: "MySQL".to_string(),
+            fd_username: "reader".to_string(),
+            fd_credential_ref: "env:MYSQL_PASSWORD".to_string(),
         }
     }
 
-    #[test]
-    fn environment_crud_and_snapshot_copy_keep_boundaries() {
-        let state = state();
-        state.create("主环境".to_string()).unwrap();
-        state.create("主环境".to_string()).unwrap_err();
-        state.create(String::new()).unwrap_err();
-        let resource = state.add_resource("主环境", request()).unwrap();
+    #[tokio::test]
+    async fn environment_crud_and_snapshot_copy_keep_boundaries() {
+        let state = state().await;
+        let created = state
+            .create(EnvironmentCreateRequest {
+                name: "主环境".to_string(),
+                purpose: "团队日常开发".to_string(),
+                admission: "手动批准".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.purpose, "团队日常开发");
+        assert_eq!(created.admission, "手动批准");
+        state.create(create_request("主环境")).await.unwrap_err();
+        state.create(create_request("")).await.unwrap_err();
+        let bad_admission = EnvironmentCreateRequest {
+            admission: "谁都能进".to_string(),
+            ..create_request("坏环境")
+        };
+        state.create(bad_admission).await.unwrap_err();
+        let resource = state.add_resource("主环境", request()).await.unwrap();
         assert_eq!(resource.id, 1);
         assert!(!resource.fd_sensitive);
-        assert!(state.resource_access("主环境", 1, "#42").unwrap());
+        assert_eq!(resource.fd_kind, "MySQL");
+        assert_eq!(resource.fd_username, "reader");
+        assert_eq!(resource.fd_credential_ref, "env:MYSQL_PASSWORD");
+        assert!(state.resource_access("主环境", 1, "#42").await.unwrap());
         let sensitive = state
             .add_resource(
                 "主环境",
@@ -694,37 +854,57 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap();
         assert!(!state
             .resource_access("主环境", sensitive.id, "#42")
+            .await
             .unwrap());
-        let granted = state.grant_resource("主环境", sensitive.id, "#42").unwrap();
+        let granted = state
+            .grant_resource("主环境", sensitive.id, "#42")
+            .await
+            .unwrap();
         assert_eq!(granted.fd_task_grants, "#42");
         assert!(state
             .resource_access("主环境", sensitive.id, "#42")
+            .await
             .unwrap());
         assert!(!state
             .resource_access("主环境", sensitive.id, "#43")
+            .await
             .unwrap());
-        let second = state.grant_resource("主环境", sensitive.id, "#43").unwrap();
+        let second = state
+            .grant_resource("主环境", sensitive.id, "#43")
+            .await
+            .unwrap();
         assert_eq!(second.fd_task_grants, "#42,#43");
         assert!(state
             .resource_access("主环境", sensitive.id, "#42")
+            .await
             .unwrap());
         assert!(state
             .resource_access("主环境", sensitive.id, "#43")
+            .await
             .unwrap());
         assert!(!state
             .resource_access("主环境", sensitive.id, "#44")
+            .await
             .unwrap());
-        let deduped = state.grant_resource("主环境", sensitive.id, "#42").unwrap();
+        let deduped = state
+            .grant_resource("主环境", sensitive.id, "#42")
+            .await
+            .unwrap();
         assert_eq!(deduped.fd_task_grants, "#42,#43");
         assert!(state
             .grant_resource("主环境", sensitive.id, "#45,#46")
+            .await
             .is_err());
-        assert!(state.grant_resource("主环境", 999, "#42").is_err());
-        assert!(state.grant_resource("主环境", sensitive.id, "").is_err());
-        assert!(state.resource_access("主环境", 999, "#42").is_err());
+        assert!(state.grant_resource("主环境", 999, "#42").await.is_err());
+        assert!(state
+            .grant_resource("主环境", sensitive.id, "")
+            .await
+            .is_err());
+        assert!(state.resource_access("主环境", 999, "#42").await.is_err());
         state
             .add_resource(
                 "主环境",
@@ -733,6 +913,7 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap_err();
         state
             .add_resource(
@@ -742,8 +923,9 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap_err();
-        state.add_resource("缺失", request()).unwrap_err();
+        state.add_resource("缺失", request()).await.unwrap_err();
         let updated = state
             .update_resource(
                 "主环境",
@@ -753,60 +935,219 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap();
         assert_eq!(updated.name, "staging-mysql-2");
-        state.update_resource("主环境", 999, request()).unwrap_err();
-        let copy = state.copy("主环境", "复制环境".to_string()).unwrap();
+        let stored: Resource = state
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|environment| environment.resources)
+            .find(|item| item.id == resource.id)
+            .unwrap();
+        assert_eq!(stored.fd_kind, "MySQL");
+        assert_eq!(stored.fd_username, "reader");
+        assert_eq!(stored.fd_credential_ref, "env:MYSQL_PASSWORD");
+        state
+            .update_resource("主环境", 999, request())
+            .await
+            .unwrap_err();
+        let copy = state.copy("主环境", "复制环境".to_string()).await.unwrap();
         assert_eq!(copy.resources.len(), 2);
         assert!(copy.nodes.is_empty());
         assert!(copy.agents.is_empty());
         assert_eq!(copy.config_version, 1);
         assert_eq!(copy.sync_status, "待同步");
-        state.copy("主环境", "复制环境".to_string()).unwrap_err();
-        state.copy("缺失", "其它".to_string()).unwrap_err();
-        state.copy("主环境", String::new()).unwrap_err();
-        let renamed = state.rename("复制环境", "快照环境".to_string()).unwrap();
+        let copied_first = copy
+            .resources
+            .iter()
+            .find(|item| item.id == resource.id)
+            .unwrap();
+        assert_eq!(copied_first.fd_kind, "MySQL");
+        assert_eq!(copied_first.fd_username, "reader");
+        assert_eq!(copied_first.fd_credential_ref, "env:MYSQL_PASSWORD");
+        let copied_sensitive = copy
+            .resources
+            .iter()
+            .find(|item| item.id == sensitive.id)
+            .unwrap();
+        assert!(copied_sensitive.fd_sensitive);
+        assert!(copied_sensitive.fd_task_grants.is_empty());
+        state
+            .copy("主环境", "复制环境".to_string())
+            .await
+            .unwrap_err();
+        state.copy("缺失", "其它".to_string()).await.unwrap_err();
+        state.copy("主环境", String::new()).await.unwrap_err();
+        let renamed = state
+            .rename("复制环境", "快照环境".to_string())
+            .await
+            .unwrap();
         assert_eq!(renamed.name, "快照环境");
-        state.rename("缺失", "其它".to_string()).unwrap_err();
-        state.rename("快照环境", "主环境".to_string()).unwrap_err();
-        state.rename("快照环境", String::new()).unwrap_err();
-        assert_eq!(state.list().unwrap().len(), 2);
+        state.rename("缺失", "其它".to_string()).await.unwrap_err();
+        state
+            .rename("快照环境", "主环境".to_string())
+            .await
+            .unwrap_err();
+        state.rename("快照环境", String::new()).await.unwrap_err();
+        assert_eq!(state.list().await.unwrap().len(), 2);
+        sqlx::query("UPDATE environments SET sync_status = '已同步' WHERE name = '主环境'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state.remove_resource("主环境", resource.id).await.unwrap();
+        assert!(matches!(
+            state
+                .remove_resource("主环境", resource.id)
+                .await
+                .unwrap_err(),
+            AppError::BadRequest("resource not found")
+        ));
+        assert!(matches!(
+            state.remove_resource("缺失", 1).await.unwrap_err(),
+            AppError::BadRequest("environment not found")
+        ));
+        let main = state
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|environment| environment.name == "主环境")
+            .unwrap();
+        assert_eq!(main.sync_status, "待同步");
+        assert!(!main.resources.iter().any(|item| item.id == resource.id));
     }
 
-    #[test]
-    fn config_copy_and_sync_update_visible_state() {
-        let state = state();
-        state.create("源".to_string()).unwrap();
-        state.create("目标".to_string()).unwrap();
-        let config = AgentConfig {
-            providers: vec![ConfigItem {
-                name: "openai".to_string(),
-                value: "https://example.invalid".to_string(),
-                secret: false,
-            }],
-            skills: Vec::new(),
-            rules: Vec::new(),
-            context: Vec::new(),
+    #[tokio::test]
+    async fn config_copy_and_sync_update_visible_state() {
+        let state = state().await;
+        state.create(create_request("源")).await.unwrap();
+        state.create(create_request("目标")).await.unwrap();
+        let item = |name: &str| ConfigItem {
+            name: name.to_string(),
+            value: "value".to_string(),
+            secret: false,
         };
-        let updated = state.update_config("源", config.clone()).unwrap();
+        let config = AgentConfig {
+            providers: vec![item("openai")],
+            skills: vec![item("review")],
+            rules: vec![item("style")],
+            context: vec![item("repo")],
+        };
+        let updated = state.update_config("源", config.clone()).await.unwrap();
         assert_eq!(updated.config, config);
         assert_eq!(updated.config_version, 2);
-        state.update_config("缺失", config.clone()).unwrap_err();
-        let copied = state.copy_config("目标", "源".to_string()).unwrap();
+        state
+            .update_config("缺失", config.clone())
+            .await
+            .unwrap_err();
+        let copied = state.copy_config("目标", "源".to_string()).await.unwrap();
         assert_eq!(copied.config, config);
         assert_eq!(copied.config_version, 2);
-        state.copy_config("缺失", "源".to_string()).unwrap_err();
-        state.copy_config("目标", "缺失".to_string()).unwrap_err();
-        let synced = state.sync("目标").unwrap();
-        assert_eq!(synced.sync_status, "已同步");
-        assert!(synced.synced_at > 0);
-        state.sync("缺失").unwrap_err();
+        state
+            .copy_config("缺失", "源".to_string())
+            .await
+            .unwrap_err();
+        state
+            .copy_config("目标", "缺失".to_string())
+            .await
+            .unwrap_err();
+        assert!(state.sync("目标").await.is_err());
+        sqlx::query(
+            "INSERT INTO nodes (fingerprint, name, last_seen, agents) VALUES ('fp', 'devbox', 1, '[{\"id\":\"claude\",\"name\":\"Claude\",\"status\":\"能用\",\"fd_node\":\"devbox\"}]'), ('fp2', 'laptop', 1, '[{\"id\":\"claude\",\"name\":\"Claude\",\"status\":\"能用\",\"fd_node\":\"laptop\"},{\"id\":\"goose\",\"name\":\"Goose\",\"status\":\"能用\",\"fd_node\":\"laptop\"}]')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let synced = state.sync("目标").await.unwrap();
+        assert_eq!(synced.sync_status, "已下发");
+        assert_eq!(
+            synced.nodes,
+            vec!["devbox".to_string(), "laptop".to_string()]
+        );
+        assert_eq!(
+            synced.agents,
+            vec!["Claude".to_string(), "Goose".to_string()]
+        );
+        sqlx::query("UPDATE nodes SET agents = 'broken' WHERE fingerprint = 'fp'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state.list().await.is_err());
+        sqlx::query("UPDATE nodes SET agents = '[]'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let command: (String, String, String) = sqlx::query_as(
+            "SELECT node_name, kind, payload FROM node_commands ORDER BY id LIMIT 1",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(command.0, "devbox");
+        assert_eq!(command.1, "配置同步");
+        assert!(command.2.contains("\"environment\":\"目标\""));
+        assert!(matches!(
+            state.sync("缺失").await.unwrap_err(),
+            AppError::BadRequest("environment not found")
+        ));
+        sqlx::query("UPDATE node_commands SET status = '失败' WHERE id = 1")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(state.sync("目标").await.unwrap().sync_status, "已下发");
+        let statuses: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM node_commands ORDER BY id")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        // One command per connected node each round: the failed first round is
+        // superseded and the second round is pending for both nodes.
+        assert_eq!(statuses, vec!["已取代", "已取代", "待下发", "待下发"]);
+
+        sqlx::query(
+            "INSERT INTO config_items (environment, group_name, name, value, secret) VALUES ('目标', 'mystery', 'x', 'y', 0)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        assert!(state.list().await.is_err());
     }
 
-    #[test]
-    fn grants_are_normalized_and_not_copied_with_snapshots() {
-        let state = state();
-        state.create("主环境".to_string()).unwrap();
+    #[tokio::test]
+    async fn resource_requests_default_mode_and_reject_bad_grants() {
+        let parsed: ResourceRequest =
+            serde_json::from_str(r#"{"name":"db","address":"mysql://db"}"#).unwrap();
+        assert_eq!(parsed.mode, "只读");
+        let state = state().await;
+        state.create(create_request("主环境")).await.unwrap();
+        assert!(state
+            .add_resource(
+                "主环境",
+                ResourceRequest {
+                    fd_task_grants: "x".repeat(129),
+                    ..request()
+                },
+            )
+            .await
+            .is_err());
+        assert!(state
+            .add_resource(
+                "主环境",
+                ResourceRequest {
+                    fd_task_grants: "#42,#42".to_string(),
+                    ..request()
+                },
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn grants_are_normalized_and_not_copied_with_snapshots() {
+        let state = state().await;
+        state.create(create_request("主环境")).await.unwrap();
         state
             .add_resource(
                 "主环境",
@@ -815,6 +1156,7 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap();
         let resource = state
             .add_resource(
@@ -825,6 +1167,7 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap();
         assert_eq!(resource.fd_task_grants, "#42");
         state
@@ -835,6 +1178,7 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap_err();
         state
             .update_resource(
@@ -846,6 +1190,7 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap_err();
         let updated = state
             .update_resource(
@@ -857,44 +1202,40 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap();
         assert_eq!(updated.fd_task_grants, "#43");
-        let copy = state.copy("主环境", "复制环境".to_string()).unwrap();
+        let copy = state.copy("主环境", "复制环境".to_string()).await.unwrap();
         assert!(copy
             .resources
             .iter()
             .all(|resource| resource.fd_task_grants.is_empty()));
     }
 
-    #[test]
-    fn rename_moves_bound_projects() {
-        let state = state();
-        state.create("主环境".to_string()).unwrap();
-        {
-            let conn = state.lock().unwrap();
-            conn.execute(
-                "INSERT INTO projects (name, environment, archived) VALUES ('Demo', '主环境', 0)",
-                [],
-            )
-            .unwrap();
-        }
-        state.rename("主环境", "新环境".to_string()).unwrap();
-        let conn = state.lock().unwrap();
-        let environment: String = conn
-            .query_row(
-                "SELECT environment FROM projects WHERE name = 'Demo'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+    #[tokio::test]
+    async fn rename_moves_bound_projects() {
+        let state = state().await;
+        state.create(create_request("主环境")).await.unwrap();
+        sqlx::query(
+            "INSERT INTO projects (name, environment, archived) VALUES ('Demo', '主环境', 0)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        state.rename("主环境", "新环境".to_string()).await.unwrap();
+        let environment: String =
+            sqlx::query_scalar("SELECT environment FROM projects WHERE name = 'Demo'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         assert_eq!(environment, "新环境");
     }
 
-    #[test]
-    fn secret_config_blocks_environment_copy() {
-        let state = state();
-        state.create("源".to_string()).unwrap();
-        state.create("目标".to_string()).unwrap();
+    #[tokio::test]
+    async fn secret_config_blocks_environment_copy() {
+        let state = state().await;
+        state.create(create_request("源")).await.unwrap();
+        state.create(create_request("目标")).await.unwrap();
         let config = AgentConfig {
             providers: vec![ConfigItem {
                 name: "secret".to_string(),
@@ -905,7 +1246,7 @@ mod tests {
             rules: Vec::new(),
             context: Vec::new(),
         };
-        state.update_config("源", config).unwrap();
-        state.copy("源", "复制".to_string()).unwrap_err();
+        state.update_config("源", config).await.unwrap();
+        state.copy("源", "复制".to_string()).await.unwrap_err();
     }
 }

@@ -1,66 +1,107 @@
 mod auth;
+mod db;
 mod environments;
 mod projects;
 mod runtime;
 
 use auth::{AppError, AppState, PasswordRequest};
-use axum::extract::State;
-use axum::http::HeaderMap;
-use axum::middleware::from_fn_with_state;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::middleware::{from_fn, from_fn_with_state, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use include_dir::{include_dir, Dir};
 use runtime::RuntimeState;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::services::ServeDir;
+use std::time::Instant;
 
 const WEB_DIST: Dir = include_dir!("$FD_WEB_DIST");
+
+async fn log_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let status = response.status().as_u16();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(target: "foundry_hub::http", %method, %path, status, elapsed_ms, "request");
+    response
+}
 
 async fn health() -> &'static str {
     "ok"
 }
 
-async fn index_html() -> &'static str {
-    WEB_DIST
-        .get_file("index.html")
-        .and_then(|file| file.contents_utf8())
-        .unwrap_or("<!doctype html><title>Foundry</title>")
+/// Serves the frontend from the assets embedded at compile time. Reading the
+/// same directory from disk at runtime would break as soon as the binary runs
+/// on a machine without the build tree.
+async fn static_asset(method: Method, uri: Uri) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    match WEB_DIST.get_file(path) {
+        Some(file) => {
+            let mime = match path.rsplit('.').next() {
+                Some("html") => "text/html; charset=utf-8",
+                Some("js") => "text/javascript; charset=utf-8",
+                Some("css") => "text/css; charset=utf-8",
+                Some("json") => "application/json",
+                Some("svg") => "image/svg+xml",
+                Some("png") => "image/png",
+                Some("ico") => "image/x-icon",
+                Some("woff2") => "font/woff2",
+                Some("txt") => "text/plain; charset=utf-8",
+                _ => "application/octet-stream",
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, mime)],
+                Body::from(file.contents().to_vec()),
+            )
+                .into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn auth_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<auth::AuthStateResponse>, AppError> {
-    Ok(Json(state.state(&headers)?))
+    Ok(Json(state.state(&headers).await?))
 }
 
 async fn setup_password(
     State(state): State<Arc<AppState>>,
     Json(request): Json<PasswordRequest>,
-) -> Result<Json<auth::OkResponse>, AppError> {
-    state.setup(request)
+) -> Result<(HeaderMap, Json<auth::OkResponse>), AppError> {
+    state.setup(request).await
 }
 
 async fn login(
     State(state): State<Arc<AppState>>,
     Json(request): Json<PasswordRequest>,
 ) -> Result<(HeaderMap, Json<auth::OkResponse>), AppError> {
-    state.login(request)
+    state.login(request).await
 }
 
 async fn renew_token(
     State(state): State<Arc<AppState>>,
     Json(request): Json<PasswordRequest>,
 ) -> Result<(HeaderMap, Json<auth::OkResponse>), AppError> {
-    state.renew(request)
+    state.renew(request).await
 }
 
 async fn logout(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<HeaderMap, AppError> {
-    state.logout(&headers)
+    state.logout(&headers).await
 }
 
 fn build_app(
@@ -69,7 +110,6 @@ fn build_app(
     environments: environments::EnvironmentState,
     projects: projects::ProjectState,
 ) -> Router {
-    let assets = ServeDir::new(env!("FD_WEB_DIST"));
     let auth_router = Router::new()
         .route("/api/auth/state", get(auth_state))
         .route("/api/auth/setup", post(setup_password))
@@ -84,6 +124,9 @@ fn build_app(
         .route("/api/nodes/heartbeat", post(runtime::heartbeat))
         .route("/api/nodes/agents", post(runtime::report_agents))
         .route("/api/nodes/sessions", post(runtime::report_sessions))
+        .route("/api/nodes/commands", post(runtime::report_commands))
+        .route("/api/nodes/registry", get(runtime::node_registry))
+        .route("/api/nodes/registry/bins", get(runtime::node_manual_bins))
         .with_state(runtime.clone());
     let runtime_router = Router::new()
         .route("/api/nodes", get(runtime::nodes))
@@ -135,7 +178,7 @@ fn build_app(
         )
         .route(
             "/api/environments/:name/resources/:id",
-            axum::routing::put(environments::update_resource),
+            axum::routing::put(environments::update_resource).delete(environments::remove_resource),
         )
         .route(
             "/api/environments/:name/resources/:id/grant",
@@ -169,6 +212,14 @@ fn build_app(
             "/api/projects/:name/archive",
             axum::routing::put(projects::archive_handler),
         )
+        .route(
+            "/api/projects/:name/tasks",
+            axum::routing::post(projects::create_task_handler),
+        )
+        .route(
+            "/api/projects/:name/tasks/:id/action",
+            axum::routing::post(projects::task_action_handler),
+        )
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(projects);
     Router::new()
@@ -179,8 +230,9 @@ fn build_app(
         .merge(environment_router)
         .merge(project_router)
         .route("/health", get(health))
-        .route("/", get(index_html))
-        .fallback_service(assets)
+        .route("/", get(static_asset))
+        .fallback(static_asset)
+        .layer(from_fn(log_request))
 }
 
 fn parse_bind(value: &str) -> Result<SocketAddr, AppError> {
@@ -190,16 +242,25 @@ fn parse_bind(value: &str) -> Result<SocketAddr, AppError> {
 }
 
 #[tokio::main]
+#[cfg(not(test))]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _log = logging::init("hub", &AppState::default_data_dir())?;
     let bind_value = std::env::var("FDHUB_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let bind = parse_bind(&bind_value)?;
-    let state = Arc::new(AppState::open(&AppState::default_path())?);
+    let pool = db::open(&AppState::default_path()).await?;
+    let state = Arc::new(AppState::from_pool(pool.clone()));
+    let environments = environments::EnvironmentState::from_pool(pool.clone());
+    let projects = projects::ProjectState::from_pool(pool.clone());
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    let environments = environments::EnvironmentState::open(&AppState::default_path())?;
-    let projects = projects::ProjectState::open(&AppState::default_path())?;
+    tracing::info!(%bind, "hub listening");
     axum::serve(
         listener,
-        build_app(state, RuntimeState::new(), environments, projects),
+        build_app(
+            state,
+            RuntimeState::from_pool(pool.clone()),
+            environments,
+            projects,
+        ),
     )
     .await?;
     Ok(())
@@ -210,77 +271,141 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use rusqlite::Connection;
     use tower::ServiceExt;
 
-    fn test_state() -> Arc<AppState> {
-        Arc::new(AppState::from_connection(Connection::open_in_memory().unwrap()).unwrap())
+    async fn test_state() -> Arc<AppState> {
+        Arc::new(AppState::from_pool(db::open_in_memory().await.unwrap()))
+    }
+
+    async fn test_app() -> Router {
+        build_app(
+            test_state().await,
+            RuntimeState::from_pool(db::open_in_memory().await.unwrap()),
+            environments::EnvironmentState::from_pool(db::open_in_memory().await.unwrap()),
+            projects::ProjectState::from_pool(db::open_in_memory().await.unwrap()),
+        )
     }
 
     #[tokio::test]
     async fn health_route_returns_ok() {
-        let response = build_app(
-            test_state(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
-        )
-        .oneshot(
-            Request::builder()
-                .uri("/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
     }
 
     #[tokio::test]
     async fn index_route_returns_embedded_html() {
-        let response = build_app(
-            test_state(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
-        )
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+        let response = test_app()
+            .await
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(content_type.starts_with("text/html"), "{content_type}");
+    }
+
+    #[tokio::test]
+    async fn static_assets_come_from_the_embedded_directory() {
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(content_type.starts_with("text/html"), "{content_type}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let embedded = WEB_DIST
+            .get_file("index.html")
+            .map(|file| file.contents())
+            .unwrap_or_default();
+        assert_eq!(body.as_ref(), embedded);
+
+        let missing = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/does-not-exist.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn static_assets_ignore_files_added_to_the_runtime_directory() {
+        let dir = WEB_DIST.path();
+        if dir.starts_with(env!("CARGO_MANIFEST_DIR")) {
+            // The fallback web dir lives in the source tree; never write there.
+            return;
+        }
+        let probe = dir.join("__runtime_only_probe__.txt");
+        std::fs::write(&probe, b"runtime only").unwrap();
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/__runtime_only_probe__.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        std::fs::remove_file(&probe).unwrap();
+        assert_eq!(response.status(), 404);
     }
 
     #[tokio::test]
     async fn auth_state_route_returns_needs_setup() {
-        let response = build_app(
-            test_state(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
-        )
-        .oneshot(
-            Request::builder()
-                .uri("/api/auth/state")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
     }
 
     #[tokio::test]
     async fn runtime_api_requires_web_login() {
-        let state = test_state();
+        let state = test_state().await;
         let response = build_app(
             state.clone(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
+            RuntimeState::from_pool(db::open_in_memory().await.unwrap()),
+            environments::EnvironmentState::from_pool(db::open_in_memory().await.unwrap()),
+            projects::ProjectState::from_pool(db::open_in_memory().await.unwrap()),
         )
         .oneshot(
             Request::builder()
@@ -297,25 +422,20 @@ mod tests {
     async fn node_ingest_route_does_not_require_web_login() {
         let key = identity::KeyPair::from_bytes([5u8; 32]);
         let body = r#"{"token":"bad","node_name":"n"}"#;
-        let response = build_app(
-            test_state(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
-        )
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/nodes/join")
-                .header("content-type", "application/json")
-                .header("x-foundry-node-key", key.public_hex())
-                .header("x-foundry-node-signature", key.sign(body.as_bytes()))
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes/join")
+                    .header("content-type", "application/json")
+                    .header("x-foundry-node-key", key.public_hex())
+                    .header("x-foundry-node-signature", key.sign(body.as_bytes()))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         // A signed request reaches the handler (bad token = 400) instead of
         // being stopped by the web cookie middleware (401).
         assert_eq!(response.status(), 400);
@@ -323,18 +443,20 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_api_allows_authenticated_web_request() {
-        let state = test_state();
+        let state = test_state().await;
         assert!(state
             .setup(auth::PasswordRequest {
                 password: "foundry2026".to_string(),
                 confirm: "foundry2026".to_string(),
             })
+            .await
             .is_ok());
         let login = state
             .login(auth::PasswordRequest {
                 password: "foundry2026".to_string(),
                 confirm: "foundry2026".to_string(),
             })
+            .await
             .unwrap();
         let cookie = login
             .0
@@ -348,10 +470,9 @@ mod tests {
             .to_string();
         let response = build_app(
             state,
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
+            RuntimeState::from_pool(db::open_in_memory().await.unwrap()),
+            environments::EnvironmentState::from_pool(db::open_in_memory().await.unwrap()),
+            projects::ProjectState::from_pool(db::open_in_memory().await.unwrap()),
         )
         .oneshot(
             Request::builder()
@@ -368,92 +489,507 @@ mod tests {
     #[tokio::test]
     async fn setup_route_accepts_valid_password() {
         let body = r#"{"password":"foundry2026","confirm":"foundry2026"}"#;
-        let response = build_app(
-            test_state(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
-        )
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/setup")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
+        assert!(response.headers().contains_key("set-cookie"));
     }
 
     #[tokio::test]
     async fn login_route_rejects_missing_password() {
         let body = r#"{"password":"foundry2026","confirm":""}"#;
-        let response = build_app(
-            test_state(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
-        )
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]
     async fn renew_route_rejects_missing_password() {
         let body = r#"{"password":"foundry2026","confirm":""}"#;
-        let response = build_app(
-            test_state(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
-        )
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/renew")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/renew")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]
     async fn logout_route_returns_cookie_header() {
-        let response = build_app(
-            test_state(),
-            RuntimeState::new(),
-            environments::EnvironmentState::from_connection(Connection::open_in_memory().unwrap())
-                .unwrap(),
-            projects::ProjectState::from_connection(Connection::open_in_memory().unwrap()).unwrap(),
-        )
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/logout")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let response = test_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
         assert!(response.headers().contains_key("set-cookie"));
+    }
+
+    async fn authenticated_app() -> (Router, String) {
+        let pool = db::open_in_memory().await.unwrap();
+        let state = Arc::new(AppState::from_pool(pool.clone()));
+        let password = || auth::PasswordRequest {
+            password: "foundry2026".to_string(),
+            confirm: "foundry2026".to_string(),
+        };
+        let (headers, _) = state.setup(password()).await.unwrap();
+        let cookie = headers
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let app = build_app(
+            state,
+            RuntimeState::from_pool(pool.clone()),
+            environments::EnvironmentState::from_pool(pool.clone()),
+            projects::ProjectState::from_pool(pool),
+        );
+        (app, cookie)
+    }
+
+    async fn send(app: &Router, method: &str, uri: &str, cookie: &str, body: Option<&str>) -> u16 {
+        call(app, method, uri, cookie, body).await.status().as_u16()
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        cookie: &str,
+        body: Option<&str>,
+    ) -> axum::response::Response {
+        let builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("cookie", cookie);
+        let builder = if body.is_some() {
+            builder.header("content-type", "application/json")
+        } else {
+            builder
+        };
+        let request = builder
+            .body(
+                body.map(|value| Body::from(value.to_string()))
+                    .unwrap_or_else(Body::empty),
+            )
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn send_json<T: serde::de::DeserializeOwned>(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        cookie: &str,
+        body: Option<&str>,
+    ) -> (u16, T) {
+        let response = call(app, method, uri, cookie, body).await;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// Admits a node through the real HTTP flow so runtime routes that need a
+    /// known node can be exercised end to end.
+    async fn join_node(app: &Router, cookie: &str) -> identity::KeyPair {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes/tokens")
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let token: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let key = identity::KeyPair::from_bytes([9u8; 32]);
+        let payload =
+            serde_json::json!({ "token": token["token"], "node_name": "devbox" }).to_string();
+        let status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes/join")
+                    .header("content-type", "application/json")
+                    .header("x-foundry-node-key", key.public_hex())
+                    .header("x-foundry-node-signature", key.sign(payload.as_bytes()))
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 200);
+        key
+    }
+
+    async fn signed_post(
+        app: &Router,
+        uri: &str,
+        key: &identity::KeyPair,
+        body: &str,
+    ) -> (u16, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("x-foundry-node-key", key.public_hex())
+                    .header("x-foundry-node-signature", key.sign(body.as_bytes()))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn node_command_route_round_trips() {
+        let (app, cookie) = authenticated_app().await;
+        let key = join_node(&app, &cookie).await;
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/sessions",
+                &cookie,
+                Some(r#"{"title":"新会话","node_name":"devbox","agent":"opencode"}"#)
+            )
+            .await,
+            200
+        );
+        let (status, heartbeat) = signed_post(
+            &app,
+            "/api/nodes/heartbeat",
+            &key,
+            r#"{"node_name":"devbox","last_scan_epoch":0}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(heartbeat["commands"][0]["kind"], "启动会话");
+        let command_id = heartbeat["commands"][0]["id"].as_i64().unwrap();
+        let results = serde_json::json!({
+            "node_name": "devbox",
+            "results": [{ "id": command_id, "ok": true, "detail": "started" }],
+        })
+        .to_string();
+        let (status, body) = signed_post(&app, "/api/nodes/commands", &key, &results).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn environment_routes_manage_resources_and_config() {
+        let (app, cookie) = authenticated_app().await;
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments",
+                &cookie,
+                Some(r#"{"name":"main"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(&app, "GET", "/api/environments", &cookie, None).await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                "/api/environments/main",
+                &cookie,
+                Some(r#"{"name":"renamed"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments/renamed/copy",
+                &cookie,
+                Some(r#"{"name":"snapshot"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments/renamed/resources",
+                &cookie,
+                Some(r#"{"name":"db","address":"mysql://db"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                "/api/environments/renamed/resources/1",
+                &cookie,
+                Some(r#"{"name":"db2","address":"mysql://db2","fd_sensitive":true}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments/renamed/resources/1/grant",
+                &cookie,
+                Some(r#"{"task_id":"42"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "GET",
+                "/api/environments/renamed/resources/1/access?task=42",
+                &cookie,
+                None
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "DELETE",
+                "/api/environments/renamed/resources/1",
+                &cookie,
+                None
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "DELETE",
+                "/api/environments/renamed/resources/1",
+                &cookie,
+                None
+            )
+            .await,
+            400
+        );
+        assert_eq!(
+            send(
+                &app,
+                "DELETE",
+                "/api/environments/missing/resources/1",
+                &cookie,
+                None
+            )
+            .await,
+            400
+        );
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                "/api/environments/renamed/agent-config",
+                &cookie,
+                Some(
+                    r#"{"providers":[{"name":"openai","value":"x","secret":false}],"skills":[],"rules":[],"context":[]}"#
+                )
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments/renamed/copy-config",
+                &cookie,
+                Some(r#"{"source":"snapshot"}"#)
+            )
+            .await,
+            200
+        );
+        join_node(&app, &cookie).await;
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments/renamed/sync",
+                &cookie,
+                None
+            )
+            .await,
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn project_routes_create_rename_and_archive() {
+        let (app, cookie) = authenticated_app().await;
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments",
+                &cookie,
+                Some(r#"{"name":"main"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(send(&app, "GET", "/api/projects", &cookie, None).await, 200);
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/projects",
+                &cookie,
+                Some(r#"{"name":"alpha","environment":"main"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                "/api/projects/alpha",
+                &cookie,
+                Some(r#"{"name":"beta"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                "/api/projects/beta",
+                &cookie,
+                Some(r#"{"name":"beta"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                "/api/projects/beta/archive",
+                &cookie,
+                Some(r#"{"archived":true}"#)
+            )
+            .await,
+            200
+        );
+        let (status, task): (u16, projects::ProjectTask) = send_json(
+            &app,
+            "POST",
+            "/api/projects/beta/tasks",
+            &cookie,
+            Some(r#"{"title":"新任务","meta":"约束","acceptance":"验收"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(task.fd_acceptance, "验收");
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/projects/beta/tasks/%231/action",
+                &cookie,
+                Some(r#"{"action":"合入"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/projects/missing/tasks/%231/action",
+                &cookie,
+                Some(r#"{"action":"合入"}"#)
+            )
+            .await,
+            400
+        );
+    }
+
+    #[tokio::test]
+    async fn node_token_routes_list_and_create() {
+        let (app, cookie) = authenticated_app().await;
+        assert_eq!(
+            send(&app, "GET", "/api/nodes/tokens", &cookie, None).await,
+            200
+        );
+        assert_eq!(
+            send(&app, "POST", "/api/nodes/tokens", &cookie, None).await,
+            200
+        );
     }
 
     #[test]
