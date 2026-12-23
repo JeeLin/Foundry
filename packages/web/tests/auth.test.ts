@@ -25,6 +25,22 @@ describe('auth scenes', () => {
     expect(wrapper.find('[data-scene="login"] .message').exists()).toBe(false)
   })
 
+  it('toggles password visibility on setup and login', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
+    const setup = mount(App)
+    await flushPromises()
+    expect(setup.get('[data-test="setup-password"]').attributes('type')).toBe('password')
+    await setup.get('[data-test="setup-password-toggle"]').trigger('click')
+    expect(setup.get('[data-test="setup-password"]').attributes('type')).toBe('text')
+
+    vi.stubGlobal('fetch', vi.fn(async () => response({}, false)))
+    const login = mount(App)
+    await flushPromises()
+    expect(login.get('[data-test="login-password"]').attributes('type')).toBe('password')
+    await login.get('[data-test="login-password-toggle"]').trigger('click')
+    expect(login.get('[data-test="login-password"]').attributes('type')).toBe('text')
+  })
+
   it('shows validation errors during setup', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
     const wrapper = mount(App)
@@ -48,10 +64,38 @@ describe('auth scenes', () => {
     }))
     const wrapper = mount(App)
     await flushPromises()
+    expect(wrapper.text()).not.toContain('单用户自托管')
+    expect(wrapper.text()).not.toContain('未设置密码时会自动进入首次启动引导')
     await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
     await wrapper.get('[data-test="login-submit"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
+  })
+
+  it('submits the login form with enter', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      calls.push(url)
+      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
+      return response({ ok: true })
+    }))
+    const typed = mount(App)
+    await flushPromises()
+    await typed.get('[data-test="login-password"]').setValue('foundry2026')
+    // A browser turns Enter in the field into one submit event; the keyup
+    // itself must not submit a second time.
+    await typed.get('[data-test="login-password"]').trigger('keyup.enter')
+    await typed.get('form.auth-form').trigger('submit')
+    await flushPromises()
+    expect(calls.filter((url) => url === '/api/auth/login')).toHaveLength(1)
+    expect(typed.find('[data-test="view-workspace"]').exists()).toBe(true)
+
+    const submitted = mount(App)
+    await flushPromises()
+    await submitted.get('[data-test="login-password"]').setValue('foundry2026')
+    await submitted.get('form.auth-form').trigger('submit')
+    await flushPromises()
+    expect(submitted.find('[data-test="view-workspace"]').exists()).toBe(true)
   })
 
   it('shows login failure message', async () => {

@@ -48,6 +48,7 @@ describe('App shell', () => {
     await flushPromises()
     await wrapper.get('[data-test="open-drawer"]').trigger('click')
     expect(wrapper.find('[data-test="drawer-scrim"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="view-task"]').exists()).toBe(false)
     await wrapper.get('[data-test="drawer-scrim"]').trigger('click')
     expect(wrapper.find('[data-test="drawer-scrim"]').exists()).toBe(false)
     await wrapper.get('[data-test="open-drawer"]').trigger('click')
@@ -71,7 +72,26 @@ describe('App shell', () => {
     await wrapper.get('[data-test="rail-more"]').trigger('click')
     await wrapper.get('[data-test="more-logout"]').trigger('click')
     await wrapper.get('[data-test="logout-submit"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-scene="login"]').exists()).toBe(true)
+  })
+
+  it('keeps the session and reports the error when logout fails', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+      if (url === '/api/auth/logout') {
+        return new Response(JSON.stringify({ error: 'boom' }), { status: 500, headers: { 'content-type': 'application/json' } })
+      }
+      return json({ ok: true })
+    }))
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-test="rail-more"]').trigger('click')
+    await wrapper.get('[data-test="more-logout"]').trigger('click')
+    await wrapper.get('[data-test="logout-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-scene="login"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('boom')
   })
 
   it('covers command palette filtering and direct shortcut navigation', async () => {
@@ -81,11 +101,13 @@ describe('App shell', () => {
     await wrapper.get('[data-test="command-input"]').setValue('工作')
     expect(wrapper.find('[data-test="command-workspace"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="command-projects"]').exists()).toBe(false)
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g p' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p' }))
     await flushPromises()
     expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x' }))
     await flushPromises()
+    expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
   })
 
   it('handles keyboard shortcuts and ignores typing context', async () => {

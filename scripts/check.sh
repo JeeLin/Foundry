@@ -80,6 +80,13 @@ check_c2() {
         }
         return d
       }
+      # A cfg(test) item is complete once its code ends a statement or a block.
+      function item_done(line, a) {
+        a = line
+        gsub(/\"([^\"\\]|\\.)*\"/, "", a)
+        sub(/\/\/.*/, "", a)
+        return a ~ /;[[:space:]]*$/ || a ~ /}[[:space:]]*$/
+      }
       BEGIN { skip_depth = 0; skip_pending = 0 }
       {
         if (skip_depth > 0) {
@@ -88,16 +95,18 @@ check_c2() {
           next
         }
         if (skip_pending) {
-          skip_depth += code_braces($0)
-          if (skip_depth > 0) skip_pending = 0
-          else if (skip_depth < 0) skip_depth = 0
+          d = code_braces($0)
+          if (d > 0) { skip_depth = d; skip_pending = 0 }
+          else if (d < 0) skip_pending = 0
+          else if (item_done($0)) skip_pending = 0
           next
         }
         if ($0 ~ /^[[:space:]]*#\[cfg\(test\)\]/) {
           rest = $0
           sub(/^[[:space:]]*#\[cfg\(test\)\]/, "", rest)
-          skip_depth = code_braces(rest)
-          if (skip_depth <= 0) { skip_depth = 0; skip_pending = 1 }
+          d = code_braces(rest)
+          if (d > 0) skip_depth = d
+          else if (!item_done(rest)) skip_pending = 1
           next
         }
         if ($0 ~ /^[[:space:]]*mod[[:space:]]+tests[[:space:]]*;/) next

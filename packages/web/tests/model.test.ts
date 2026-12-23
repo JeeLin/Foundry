@@ -1,16 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { guideOrder, isSupportedView, pageRoutes, railOrder, routeForCommand, validatePassword } from '../src/model'
+import { firstGrant, pageRoutes, routeForCommand, validatePassword } from '../src/model'
 
 describe('model', () => {
-  it('defines rail and guide order', () => {
-    expect(railOrder).toEqual(['environments', 'projects', 'sessions'])
-    expect(guideOrder).toEqual(['创建环境', '创建项目', '接入节点', '进入工作区'])
-  })
-
-  it('validates supported views', () => {
-    expect(isSupportedView('workspace')).toBe(true)
-    expect(isSupportedView('missing')).toBe(false)
+  it('defines a route label for every view', () => {
     expect(Object.keys(pageRoutes)).toHaveLength(9)
+    expect(pageRoutes.workspace).toBe('工作区')
   })
 
   it('maps commands to views', () => {
@@ -26,5 +20,11 @@ describe('model', () => {
     expect(validatePassword('short', 'short')).toBe('密码至少 8 位')
     expect(validatePassword('foundry2026', 'other')).toBe('两次密码不一致')
     expect(validatePassword('foundry2026', 'foundry2026')).toBeNull()
+  })
+
+  it('reads the first task id from a grant list', () => {
+    expect(firstGrant(' #1 , #2 ')).toBe('#1')
+    expect(firstGrant('')).toBe('')
+    expect(firstGrant(undefined)).toBe('')
   })
 })

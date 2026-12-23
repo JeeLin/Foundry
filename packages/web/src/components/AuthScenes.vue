@@ -6,16 +6,24 @@ const { scene, password, confirm, setupStep, message, passwordVisible, submitLog
 
 <template>
   <section v-if="scene === 'auth'" class="auth-shell" data-scene="login">
-    <div class="auth-card">
-      <div class="brand-line"><span class="mark">F</span> FOUNDRY</div>
-      <h1>登录 Foundry</h1>
-      <label>管理密码</label>
-      <div class="field-with-toggle">
-        <input v-model="password" :type="passwordVisible.login ? 'text' : 'password'" data-test="login-password" placeholder="密码" autocomplete="current-password" />
-        <button type="button" class="eye" :aria-label="passwordVisible.login ? '隐藏密码' : '显示密码'" data-test="login-password-toggle" @click="passwordVisible.login = !passwordVisible.login">{{ passwordVisible.login ? '隐藏' : '显示' }}</button>
+    <div class="auth-card auth-card-login">
+      <div class="auth-brand"><span class="auth-mark">F</span><span class="auth-wordmark">FOUNDRY</span></div>
+      <div class="auth-heading">
+        <h1>登录 Foundry</h1>
+        <span class="auth-cursor" aria-hidden="true"></span>
       </div>
-      <button class="primary" data-test="login-submit" @click="submitLogin">登录</button>
-      <p v-if="message" class="message">{{ message }}</p>
+      <form class="auth-form" @submit.prevent="submitLogin">
+        <label for="login-password">管理密码</label>
+        <div class="field-with-toggle auth-field">
+          <input id="login-password" v-model="password" :type="passwordVisible.login ? 'text' : 'password'" data-test="login-password" placeholder="输入管理密码" autocomplete="current-password" />
+          <button type="button" class="eye" :aria-label="passwordVisible.login ? '隐藏密码' : '显示密码'" data-test="login-password-toggle" @click="passwordVisible.login = !passwordVisible.login">
+            <svg v-if="passwordVisible.login" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18" /><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8" /><path d="M9.4 5.3A9.7 9.7 0 0 1 12 5c5 0 9 4.5 9 7 0 1-.6 2.2-1.7 3.4M6.2 6.6C4.2 8 3 9.9 3 12c0 2.5 4 7 9 7 1.4 0 2.7-.4 3.9-1" /></svg>
+            <svg v-else viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12c0-2.5 4-7 9-7s9 4.5 9 7-4 7-9 7-9-4.5-9-7z" /><circle cx="12" cy="12" r="2.6" /></svg>
+          </button>
+        </div>
+        <button class="primary auth-submit" type="button" data-test="login-submit" @click="submitLogin"><span>登录</span><span class="auth-enter"><kbd>Enter</kbd><span class="arrow">→</span></span></button>
+      </form>
+      <p v-if="message" class="auth-error">{{ message }}</p>
     </div>
   </section>
 

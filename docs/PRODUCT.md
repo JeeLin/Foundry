@@ -286,7 +286,7 @@ Agent 会话界面：
 - `[x]` 手机端取消底部导航；左侧抽屉通过按钮点击打开，不做左拉手势（W3 已确认）。
 - `[x]` Logo 方案 C：环境容器 + 节点轨道 + F；替换原型 mark，补 favicon。
 - `[待规划]` 手机端 E2E 流程与截图。
-- `[已规划]` PC / 手机端生产页面逐场景与最终原型对齐：布局、间距、颜色、字体、组件状态与关键交互按 `docs/design-prototype-final/index.html` 和 `README.md` 核对；原型专属顶部 `proto-bar` 不进入生产。
+- `[x]` PC / 手机端生产页面逐场景与最终原型对齐：布局、间距、颜色、字体、组件状态与关键交互按 `docs/design-prototype-final/index.html` 和 `README.md` 核对；原型专属顶部 `proto-bar` 不进入生产。
 
 ### 4.9 桌面端操作页面
 

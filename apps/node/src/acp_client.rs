@@ -1,6 +1,7 @@
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
 use protocol::{
-    DEFAULT_INITIALIZE_TIMEOUT_MS, INITIALIZE, PROTOCOL_VERSION, SESSION_LIST, SESSION_RESUME,
+    DEFAULT_INITIALIZE_TIMEOUT_MS, INITIALIZE, PROTOCOL_VERSION, SESSION_LIST, SESSION_NEW,
+    SESSION_RESUME,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -12,6 +13,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// How many agent output lines may wait for the request loop. A bounded queue
+/// keeps a chatty agent from growing node memory without limit; a full queue
+/// blocks the reader thread, which in turn backpressures the agent's stdout.
+const OUTPUT_QUEUE_LINES: usize = 256;
+
+/// How long Drop waits for the reader thread before giving up on it. A child
+/// process spawned by the agent can inherit its stdout pipe and keep it open
+/// long after the agent itself exited, so the join must not be unbounded.
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn output_queue() -> (mpsc::SyncSender<String>, mpsc::Receiver<String>) {
+    mpsc::sync_channel(OUTPUT_QUEUE_LINES)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RpcRequest {
@@ -49,6 +64,29 @@ pub struct RpcError {
     pub message: String,
 }
 
+/// Forwards agent output lines to the request loop. A read error is sent as a
+/// `!`-prefixed line so the waiting request can surface it; the loop stops once
+/// the receiver is gone or the stream ends.
+fn pump(mut reader: impl BufRead, sender: mpsc::SyncSender<String>) {
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                if sender.send(format!("!{error}")).is_err() {
+                    return;
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// One ACP agent process with a persistent stdout reader. Keeping the reader
 /// alive for the whole process is what allows more than one request per agent:
 /// taking `ChildStdout` per request loses it after the first call.
@@ -82,29 +120,9 @@ impl AcpProcess {
         };
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
-        let (sender, lines) = mpsc::channel();
-        let reader = stdout.map(|stdout| {
-            thread::spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => return,
-                        Ok(_) => {
-                            if sender.send(line).is_err() {
-                                return;
-                            }
-                        }
-                        Err(error) => {
-                            if sender.send(format!("!{error}")).is_err() {
-                                return;
-                            }
-                            return;
-                        }
-                    }
-                }
-            })
-        });
+        let (sender, lines) = output_queue();
+        let reader =
+            stdout.map(|stdout| thread::spawn(move || pump(BufReader::new(stdout), sender)));
         Ok(Self {
             child,
             stdin,
@@ -127,7 +145,6 @@ impl AcpProcess {
             Duration::from_millis(DEFAULT_INITIALIZE_TIMEOUT_MS),
         )?;
         let response: RpcResponse = serde_json::from_value(value)?;
-        self.initialized = response.error.is_none();
         if response.error.is_some() {
             return Ok(response);
         }
@@ -140,7 +157,16 @@ impl AcpProcess {
         if version != PROTOCOL_VERSION {
             return Err(format!("unsupported ACP protocol version {version}").into());
         }
+        // Only a handshake that passed the version check counts as done, so a
+        // rejected version is retried instead of being skipped later.
+        self.initialized = true;
         Ok(response)
+    }
+
+    /// Whether the agent process already exited. The owner uses this to drop
+    /// dead sessions instead of keeping their process handles forever.
+    pub fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
     fn ensure_initialized(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -169,6 +195,16 @@ impl AcpProcess {
         Ok(serde_json::from_value(sessions)?)
     }
 
+    pub fn session_new(&mut self, cwd: &str) -> Result<RpcResponse, Box<dyn std::error::Error>> {
+        self.ensure_initialized()?;
+        let request = RpcRequest::new(
+            SESSION_NEW,
+            Some(serde_json::json!({ "cwd": cwd, "mcpServers": [] })),
+        );
+        let value = self.request(&request, Duration::from_secs(5))?;
+        Ok(serde_json::from_value(value)?)
+    }
+
     pub fn session_resume(
         &mut self,
         session_id: &str,
@@ -195,9 +231,6 @@ impl AcpProcess {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("agent response timed out".into());
-            }
             let line = match self.lines.recv_timeout(remaining) {
                 Ok(line) => line,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -228,14 +261,22 @@ impl Drop for AcpProcess {
     fn drop(&mut self) {
         drop(self.stdin.take());
         if let Err(error) = self.child.kill() {
-            eprintln!("acp: failed to stop agent process: {error}");
+            tracing::error!(%error, "acp: failed to stop agent process");
         }
         if let Err(error) = self.child.wait() {
-            eprintln!("acp: failed to reap agent process: {error}");
+            tracing::error!(%error, "acp: failed to reap agent process");
         }
         if let Some(reader) = self.reader.take() {
-            if reader.join().is_err() {
-                eprintln!("acp: agent output reader panicked");
+            let deadline = Instant::now() + READER_JOIN_TIMEOUT;
+            while !reader.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !reader.is_finished() {
+                // The reader is still blocked on a pipe held open by a
+                // grandchild; detaching the thread is better than hanging exit.
+                tracing::warn!("acp: agent output reader did not stop in time");
+            } else if reader.join().is_err() {
+                tracing::error!("acp: agent output reader panicked");
             }
         }
     }
@@ -259,33 +300,26 @@ fn probe(id: &str, name: &str, status: &str, node: &str, reason: Option<String>)
     }
 }
 
-pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str) -> EntryScan {
-    let Some(bin) = bin else {
-        return EntryScan {
-            probe: probe(
-                &entry.id,
-                &entry.name,
-                "没找到",
-                node,
-                Some("binary not found".to_string()),
-            ),
-            sessions: Vec::new(),
-            error: None,
-        };
-    };
-    if !bin.is_file() {
-        return EntryScan {
-            probe: probe(
-                &entry.id,
-                &entry.name,
-                "没找到",
-                node,
-                Some("binary not found".to_string()),
-            ),
-            sessions: Vec::new(),
-            error: None,
-        };
+/// EntryScan for an entry that cannot run: no binary path, or a path that is
+/// not a file. Both cases show the same "没找到" verdict to the user.
+fn not_found(entry: &RegistryEntry, node: &str) -> EntryScan {
+    EntryScan {
+        probe: probe(
+            &entry.id,
+            &entry.name,
+            "没找到",
+            node,
+            Some("binary not found".to_string()),
+        ),
+        sessions: Vec::new(),
+        error: None,
     }
+}
+
+pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str) -> EntryScan {
+    let Some(bin) = bin.filter(|bin| bin.is_file()) else {
+        return not_found(entry, node);
+    };
     let mut process = match AcpProcess::start(bin) {
         Ok(process) => process,
         Err(error) => {
@@ -345,14 +379,6 @@ pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str) -> Entr
             error: None,
         },
     }
-}
-
-pub fn resume_session(
-    bin: &Path,
-    session_id: &str,
-) -> Result<RpcResponse, Box<dyn std::error::Error>> {
-    let mut process = AcpProcess::start(bin)?;
-    process.session_resume(session_id)
 }
 
 #[cfg(test)]
@@ -556,8 +582,218 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         let path = looping_agent(&format!(
             "{INIT_OK}\n    *'\"session/resume\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\" ;;"
         ));
-        let response = resume_session(&path, "s1").unwrap();
+        let mut process = AcpProcess::start(&path).unwrap();
+        let response = process.session_resume("s1").unwrap();
         assert!(response.result.is_some());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Endless agent output: counts every line handed to the pump.
+    struct CountingReader {
+        remaining: usize,
+        reads: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl std::io::Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            self.remaining -= 1;
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            buffer[..2].copy_from_slice(b"x\n");
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn pump_blocks_on_a_full_output_queue_instead_of_growing() {
+        let total = OUTPUT_QUEUE_LINES * 4;
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            remaining: total,
+            reads: reads.clone(),
+        };
+        let (sender, receiver) = output_queue();
+        let pump_thread = thread::spawn(move || pump(std::io::BufReader::new(reader), sender));
+        // A bounded queue makes the pump stall while holding one queue's
+        // worth of lines; an unbounded one would swallow the whole source.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while reads.load(Ordering::SeqCst) < total && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), OUTPUT_QUEUE_LINES + 1);
+        assert!(!pump_thread.is_finished());
+        // Making room lets the waiting line through.
+        for _ in 0..OUTPUT_QUEUE_LINES {
+            receiver.recv().unwrap();
+        }
+        assert_eq!(receiver.recv().unwrap(), "x\n");
+        // Drain the rest so the source runs out and the pump sees end of file.
+        while receiver.recv().is_ok() {}
+        pump_thread.join().unwrap();
+    }
+
+    #[test]
+    fn drop_does_not_wait_for_a_pipe_held_by_a_grandchild() {
+        // The background sleep inherits the agent's stdout pipe and outlives
+        // it; the printed line proves the grandchild is running.
+        let path = script("#!/bin/sh\nsleep 10 &\necho started\nexit 0\n");
+        let process = AcpProcess::start(&path).unwrap();
+        let line = process
+            .lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the agent never started its grandchild");
+        assert_eq!(line.trim(), "started");
+        let started = Instant::now();
+        drop(process);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "drop waited {:?} for the reader",
+            started.elapsed()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejected_protocol_version_does_not_count_as_initialized() {
+        static COUNTER_ID: AtomicUsize = AtomicUsize::new(0);
+        let counter = std::env::temp_dir().join(format!(
+            "foundry-acp-init-count-{}-{}",
+            std::process::id(),
+            COUNTER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = looping_agent(&format!(
+            r#"    *'"initialize"'*)
+      count=$(cat "{counter}" 2>/dev/null || echo 0)
+      count=$((count + 1))
+      echo "$count" > "{counter}"
+      if [ "$count" -eq 1 ]; then
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":99}}}}"
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}"
+      fi ;;
+    *'"session/list"'*)
+      count=$(cat "{counter}" 2>/dev/null || echo 0)
+      if [ "$count" -ge 2 ]; then
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessions\":[]}}}}"
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-1,\"message\":\"handshake skipped\"}}}}"
+      fi ;;"#,
+            counter = counter.display()
+        ));
+        let mut process = AcpProcess::start(&path).unwrap();
+        let error = process.session_list().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported ACP protocol version 99"));
+        // The rejected handshake must be retried, not skipped.
+        assert!(process.session_list().unwrap().is_empty());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(counter).unwrap();
+    }
+
+    #[test]
+    fn pump_forwards_lines_and_stops_at_eof_or_a_gone_receiver() {
+        let (sender, receiver) = output_queue();
+        pump(std::io::Cursor::new(b"one\ntwo\n"), sender);
+        assert_eq!(
+            receiver.into_iter().collect::<Vec<_>>(),
+            vec!["one\n", "two\n"]
+        );
+
+        let (sender, receiver) = output_queue();
+        drop(receiver);
+        pump(std::io::Cursor::new(b"one\n"), sender);
+    }
+
+    struct FailingReader;
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("broken pipe"))
+        }
+    }
+
+    #[test]
+    fn pump_reports_read_errors() {
+        let (sender, receiver) = output_queue();
+        pump(std::io::BufReader::new(FailingReader), sender);
+        assert_eq!(receiver.try_recv().unwrap(), "!broken pipe");
+
+        let (sender, receiver) = output_queue();
+        drop(receiver);
+        pump(std::io::BufReader::new(FailingReader), sender);
+    }
+
+    #[test]
+    fn session_list_reports_initialize_errors() {
+        let refusing = looping_agent(
+            r#"    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"nope\"}}" ;;"#,
+        );
+        let mut process = AcpProcess::start(&refusing).unwrap();
+        let error = process.session_list().unwrap_err();
+        assert!(error.to_string().contains("initialize failed: nope"));
+        std::fs::remove_file(refusing).unwrap();
+    }
+
+    #[test]
+    fn session_list_reports_rpc_errors() {
+        let path = looping_agent(&format!(
+            "{INIT_OK}\n    *'\"session/list\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"error\\\":{{\\\"code\\\":-1,\\\"message\\\":\\\"no list\\\"}}}}\" ;;"
+        ));
+        let mut process = AcpProcess::start(&path).unwrap();
+        let error = process.session_list().unwrap_err();
+        assert!(error.to_string().contains("session/list failed: no list"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn invalid_agent_output_is_reported() {
+        let path = script("#!/bin/sh\nread line\nprintf '\\377\\n'\n");
+        let mut process = AcpProcess::start(&path).unwrap();
+        let error = process.initialize().unwrap_err();
+        assert!(error.to_string().contains("agent output error"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_retries_while_the_executable_is_busy() {
+        let path = script("#!/bin/sh\nexit 0\n");
+        // An open writer makes exec fail with ETXTBSY until it is closed.
+        let busy = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(AcpProcess::start(&path).is_err());
+        drop(busy);
+        assert!(AcpProcess::start(&path).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_reports_a_child_reaped_outside_std() {
+        let path = script("#!/bin/sh\nexit 0\n");
+        let process = AcpProcess::start(&path).unwrap();
+        let pid = process.child.id() as libc::pid_t;
+        // Reap the shell behind std's back, as an external SIGCHLD handler
+        // would, so both the kill and the wait in Drop fail.
+        let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        assert_eq!(reaped, pid);
+        drop(process);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn drop_reports_a_panicked_reader_and_handles_a_missing_one() {
+        let path = script("#!/bin/sh\nexit 0\n");
+        let mut process = AcpProcess::start(&path).unwrap();
+        process.reader = Some(thread::spawn(|| panic!("reader panicked")));
+        drop(process);
+
+        let path = script("#!/bin/sh\nexit 0\n");
+        let mut process = AcpProcess::start(&path).unwrap();
+        drop(process.reader.take());
+        drop(process);
         std::fs::remove_file(path).unwrap();
     }
 

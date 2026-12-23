@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { injectApp } from '../app-context'
 
-const { message, toastVisible, railMenu, closeRailMenu, railMenuItems, runRailMenuAction } = injectApp()
+const { message, toastVisible, toastKind, railMenu, closeRailMenu, railMenuItems, runRailMenuAction } = injectApp()
 </script>
 
 <template>
@@ -9,5 +9,5 @@ const { message, toastVisible, railMenu, closeRailMenu, railMenuItems, runRailMe
   <div v-if="railMenu" class="ctx-menu on rail-context-menu" data-test="rail-context-menu" :style="{ left: `${railMenu.x}px`, top: `${railMenu.y}px` }" @click.stop>
     <button v-for="item in railMenuItems()" :key="item.key" :data-test="`rail-menu-${item.key}`" @click="runRailMenuAction(item.key)">{{ item.label }}</button>
   </div>
-  <div v-if="message && toastVisible" class="toast on" data-test="toast" role="status">{{ message }}</div>
+  <div v-if="message && toastVisible" class="toast on" :class="{ err: toastKind === 'error' }" data-test="toast" :role="toastKind === 'error' ? 'alert' : 'status'">{{ message }}</div>
 </template>

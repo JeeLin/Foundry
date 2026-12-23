@@ -26,16 +26,20 @@ cargo_bin="${CARGO:-cargo}"
 # Wiping this dedicated target first makes the gate deterministic while leaving
 # the normal development build cache untouched.
 cov_target="${FDHUB_COV_TARGET_DIR:-${TMPDIR:-/tmp}/foundry-llvm-cov-target}"
-case "$cov_target" in
+# Normalize first: trailing slashes and `..` must not slip past the prefix match.
+root_real="$(realpath -m -- "$root")"
+cov_target_real="$(realpath -m -- "$cov_target")"
+case "$cov_target_real" in
   "" | "/")
     echo "cov-gate FAIL: refusing to clean an empty or root coverage target" >&2
     exit 2
     ;;
 esac
-if [ "$cov_target" = "$root" ] || [ "${root#"$cov_target"/}" != "$root" ]; then
+if [ "$cov_target_real" = "$root_real" ] || [ "${root_real#"$cov_target_real"/}" != "$root_real" ]; then
   echo "cov-gate FAIL: refusing to clean coverage target that contains the repository: $cov_target" >&2
   exit 2
 fi
+cov_target="$cov_target_real"
 if [ -d "$cov_target" ]; then
   rm -rf "$cov_target"
 fi

@@ -8,28 +8,36 @@ import {
   createEnvironment as createEnvironmentApi,
   createProject as createProjectApi,
   createSession as createSessionApi,
+  createTask as createTaskApi,
   createToken as createTokenApi,
   decideTask as decideTaskApi,
   getAuthState,
   type ApiError,
+  type AuthPath,
   grantResource as grantResourceApi,
   loadRuntimeData,
   logout as logoutApi,
   postAuth,
   readAllNotifications,
+  removeResource as removeResourceApi,
+  renameProject as renameProjectApi,
   requestRegistryScan,
   resourceAccess,
   resumeSession as resumeSessionApi,
   revokeToken as revokeTokenApi,
   syncEnvironment,
+  taskAction as taskActionApi,
   updateEnvironmentConfig,
   updateResource as updateResourceApi,
   type AdmissionToken,
+  type AuditRecord,
   type Environment,
+  type Notification,
   type Project,
   type ProjectOverview,
   type ProjectTask,
   type Resource,
+  type RuntimeNode,
   type RuntimeRegistry,
   type RuntimeSession,
 } from './api'
@@ -39,6 +47,7 @@ import {
   shortcutKeys,
   formatTimestamp,
   validatePassword,
+  firstGrant,
   type ViewName,
 } from './model'
 import { appContextKey } from './app-context'
@@ -48,8 +57,8 @@ export function useAppState() {
   type Scene = 'auth' | 'setup-password' | 'guide' | 'app'
   type AuthState = { needs_setup: boolean; authenticated: boolean }
   type NoticeContext = { step: string; review: string; bugs: string; report: string; gitRef: string }
-  type Notice = { kind: string; title: string; meta: string; context: NoticeContext; taskId: string }
-  type AgentSession = { title: string; context: string; agent: string; updated: string; node: string; kind?: string }
+  type Notice = { id: number; kind: string; title: string; meta: string; read: boolean; context: NoticeContext; taskId: string }
+  type AgentSession = { title: string; context: string; agent: string; status: string; node: string; kind?: string }
   type Pane = { id: number; tabs: AgentSession[]; active: number }
 
   const scene = ref<Scene>('auth')
@@ -58,16 +67,34 @@ export function useAppState() {
   const password = ref('')
   const confirm = ref('')
   const setupStep = ref(0)
-  const message = ref('')
-  const toastVisible = ref(false)
-  watch(message, (value) => {
-    if (toastTimer) clearTimeout(toastTimer)
-    toastVisible.value = value.length > 0
-    if (value) toastTimer = setTimeout(() => { toastVisible.value = false }, 4000)
+  // The toast is keyed by a sequence number, not by the text: repeating the
+  // same message (e.g. submitting the same failing form twice) must re-show it
+  // and restart its timer.
+  const toast = reactive({ text: '', kind: 'info' as 'info' | 'error', seq: 0 })
+  const message = computed({
+    get: () => toast.text,
+    set: (value: string) => {
+      toast.text = value
+      toast.kind = 'info'
+      toast.seq += 1
+    },
   })
+  const toastKind = computed(() => toast.kind)
+  const toastVisible = ref(false)
+  watch(() => toast.seq, () => {
+    if (toastTimer) clearTimeout(toastTimer)
+    toastVisible.value = toast.text.length > 0
+    if (toast.text) toastTimer = setTimeout(() => { toastVisible.value = false }, 4000)
+  })
+  function showError(text: string): void {
+    toast.text = text
+    toast.kind = 'error'
+    toast.seq += 1
+  }
   const sqlEditor = ref("select id, title, status\nfrom tasks\nwhere status in ('running', 'failed')\norder by updated_at desc limit 20;")
   const activeSavedQuery = ref('在线任务状态')
   const drawerOpen = ref(false)
+  const railOpen = ref(false)
   const moreOpen = ref(false)
   const shortcutsOpen = ref(false)
   const renewOpen = ref(false)
@@ -77,11 +104,11 @@ export function useAppState() {
   const renewPassword = ref('')
   const contextExpanded = ref(false)
   const runtimeLoaded = ref(false)
-  const runtimeNodes = ref<Array<{ name: string; status: string; agents: Array<{ name: string; status: string }> }>>([])
+  const runtimeNodes = ref<RuntimeNode[]>([])
   const runtimeSessions = ref<RuntimeSession[]>([])
   const runtimeRegistry = ref<RuntimeRegistry[]>([])
-  const runtimeNotifications = ref<Array<{ kind: string; title: string; meta: string; read: boolean; context?: Partial<NoticeContext>; taskId?: string }>>([])
-  const runtimeAudit = ref<Array<{ id: number; object: string; action: string; source: string; result: string; at: number }>>([])
+  const runtimeNotifications = ref<Notification[]>([])
+  const runtimeAudit = ref<AuditRecord[]>([])
   const runtimeEnvironments = ref<Environment[]>([])
   const runtimeProjects = ref<Project[]>([])
   const runtimeProjectStats = ref<ProjectOverview['stats']>({ running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0 })
@@ -95,8 +122,12 @@ export function useAppState() {
   let chordKeys: string[] = []
   let chordTimer: ReturnType<typeof setTimeout> | null = null
   const runtimeTokens = ref<AdmissionToken[]>([])
-  const formData = reactive({ name: '', kind: 'Agent', agent: '自动选择', environment: '' })
-  const formTitles: Record<string, string> = { project: '新建项目', environment: '新建环境', bin: '手填 Agent bin', session: '新建 Agent 会话' }
+  const freshToken = ref('')
+  const formData = reactive({ name: '', kind: 'Agent', agent: '自动选择', environment: '', purpose: '', admission: '一次性令牌', project: '', meta: '', acceptance: '' })
+  const formTitles: Record<string, string> = { project: '新建项目', environment: '新建环境', bin: '手填 Agent bin', session: '新建 Agent 会话', task: '新建任务' }
+  const taskActionOpen = ref(false)
+  const taskActionKind = ref('')
+  const taskActionForm = reactive({ node: '', meta: '', acceptance: '' })
   const resourceForm = reactive({ name: '', address: '', fd_kind: 'SSH', fd_username: '', fd_credential_ref: '', mcp: true, mode: '只读', fd_sensitive: false, fd_task_grants: '' })
   const resourceKinds = ['SSH', 'SQL', 'MySQL', 'Redis', 'S3', 'Files']
   const editingResource = ref<{ environment: string; id: number } | null>(null)
@@ -117,6 +148,11 @@ export function useAppState() {
   const actionNote = ref('')
   const actionOpen = ref(false)
   const archiveConfirmOpen = ref(false)
+  const archiveTarget = ref<Project | null>(null)
+  const actionKind = ref('')
+  const actionInput = ref('')
+  const pendingResource = ref<{ environment: string; resource: Resource } | null>(null)
+  const pendingProject = ref<Project | null>(null)
   const configGroups = [
     { key: 'providers' as const, mark: 'M', title: '模型提供商' },
     { key: 'skills' as const, mark: 'S', title: 'Skills 技能' },
@@ -131,12 +167,16 @@ export function useAppState() {
   const panes = ref<Pane[]>([{ id: paneSeq, tabs: [], active: 0 }])
   const activePaneId = ref(paneSeq)
   const selectedEnvironmentName = ref('')
+  // The project the user drilled into from the rail; empty means the all-projects view.
+  const selectedProjectName = ref('')
 
   const noticeList = computed<Notice[]>(() => {
     const source = runtimeNotifications.value.map((item) => ({
+      id: item.id,
       kind: item.kind,
       title: item.title,
       meta: item.meta,
+      read: item.read,
       context: item.context ?? {},
       taskId: item.taskId ?? '',
     }))
@@ -163,7 +203,9 @@ export function useAppState() {
   }
 
   async function decideTask(taskId: string, title: string, decision: string): Promise<void> {
-    const projectName = runtimeProjects.value[0]?.name ?? ''
+    // The task's own project owns the decision; only legacy tasks without one
+    // fall back to the first project.
+    const projectName = tasks.value.find((task) => task.id === taskId)?.project || runtimeProjects.value[0]?.name || ''
     if (!projectName) {
       message.value = '请先创建项目'
       return
@@ -186,7 +228,7 @@ export function useAppState() {
       .map(([name, label]) => ({ key: name, main: `跳到 ${label}`, sub: '', keyHint: '' }))
     const taskRows = tasks.value
       .filter((task) => `${task.id} ${task.title} ${task.status}`.toLowerCase().includes(query))
-      .map((task) => ({ key: `task-${task.id.replace('#', '')}`, main: `任务 ${task.id} · ${task.title}`, sub: `Foundry Core · ${task.status}`, keyHint: '打开' }))
+      .map((task) => ({ key: `task-${task.id.replace('#', '')}`, main: `任务 ${task.id} · ${task.title}`, sub: `${task.project || '未归属项目'} · ${task.status}`, keyHint: '打开' }))
     return views.concat(query ? taskRows : [])
   })
 
@@ -242,19 +284,19 @@ export function useAppState() {
         if (data.projects.stats && typeof data.projects.stats === 'object') runtimeProjectStats.value = data.projects.stats
         if (Array.isArray(data.projects.tasks)) runtimeTasks.value = data.projects.tasks
       }
-      if (Array.isArray(data.sessions)) runtimeSessions.value = data.sessions
       if (Array.isArray(data.sessions)) {
+        runtimeSessions.value = data.sessions
         sessions.value = data.sessions.map((item) => ({
           title: item.title,
           context: item.cwd || 'ACP 会话',
           agent: item.fd_agent || '自动选择',
-          updated: item.fd_status || '未知',
+          status: item.fd_status || '未知',
           node: item.fd_node || '未知节点',
         }))
       }
       runtimeLoaded.value = true
     } catch (error) {
-      message.value = errorMessage(error, '无法读取运行时数据')
+      showError(errorMessage(error, '无法读取运行时数据'))
     }
   }
 
@@ -265,7 +307,7 @@ export function useAppState() {
     return typeof candidate.status === 'number' && detail ? detail : fallback
   }
 
-  async function callAuth(path: '/api/auth/login' | '/api/auth/setup' | '/api/auth/renew', value: string, confirmValue = ''): Promise<boolean> {
+  async function callAuth(path: AuthPath, value: string, confirmValue = ''): Promise<boolean> {
     try {
       await postAuth(path, value, confirmValue)
       return true
@@ -369,8 +411,10 @@ export function useAppState() {
     closeSessionMenu()
     closePaneMenu()
     closeRailMenu()
-    view.value = value
-    drawerOpen.value = false
+    // The task detail is a drawer over the page, never a page of its own.
+    view.value = value === 'task' ? 'projects' : value
+    drawerOpen.value = value === 'task' && activeTask.value !== null
+    railOpen.value = false
     moreOpen.value = false
     commandOpen.value = false
     activeForm.value = ''
@@ -382,6 +426,11 @@ export function useAppState() {
     formData.kind = 'Agent'
     formData.agent = '自动选择'
     formData.environment = ''
+    formData.purpose = ''
+    formData.admission = '一次性令牌'
+    formData.project = selectedProjectName.value || runtimeProjects.value[0]?.name || ''
+    formData.meta = ''
+    formData.acceptance = ''
     editingResource.value = null
     resourceForm.name = ''
     resourceForm.address = ''
@@ -413,7 +462,76 @@ export function useAppState() {
 
   function openTask(task: ProjectTask): void {
     activeTask.value = task
-    show('task')
+    drawerOpen.value = true
+  }
+
+  function closeTask(): void {
+    drawerOpen.value = false
+    taskActionOpen.value = false
+  }
+
+  function openTaskAction(kind: string): void {
+    if (!activeTask.value) return
+    taskActionKind.value = kind
+    taskActionForm.node = ''
+    taskActionForm.meta = activeTask.value.meta
+    taskActionForm.acceptance = activeTask.value.fd_acceptance ?? ''
+    taskActionOpen.value = true
+  }
+
+  async function applyTaskAction(
+    kind: string,
+    values: { node?: string; meta?: string; acceptance?: string } = {},
+  ): Promise<void> {
+    const task = activeTask.value
+    if (!task) return
+    // Actions go to the task's own project, never to whichever project happens
+    // to be first in the list.
+    const projectName = task.project || runtimeProjects.value[0]?.name || ''
+    if (!projectName) {
+      message.value = '请先创建项目'
+      return
+    }
+    const result = await callApi(() => taskActionApi(projectName, task.id, kind, values))
+    if (!result) return
+    activeTask.value = result
+    taskActionOpen.value = false
+    message.value = `任务 ${task.id}：${kind}`
+    await loadRuntime()
+  }
+
+  async function submitTaskAction(): Promise<void> {
+    if (taskActionKind.value === '换节点重派') {
+      if (!taskActionForm.node.trim()) {
+        message.value = '请填写节点'
+        return
+      }
+      await applyTaskAction('换节点重派', { node: taskActionForm.node.trim() })
+      return
+    }
+    await applyTaskAction('改任务再跑', { meta: taskActionForm.meta, acceptance: taskActionForm.acceptance })
+  }
+
+  /// Task ids are tokens like `#42`: match them only on token boundaries so
+  /// `#42` does not claim a session titled `讨论 #421`.
+  function mentionsTask(title: string, id: string): boolean {
+    return title.split(/[^#\w]+/).includes(id)
+  }
+
+  /// The execution site of a task is its agent session; when none is known the
+  /// workspace is still the honest landing place, with a note saying so.
+  function openTaskSite(): void {
+    const task = activeTask.value
+    if (!task) return
+    const session = sessions.value.find(
+      (item) => item.title === task.title || mentionsTask(item.title, task.id),
+    )
+    if (session) {
+      openSession(session)
+      return
+    }
+    show('workspace')
+    message.value = `任务 ${task.id} 暂无会话记录，已打开工作区`
   }
 
   function closeForm(): void {
@@ -424,9 +542,27 @@ export function useAppState() {
     return environments.value.find((item) => item.name === selectedEnvironmentName.value) ?? environments.value[0]
   }
 
+  /// An environment is reachable while at least one of its nodes is online;
+  /// the Hub environment itself carries no status field.
+  function environmentOnline(environment: Environment): boolean {
+    return (environment.nodes || []).some((name) =>
+      runtimeNodes.value.some((node) => node.name === name && node.status === '在线'),
+    )
+  }
+
   function selectEnvironment(name: string): void {
     selectedEnvironmentName.value = name
     show('environments')
+  }
+
+  function openProject(name: string): void {
+    selectedProjectName.value = name
+    show('projects')
+  }
+
+  function openProjects(): void {
+    selectedProjectName.value = ''
+    show('projects')
   }
 
   const setupSteps = computed(() => {
@@ -448,7 +584,7 @@ export function useAppState() {
     try {
       return await call()
     } catch (error) {
-      message.value = `操作失败：${errorMessage(error, '未知错误')}`
+      showError(`操作失败：${errorMessage(error, '未知错误')}`)
       return null
     }
   }
@@ -487,17 +623,23 @@ export function useAppState() {
       return
     }
     if (activeForm.value === 'environment') {
-      const result = await callApi(() => createEnvironmentApi(name))
-      if (!result) return
-      syncRuntimeEnvironment(result)
-      closeForm()
-      message.value = `已创建环境：${name}`
+      try {
+        const result = await createEnvironmentApi(name, formData.purpose.trim(), formData.admission)
+        syncRuntimeEnvironment(result)
+        closeForm()
+        message.value = `已创建环境：${name}`
+      } catch (error) {
+        showError(`操作失败：${errorMessage(error, '未知错误')}`)
+        // The Hub may already hold this environment (created elsewhere); reload
+        // so the one the error is about becomes visible instead of staying hidden.
+        await loadRuntime()
+      }
       return
     }
     if (activeForm.value === 'resource') {
-      const environment = formData.environment
-        ? environments.value.find((item) => item.name === formData.environment)
-        : currentEnvironment()
+      // Resources belong to the environment the user is working in; the form is
+      // only opened from that environment, so it never asks them to pick again.
+      const environment = currentEnvironment()
       if (!environment) {
         message.value = '请先创建环境'
         return
@@ -509,6 +651,22 @@ export function useAppState() {
       await loadRuntime()
       closeForm()
       message.value = `${editingResource.value ? '已更新' : '已创建'}：${name}`
+      return
+    }
+    if (activeForm.value === 'task') {
+      const projectName = formData.project || runtimeProjects.value[0]?.name || ''
+      if (!projectName) {
+        message.value = '请先创建项目'
+        return
+      }
+      const result = await callApi(() => createTaskApi(projectName, name, formData.meta.trim(), formData.acceptance.trim()))
+      if (!result) return
+      await loadRuntime()
+      const task = result as ProjectTask
+      activeTask.value = task
+      closeForm()
+      drawerOpen.value = true
+      message.value = `已创建任务：${task.id}`
       return
     }
     if (activeForm.value === 'session' || activeForm.value === 'tab') {
@@ -527,16 +685,21 @@ export function useAppState() {
         title: name,
         context: environment,
         agent: formData.kind === 'Agent' ? formData.agent : formData.kind,
-        updated: '刚刚',
+        status: '已打开',
         node: nodeName || '本机',
         kind: formData.kind,
       }
       activePane.value.tabs.push(session)
       activePane.value.active = activePane.value.tabs.length - 1
-      message.value = activeForm.value === 'session' ? `已创建：${name} · ${environment}` : `已打开标签：${name}`
+      message.value = activeForm.value === 'session' ? `已提交：${name} · ${environment}` : `已打开标签：${name}`
       closeForm()
       return
     }
+  }
+
+  async function submitFormAndOpen(): Promise<void> {
+    await submitForm()
+    if (!activeForm.value) show('workspace')
   }
 
   async function scanRegistry(): Promise<void> {
@@ -546,16 +709,22 @@ export function useAppState() {
   }
 
   function runReadOnlySql(sql: string): string {
-    const normalized = sql.trim().replace(/;\s*$/, '')
-    if (!normalized) return '没有可运行的查询'
-    if (normalized.includes(';')) return '只读查询：仅允许 SELECT / SHOW / EXPLAIN；多语句与写操作被拒绝'
-    const firstWord = normalized.split(/\s+/)[0]?.toUpperCase() ?? ''
-    if (!['SELECT', 'SHOW', 'EXPLAIN'].includes(firstWord)) return '只读查询：仅允许 SELECT / SHOW / EXPLAIN；DELETE / UPDATE / DROP 等写操作被拒绝'
-    return `只读查询已执行：${normalized.slice(0, 60)}`
+    if (!sql.trim()) return '没有可运行的查询'
+    // No SQL resource MCP is connected in this prototype, so the run button
+    // states the read-only guard instead of pretending the query executed.
+    return '只读查询：仅允许 SELECT / SHOW / EXPLAIN；DELETE / UPDATE / DROP 等多语句与写操作被拒绝'
   }
 
   function sendSshKey(key: string): void {
     message.value = `已发送按键：${key}`
+  }
+
+  function openAction(kind: string, title: string, note: string, input = ''): void {
+    actionKind.value = kind
+    actionTitle.value = title
+    actionNote.value = note
+    actionInput.value = input
+    actionOpen.value = true
   }
 
   function closeAction(): void {
@@ -563,8 +732,53 @@ export function useAppState() {
   }
 
   function submitAction(): void {
-    if (actionTitle.value === '复制当前环境') void copyEnvironment()
-    else if (actionTitle.value === '从其他环境复制配置') void copyConfig(copyTarget.value)
+    if (actionKind.value === 'copy-environment') void copyEnvironment()
+    else if (actionKind.value === 'copy-config') void copyConfig(copyTarget.value)
+    else if (actionKind.value === 'remove-resource') void removePendingResource()
+    else if (actionKind.value === 'rename-project') void renamePendingProject()
+    else if (actionKind.value === 'grant-resource') void grantPendingResource()
+    // Information dialogs have nothing to submit; OK closes them.
+    else actionOpen.value = false
+  }
+
+  async function grantPendingResource(): Promise<void> {
+    const pending = pendingResource.value
+    if (!pending) return
+    const taskId = actionInput.value.trim()
+    if (!taskId) {
+      message.value = '请输入任务 ID'
+      return
+    }
+    const result = await callApi(() => grantResourceApi(pending.environment, pending.resource.id, taskId))
+    if (!result) return
+    await loadRuntime()
+    actionOpen.value = false
+    message.value = `已登记任务授权：${pending.resource.name}`
+  }
+
+  async function removePendingResource(): Promise<void> {
+    const pending = pendingResource.value
+    if (!pending) return
+    const result = await callApi(() => removeResourceApi(pending.environment, pending.resource.id))
+    if (!result) return
+    await loadRuntime()
+    actionOpen.value = false
+    message.value = `已移除：${pending.resource.name}`
+  }
+
+  async function renamePendingProject(): Promise<void> {
+    const target = pendingProject.value
+    if (!target) return
+    const next = actionInput.value.trim()
+    if (!next) {
+      message.value = '请输入项目名称'
+      return
+    }
+    const result = await callApi(() => renameProjectApi(target.name, next))
+    if (!result) return
+    await loadRuntime()
+    actionOpen.value = false
+    message.value = `项目已重命名：${next}`
   }
 
   async function addConfigItem(group: { key: 'providers' | 'skills' | 'rules' | 'context'; title: string }): Promise<void> {
@@ -595,9 +809,7 @@ export function useAppState() {
     }
     copySource.value = environment.name
     copyTarget.value = `${copySource.value}-副本`
-    actionTitle.value = '复制当前环境'
-    actionNote.value = '一次性快照 · 非引用 / 非继承'
-    actionOpen.value = true
+    openAction('copy-environment', '复制当前环境', '一次性快照 · 非引用 / 非继承')
   }
 
   async function copyEnvironment(): Promise<void> {
@@ -623,22 +835,48 @@ export function useAppState() {
     const result = await callApi(() => syncEnvironment(environment.name))
     if (!result) return
     syncRuntimeEnvironment(result)
-    message.value = `配置已同步：${(result as Environment)?.name ?? environment.name}`
+    message.value = `配置已下发，等待节点确认：${(result as Environment)?.name ?? environment.name}`
   }
 
   async function initToken(): Promise<void> {
     const result = await callApi(() => createTokenApi())
     if (!result) return
+    freshToken.value = result.token
     await loadRuntime()
-    message.value = '已初始化新令牌，旧令牌已失效'
+    message.value = '已生成新令牌，旧令牌仍需手动撤销'
   }
 
-  async function revokeToken(token: string): Promise<void> {
-    const result = await callApi(() => revokeTokenApi(token))
+  async function revokeToken(id: number): Promise<void> {
+    const result = await callApi(() => revokeTokenApi(id))
     if (!result) return
+    freshToken.value = ''
     await loadRuntime()
     message.value = '令牌已撤销'
   }
+
+  async function copyAdmissionPrompt(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(admissionPrompt.value)
+      message.value = '已复制接入提示词'
+    } catch {
+      showError('复制失败，请手动选择提示词文本')
+    }
+  }
+
+  const admissionPrompt = computed(() => {
+    if (!freshToken.value) return ''
+    return `请把一台电脑接入 Foundry Hub：
+1. 取得 fdnode（与本 Hub 同一版本，节点程序不在此页面代装）：
+   - 在本仓库构建：cargo build -p fdnode --release，产物 target/release/fdnode
+   - 或使用运维提供的 fdnode 二进制 / 容器镜像，并给它一个持久化数据目录
+2. 在节点机器上启动（容器则用 -e 传同样的变量，并把数据目录挂成卷）：
+   FDHUB_URL=${window.location.origin}
+   FDJOIN_TOKEN=${freshToken.value}
+   FDNODE_NAME=<节点名>
+   FDNODE_DATA_DIR=data/node ./fdnode
+3. 节点会主动外联 Hub；权限确认只在本机应答，不经 Hub 中转。
+4. 需要常驻时用 systemd / launchd / 计划任务托管进程；升级时替换二进制并重启。`
+  })
 
   async function copyConfig(source: string): Promise<void> {
     const environment = currentEnvironment()
@@ -656,15 +894,25 @@ export function useAppState() {
 
   function openConfigCopy(): void {
     const names = runtimeEnvironments.value.map((item) => item.name)
-    actionTitle.value = '从其他环境复制配置'
     const source = names[1] ?? names[0] ?? '主环境'
-    actionNote.value = names.length > 1 ? `源环境：${source}` : '请先创建另一个环境'
     copyTarget.value = source
-    actionOpen.value = true
+    openAction('copy-config', '从其他环境复制配置', names.length > 1 ? `源环境：${source}` : '请先创建另一个环境')
   }
 
   function openSession(session: AgentSession, newPane = false): void {
-    if (runtimeLoaded.value) {
+    // Resuming an already-running ACP session would start it a second time on
+    // the node; an open tab is just focused instead.
+    const alreadyOpen = panes.value.some((pane) => pane.tabs.some((tab) => tab.title === session.title))
+    if (!newPane) {
+      const existing = panes.value.find((pane) => pane.tabs.some((tab) => tab.title === session.title))
+      if (existing) {
+        activePaneId.value = existing.id
+        existing.active = existing.tabs.findIndex((tab) => tab.title === session.title)
+        show('workspace')
+        return
+      }
+    }
+    if (!alreadyOpen && runtimeLoaded.value) {
       const matched = runtimeSessions.value.find((item) => item.id === session.title || item.title === session.title)
       if (matched) {
         void callApi(() => resumeSessionApi(matched.id, session.node, session.agent)).then((result) => {
@@ -692,15 +940,12 @@ export function useAppState() {
     sessionMenu.value = null
   }
 
-  async function startLongPress(action: () => void): Promise<void> {
+  function startLongPress(action: () => void): void {
     cancelLongPress()
-    await new Promise((resolve) => {
-      longPressTimer = setTimeout(() => {
-        action()
-        longPressTimer = null
-        resolve(null)
-      }, 420)
-    })
+    longPressTimer = setTimeout(() => {
+      action()
+      longPressTimer = null
+    }, 420)
   }
 
   function cancelLongPress(): void {
@@ -713,15 +958,28 @@ export function useAppState() {
     startLongPress(() => openSessionMenu(session, index))
   }
 
-  function openPaneMenu(paneId: number, tabIndex: number, event?: MouseEvent): void {
+  function openPaneMenu(paneId: number, tabIndex: number, event: MouseEvent | Element): void {
     paneMenu.value = { paneId, tabIndex }
     sessionMenu.value = null
     railMenu.value = null
-    if (event) {
-      const right = window.innerWidth - event.clientX
-      const bottom = window.innerHeight - event.clientY
-      paneMenuAnchor.value = { left: right < 240 ? `auto` : `${event.clientX}px`, right: right < 240 ? `${right}px` : `auto`, top: bottom < 240 ? `auto` : `${event.clientY}px`, bottom: bottom < 240 ? `${bottom}px` : `auto` }
+    let x: number
+    let y: number
+    if (event instanceof MouseEvent) {
+      x = event.clientX
+      y = event.clientY
+    } else {
+      const rect = event.getBoundingClientRect()
+      x = rect.left
+      y = rect.bottom
     }
+    const right = window.innerWidth - x
+    const bottom = window.innerHeight - y
+    paneMenuAnchor.value = { left: right < 240 ? `auto` : `${x}px`, right: right < 240 ? `${right}px` : `auto`, top: bottom < 240 ? `auto` : `${y}px`, bottom: bottom < 240 ? `${bottom}px` : `auto` }
+  }
+
+  function openPaneMenuLongPress(paneId: number, tabIndex: number, event: Event): void {
+    const target = event.currentTarget as Element
+    startLongPress(() => openPaneMenu(paneId, tabIndex, target))
   }
 
   function closePaneMenu(): void {
@@ -775,7 +1033,7 @@ export function useAppState() {
       title: resource.name,
       context: resource.address,
       agent: kind,
-      updated: '刚刚',
+      status: '已打开',
       node: environment,
       kind,
     }
@@ -840,9 +1098,8 @@ export function useAppState() {
         return
       }
       if (key === 'remove-resource') {
-        actionTitle.value = `从「${environment}」移除资源`
-        actionNote.value = `${resource.name} 将从资源列表移除。`
-        actionOpen.value = true
+        pendingResource.value = { environment, resource }
+        openAction('remove-resource', `从「${environment}」移除资源`, `${resource.name} 将从资源列表移除。`)
         return
       }
       const payload = {
@@ -868,32 +1125,31 @@ export function useAppState() {
       return
     }
     if (resource && environment && key === 'view-grants') {
-      const taskId = resource.fd_task_grants?.split(',')[0]?.trim() || ''
+      const taskId = firstGrant(resource.fd_task_grants)
       void callApi(() => resourceAccess(environment, resource.id, taskId)).then((access) => {
-        actionTitle.value = `查看授权 · ${resource.name}`
-        actionNote.value = access && typeof access === 'object' && 'allowed' in access
-          ? `授权任务：${taskId || '无'} · 访问：${(access as { allowed: boolean }).allowed ? '允许' : '拒绝'}`
-          : `授权任务：${resource.fd_task_grants || '未授权'}`
-        actionOpen.value = true
+        openAction(
+          'view-grants',
+          `查看授权 · ${resource.name}`,
+          access && typeof access === 'object' && 'allowed' in access
+            ? `授权任务：${taskId || '无'} · 访问：${(access as { allowed: boolean }).allowed ? '允许' : '拒绝'}`
+            : `授权任务：${resource.fd_task_grants || '未授权'}`,
+        )
       })
       return
     }
     if (resource && environment && key === 'grant-resource') {
-      const result = await callApi(() => grantResourceApi(environment, resource.id, resource.fd_task_grants?.split(',')[0]?.trim() || '#42'))
-      if (result) {
-        await loadRuntime()
-        message.value = `已登记任务授权：${resource.name}`
-      }
+      pendingResource.value = { environment, resource }
+      const existing = firstGrant(resource.fd_task_grants) || tasks.value[0]?.id || ''
+      openAction('grant-resource', `登记任务授权 · ${resource.name}`, '填写已存在的任务 ID；授权只对该任务生效。', existing)
       return
     }
     if (key === 'rename-project' && menu.project) {
-      actionTitle.value = `重命名项目 · ${menu.project.name}`
-      actionNote.value = '请在项目页修改项目名称。'
-      actionOpen.value = true
+      pendingProject.value = menu.project
+      openAction('rename-project', `重命名项目 · ${menu.project.name}`, '输入新的项目名称。', menu.project.name)
       return
     }
     if (key === 'archive-project') {
-      archiveConfirmOpen.value = true
+      openArchive(menu.project)
       return
     }
     if (key === 'open-command') {
@@ -943,6 +1199,7 @@ export function useAppState() {
     if (event.key === 'Escape') {
       resetChord()
       drawerOpen.value = false
+      railOpen.value = false
       moreOpen.value = false
       shortcutsOpen.value = false
       renewOpen.value = false
@@ -982,13 +1239,19 @@ export function useAppState() {
   }
 
   function deferRenew(): void {
+    // An expired token only prompts for renewal; the user keeps the page they
+    // were on and can renew later from the dialog or the settings page.
     renewOpen.value = false
     renewPassword.value = ''
-    scene.value = 'auth'
+    message.value = '登录已过期，可稍后在设置中续期'
   }
 
   async function confirmLogout(): Promise<void> {
-    await logoutApi()
+    const done = await callApi(async () => {
+      await logoutApi()
+      return true
+    })
+    if (!done) return
     authState.authenticated = false
     logoutConfirmOpen.value = false
     scene.value = 'auth'
@@ -1000,8 +1263,13 @@ export function useAppState() {
     await loadRuntime()
   }
 
+  function openArchive(project?: Project): void {
+    archiveTarget.value = project ?? projects.value[0] ?? null
+    archiveConfirmOpen.value = true
+  }
+
   async function archiveProject(): Promise<void> {
-    const target = projects.value[0]
+    const target = archiveTarget.value
     if (!target) {
       archiveConfirmOpen.value = false
       message.value = '没有可归档的项目'
@@ -1036,9 +1304,11 @@ export function useAppState() {
     setupStep,
     message,
     toastVisible,
+    toastKind,
     sqlEditor,
     activeSavedQuery,
     drawerOpen,
+    railOpen,
     moreOpen,
     shortcutsOpen,
     renewOpen,
@@ -1057,6 +1327,8 @@ export function useAppState() {
     paneMenuAnchor,
     sessionMenu,
     runtimeTokens,
+    admissionPrompt,
+    copyAdmissionPrompt,
     formData,
     formTitles,
     resourceForm,
@@ -1067,9 +1339,14 @@ export function useAppState() {
     railMenu,
     copyTarget,
     activeForm,
+    taskActionOpen,
+    taskActionKind,
+    taskActionForm,
     actionTitle,
     actionNote,
     actionOpen,
+    actionKind,
+    actionInput,
     archiveConfirmOpen,
     configGroups,
     environments,
@@ -1078,6 +1355,9 @@ export function useAppState() {
     sessions,
     panes,
     selectedEnvironmentName,
+    selectedProjectName,
+    openProject,
+    openProjects,
     noticeList,
     noticeContextText,
     openNoticeTask,
@@ -1094,11 +1374,18 @@ export function useAppState() {
     show,
     openForm,
     openTask,
+    closeTask,
+    openTaskAction,
+    applyTaskAction,
+    submitTaskAction,
+    openTaskSite,
     closeForm,
     currentEnvironment,
+    environmentOnline,
     selectEnvironment,
     setupSteps,
     submitForm,
+    submitFormAndOpen,
     scanRegistry,
     runReadOnlySql,
     sendSshKey,
@@ -1113,10 +1400,10 @@ export function useAppState() {
     openSession,
     openSessionMenu,
     closeSessionMenu,
-    startLongPress,
     cancelLongPress,
     openSessionMenuLongPress,
     openPaneMenu,
+    openPaneMenuLongPress,
     closePaneMenu,
     openRailMenu,
     closeRailMenu,
@@ -1134,6 +1421,7 @@ export function useAppState() {
     confirmLogout,
     markAllRead,
     archiveProject,
+    openArchive,
   }
   provide(appContextKey, state)
   return state

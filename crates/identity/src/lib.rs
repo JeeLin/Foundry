@@ -116,5 +116,17 @@ mod tests {
         assert!(verify(&key.public_hex(), b"join:token", "not-hex").is_err());
         assert!(verify("aa", b"join:token", &signature).is_err());
         assert!(verify(&key.public_hex(), b"join:token", "aa").is_err());
+        // 32 bytes that do not decompress to a curve point.
+        let not_a_point = format!("02{}", "00".repeat(31));
+        assert!(verify(&not_a_point, b"join:token", &signature).is_err());
+    }
+
+    #[test]
+    fn fingerprint_hex_validates_public_keys() {
+        let key = KeyPair::from_bytes([7u8; 32]);
+        assert_eq!(fingerprint_hex(&key.public_hex()), Ok(key.fingerprint()));
+        assert!(fingerprint_hex("not-hex").is_err());
+        assert!(fingerprint_hex("aa").is_err());
+        assert!(fingerprint_hex(&format!("02{}", "00".repeat(31))).is_err());
     }
 }
