@@ -1,44 +1,40 @@
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import App from '../src/App.vue'
-import { contextMenuAt, projectOverview, projectStats } from './helpers'
+import { app, contextMenuAt, json, projectOverview, projectStats, registryFixture } from './helpers'
 
-function json(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
-}
 
-async function app(): Promise<VueWrapper> {
-  const wrapper = mount(App)
-  await flushPromises()
-  return wrapper
-}
+
+const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
+  if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+  if (url === '/api/nodes') return json([{ name: 'devbox', status: '在线', environment: '主环境', agents: [{ name: 'Amp', status: '能用' }] }])
+  if (url === '/api/sessions') return json(sessionRows)
+  if (url === '/api/nodes/tokens' && !init?.method) return json([{ id: 1, token: 'fdjoin_default', environment: '主环境', revoked: false, used: false }])
+  if (url === '/api/projects' && init?.method === 'POST') return json({ name: '新项目', environment: '主环境', archived: false })
+  if (url === '/api/projects') return json(projectOverview())
+  if (url.startsWith('/api/projects/')) return json([])
+  if (url === '/api/environments') return json(defaultEnvironments)
+  if (url === '/api/registry') return json(registryFixture())
+  if (url.endsWith('/resources') && init?.method === 'POST') return json({ id: 9, name: 'pane mysql', address: 'mysql://db', mcp: false, mode: '只读' })
+  return json([])
+})
 
 const defaultSessions = [
-  { id: 's1', title: 'API 会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' },
-  { id: 's2', title: '迁移会话', cwd: '/repo', fd_node: 'devbox', fd_agent: 'goose', fd_status: '能用' },
+  { id: 's1', title: 'API 会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: 1766500000 },
+  { id: 's2', title: '迁移会话', cwd: '/repo', fd_node: 'devbox', fd_agent: 'goose', fd_updated_at: 1766500000 },
 ]
 let sessionRows = defaultSessions
 
 beforeEach(() => {
   vi.restoreAllMocks()
   sessionRows = defaultSessions
-  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { method?: string }) => {
-    if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
-    if (url === '/api/nodes') return json([{ name: 'devbox', status: '在线', agents: [{ name: 'Amp', status: '能用' }] }])
-    if (url === '/api/sessions') return json(sessionRows)
-    if (url === '/api/nodes/tokens' && !init?.method) return json([{ id: 1, token: 'fdjoin_default', revoked: false, used: false }])
-    if (url === '/api/projects' && init?.method === 'POST') return json({ name: '新项目', environment: '主环境', archived: false })
-    if (url === '/api/projects') return json(projectOverview())
-    if (url.startsWith('/api/projects/')) return json({ ok: true })
-    if (url === '/api/environments') return json(defaultEnvironments)
-    return json({ ok: true })
-  }))
+  fetchMock.mockClear()
+  vi.stubGlobal('fetch', fetchMock)
 })
 
 const defaultEnvironments = [
   {
     name: '主环境',
-    resources: [{ id: 1, name: 'devbox shell', address: 'devbox', mcp: false, mode: '只读' }, { id: 2, name: 'staging-mysql', address: 'mysql://db', mcp: true, mode: '只读', fd_sensitive: true, fd_task_grants: '#61' }],
+    resources: [{ id: 1, name: 'devbox shell', address: 'devbox', mcp: false, mode: '只读', fd_kind: 'SSH' }, { id: 2, name: 'staging-mysql', address: 'mysql://db', mcp: true, mode: '只读', fd_kind: 'SQL', fd_sensitive: true, fd_task_grants: '#61' }],
     config: { providers: [], skills: [], rules: [], context: [] },
     config_version: 12,
     sync_status: '3/6 待同步',
@@ -107,13 +103,26 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     expect(wrapper.text()).toContain('请先填写名称')
     await wrapper.get('[data-test="form-name"]').setValue('新 Agent 会话')
+    // The selected environment decides the node: one without a node says so.
     await wrapper.get('[data-test="form-environment"]').setValue('家庭实验室')
     await wrapper.get('[data-test="form-agent"]').setValue('goose')
     await wrapper.get('[data-test="form-submit"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('已提交：新 Agent 会话 · 家庭实验室')
+    expect(wrapper.text()).toContain('环境 家庭实验室 还没有接入节点')
+    await wrapper.get('[data-test="form-environment"]').setValue('主环境')
+    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已提交：新 Agent 会话 · 主环境')
+    // The command goes to the selected environment's node, not the first one.
+    const created = fetchMock.mock.calls.find(
+      (call) => call[0] === '/api/sessions' && call[1]?.method === 'POST',
+    )
+    expect(created?.[1]?.body).toContain('"node_name":"devbox"')
+    // The form starts nothing itself; the session appears once it is opened.
+    await wrapper.get('[data-test="rail-sessions"]').trigger('click')
+    await wrapper.get('[data-test="session-continue"]').trigger('click')
     await wrapper.get('[data-test="toggle-context"]').trigger('click')
-    expect(wrapper.text()).toContain('会话 新 Agent 会话')
+    expect(wrapper.text()).toContain('会话 API 会话')
     await wrapper.get('[data-test="new-pane"]').trigger('click')
     expect(wrapper.findAll('[data-test="close-pane"]')).toHaveLength(2)
     await wrapper.findAll('[data-test="close-pane"]')[0].trigger('click')
@@ -123,11 +132,9 @@ describe('prototype-aligned shell', () => {
     const paneTabs = wrapper.findAll('[data-test="pane-tab"]')
     await paneTabs[0].trigger('click')
     await paneTabs[paneTabs.length - 1].trigger('click')
-    await wrapper.get('[data-test="new-connection"]').trigger('click')
-    await wrapper.get('[data-test="form-kind"]').setValue('SSH')
-    await wrapper.get('[data-test="form-name"]').setValue('devbox')
-    await wrapper.get('[data-test="form-submit"]').trigger('click')
-    expect(wrapper.text()).toContain('devbox')
+    // Resources open their pane from the rail.
+    await wrapper.findAll('[data-test="rail-resource"]')[0].trigger('click')
+    expect(wrapper.text()).toContain('devbox shell')
     expect(wrapper.find('[data-test="ssh-pane"]').exists()).toBe(true)
     await wrapper.get('[data-test="ssh-key"]').trigger('click')
     expect(wrapper.text()).toContain('已发送按键')
@@ -310,9 +317,7 @@ describe('prototype-aligned shell', () => {
     expect(wrapper.find('[data-test="pane-tab-context-menu"]').exists()).toBe(true)
     await wrapper.get('[data-test="pane-menu-close-right"]').trigger('click')
     expect(wrapper.findAll('[data-test="pane-tab-context-menu"]')).toHaveLength(0)
-    await wrapper.get('[data-test="new-connection"]').trigger('click')
-    await wrapper.get('[data-test="form-name"]').setValue('第二个连接')
-    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await wrapper.findAll('[data-test="rail-resource"]')[1].trigger('click')
     const activePane = wrapper.findAll('.ws-panes .pane')[1]
     await activePane.findAll('[data-test="pane-tab"]')[0].trigger('contextmenu')
     await wrapper.get('[data-test="pane-menu-close-others"]').trigger('click')
@@ -327,17 +332,23 @@ describe('prototype-aligned shell', () => {
     expect(writeText).toHaveBeenCalledWith(copiedTitle)
     expect(wrapper.text()).toContain('已复制标题')
     await activePane.findAll('[data-test="pane-tab"]')[0].trigger('contextmenu')
+    // "New connection" opens the resource form in this pane's environment and
+    // lands the created resource as that pane's next tab.
     await wrapper.get('[data-test="pane-menu-new-connection"]').trigger('click')
-    expect(wrapper.find('[data-test="form-dialog"]').exists()).toBe(true)
-    await wrapper.get('[data-test="form-cancel"]').trigger('click')
+    expect(wrapper.get('[data-test="form-dialog"]').text()).toContain('新建资源')
+    await wrapper.get('[data-test="resource-name"]').setValue('pane mysql')
+    await wrapper.get('[data-test="resource-address"]').setValue('mysql://db')
+    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await flushPromises()
+    const created = fetchMock.mock.calls.find(([url, init]) => String(url).endsWith('/resources') && init?.method === 'POST')
+    expect(created?.[0]).toBe(`/api/environments/${encodeURIComponent('主环境')}/resources`)
+    const titles = activePane.findAll('[data-test="pane-tab"]').map((tab) => tab.text())
+    expect(titles).toEqual([expect.any(String), 'pane mysql'])
   })
 
   it('states the read-only SQL guard without faking execution', async () => {
     const wrapper = await app()
-    await wrapper.get('[data-test="new-connection"]').trigger('click')
-    await wrapper.get('[data-test="form-kind"]').setValue('SQL')
-    await wrapper.get('[data-test="form-name"]').setValue('staging-mysql')
-    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await wrapper.findAll('[data-test="rail-resource"]')[1].trigger('click')
     expect(wrapper.find('[data-test="sql-pane"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-test="sql-saved-query"]')).toHaveLength(3)
     const editor = () => (wrapper.get('[data-test="sql-editor"]').element as HTMLTextAreaElement).value
@@ -403,9 +414,7 @@ describe('prototype-aligned shell', () => {
       await paneTab.trigger('touchmove')
       vi.advanceTimersByTime(500)
       expect(wrapper.find('[data-test="pane-tab-context-menu"]').exists()).toBe(false)
-      await wrapper.get('[data-test="new-connection"]').trigger('click')
-      await wrapper.get('[data-test="form-name"]').setValue('第二个连接')
-      await wrapper.get('[data-test="form-submit"]').trigger('click')
+      await wrapper.findAll('[data-test="rail-resource"]')[1].trigger('click')
       await paneTab.trigger('touchstart')
       vi.advanceTimersByTime(500)
       await flushPromises()
@@ -553,8 +562,8 @@ describe('prototype-aligned shell', () => {
 
   it('opens only the session whose title mentions the task id as a token', async () => {
     sessionRows = [
-      { id: 's421', title: '讨论 #421', cwd: '/w', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' },
-      { id: 's42', title: '处理 #42 的问题', cwd: '/w', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' },
+      { id: 's421', title: '讨论 #421', cwd: '/w', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: 1766500000 },
+      { id: 's42', title: '处理 #42 的问题', cwd: '/w', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: 1766500000 },
     ]
     const wrapper = await app()
     await wrapper.get('[data-test="open-command-rail"]').trigger('click')
@@ -586,7 +595,8 @@ describe('api projection fallbacks', () => {
       if (url === '/api/notifications') return json(notices)
       if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: projectStats(), tasks: [{ id: '#61', title: '使用 staging-mysql', status: '待办', meta: '敏感资源授权', why: '等待审批' }] })
       if (url === '/api/environments') return json(defaultEnvironments)
-      return json({ ok: true })
+  if (url === '/api/registry') return json(registryFixture())
+      return json([])
     }))
     const wrapper = await app()
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
@@ -597,7 +607,8 @@ describe('api projection fallbacks', () => {
     expect(wrapper.find('[data-test="view-task"]').text()).toContain('任务 #61')
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
     await wrapper.findAll('[data-test="notice-open"]')[1].trigger('click')
-    expect(wrapper.find('[data-test="view-task"]').text()).toContain('任务 #99 · 任务 #99 需要审批')
+    // The notice outlived its task: say so instead of inventing a status.
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('任务 #99 不存在或已删除')
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
     await wrapper.get('[data-test="notice-decide"]').trigger('click')
     await flushPromises()
@@ -618,7 +629,7 @@ describe('api projection fallbacks', () => {
       }
       if (url === '/api/projects') return json({ projects: [], stats: projectStats(), tasks: [] })
       if (url === '/api/environments') return json([])
-      return json({ ok: true })
+      return json([])
     }))
     const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
@@ -638,7 +649,7 @@ describe('api projection fallbacks', () => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/notifications/read-all' && init?.method === 'POST') {
         read = true
-        return json({ ok: true })
+        return json([])
       }
       if (url === '/api/notifications') return json([
         { id: 1, kind: '审批', title: '任务 #61 需要审批', meta: '主环境', read, taskId: '#61' },
@@ -646,7 +657,8 @@ describe('api projection fallbacks', () => {
       ])
       if (url === '/api/projects') return json({ projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }], stats: projectStats(), tasks: [] })
       if (url === '/api/environments') return json(defaultEnvironments)
-      return json({ ok: true })
+  if (url === '/api/registry') return json(registryFixture())
+      return json([])
     }))
     const wrapper = await app()
     await wrapper.get('[data-test="rail-notifications"]').trigger('click')
@@ -658,7 +670,22 @@ describe('api projection fallbacks', () => {
     expect(wrapper.findAll('[data-test="notice-pending"]')).toHaveLength(0)
     expect(wrapper.findAll('[data-test="notice-archived"]')).toHaveLength(2)
     await wrapper.findAll('[data-test="notice-archived"] [data-test="notice-open"]')[0].trigger('click')
-    expect(wrapper.find('[data-test="view-task"]').exists()).toBe(true)
+    // The fixture has no tasks, so the notice's task is gone.
+    expect(wrapper.find('[data-test="view-task"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('不存在或已删除')
+  })
+
+  it('rejects a 200 response whose payload has the wrong shape', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
+      // A present but malformed field must error like a null payload instead
+      // of silently becoming an empty list.
+      if (url === '/api/sessions') return json({ sessions: 'oops' })
+      if (url === '/api/projects') return json({ projects: [], stats: 'oops', tasks: [] })
+      return json([])
+    }))
+    const wrapper = await app()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('格式不正确')
   })
 
   it('shows an error and no fake data when runtime APIs are unavailable', async () => {
@@ -685,8 +712,8 @@ describe('api projection fallbacks', () => {
   })
 
   function stubRuntimeApi(): void {
-    const nodes = [{ name: 'devbox', status: '在线', agents: [{ name: 'Amp', status: '能用' }] }]
-    const sessions = [{ id: 's1', title: 'API 会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' }]
+    const nodes = [{ name: 'devbox', status: '在线', environment: '运行环境', agents: [{ name: 'Amp', status: '能用' }] }]
+    const sessions = [{ id: 's1', title: 'API 会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: 1766500000 }]
     const registry = [{ id: 'amp', name: 'API Amp', version: '1.0', description: 'd', repository: 'r', license: 'Apache-2.0', icon: 'A', distribution: 'binary', authMethods: ['none'] }]
     const notifications = [{ id: 1, kind: '系统', title: '节点 devbox 已接入', meta: 'fp', read: false }]
     const audit = [{ id: 1, object: 'devbox', action: '节点接入', source: 'node', result: '成功', at: 1 }]
@@ -707,11 +734,11 @@ describe('api projection fallbacks', () => {
       if (url === '/api/sessions') return json(sessions)
       if (url === '/api/registry') return json(registry)
       if (url === '/api/notifications') return json(notifications)
-      if (url === '/api/notifications/read-all') return json({ ok: true })
-      if (url === '/api/nodes/tokens') return json([{ id: 1, token: 'fdjoin_api', revoked: false, used: false }])
+      if (url === '/api/notifications/read-all') return json([])
+      if (url === '/api/nodes/tokens') return json([{ id: 1, token: 'fdjoin_api', environment: '运行环境', revoked: false, used: false }])
       if (url === '/api/audit') return json(audit)
       if (url === '/api/environments') return json(environments)
-      return json({ ok: true })
+      return json([])
     }))
   }
 
@@ -820,7 +847,7 @@ describe('api projection fallbacks', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/nodes') return new Response('bad', { status: 200, headers: { 'content-type': 'text/plain' } })
-      return json({ ok: true })
+      return json([])
     }))
     const wrapper = await app()
     expect(wrapper.get('[data-test="toast"]').text()).toContain('无法读取运行时数据')
@@ -832,7 +859,7 @@ describe('api projection fallbacks', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/nodes') throw new Error('offline')
-      return json({ ok: true })
+      return json([])
     }))
     const wrapper = await app()
     expect(wrapper.get('[data-test="toast"]').text()).toContain('无法读取运行时数据')
@@ -848,6 +875,7 @@ describe('environment action error paths', () => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/environments' && init?.method === 'POST') return failure('environment already exists')
       if (url === '/api/environments') return json(defaultEnvironments)
+  if (url === '/api/registry') return json(registryFixture())
       if (url === '/api/nodes/tokens' && !init?.method) return json([])
       if (url.endsWith('/resources')) return failure('resource write failed')
       if (url.endsWith('/sync')) return failure('sync failed')
@@ -855,7 +883,7 @@ describe('environment action error paths', () => {
       if (url.endsWith('/copy')) return failure('copy failed')
       if (url.endsWith('/agent-config')) return failure('config failed')
       if (url.includes('/tokens')) return failure('token failed')
-      return json({ ok: true })
+      return json([])
     }))
     const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
@@ -925,12 +953,13 @@ describe('environment action success paths', () => {
   it('exercises successful token and config write paths', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { method?: string }) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
-      if (url === '/api/nodes/tokens' && !init?.method) return json([{ id: 1, token: 'fdjoin_write', revoked: false, used: false }])
-      if (url === '/api/nodes/tokens' && init?.method === 'POST') return json({ id: 2, token: 'fdjoin_fresh', revoked: false, used: false })
-      if (url.includes('/tokens/revoke')) return json({ ok: true })
-      if (url.includes('/copy-config')) return json({ ok: true })
+      if (url === '/api/nodes/tokens' && !init?.method) return json([{ id: 1, token: 'fdjoin_write', environment: '主环境', revoked: false, used: false }])
+      if (url === '/api/nodes/tokens' && init?.method === 'POST') return json({ id: 2, token: 'fdjoin_fresh', environment: '主环境', revoked: false, used: false })
+      if (url.includes('/tokens/revoke')) return json([])
+      if (url.includes('/copy-config')) return json([])
       if (url === '/api/environments') return json(defaultEnvironments)
-      return json({ ok: true })
+  if (url === '/api/registry') return json(registryFixture())
+      return json([])
     }))
     const writeText = vi.fn(async () => {})
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
@@ -980,9 +1009,10 @@ describe('environment action success paths', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { method?: string }) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/nodes/tokens' && !init?.method) return json([])
-      if (url === '/api/nodes/tokens' && init?.method === 'POST') return json({ id: 2, token: 'fdjoin_fresh', revoked: false, used: false })
+      if (url === '/api/nodes/tokens' && init?.method === 'POST') return json({ id: 2, token: 'fdjoin_fresh', environment: '主环境', revoked: false, used: false })
       if (url === '/api/environments') return json(defaultEnvironments)
-      return json({ ok: true })
+  if (url === '/api/registry') return json(registryFixture())
+      return json([])
     }))
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn(async () => { throw new Error('denied') }) }, configurable: true })
     const wrapper = await app()
@@ -1010,9 +1040,10 @@ describe('environment online state', () => {
   it('marks an environment offline when its node is offline', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
-      if (url === '/api/nodes') return json([{ name: 'devbox', status: '离线', agents: [] }])
+      if (url === '/api/nodes') return json([{ name: 'devbox', status: '离线', environment: '主环境', agents: [] }])
       if (url === '/api/environments') return json(defaultEnvironments)
-      return json({ ok: true })
+  if (url === '/api/registry') return json(registryFixture())
+      return json([])
     }))
     const wrapper = await app()
     expect(wrapper.findAll('[data-test="rail-environment"]')[0].find('.dot').classes()).toContain('off')
@@ -1021,9 +1052,10 @@ describe('environment online state', () => {
   it('shows the reported reason why an agent is unavailable', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
-      if (url === '/api/nodes') return json([{ name: 'devbox', status: '在线', agents: [{ id: 'amp', name: 'Amp', status: '起不来', fd_reason: 'initialize 超时' }] }])
+      if (url === '/api/nodes') return json([{ name: 'devbox', status: '在线', environment: '主环境', agents: [{ id: 'amp', name: 'Amp', status: '起不来', fd_reason: 'initialize 超时' }] }])
       if (url === '/api/environments') return json(defaultEnvironments)
-      return json({ ok: true })
+  if (url === '/api/registry') return json(registryFixture())
+      return json([])
     }))
     const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')

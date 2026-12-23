@@ -1,14 +1,33 @@
-import type { VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import App from '../src/App.vue'
+
+/// A JSON response with the content type the app's parser expects.
+/// The one registry row the mocked Hub serves: the prototype's agent, used by
+/// every test that needs the registry list.
+export function registryFixture(): unknown[] {
+  return [{ id: 'goose', name: 'Goose', version: '1.0', description: 'd', repository: 'r', license: 'Apache-2.0', icon: 'G', distribution: 'binary', authMethods: ['none'] }]
+}
+
+export function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+/// Mounts the app and lets its startup requests settle.
+export async function app(): Promise<VueWrapper> {
+  const wrapper = mount(App)
+  await flushPromises()
+  return wrapper
+}
 
 /// Position passed to contextmenu events that no test asserts on; one shared
 /// value keeps the tests from repeating magic coordinates.
 export const contextMenuAt = { clientX: 104, clientY: 214 }
 
-/// Opens the token renewal dialog from the rail "more" menu.
+/// Opens the token renewal dialog from the settings page.
 export async function openRenewDialog(wrapper: VueWrapper): Promise<void> {
   await wrapper.get('[data-test="rail-more"]').trigger('click')
   await wrapper.get('[data-test="more-settings"]').trigger('click')
-  await wrapper.get('[data-test="simulate-expired"]').trigger('click')
+  await wrapper.get('[data-test="renew-open"]').trigger('click')
 }
 
 export type ProjectStats = {

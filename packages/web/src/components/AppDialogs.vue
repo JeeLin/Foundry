@@ -2,9 +2,9 @@
 import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 import AppDialog from './AppDialog.vue'
-import { ADMISSION_MANUAL, ADMISSION_ONE_TIME, MCP_READ_ONLY, MCP_READ_WRITE } from '../model'
+import { ADMISSION_MANUAL, ADMISSION_ONE_TIME, AUTO_AGENT, MCP_READ_ONLY, MCP_READ_WRITE } from '../model'
 
-const { shortcutKeys, shortcutsOpen, renewOpen, logoutConfirmOpen, renewPassword, formData, formTitles, resourceForm, resourceKinds, editingResource, passwordVisible, copyTarget, activeForm, actionTitle, actionNote, actionOpen, actionKind, actionInput, archiveConfirmOpen, deleteConfirmOpen, deleteTarget, environments, projects, closeForm, closeShortcuts, closeArchiveConfirm, closeLogoutConfirm, currentEnvironment, submitForm, submitFormAndOpen, submitting, closeAction, submitAction, submitRenew, deferRenew, confirmLogout, archiveProject, confirmDelete } = injectApp()
+const { shortcutKeys, shortcutsOpen, renewOpen, logoutConfirmOpen, renewPassword, formData, formTitles, resourceForm, resourceKinds, editingResource, passwordVisible, copyTarget, activeForm, actionTitle, actionNote, actionOpen, actionKind, actionInput, archiveConfirmOpen, deleteConfirmOpen, deleteTarget, environments, projects, runtimeRegistry, closeForm, closeShortcuts, closeArchiveConfirm, closeLogoutConfirm, currentEnvironment, submitForm, submitFormAndOpen, submitting, closeAction, submitAction, submitRenew, deferRenew, confirmLogout, archiveProject, confirmDelete } = injectApp()
 
 // Kind is metadata the Agent side reads to pick its tooling; Hub never connects.
 const resourceKindHints: Record<string, string> = {
@@ -18,7 +18,7 @@ const resourceKindHints: Record<string, string> = {
 </script>
 
 <template>
-  <AppDialog :open="activeForm !== ''" kind="info" :title="activeForm === 'resource' ? `${editingResource ? '编辑资源' : '新建资源'} · ${formData.environment || currentEnvironment()?.name || '未创建环境'}` : activeForm === 'tab' ? `新建连接 · ${formData.kind}` : formTitles[activeForm]" test="form-dialog" @close="closeForm">
+  <AppDialog :open="activeForm !== ''" kind="info" :title="activeForm === 'resource' ? `${editingResource ? '编辑资源' : '新建资源'} · ${formData.environment || currentEnvironment()?.name || '未创建环境'}` : formTitles[activeForm]" test="form-dialog" @close="closeForm">
     <input v-if="activeForm !== 'resource'" v-model="formData.name" data-test="form-name" :placeholder="activeForm === 'bin' ? 'bin 路径' : activeForm === 'task' ? '目标：要完成什么' : '名称'" />
     <template v-if="activeForm === 'environment'">
       <select v-model="formData.admission" data-test="form-admission"><option>{{ ADMISSION_ONE_TIME }}</option><option>{{ ADMISSION_MANUAL }}</option></select>
@@ -43,9 +43,8 @@ const resourceKindHints: Record<string, string> = {
       <input v-model="resourceForm.fd_task_grants" data-test="resource-grants" placeholder="授权任务 ID，逗号分隔" />
       <select v-model="resourceForm.mode" data-test="resource-mode"><option>{{ MCP_READ_ONLY }}</option><option>{{ MCP_READ_WRITE }}</option></select>
     </template>
-    <select v-if="activeForm === 'project' || activeForm === 'session' || activeForm === 'tab'" v-model="formData.environment" data-test="form-environment"><option value="">{{ activeForm === 'project' ? `默认：${currentEnvironment()?.name ?? '未创建环境'}` : '自动选择环境' }}</option><option v-for="environment in environments" :key="environment.name" :value="environment.name">{{ environment.name }}</option></select>
-    <select v-if="activeForm === 'tab'" v-model="formData.kind" data-test="form-kind"><option>Agent</option><option v-for="kind in resourceKinds" :key="kind" :value="kind">{{ kind }}</option></select>
-    <select v-if="activeForm === 'session' || (activeForm === 'tab' && formData.kind === 'Agent')" v-model="formData.agent" data-test="form-agent"><option>自动选择</option><option>opencode</option><option>goose</option><option>dsh</option></select>
+    <select v-if="activeForm === 'project' || activeForm === 'session'" v-model="formData.environment" data-test="form-environment"><option value="">{{ activeForm === 'project' ? `默认：${currentEnvironment()?.name ?? '未创建环境'}` : '自动选择环境' }}</option><option v-for="environment in environments" :key="environment.name" :value="environment.name">{{ environment.name }}</option></select>
+    <select v-if="activeForm === 'session'" v-model="formData.agent" data-test="form-agent"><option :value="AUTO_AGENT">{{ AUTO_AGENT }}</option><option v-for="entry in runtimeRegistry" :key="entry.id" :value="entry.id">{{ entry.id }}</option></select>
     <p v-if="activeForm === 'session'" class="hint">会话由所选节点上的 Agent 承载；创建后会在工作区打开一个标签。</p>
     <template #actions>
       <button data-test="form-cancel" @click="closeForm">取消</button>

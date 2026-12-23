@@ -8,3 +8,9 @@ export function errorMessage(error: unknown, fallback: string): string {
   const detail = typeof candidate.message === 'string' ? candidate.message.trim() : ''
   return typeof candidate.status === 'number' && detail ? detail : fallback
 }
+
+/// True when the request was rejected because the web session is no longer
+/// valid; callers then offer renewal instead of a generic failure message.
+export function isUnauthorized(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as Partial<ApiError>).status === 401
+}

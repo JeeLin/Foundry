@@ -28,3 +28,17 @@ pub const COMMAND_FAILED: &str = "失败";
 pub const NODE_ONLINE: &str = "在线";
 /// The node heartbeat is stale.
 pub const NODE_OFFLINE: &str = "离线";
+
+/// Task-board statuses. They are persisted and shown verbatim, so a typo in a
+/// literal would silently create a status no filter or count ever matches.
+pub const TASK_TODO: &str = "待办";
+pub const TASK_RUNNING: &str = "在跑";
+pub const TASK_PENDING_DECISION: &str = "等你决定";
+pub const TASK_PENDING_ACCEPTANCE: &str = "待验收";
+pub const TASK_FAILED: &str = "失败";
+pub const TASK_DONE: &str = "完成";
+
+/// Task decisions. The chosen word is stored as the notification kind, so the
+/// UI, the Hub and the valid set read it from the same constants.
+pub const TASK_DECISION_APPROVE: &str = "审批";
+pub const TASK_DECISION_REJECT: &str = "拒绝";

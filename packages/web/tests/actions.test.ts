@@ -2,17 +2,10 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
 import { TOAST_MS } from '../src/app'
-import { contextMenuAt, openRenewDialog, projectOverview, sampleTask as task } from './helpers'
+import { TASK_ACTION_MERGE, TASK_DECISION_REJECT } from '../src/model'
+import { app, contextMenuAt, json, openRenewDialog, projectOverview, sampleTask as task } from './helpers'
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
-}
 
-async function app(): Promise<VueWrapper> {
-  const wrapper = mount(App)
-  await flushPromises()
-  return wrapper
-}
 
 function press(...keys: string[]): void {
   for (const key of keys) window.dispatchEvent(new KeyboardEvent('keydown', { key }))
@@ -69,13 +62,13 @@ function stubFetch(handler?: Handler) {
     if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
     const handled = handler?.(url, init)
     if (handled) return handled
-    if (url === '/api/nodes') return json([{ name: 'devbox', status: '在线', agents: [{ name: 'Amp', status: '能用' }] }])
-    if (url === '/api/sessions') return json([{ id: 's1', title: 'API 会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' }])
-    if (url === '/api/nodes/tokens') return json([{ id: 1, token: 'fdjoin_a', revoked: false, used: false }])
+    if (url === '/api/nodes') return json([{ name: 'devbox', status: '在线', environment: '主环境', agents: [{ name: 'Amp', status: '能用' }] }])
+    if (url === '/api/sessions') return json([{ id: 's1', title: 'API 会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: 1766500000 }])
+    if (url === '/api/nodes/tokens') return json([{ id: 1, token: 'fdjoin_a', environment: '主环境', revoked: false, used: false }])
     if (url === '/api/projects') return json(projectOverview())
-    if (url.startsWith('/api/projects/')) return json({ ok: true })
+    if (url.startsWith('/api/projects/')) return json([])
     if (url === '/api/environments') return json(environments)
-    return json({ ok: true })
+    return json([])
   }))
 }
 
@@ -89,7 +82,7 @@ describe('rail resource rendering and resource forms', () => {
     stubFetch((url, init) => {
       if (init?.method === 'POST' && url.includes('/resources')) {
         posted.push(url)
-        return json({ ok: true })
+        return json([])
       }
       return undefined
     })
@@ -181,6 +174,14 @@ describe('keyboard chords', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p' }))
     await flushPromises()
     expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(false)
+    // An armed prefix must be dropped by a modifier key: g, Ctrl+K, p must not
+    // complete the g p chord, while Ctrl+K alone still opens the command bar.
+    press('g')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }))
+    press('p')
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="action-dialog"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="form-dialog"]').exists()).toBe(false)
     wrapper.unmount()
@@ -230,7 +231,7 @@ describe('task creation and drawer actions', () => {
     const posts: Array<{ url: string; body: Record<string, string> }> = []
     stubFetch((url, init) => {
       if (url === '/api/sessions') {
-        return json([{ id: 's1', title: '执行 #42', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' }])
+        return json([{ id: 's1', title: '执行 #42', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: 1766500000 }])
       }
       if (url.startsWith('/api/projects/') && init?.method === 'POST') {
         const body = JSON.parse(String(init.body)) as Record<string, string>
@@ -258,7 +259,7 @@ describe('task creation and drawer actions', () => {
     const posts: Array<{ url: string; body: Record<string, string> }> = []
     stubFetch((url, init) => {
       if (url === '/api/sessions') {
-        return json([{ id: 's1', title: '执行 #42', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' }])
+        return json([{ id: 's1', title: '执行 #42', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: 1766500000 }])
       }
       if (url.startsWith('/api/projects/') && init?.method === 'POST') {
         const body = JSON.parse(String(init.body)) as Record<string, string>
@@ -355,7 +356,7 @@ describe('token renewal dialog', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await flushPromises()
     expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(false)
-    await wrapper.get('[data-test="simulate-expired"]').trigger('click')
+    await wrapper.get('[data-test="renew-open"]').trigger('click')
     const input = wrapper.get('[data-test="renew-password"]').element as HTMLInputElement
     expect(input.value).toBe('')
     expect(input.type).toBe('password')
@@ -372,73 +373,78 @@ describe('token renewal dialog', () => {
 })
 
 describe('failed writes keep the page usable', () => {
-  it('surfaces each write failure', async () => {
+  // One case per failing write: the page must show the hub's message and stay usable.
+  it.each([
+    ['creating a project', '/api/projects', 'POST', 'project failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-projects"]').trigger('click')
+      await wrapper.get('[data-test="new-project"]').trigger('click')
+      await wrapper.get('[data-test="form-name"]').setValue('失败项目')
+      await wrapper.get('[data-test="form-submit"]').trigger('click')
+    }],
+    ['registering a bin', '/api/registry/bin', undefined, 'bin failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-environments"]').trigger('click')
+      await wrapper.get('[data-test="open-registry"]').trigger('click')
+      await wrapper.get('[data-test="registry-bin-open"]').trigger('click')
+      await wrapper.get('[data-test="form-name"]').setValue('/opt/bin/fail')
+      await wrapper.get('[data-test="form-submit"]').trigger('click')
+    }],
+    ['scanning the registry', '/api/registry/scan', undefined, 'scan failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-environments"]').trigger('click')
+      await wrapper.get('[data-test="open-registry"]').trigger('click')
+      await wrapper.get('[data-test="registry-scan"]').trigger('click')
+    }],
+    ['creating a session', '/api/sessions', 'POST', 'session failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-sessions"]').trigger('click')
+      await wrapper.get('[data-test="new-session"]').trigger('click')
+      await wrapper.get('[data-test="form-name"]').setValue('失败会话')
+      await wrapper.get('[data-test="form-submit"]').trigger('click')
+    }],
+    ['adding a config item', '/agent-config', undefined, 'config failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-environments"]').trigger('click')
+      await wrapper.findAll('[data-test="add-config"]')[0].trigger('click')
+    }],
+    ['creating an admission token', '/api/nodes/tokens', 'POST', 'token failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-environments"]').trigger('click')
+      await wrapper.get('[data-test="init-token"]').trigger('click')
+    }],
+    ['revoking an admission token', '/tokens/revoke', undefined, 'revoke failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-environments"]').trigger('click')
+      await wrapper.get('[data-test="revoke-token"]').trigger('click')
+    }],
+    ['copying config from another environment', '/copy-config', undefined, 'copy failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-environments"]').trigger('click')
+      await wrapper.get('[data-test="copy-config"]').trigger('click')
+      await wrapper.get('[data-test="action-submit"]').trigger('click')
+    }],
+    ['archiving a project', '/archive', undefined, 'archive failed', async (wrapper: VueWrapper) => {
+      await wrapper.get('[data-test="rail-projects"]').trigger('click')
+      await wrapper.get('[data-test="archive-project"]').trigger('click')
+      await wrapper.get('[data-test="archive-submit"]').trigger('click')
+    }],
+  ])('reports a failed %s and keeps the page usable', async (_name, path, method, message, act) => {
     stubFetch((url, init) => {
-      if (url === '/api/projects' && init?.method === 'POST') return json({ error: 'project failed' }, 500)
-      if (url === '/api/registry/bin') return json({ error: 'bin failed' }, 500)
-      if (url === '/api/sessions' && init?.method === 'POST') return json({ error: 'session failed' }, 500)
-      if (url === '/api/registry/scan') return json({ error: 'scan failed' }, 500)
-      if (url.endsWith('/agent-config')) return json({ error: 'config failed' }, 500)
-      if (url === '/api/nodes/tokens' && init?.method === 'POST') return json({ error: 'token failed' }, 500)
-      if (url.endsWith('/tokens/revoke')) return json({ error: 'revoke failed' }, 500)
-      if (url.endsWith('/copy-config')) return json({ error: 'copy failed' }, 500)
-      if (url.endsWith('/archive')) return json({ error: 'archive failed' }, 500)
-      if (url === '/api/auth/renew') return json({ error: 'renew failed' }, 500)
-      return undefined
+      const matches = method ? url === path && init?.method === method : url.endsWith(path)
+      return matches ? json({ error: message }, 500) : undefined
     })
     const wrapper = await app()
-
-    await wrapper.get('[data-test="rail-projects"]').trigger('click')
-    await wrapper.get('[data-test="new-project"]').trigger('click')
-    await wrapper.get('[data-test="form-name"]').setValue('失败项目')
-    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await act(wrapper)
     await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('project failed')
-    await wrapper.get('[data-test="form-cancel"]').trigger('click')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain(message)
+    expect(wrapper.find('[data-scene="app"]').exists()).toBe(true)
+  })
 
+  it('offers renewal instead of a dead-end error when a write is unauthorized', async () => {
+    stubFetch((url, init) => url === '/api/registry/scan' && init?.method === 'POST'
+      ? json({ error: 'unauthorized' }, 401)
+      : undefined)
+    const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
     await wrapper.get('[data-test="open-registry"]').trigger('click')
-    await wrapper.get('[data-test="registry-bin-open"]').trigger('click')
-    await wrapper.get('[data-test="form-name"]').setValue('/opt/bin/fail')
-    await wrapper.get('[data-test="form-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('bin failed')
-    await wrapper.get('[data-test="form-cancel"]').trigger('click')
     await wrapper.get('[data-test="registry-scan"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('scan failed')
-
-    await wrapper.get('[data-test="rail-sessions"]').trigger('click')
-    await wrapper.get('[data-test="new-session"]').trigger('click')
-    await wrapper.get('[data-test="form-name"]').setValue('失败会话')
-    await wrapper.get('[data-test="form-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('session failed')
-    await wrapper.get('[data-test="form-cancel"]').trigger('click')
-
-    await wrapper.get('[data-test="rail-environments"]').trigger('click')
-    await wrapper.findAll('[data-test="add-config"]')[0].trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('config failed')
-    await wrapper.get('[data-test="init-token"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('token failed')
-    await wrapper.get('[data-test="revoke-token"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('revoke failed')
-    const configCopyButton = wrapper.findAll('button').find((button) => button.text().includes('从其他环境复制配置'))
-    if (!configCopyButton) throw new Error('config copy button is missing')
-    await configCopyButton.trigger('click')
-    await wrapper.get('[data-test="action-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('copy failed')
-
-    await wrapper.get('[data-test="rail-projects"]').trigger('click')
-    await wrapper.get('[data-test="archive-project"]').trigger('click')
-    await wrapper.get('[data-test="archive-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('archive failed')
-
+    expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('登录已过期')
+    expect(wrapper.get('[data-test="toast"]').classes()).not.toContain('err')
   })
 
   it('keeps the renewal dialog usable after a failed renewal', async () => {
@@ -509,7 +515,7 @@ describe('failed writes keep the page usable', () => {
       }
       if (url.endsWith('/archive')) {
         archived.push({ url, body: init?.body ? JSON.parse(init.body) : null })
-        return json({ ok: true })
+        return json([])
       }
       return undefined
     })
@@ -529,7 +535,7 @@ describe('failed writes keep the page usable', () => {
     stubFetch((url, init) => {
       if (init?.method === 'DELETE') {
         removals.push(url)
-        return json({ ok: true })
+        return json([])
       }
       return undefined
     })
@@ -549,7 +555,7 @@ describe('failed writes keep the page usable', () => {
     stubFetch((url, init) => {
       if (init?.method === 'DELETE') {
         deletes.push(url)
-        return json({ ok: true })
+        return json([])
       }
       return undefined
     })
@@ -574,13 +580,59 @@ describe('failed writes keep the page usable', () => {
     expect(deletes).toEqual(['/api/projects/Foundry%20Core', '/api/projects/Foundry%20Core'])
   })
 
+  it('offers resource and copy entries on the environment rail menu', async () => {
+    const posts: string[] = []
+    stubFetch((url, init) => {
+      if (init?.method === 'POST' && url.includes('/resources')) {
+        posts.push(url)
+        return json([])
+      }
+      return undefined
+    })
+    const wrapper = await app()
+    await wrapper.get('[data-test="rail-environments"]').trigger('click')
+    const openMenu = async () => {
+      await wrapper.get('[data-test="rail-environment"]').trigger('contextmenu', { clientX: 10, clientY: 10 })
+    }
+    await openMenu()
+    await wrapper.get('[data-test="rail-menu-new-resource"]').trigger('click')
+    expect(wrapper.get('[data-test="form-dialog"]').text()).toContain('新建资源 · 主环境')
+    await wrapper.get('[data-test="resource-name"]').setValue('rail 资源')
+    await wrapper.get('[data-test="resource-address"]').setValue('nas')
+    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await flushPromises()
+    expect(posts).toEqual([`/api/environments/${encodeURIComponent('主环境')}/resources`])
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已创建：rail 资源')
+
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    await openMenu()
+    await wrapper.get('[data-test="rail-menu-copy-environment-name"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('主环境')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已复制环境名')
+
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: vi.fn(async () => { throw new Error('denied') }) },
+      configurable: true
+    })
+    await openMenu()
+    await wrapper.get('[data-test="rail-menu-copy-environment-name"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('复制失败')
+
+    await openMenu()
+    await wrapper.get('[data-test="rail-menu-copy-environment"]').trigger('click')
+    expect(wrapper.get('[data-test="action-dialog"]').text()).toContain('复制当前环境')
+  })
+
   it('deletes the current environment and reports hub refusals', async () => {
     let attempts = 0
     stubFetch((url, init) => {
       if (init?.method === 'DELETE' && url.startsWith('/api/environments/')) {
         attempts += 1
         if (attempts === 1) return json({ error: 'environment is used by a project' }, 400)
-        return json({ ok: true })
+        return json([])
       }
       return undefined
     })
@@ -702,7 +754,7 @@ describe('session resume', () => {
     stubFetch((url) => {
       if (url === '/api/sessions/resume') {
         resumes.push(url)
-        return json({ ok: true })
+        return json([])
       }
       return undefined
     })
@@ -722,8 +774,8 @@ describe('session resume', () => {
     stubFetch((url) => {
       if (url !== '/api/sessions') return undefined
       return json([
-        { id: 's1', title: '同名会话', cwd: '/a', fd_node: 'devbox', fd_agent: 'amp', fd_status: '能用' },
-        { id: 's2', title: '同名会话', cwd: '/b', fd_node: 'laptop', fd_agent: 'amp', fd_status: '能用' },
+        { id: 's1', title: '同名会话', cwd: '/a', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: 1766500000 },
+        { id: 's2', title: '同名会话', cwd: '/b', fd_node: 'laptop', fd_agent: 'amp', fd_updated_at: 1766500000 },
       ])
     })
     const wrapper = await app()
@@ -748,9 +800,8 @@ describe('workspace and project details', () => {
     await emptyButtons[0].trigger('click')
     expect(wrapper.get('[data-test="form-dialog"]').text()).toContain('新建 Agent 会话')
     await wrapper.get('[data-test="form-cancel"]').trigger('click')
-    await wrapper.findAll('[data-test="pane-empty"] button')[1].trigger('click')
-    expect(wrapper.get('[data-test="form-dialog"]').text()).toContain('新建连接')
-    await wrapper.get('[data-test="form-cancel"]').trigger('click')
+    // Only the session form remains: the workspace has no connection entry.
+    expect(wrapper.findAll('[data-test="pane-empty"] button')).toHaveLength(1)
   })
 
   it('applies the project environment radio choice to the project form', async () => {
@@ -912,7 +963,7 @@ describe('unified dialog shell', () => {
 
 describe('task project routing', () => {
   it('sends decisions and actions to the project that owns the task', async () => {
-    const posts: string[] = []
+    const posts: Array<{ url: string; body: unknown }> = []
     stubFetch((url, init) => {
       if (url === '/api/projects') {
         return json(projectOverview({
@@ -927,7 +978,7 @@ describe('task project routing', () => {
         }))
       }
       if (url.startsWith('/api/projects/') && init?.method === 'POST') {
-        posts.push(url)
+        posts.push({ url, body: JSON.parse(init.body ?? '{}') })
         return json({ ...task, id: '#42', project: 'Beta' })
       }
       return undefined
@@ -939,10 +990,17 @@ describe('task project routing', () => {
     await wrapper.get('[data-test="command-task-42"]').trigger('click')
     await wrapper.get('[data-test="task-merge"]').trigger('click')
     await flushPromises()
-    expect(posts).toEqual(['/api/projects/Beta/tasks/%2342/action'])
-    await wrapper.get('[data-test="task-approve"]').trigger('click')
+    expect(posts).toEqual([
+      { url: '/api/projects/Beta/tasks/%2342/action', body: expect.objectContaining({ action: TASK_ACTION_MERGE }) },
+    ])
+    await wrapper.get('[data-test="task-reject"]').trigger('click')
     await flushPromises()
-    expect(posts).toEqual(['/api/projects/Beta/tasks/%2342/action', '/api/projects/Beta/tasks/%2342/decision'])
+    // The decision body carries both the verdict and the task title as the
+    // reason, so a swapped or dropped field fails this test.
+    expect(posts).toEqual([
+      { url: '/api/projects/Beta/tasks/%2342/action', body: expect.objectContaining({ action: TASK_ACTION_MERGE }) },
+      { url: '/api/projects/Beta/tasks/%2342/decision', body: { decision: TASK_DECISION_REJECT, reason: '迁移脚本 schema 冲突' } },
+    ])
   })
 })
 
@@ -994,10 +1052,7 @@ describe('workspace panes', () => {
     expect(wrapper.findAll('.ws-panes .pane')[0].text()).toContain('agent: amp')
     await wrapper.get('[data-test="new-pane"]').trigger('click')
     expect(wrapper.findAll('.ws-panes .pane')).toHaveLength(2)
-    await wrapper.findAll('.ws-panes .pane')[1].get('[data-test="new-connection"]').trigger('click')
-    await wrapper.get('[data-test="form-kind"]').setValue('SSH')
-    await wrapper.get('[data-test="form-name"]').setValue('devbox')
-    await wrapper.get('[data-test="form-submit"]').trigger('click')
+    await wrapper.get('[data-test="rail-resource"]').trigger('click')
     expect(wrapper.findAll('.ws-panes .pane')[1].find('[data-test="ssh-pane"]').exists()).toBe(true)
     // Focus the first pane's tab while the second pane is the active one.
     await wrapper.findAll('.ws-panes .pane')[0].findAll('[data-test="pane-tab"]')[0].trigger('click')
@@ -1045,7 +1100,7 @@ describe('honest projections', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/nodes') return json({ error: 'boom' }, 500)
-      return json({ ok: true })
+      return json([])
     }))
     const wrapper = await app()
     const toast = wrapper.get('[data-test="toast"]').text()
@@ -1057,20 +1112,30 @@ describe('honest projections', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/nodes') return json(null)
-      return json({ ok: true })
+      return json([])
     }))
     const wrapper = await app()
     expect(wrapper.get('[data-test="toast"]').text()).toContain('无法读取运行时数据')
   })
 
-  it('labels the session column by status instead of a made-up time', async () => {
-    stubFetch()
+  it('shows the last-seen time of a session instead of a made-up status', async () => {
+    stubFetch((url) => {
+      if (url === '/api/sessions') return json([
+        { id: 's1', title: '今天的会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp', fd_updated_at: Math.floor(Date.now() / 1000) },
+        { id: 's2', title: '没有时间的会话', cwd: '/work', fd_node: 'devbox', fd_agent: 'amp' },
+      ])
+    })
     const wrapper = await app()
     await wrapper.get('[data-test="rail-sessions"]').trigger('click')
     const table = wrapper.get('[data-test="view-sessions"]')
-    expect(table.text()).toContain('状态')
-    expect(table.text()).not.toContain('更新时间')
-    expect(table.text()).toContain('能用')
+    expect(table.get('thead').text()).toContain('更新')
+    expect(table.get('thead').text()).not.toContain('状态')
+    const rows = table.findAll('tbody tr')
+    const now = new Date()
+    const clock = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+    expect(rows[0].text()).toContain(clock)
+    expect(rows[1].text()).toContain('—')
+    expect(table.text()).not.toContain('未知')
   })
 
   it('does not fabricate a token countdown in settings', async () => {
@@ -1107,7 +1172,7 @@ describe('honest projections', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
       if (url === '/api/registry') return json([{ id: 'amp', name: 'Amp', version: '1.0', license: 'MIT', distribution: 'npx', authMethods: ['none'] }])
-      return json({ ok: true })
+      return json([])
     }))
     const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')
@@ -1143,7 +1208,7 @@ describe('honest projections', () => {
     stubFetch((url) => {
       if (url !== '/api/registry/scan') return undefined
       scans.push(url)
-      return json({ ok: true })
+      return json([])
     })
     const wrapper = await app()
     await wrapper.get('[data-test="rail-environments"]').trigger('click')

@@ -47,9 +47,13 @@ import {
   TASK_FAILED,
   TASK_RUNNING,
   NODE_ONLINE,
+  SYNC_DONE,
   pageRoutes,
+  resourceFields,
   resourceKinds,
+  type ResourceFields,
   shortcutKeys,
+  formatSessionClock,
   formatTimestamp,
   validatePassword,
   firstGrant,
@@ -59,8 +63,9 @@ import { appContextKey } from './app-key'
 import { useKeyboard } from './use-keyboard'
 import { usePanes, type AgentSession } from './use-panes'
 import { useForms } from './use-forms'
-import { errorMessage } from './errors'
+import { errorMessage, isUnauthorized } from './errors'
 import { API_FAILED } from './api-failed'
+import { copyText } from './clipboard'
 
 export const TOAST_MS = 4000
 
@@ -130,24 +135,21 @@ export function useAppState() {
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   const runtimeTokens = ref<AdmissionToken[]>([])
   const freshToken = ref('')
+  /// Nodes and tokens are bound to one environment; the environment page and
+  /// the token actions only ever show the selected environment's.
+  const environmentNodes = computed(() =>
+    runtimeNodes.value.filter((node) => node.environment === currentEnvironment()?.name),
+  )
+  const environmentTokens = computed(() =>
+    runtimeTokens.value.filter((token) => token.environment === currentEnvironment()?.name),
+  )
   const taskActionOpen = ref(false)
   const taskActionKind = ref('')
   const taskActionForm = reactive({ node: '', meta: '', acceptance: '' })
 
   /// The editable fields of a resource, shared by clone and toggle updates.
-  function resourcePayload(resource: Resource, changes: Partial<Pick<Resource, 'name' | 'mcp' | 'mode'>> = {}) {
-    return {
-      name: resource.name,
-      address: resource.address,
-      fd_kind: resource.fd_kind || DEFAULT_RESOURCE_KIND,
-      fd_username: resource.fd_username || '',
-      fd_credential_ref: resource.fd_credential_ref || '',
-      mcp: resource.mcp,
-      mode: resource.mode,
-      fd_sensitive: resource.fd_sensitive ?? false,
-      fd_task_grants: resource.fd_task_grants ?? '',
-      ...changes,
-    }
+  function resourcePayload(resource: Resource, changes: Partial<ResourceFields> = {}): ResourceFields {
+    return { ...resourceFields(resource), ...changes }
   }
 
   function resourceIcon(resource: Resource): string {
@@ -183,11 +185,11 @@ export function useAppState() {
   const tasks = computed(() => runtimeTasks.value)
   const {
     expandedPanes, toggleContext, paneMenu, paneMenuAnchor, sessionMenu,
-    sessions, panes, activePane, nextLocalSessionId,
+    sessions, panes, activePane,
     openSession, openSessionMenu, closeSessionMenu, sessionMenuItems, runSessionMenuAction,
     cancelLongPress, openSessionMenuLongPress, openPaneMenu, openActivePaneMenu,
     openPaneMenuLongPress, closePaneMenu, closePaneTab, closePaneTabsRight,
-    closePaneTabsOthers, copyPaneTabTitle, addPane, closePane,
+    closePaneTabsOthers, copyPaneTabTitle, addPane, focusPane, closePane,
   } = usePanes({
     runtimeLoaded,
     runtimeSessions,
@@ -198,6 +200,9 @@ export function useAppState() {
     clearRailMenu: closeRailMenu,
   })
   const selectedEnvironmentName = ref('')
+  // The environment a create form was opened for when it differs from the
+  // current one, e.g. a resource started from another environment's rail menu.
+  const formEnvironment = ref('')
   // The project the user drilled into from the rail; empty means the all-projects view.
   const selectedProjectName = ref('')
   const {
@@ -211,17 +216,38 @@ export function useAppState() {
     drawerOpen,
     moreOpen,
     activePane,
-    nextLocalSessionId,
     currentEnvironment,
     requireEnvironment,
+    formEnvironment,
     callApi,
     loadRuntime,
     syncRuntimeEnvironment,
+    placedResource,
     message,
     showError,
     errorMessage,
     show,
   })
+
+  // A resource created from a pane tab opens as that pane's next tab, so the
+  // prototype's "new connection in this pane" lands next to what was asked.
+  const paneConnection = ref(false)
+
+  function openCreateForm(kind: string, paneId?: number): void {
+    // "New connection" from a pane's own menu targets that pane, which is not
+    // necessarily the active one when several panes are open.
+    if (paneId !== undefined) focusPane(paneId)
+    openForm(kind)
+    paneConnection.value = kind === 'resource'
+  }
+
+  /// Runs after a new resource is stored: a "new connection" in a pane adds the
+  /// resource as that pane's next tab, any other form keeps the page as it was.
+  function placedResource(resource: Resource | undefined): void {
+    if (!paneConnection.value || !resource) return
+    paneConnection.value = false
+    openResourcePane(resource, currentEnvironment()?.name ?? '')
+  }
 
   const noticeList = computed<Notice[]>(() => {
     const source = runtimeNotifications.value.map((item) => ({
@@ -251,7 +277,12 @@ export function useAppState() {
 
   function openNoticeTask(notice: Notice): void {
     const task = tasks.value.find((item) => item.id === notice.taskId)
-      ?? { id: notice.taskId, title: notice.title, status: '待办', meta: notice.meta, why: notice.context.step }
+    if (!task) {
+      // The notice can outlive its task; inventing a status would show the
+      // user a task that never existed.
+      showError(`任务 ${notice.taskId} 不存在或已删除`)
+      return
+    }
     openTask(task)
   }
 
@@ -337,7 +368,7 @@ export function useAppState() {
         title: item.title,
         context: item.cwd || 'ACP 会话',
         agent: item.fd_agent || AUTO_AGENT,
-        status: item.fd_status || '未知',
+        updatedAt: item.fd_updated_at || 0,
         node: item.fd_node || '未知节点',
       }))
       runtimeLoaded.value = true
@@ -563,7 +594,7 @@ export function useAppState() {
       { title: '创建环境', detail: `当前：${currentEnvironment()?.name ?? '未创建'}`, done: environments.value.length > 0 },
       { title: '接入节点', detail: '生成准入令牌，节点主动外联', done: runtimeNodes.value.length > 0 },
       { title: '登记资源 / MCP', detail: 'SSH / SQL / Redis / S3 / Files', done: (currentEnvironment()?.resources?.length ?? 0) > 0 },
-      { title: '同步环境配置', detail: '模型提供商 · 技能 · 规则 · 上下文', done: currentEnvironment()?.sync_status === '已同步' },
+      { title: '同步环境配置', detail: '模型提供商 · 技能 · 规则 · 上下文', done: currentEnvironment()?.sync_status === SYNC_DONE },
     ]
     const currentIndex = items.findIndex((item) => !item.done)
     return items.map((item, index) => ({
@@ -580,7 +611,14 @@ export function useAppState() {
     try {
       return await call()
     } catch (error) {
-      showError(`操作失败：${errorMessage(error, '未知错误')}`)
+      // An expired web session is recoverable: keep the page and offer renewal
+      // from wherever the user hit it, instead of a dead-end error toast.
+      if (isUnauthorized(error)) {
+        renewOpen.value = true
+        message.value = '登录已过期，请续期'
+      } else {
+        showError(`操作失败：${errorMessage(error, '未知错误')}`)
+      }
       return API_FAILED
     }
   }
@@ -727,7 +765,9 @@ export function useAppState() {
   }
 
   async function initToken(): Promise<void> {
-    const result = await callApi(() => createTokenApi())
+    const environment = requireEnvironment()
+    if (!environment) return
+    const result = await callApi(() => createTokenApi(environment.name))
     if (result === API_FAILED) return
     freshToken.value = result.token
     await loadRuntime()
@@ -743,11 +783,20 @@ export function useAppState() {
   }
 
   async function copyAdmissionPrompt(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(admissionPrompt.value)
+    if (await copyText(admissionPrompt.value)) {
       message.value = '已复制接入提示词'
-    } catch {
+    } else {
       showError('复制失败，请手动选择提示词文本')
+    }
+  }
+
+  async function copyEnvironmentName(): Promise<void> {
+    const environment = requireEnvironment()
+    if (!environment) return
+    if (await copyText(environment.name)) {
+      message.value = `已复制环境名：${environment.name}`
+    } else {
+      showError('复制失败，请手动选择环境名')
     }
   }
 
@@ -811,7 +860,15 @@ export function useAppState() {
     const menu = railMenu.value
     if (!menu) return []
     if (menu.type === 'environment-root') return [{ key: 'new-environment', label: '新建环境' }, { key: 'open-environments', label: '打开环境管理' }]
-    if (menu.type === 'environment') return [{ key: 'open-environment', label: '打开环境' }, { key: 'sync-config', label: '同步配置' }, { key: 'init-token', label: '生成准入令牌' }, { key: 'delete-environment', label: '删除环境' }]
+    if (menu.type === 'environment') return [
+      { key: 'open-environment', label: '打开环境' },
+      { key: 'new-resource', label: '新建资源' },
+      { key: 'sync-config', label: '同步配置' },
+      { key: 'init-token', label: '生成准入令牌' },
+      { key: 'copy-environment', label: '复制环境（快照）' },
+      { key: 'copy-environment-name', label: '复制环境名' },
+      { key: 'delete-environment', label: '删除环境' },
+    ]
     if (menu.type === 'resource') return [
       { key: 'edit-resource', label: '编辑资源' },
       { key: 'open-resource', label: '在新面板打开' },
@@ -835,16 +892,25 @@ export function useAppState() {
 
   function openResourcePane(resource: Resource, environment: string): void {
     const kind = resource.fd_kind || DEFAULT_RESOURCE_KIND
+    const id = `resource-${environment}-${resource.id}`
+    const pane = activePane.value
+    // Tabs are keyed by id, so a second open must focus the existing tab
+    // instead of pushing a duplicate key.
+    const open = pane.tabs.findIndex((tab) => tab.id === id)
+    if (open >= 0) {
+      pane.active = open
+      show('workspace')
+      return
+    }
     const session: AgentSession = {
-      id: `resource-${environment}-${resource.id}`,
+      id,
       title: resource.name,
       context: resource.address,
       agent: kind,
-      status: '已打开',
+      updatedAt: 0,
       node: environmentNode(environment) || '未接入节点',
       kind,
     }
-    const pane = activePane.value
     const index = pane.tabs.length === 0 ? 0 : pane.active + 1
     pane.tabs.splice(index, 0, session)
     pane.active = index
@@ -890,9 +956,24 @@ export function useAppState() {
       await initToken()
       return
     }
+    if (key === 'new-resource' && environment) {
+      openCreateForm('resource')
+      formEnvironment.value = environment
+      return
+    }
+    if (key === 'copy-environment' && environment) {
+      selectEnvironment(environment)
+      prepareEnvironmentCopy()
+      return
+    }
+    if (key === 'copy-environment-name') {
+      await copyEnvironmentName()
+      return
+    }
     if (resource && environment && ['edit-resource', 'toggle-mcp', 'toggle-mode', 'remove-resource'].includes(key)) {
       if (key === 'edit-resource') {
         openResourceForm(environment, resource)
+        paneConnection.value = false
         return
       }
       if (key === 'remove-resource') {
@@ -1061,7 +1142,8 @@ export function useAppState() {
 
   const state = {
     shortcutKeys,
-    formatTimestamp,
+    formatSessionClock,
+  formatTimestamp,
     scene,
     view,
     password,
@@ -1086,17 +1168,18 @@ export function useAppState() {
     expandedPanes,
     toggleContext,
     runtimeNodes,
+    environmentNodes,
     runtimeRegistry,
     runtimeAudit,
-    runtimeEnvironments,
     runtimeProjectStats,
     activeTask,
     paneMenu,
     paneMenuAnchor,
     sessionMenu,
-    runtimeTokens,
+    environmentTokens,
     admissionPrompt,
     copyAdmissionPrompt,
+    copyEnvironmentName,
     formData,
     formTitles,
     resourceForm,
@@ -1181,6 +1264,7 @@ export function useAppState() {
     openActivePaneMenu,
     openPaneMenuLongPress,
     closePaneMenu,
+    openCreateForm,
     openRailMenu,
     closeRailMenu,
     railMenuItems,

@@ -128,15 +128,19 @@ export function useKeyboard(deps: KeyboardDeps): void {
       resetChord()
       return
     }
+    if (event.metaKey || event.ctrlKey || event.altKey) {
+      // A modifier starts no chord, and an armed prefix must not survive one:
+      // g, Ctrl+K would otherwise still complete the g p chord on the next p.
+      resetChord()
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        overlays.commandOpen.value = true
+      }
+      return
+    }
     if (event.key === '?') {
       overlays.shortcutsOpen.value = true
       return
     }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-      overlays.commandOpen.value = true
-      return
-    }
-    if (event.metaKey || event.ctrlKey || event.altKey) return
     if (event.key.length === 1) handleChord(event.key.toLowerCase())
   }
 

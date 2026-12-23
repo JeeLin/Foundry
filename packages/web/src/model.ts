@@ -1,13 +1,19 @@
+export const TASK_TODO = '待办'
 export const TASK_RUNNING = '在跑'
+export const TASK_PENDING_DECISION = '等你决定'
+export const TASK_PENDING_ACCEPTANCE = '待验收'
 export const TASK_FAILED = '失败'
+export const TASK_DONE = '完成'
 
 /// Task statuses in board order; the board, the stats and the task views all
 /// use this list instead of repeating status strings.
-export const taskStatuses = ['待办', TASK_RUNNING, '等你决定', '待验收', TASK_FAILED, '完成'] as const
+export const taskStatuses = [TASK_TODO, TASK_RUNNING, TASK_PENDING_DECISION, TASK_PENDING_ACCEPTANCE, TASK_FAILED, TASK_DONE] as const
 
 /// Runtime words the Hub sends for nodes and environment sync.
 export const NODE_ONLINE = '在线'
-export const SYNC_PENDING = '待同步' 
+export const NODE_OFFLINE = '离线'
+export const SYNC_PENDING = '待同步'
+export const SYNC_DONE = '已同步'
 
 /// Domain values shared by the API defaults, the app state and the views.
 export const AUTO_AGENT = '自动选择'
@@ -66,6 +72,18 @@ export function formatTimestamp(at: number): string {
   const pad = (value: number): string => String(value).padStart(2, '0')
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
+/// The rail is too narrow for a full date: today's sessions show the clock,
+/// older ones the day, matching the prototype's 12:04 / 昨天.
+export function formatSessionClock(at: number, now = Date.now()): string {
+  const date = new Date(at * 1000)
+  const today = new Date(now)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  if (date.toDateString() === today.toDateString()) return clock
+  const yesterday = new Date(now)
+  yesterday.setDate(yesterday.getDate() - 1)
+  return date.toDateString() === yesterday.toDateString() ? '昨天' : clock
+}
 export const shortcutKeys = [
   { keys: '⌘K / Ctrl+K', action: '命令面板', note: '跳项目 / 找任务 / 开资源 / 新建' },
   { keys: '?', action: '快捷键列表', note: '当前弹窗；输入框内不触发' },
@@ -98,4 +116,38 @@ export function validatePassword(password: string, confirm: string): string | nu
 /** First task id in a comma-separated grant list; the Hub stores grants as `a,b,c`. */
 export function firstGrant(raw: string | undefined): string {
   return raw?.split(',')[0]?.trim() || ''
+}
+
+/// The subset of a stored resource the editable form and the write payloads
+/// share. `api.ts`'s Resource is structurally assignable to it.
+export type ResourceLike = {
+  name: string
+  address: string
+  mcp: boolean
+  mode: string
+  fd_kind?: string
+  fd_username?: string
+  fd_credential_ref?: string
+  fd_sensitive?: boolean
+  fd_task_grants?: string
+}
+
+export type ResourceFields = Required<ResourceLike>
+
+/// The editable fields of a resource: defaults when nothing is passed (the
+/// create form), the stored values otherwise (edit, clone, toggle). The form
+/// and the write payload both read this one mapping, so a new field cannot be
+/// added to one and forgotten in the other.
+export function resourceFields(resource?: ResourceLike): ResourceFields {
+  return {
+    name: resource?.name ?? '',
+    address: resource?.address ?? '',
+    fd_kind: resource?.fd_kind || DEFAULT_RESOURCE_KIND,
+    fd_username: resource?.fd_username || '',
+    fd_credential_ref: resource?.fd_credential_ref || '',
+    mcp: resource?.mcp ?? true,
+    mode: resource?.mode ?? MCP_READ_ONLY,
+    fd_sensitive: resource?.fd_sensitive ?? false,
+    fd_task_grants: resource?.fd_task_grants ?? '',
+  }
 }

@@ -21,8 +21,10 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
-# The binary entry point is `cfg(not(test))`, so logging/tracing look unused in
-# test builds even though the real binary uses them.
+# `logging` is only used by the `cfg(not(test))` entry point, so it looks
+# unused in test builds. `tracing` is not in this case: it is used by code that
+# test builds compile too (e.g. acp_client's process cleanup paths), so do not
+# drop it on the strength of this lint.
 [lints.cargo]
 unused_dependencies = "allow"
 

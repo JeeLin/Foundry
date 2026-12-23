@@ -1,17 +1,14 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
-import { openRenewDialog } from './helpers'
+import { json, openRenewDialog } from './helpers'
 
-function json(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
-}
 
 beforeEach(() => {
   vi.restoreAllMocks()
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url === '/api/auth/state') return json({ needs_setup: false, authenticated: true })
-    return json({ ok: true })
+    return json([])
   }))
 })
 
@@ -84,7 +81,7 @@ describe('App shell', () => {
       if (url === '/api/auth/logout') {
         return new Response(JSON.stringify({ error: 'boom' }), { status: 500, headers: { 'content-type': 'application/json' } })
       }
-      return json({ ok: true })
+      return json([])
     }))
     const wrapper = mount(App)
     await flushPromises()

@@ -20,7 +20,7 @@ async function apiError(response: Response): Promise<ApiError> {
 }
 
 export type AuthState = { needs_setup: boolean; authenticated: boolean }
-export type AdmissionToken = { id: number; token: string; revoked: boolean; used: boolean }
+export type AdmissionToken = { id: number; token: string; environment: string; revoked: boolean; used: boolean }
 export type Resource = {
   id: number
   name: string
@@ -70,8 +70,8 @@ export type ProjectOverview = {
   tasks: ProjectTask[]
 }
 export type RuntimeAgent = { id?: string; name: string; status: string; fd_node?: string; fd_reason?: string }
-export type RuntimeNode = { name: string; status: string; agents: RuntimeAgent[] }
-export type RuntimeSession = { id: string; title: string; cwd: string; fd_node?: string; fd_agent?: string; fd_status?: string }
+export type RuntimeNode = { name: string; status: string; agents: RuntimeAgent[]; environment?: string }
+export type RuntimeSession = { id: string; title: string; cwd: string; fd_node?: string; fd_agent?: string; fd_updated_at?: number }
 export type RuntimeRegistry = { id: string; name: string; version: string; license?: string; distribution?: string; authMethods: string[] }
 export type Notification = { id: number; kind: string; title: string; meta: string; read: boolean; taskId?: string; context?: Record<string, string> }
 export type AuditRecord = { id: number; object: string; action: string; source: string; result: string; at: number }
@@ -84,11 +84,20 @@ const apiPaths = {
   nodeTokens: '/api/nodes/tokens',
 } as const
 
-function runtimeArray<T>(value: unknown): T[] {
-  return Array.isArray(value) ? value as T[] : []
+function malformed(field: string): ApiError {
+  return { status: 0, message: `无法读取运行时数据：${field} 格式不正确` }
+}
+
+function runtimeArray<T>(value: unknown, field: string): T[] {
+  // An absent field can come from an older Hub and reads as empty; a present
+  // field of the wrong shape is a bug and must not silently become [].
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) throw malformed(field)
+  return value as T[]
 }
 
 function runtimeStats(value: unknown): ProjectOverview['stats'] {
+  if (value !== undefined && value !== null && typeof value !== 'object') throw malformed('stats')
   const stats = (value && typeof value === 'object' ? value : {}) as Partial<ProjectOverview['stats']>
   return {
     running: typeof stats.running === 'number' ? stats.running : 0,
@@ -104,9 +113,9 @@ function runtimeStats(value: unknown): ProjectOverview['stats'] {
 function runtimeProjects(value: unknown): ProjectOverview {
   const overview = (value && typeof value === 'object' ? value : {}) as Partial<ProjectOverview>
   return {
-    projects: runtimeArray<Project>(overview.projects),
+    projects: runtimeArray<Project>(overview.projects, 'projects'),
     stats: runtimeStats(overview.stats),
-    tasks: runtimeArray<ProjectTask>(overview.tasks),
+    tasks: runtimeArray<ProjectTask>(overview.tasks, 'tasks'),
   }
 }
 
@@ -196,13 +205,13 @@ export async function loadRuntimeData(): Promise<{
     throw { status: 0, message: '无法读取运行时数据' } satisfies ApiError
   }
   return {
-    nodes: runtimeArray<RuntimeNode>(nodes),
-    sessions: runtimeArray<RuntimeSession>(sessions),
-    registry: runtimeArray<RuntimeRegistry>(registry),
-    tokens: runtimeArray<AdmissionToken>(tokens),
-    notifications: runtimeArray<Notification>(notifications),
-    audit: runtimeArray<AuditRecord>(audit),
-    environments: runtimeArray<Environment>(environments),
+    nodes: runtimeArray<RuntimeNode>(nodes, 'nodes'),
+    sessions: runtimeArray<RuntimeSession>(sessions, 'sessions'),
+    registry: runtimeArray<RuntimeRegistry>(registry, 'registry'),
+    tokens: runtimeArray<AdmissionToken>(tokens, 'tokens'),
+    notifications: runtimeArray<Notification>(notifications, 'notifications'),
+    audit: runtimeArray<AuditRecord>(audit, 'audit'),
+    environments: runtimeArray<Environment>(environments, 'environments'),
     projects: runtimeProjects(projects),
   }
 }
@@ -279,8 +288,8 @@ export function resourceAccess(environment: string, id: number, taskId: string):
   return request(`${apiPaths.environments}/${segment(environment)}/resources/${id}/access?task=${segment(taskId)}`)
 }
 
-export function createToken(): Promise<AdmissionToken> {
-  return request(apiPaths.nodeTokens, { method: 'POST' })
+export function createToken(environment: string): Promise<AdmissionToken> {
+  return jsonBody('POST', apiPaths.nodeTokens, { environment })
 }
 
 export function revokeToken(id: number): Promise<unknown> {

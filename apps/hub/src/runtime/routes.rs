@@ -121,8 +121,13 @@ pub async fn list_tokens(
     Ok(Json(state.tokens().await?))
 }
 
-pub async fn create_token(State(state): State<RuntimeState>) -> Result<Json<TokenView>, AppError> {
-    Ok(Json(state.create_token().await?.revealed()))
+pub async fn create_token(
+    State(state): State<RuntimeState>,
+    Json(request): Json<TokenCreateRequest>,
+) -> Result<Json<TokenView>, AppError> {
+    Ok(Json(
+        state.create_token(&request.environment).await?.revealed(),
+    ))
 }
 
 pub async fn revoke_token(
@@ -139,7 +144,7 @@ pub async fn registry(
 }
 
 /// Registry reads for nodes: a node cannot hold a web cookie, so it signs the
-/// request path instead of the (empty) body.
+/// request target (path plus query) instead of the (empty) body.
 pub async fn node_registry(
     State(state): State<RuntimeState>,
     headers: HeaderMap,

@@ -61,24 +61,48 @@ description = "Run dev-hub and dev-web in parallel"
 depends = ["dev-hub", "dev-web"]
 
 [tasks.node]
-description = "Run fdnode against the local dev hub; creates a one-time token when FDJOIN_TOKEN is unset"
+description = "Run fdnode against the local dev hub; creates a one-time token when FDJOIN_TOKEN is unset (FDJOIN_ENVIRONMENT picks the environment, default the first one)"
 run = '''
+# Same default as the hub: FDHUB_DATA_DIR (auth.rs).
+HUB_DATA_DIR=${FDHUB_DATA_DIR:-data}
+HUB_DB="$HUB_DATA_DIR/foundry.db"
 if [ -z "${FDJOIN_TOKEN:-}" ]; then
   FDJOIN_TOKEN=$(python3 -c '
 import secrets, sqlite3, sys
+path, environment = sys.argv[1], sys.argv[2]
 try:
-    con = sqlite3.connect("data/foundry.db", timeout=5)
+    con = sqlite3.connect(path, timeout=5)
+    # A token admits into exactly one environment; nodes belong to it.
+    if not environment:
+        row = con.execute("SELECT name FROM environments ORDER BY name LIMIT 1").fetchone()
+        if row is None:
+            sys.exit(f"no environment in {path}; create one in the web first")
+        environment = row[0]
     token = secrets.token_hex(16)
-    con.execute("INSERT INTO admission_tokens (token, revoked, used) VALUES (?, 0, 0)", (token,))
+    con.execute("INSERT INTO admission_tokens (token, environment, revoked, used) VALUES (?, ?, 0, 0)", (token, environment))
     con.commit()
 except sqlite3.Error as error:
-    sys.exit(f"cannot create a token in data/foundry.db ({error}); start the dev hub first")
+    sys.exit(f"cannot create a token in {path} ({error}); start the dev hub first")
 print(token)
-')
+' "$HUB_DB" "${FDJOIN_ENVIRONMENT:-}")
   export FDJOIN_TOKEN
-  echo "created a one-time admission token in data/foundry.db"
+  echo "created a one-time admission token in $HUB_DB"
 fi
-export FDHUB_URL=${FDHUB_URL:-http://127.0.0.1:8080}
+# Point the node at the host the hub actually binds, but only when FDHUB_BIND
+# is set: otherwise the node uses its own compiled default (protocol
+# DEFAULT_HUB_PORT), so the port is not repeated here.
+if [ -n "${FDHUB_BIND:-}" ]; then
+  HUB_PORT=${FDHUB_BIND##*:}
+  case "$FDHUB_BIND" in
+    \[*\]:*) HUB_HOST=${FDHUB_BIND%:*}; HUB_HOST=${HUB_HOST#[}; HUB_HOST=${HUB_HOST%]} ;;  # [::1]:8080
+    *:*) HUB_HOST=${FDHUB_BIND%:*} ;;                              # host:port
+    *) HUB_HOST=$FDHUB_BIND ;;                                     # port only
+  esac
+  case "$HUB_HOST" in
+    0.0.0.0|"") HUB_HOST=127.0.0.1 ;;
+  esac
+  export FDHUB_URL=${FDHUB_URL:-http://$HUB_HOST:$HUB_PORT}
+fi
 export FDNODE_NAME=${FDNODE_NAME:-local-dev}
 export FDNODE_DATA_DIR=${FDNODE_DATA_DIR:-data/node}
 cargo run -p fdnode

@@ -14,8 +14,8 @@ import {
   type RuntimeNode,
 } from './api'
 import { API_FAILED } from './api-failed'
-import { ADMISSION_ONE_TIME, AUTO_AGENT, DEFAULT_RESOURCE_KIND, MCP_READ_ONLY, type ViewName } from './model'
-import type { AgentSession, Pane } from './use-panes'
+import { ADMISSION_ONE_TIME, AUTO_AGENT, NODE_ONLINE, resourceFields, type ViewName } from './model'
+import type { Pane } from './use-panes'
 
 type CallApi = <T>(call: () => Promise<T>) => Promise<T | typeof API_FAILED>
 type ShowView = (view: ViewName) => void
@@ -28,12 +28,16 @@ export interface FormsDeps {
   drawerOpen: Ref<boolean>
   moreOpen: Ref<boolean>
   activePane: Ref<Pane>
-  nextLocalSessionId: () => string
   currentEnvironment: () => Environment | undefined
   requireEnvironment: () => Environment | null
+  /// The environment a create form was opened for when that differs from the
+  /// page's current environment, e.g. from that environment's rail menu.
+  formEnvironment: Ref<string>
   callApi: CallApi
   loadRuntime: () => Promise<void>
   syncRuntimeEnvironment: (environment: unknown) => void
+  /// Opens a resource that was just created from a pane tab in that pane.
+  placedResource: (resource: Resource | undefined) => void
   message: Ref<string>
   showError: (text: string) => void
   errorMessage: (error: unknown, fallback: string) => string
@@ -44,24 +48,21 @@ function initialFormData() {
   return { name: '', kind: 'Agent', agent: AUTO_AGENT, environment: '', purpose: '', admission: ADMISSION_ONE_TIME, project: '', meta: '', acceptance: '' }
 }
 
-function initialResourceForm() {
-  return { name: '', address: '', fd_kind: DEFAULT_RESOURCE_KIND, fd_username: '', fd_credential_ref: '', mcp: true, mode: MCP_READ_ONLY, fd_sensitive: false, fd_task_grants: '' }
-}
-
 /// The create/edit form for projects, environments, resources, sessions and
 /// tasks, including its single in-flight submission.
 export function useForms(deps: FormsDeps) {
   const formData = reactive(initialFormData())
   const formTitles: Record<string, string> = { project: '新建项目', environment: '新建环境', bin: '手填 Agent bin', session: '新建 Agent 会话', task: '新建任务' }
-  const resourceForm = reactive(initialResourceForm())
+  const resourceForm = reactive(resourceFields())
   const editingResource = ref<{ environment: string; id: number } | null>(null)
   const activeForm = ref('')
   const submitting = ref(false)
 
   function openForm(name: string): void {
     Object.assign(formData, initialFormData(), { project: deps.selectedProjectName.value || deps.runtimeProjects.value[0]?.name || '' })
-    Object.assign(resourceForm, initialResourceForm())
+    Object.assign(resourceForm, resourceFields())
     editingResource.value = null
+    deps.formEnvironment.value = ''
     activeForm.value = name
     deps.moreOpen.value = false
   }
@@ -69,18 +70,8 @@ export function useForms(deps: FormsDeps) {
   function openResourceForm(environment: string, resource: Resource): void {
     openForm('resource')
     editingResource.value = { environment, id: resource.id }
-    formData.environment = environment
-    Object.assign(resourceForm, {
-      name: resource.name,
-      address: resource.address,
-      fd_kind: resource.fd_kind || DEFAULT_RESOURCE_KIND,
-      fd_username: resource.fd_username || '',
-      fd_credential_ref: resource.fd_credential_ref || '',
-      mcp: resource.mcp,
-      mode: resource.mode,
-      fd_sensitive: resource.fd_sensitive ?? false,
-      fd_task_grants: resource.fd_task_grants ?? '',
-    })
+    deps.formEnvironment.value = environment
+    Object.assign(resourceForm, resourceFields(resource))
   }
 
   function closeForm(): void {
@@ -142,18 +133,20 @@ export function useForms(deps: FormsDeps) {
       return
     }
     if (activeForm.value === 'resource') {
-      // Resources belong to the environment the user is working in; the form is
-      // only opened from that environment, so it never asks them to pick again.
-      const environment = deps.requireEnvironment()
+      // A resource is created for the environment the form was opened from --
+      // the rail menu can open it for an environment other than the current
+      // one -- so it never asks the user to pick again.
+      const environment = deps.formEnvironment.value || deps.requireEnvironment()?.name
       if (!environment) return
       const editing = editingResource.value
       const result = editing
         ? await deps.callApi(() => updateResourceApi(editing.environment, editing.id, resourceForm))
-        : await deps.callApi(() => addResource(environment.name, resourceForm))
+        : await deps.callApi(() => addResource(environment, resourceForm))
       if (result === API_FAILED) return
       await deps.loadRuntime()
       closeForm()
       deps.message.value = `${editingResource.value ? '已更新' : '已创建'}：${name}`
+      if (!editing && result && typeof result === 'object') deps.placedResource(result)
       return
     }
     if (activeForm.value === 'task') {
@@ -172,30 +165,27 @@ export function useForms(deps: FormsDeps) {
       deps.message.value = `已创建任务：${task.id}`
       return
     }
-    if (activeForm.value === 'session' || activeForm.value === 'tab') {
-      const environment = formData.environment || deps.currentEnvironment()?.name || '自动选择环境'
-      const nodeName = deps.runtimeNodes.value[0]?.name ?? ''
-      if (activeForm.value === 'session') {
-        if (!nodeName) {
-          deps.message.value = '请先接入节点'
-          return
-        }
-        const result = await deps.callApi(() => createSessionApi(name, nodeName, formData.agent === AUTO_AGENT ? '' : formData.agent))
-        if (result === API_FAILED) return
-        await deps.loadRuntime()
+    if (activeForm.value === 'session') {
+      const environmentName = formData.environment || deps.currentEnvironment()?.name
+      if (!environmentName) {
+        deps.message.value = '请先创建环境'
+        return
       }
-      const session: AgentSession = {
-        id: deps.nextLocalSessionId(),
-        title: name,
-        context: environment,
-        agent: formData.kind === 'Agent' ? formData.agent : formData.kind,
-        status: '已打开',
-        node: nodeName || '本机',
-        kind: formData.kind,
+      // The chosen environment decides the node: a session started on a node
+      // from another environment would run outside the selected one.
+      const nodes = deps.runtimeNodes.value.filter((node) => node.environment === environmentName)
+      const nodeName = nodes.find((node) => node.status === NODE_ONLINE)?.name ?? nodes[0]?.name ?? ''
+      if (!nodeName) {
+        deps.message.value = `环境 ${environmentName} 还没有接入节点`
+        return
       }
-      deps.activePane.value.tabs.push(session)
-      deps.activePane.value.active = deps.activePane.value.tabs.length - 1
-      deps.message.value = activeForm.value === 'session' ? `已提交：${name} · ${environment}` : `已打开标签：${name}`
+      const result = await deps.callApi(() => createSessionApi(name, nodeName, formData.agent === AUTO_AGENT ? '' : formData.agent))
+      if (result === API_FAILED) return
+      await deps.loadRuntime()
+      // No placeholder tab: the agent assigns the real session id, and a tab
+      // with an invented id would dodge the already-open check and start the
+      // session twice. The session shows up in the list once the node reports.
+      deps.message.value = `已提交：${name} · ${environmentName}`
       closeForm()
       return
     }

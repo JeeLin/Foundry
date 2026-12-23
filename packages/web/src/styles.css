@@ -273,7 +273,7 @@ input[type="checkbox"], input[type="radio"] { padding: 0; border: 0; background:
 .sync-bar .state { color: var(--warning); font: 11px var(--mono); }
 
 /* ---------- projects ---------- */
-.board { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; overflow: auto; padding: 14px 18px 18px; }
+.board { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; overflow: auto; padding: 14px 18px 18px; }
 .board-col { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border-soft); border-radius: var(--radius); background: var(--bg-sunken); }
 .board-col h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; color: var(--muted); font-size: 11px; }
 .board-col h3 span { color: var(--faint); font-family: var(--mono); }

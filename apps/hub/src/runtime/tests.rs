@@ -146,7 +146,7 @@ mod route_tests {
     }
 
     async fn join_node(router: &Router, runtime: &RuntimeState, key: &KeyPair) {
-        let token = runtime.create_token().await.unwrap().token;
+        let token = runtime.create_token("主环境").await.unwrap().token;
         let body = format!(r#"{{"token":"{token}","node_name":"devbox"}}"#);
         assert_eq!(
             signed_post(router, "/api/nodes/join", &body, key)
@@ -160,7 +160,7 @@ mod route_tests {
     async fn node_routes_cover_join_and_projection() {
         let (runtime, router) = app().await;
         let key = key();
-        let token = runtime.create_token().await.unwrap().token;
+        let token = runtime.create_token("主环境").await.unwrap().token;
         let join = format!(r#"{{"token":"{token}","node_name":"devbox"}}"#);
         assert_eq!(
             signed_post(&router, "/api/nodes/join", &join, &key)
@@ -293,7 +293,7 @@ mod route_tests {
     async fn a_signed_request_cannot_be_replayed_against_another_route() {
         let (runtime, router) = app().await;
         let key = key();
-        let token = runtime.create_token().await.unwrap().token;
+        let token = runtime.create_token("主环境").await.unwrap().token;
         let join = format!(r#"{{"token":"{token}","node_name":"devbox"}}"#);
         assert_eq!(
             signed_post(&router, "/api/nodes/join", &join, &key)

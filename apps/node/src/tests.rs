@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::with_read_id;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -45,31 +46,51 @@ fn merged_sessions_keeps_scans_and_appends_live_rows() {
         cwd: "/tmp".to_string(),
         fd_node: None,
         fd_agent: Some(agent.to_string()),
-        fd_status: None,
+        fd_updated_at: Some(0),
     };
     // A report replaces the Hub's whole list, so a live row the scan already
     // returned must not be duplicated, while one the scan cannot see (a
-    // session just started) must be appended or the Hub drops it. The same
-    // id under another agent is a different row.
+    // session just started) must be appended or the Hub drops it.
+    let scanned = vec![summary("s1", "amp"), summary("s2", "amp")];
+    let mut live = vec![summary("s1", "amp"), summary("s3", "amp")];
+    live[0].fd_updated_at = Some(1);
+    let merged = merged_sessions(&scanned, &live);
+    let rows: Vec<(&str, Option<&str>, Option<i64>)> = merged
+        .iter()
+        .map(|row| (row.id.as_str(), row.fd_agent.as_deref(), row.fd_updated_at))
+        .collect();
+    // The live row wins for the id both sides know: it is the newest look.
+    assert_eq!(
+        rows,
+        vec![
+            ("s2", Some("amp"), Some(0)),
+            ("s1", Some("amp"), Some(1)),
+            ("s3", Some("amp"), Some(0))
+        ]
+    );
+}
+
+#[test]
+fn merged_sessions_keeps_one_row_for_an_auto_selected_agent() {
+    let summary = |id: &str, agent: &str| SessionSummary {
+        id: id.to_string(),
+        title: id.to_string(),
+        cwd: "/tmp".to_string(),
+        fd_node: None,
+        fd_agent: Some(agent.to_string()),
+        fd_updated_at: None,
+    };
+    // The web sends an empty agent when the user picks "自动选择"; `agent_bin`
+    // resolves it to the real agent, so the live row and the scanned row agree
+    // on the label and the session is listed once, resumable by that label.
     let scanned = vec![summary("s1", "amp")];
-    let live = vec![
-        summary("s1", "amp"),
-        summary("s1", "other"),
-        summary("s2", "amp"),
-    ];
+    let live = vec![summary("s1", "amp")];
     let merged = merged_sessions(&scanned, &live);
     let rows: Vec<(&str, Option<&str>)> = merged
         .iter()
         .map(|row| (row.id.as_str(), row.fd_agent.as_deref()))
         .collect();
-    assert_eq!(
-        rows,
-        vec![
-            ("s1", Some("amp")),
-            ("s1", Some("other")),
-            ("s2", Some("amp"))
-        ]
-    );
+    assert_eq!(rows, vec![("s1", Some("amp"))]);
 }
 
 #[test]
@@ -277,6 +298,7 @@ async fn heartbeat_loop_retries_after_hub_errors() {
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
+        scan_done(),
         Duration::from_millis(10),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -490,6 +512,16 @@ async fn read_until(
 
 /// Unauthenticated GET used by tests to read stub replies and to prove a
 /// plain request fails the same way the signed ones do.
+/// The stub hub serves exactly one request per connection and closes it after
+/// the reply, so a request that succeeds proves the node made no extra request.
+/// The check is made against a path the stub never handles, so the reply (or
+/// its absence) reflects whether a connection was still available.
+async fn stub_is_drained(hub: &str) -> bool {
+    fetch_json::<serde_json::Value>(&reqwest::Client::new(), &format!("{hub}/nope"))
+        .await
+        .is_err()
+}
+
 async fn fetch_json<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
@@ -508,7 +540,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn node_script(body: &str) -> PathBuf {
     let path = temp_dir("script").join("agent.sh");
-    std::fs::write(&path, body).unwrap();
+    std::fs::write(&path, with_read_id(body)).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -520,10 +552,13 @@ fn node_script(body: &str) -> PathBuf {
 /// ACP agent that answers `initialize` and `session/resume`, and replies to
 /// `session/list` with `list_result`.
 fn agent_script(list_result: &str) -> PathBuf {
+    // The caller passes the JSON value itself; it is shell-escaped here so
+    // call sites do not have to count escaping levels.
+    let list_result = list_result.replace('"', "\\\"");
     node_script(&format!(
         r#"#!/bin/sh
 while read line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  __READ_ID__
   case "$line" in
     *'"initialize"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
     *'"session/list"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{list_result}}}" ;;
@@ -540,7 +575,7 @@ fn agent_without_a_session_id() -> PathBuf {
     node_script(
         r#"#!/bin/sh
 while read line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  __READ_ID__
   case "$line" in
     *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
     *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
@@ -554,7 +589,7 @@ fn agent_with_resume_error() -> PathBuf {
     node_script(
         r#"#!/bin/sh
 while read line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  __READ_ID__
   case "$line" in
     *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
     *'"session/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"cannot resume\"}}" ;;
@@ -576,6 +611,109 @@ fn registry_entry_json(id: &str, distribution: &str) -> serde_json::Value {
         "distribution": distribution,
         "authMethods": [],
     })
+}
+
+/// One full scan-and-report round against a stub hub: the registry has one
+/// entry without a binary, so the probe is "没找到", and both reports must be
+/// accepted before the round counts as done.
+#[tokio::test]
+async fn a_scan_round_reports_agents_and_sessions() {
+    let (hub, calls) = stub_hub(|path, _| match path {
+        "/api/nodes/registry/bins" => StubReply::ok("[]"),
+        "/api/nodes/registry" => {
+            StubReply::ok(format!("[{}]", registry_entry_json("opencode", "/nope")))
+        }
+        "/api/nodes/agents" | "/api/nodes/sessions" => StubReply::ok("{}"),
+        _ => StubReply::error(404, "unexpected path"),
+    })
+    .await;
+    let report = super::scan_and_report(
+        &reqwest::Client::new(),
+        &hub,
+        "devbox",
+        &KeyPair::from_bytes([1u8; 32]),
+        "/work",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.probes.len(), 1);
+    assert_eq!(report.probes[0].status, protocol::PROBE_NOT_FOUND);
+    assert!(report.errors.is_empty());
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            "GET /api/nodes/registry/bins",
+            "GET /api/nodes/registry",
+            "POST /api/nodes/agents",
+            "POST /api/nodes/sessions",
+        ]
+    );
+}
+
+/// A refused agent report stops the round with the reason attached: the
+/// sessions must not be reported as scanned when the node itself was refused.
+#[tokio::test]
+async fn a_refused_agent_report_names_the_round_it_failed_in() {
+    let (hub, _calls) = stub_hub(|path, _| match path {
+        "/api/nodes/registry/bins" => StubReply::ok("[]"),
+        "/api/nodes/registry" => StubReply::ok("[]"),
+        "/api/nodes/agents" => StubReply::error(401, "unauthorized"),
+        _ => StubReply::error(404, "unexpected path"),
+    })
+    .await;
+    let error = super::scan_and_report(
+        &reqwest::Client::new(),
+        &hub,
+        "devbox",
+        &KeyPair::from_bytes([1u8; 32]),
+        "/work",
+        &[],
+    )
+    .await
+    .err()
+    .map(|error| error.to_string())
+    .unwrap_or_default();
+    assert!(error.starts_with("agent report failed: "), "{error}");
+}
+
+/// A refused session report stops the round after the agents were accepted:
+/// the Hub may keep the probes but must not mistake the round for complete.
+#[tokio::test]
+async fn a_refused_session_report_names_the_round_it_failed_in() {
+    let (hub, call_log) = stub_hub(|path, _| match path {
+        "/api/nodes/registry/bins" => StubReply::ok("[]"),
+        "/api/nodes/registry" => StubReply::ok("[]"),
+        "/api/nodes/agents" => StubReply::ok("{}"),
+        "/api/nodes/sessions" => StubReply::error(401, "unauthorized"),
+        _ => StubReply::error(404, "unexpected path"),
+    })
+    .await;
+    let error = super::scan_and_report(
+        &reqwest::Client::new(),
+        &hub,
+        "devbox",
+        &KeyPair::from_bytes([1u8; 32]),
+        "/work",
+        &[],
+    )
+    .await
+    .err()
+    .map(|error| error.to_string())
+    .unwrap_or_default();
+    assert!(error.starts_with("session report failed: "), "{error}");
+    let calls = call_log.lock().unwrap().clone();
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some("POST /api/nodes/sessions")
+    );
+}
+
+/// A scan acknowledgement nobody writes: the heartbeat treats it as "no scan
+/// answered yet" and keeps its epoch until one arrives.
+fn scan_done() -> ScanAck {
+    ScanAck::default()
 }
 
 fn test_config(hub: &str, base: PathBuf) -> Config {
@@ -643,8 +781,8 @@ async fn agent_bin_resolves_auto_and_reports_missing_binaries() {
     let (hub, _calls) = stub_hub({
         let agent = agent.to_string_lossy().to_string();
         move |path, _body| match path {
-            "/api/nodes/registry/bins" => StubReply::ok("[]"),
-            "/api/nodes/registry" => StubReply::ok(
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(
                 serde_json::json!([
                     registry_entry_json("amp", &agent),
                     registry_entry_json("nobin", ""),
@@ -656,15 +794,23 @@ async fn agent_bin_resolves_auto_and_reports_missing_binaries() {
     })
     .await;
     let client = reqwest::Client::new();
+    // The web's auto option sends an empty label; matching its display text
+    // here would be a second source of truth.
     assert_eq!(
-        agent_bin(&client, &hub, "自动选择", &key).await.unwrap(),
-        agent
+        agent_bin(&client, &hub, "", &key).await.unwrap(),
+        (agent.clone(), "amp".to_string())
     );
-    assert_eq!(agent_bin(&client, &hub, "amp", &key).await.unwrap(), agent);
+    let labelled = agent_bin(&client, &hub, "自动选择", &key)
+        .await
+        .unwrap_err();
+    assert!(labelled.to_string().contains("not found"));
+    assert_eq!(
+        agent_bin(&client, &hub, "amp", &key).await.unwrap(),
+        (agent, "amp".to_string())
+    );
     let error = agent_bin(&client, &hub, "nobin", &key).await.unwrap_err();
     assert!(error.to_string().contains("has no binary"));
-    let unknown = fetch_json::<serde_json::Value>(&client, &format!("{hub}/nope")).await;
-    assert!(unknown.is_err());
+    assert!(stub_is_drained(&hub).await);
 }
 
 #[tokio::test]
@@ -678,17 +824,17 @@ async fn run_joins_scans_reports_and_stops_on_shutdown() {
         let list_error = list_error.to_string_lossy().to_string();
         let heartbeats = heartbeats.clone();
         move |path, _body| match path {
-            "/api/nodes/join" => StubReply::ok("{}"),
-            "/api/nodes/registry/bins" => StubReply::ok(serde_json::json!([agent]).to_string()),
-            "/api/nodes/registry" => StubReply::ok(
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok(serde_json::json!([agent]).to_string()),
+            NODE_REGISTRY_PATH => StubReply::ok(
                 serde_json::json!([
                     registry_entry_json("amp", &agent),
                     registry_entry_json("broken", &list_error),
                 ])
                 .to_string(),
             ),
-            "/api/nodes/agents" | "/api/nodes/sessions" => StubReply::ok("{}"),
-            "/api/nodes/heartbeat" => {
+            NODE_AGENTS_PATH | NODE_SESSIONS_PATH => StubReply::ok("{}"),
+            NODE_HEARTBEAT_PATH => {
                 let epoch = if heartbeats.fetch_add(1, Ordering::Relaxed) < 2 {
                     1
                 } else {
@@ -727,9 +873,419 @@ async fn run_joins_scans_reports_and_stops_on_shutdown() {
     let calls = calls.lock().unwrap().clone();
     assert!(calls.iter().any(|call| call == "POST /api/nodes/join"));
     assert!(calls.iter().any(|call| call == "POST /api/nodes/sessions"));
-    let unknown =
-        fetch_json::<serde_json::Value>(&reqwest::Client::new(), &format!("{hub}/nope")).await;
-    assert!(unknown.is_err());
+    assert!(stub_is_drained(&hub).await);
+}
+
+/// A failed registry scan must not end the heartbeat loop: the loop answers
+/// with a "not done" outcome and keeps retrying the same epoch.
+#[tokio::test]
+async fn a_failed_registry_scan_keeps_the_heartbeat_running() {
+    let (hub, _calls) = stub_hub(|path, _body| match path {
+        NODE_HEARTBEAT_PATH => StubReply::ok("{\"ok\":true,\"scan_epoch\":1}"),
+        NODE_REGISTRY_BINS_PATH => StubReply::error(500, "registry down"),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let (scan, mut scan_receiver) = tokio::sync::mpsc::channel(1);
+    let done = ScanAck::default();
+    let task = tokio::spawn(run_heartbeat_loop(
+        reqwest::Client::new(),
+        hub,
+        HeartbeatRequest {
+            node_name: "n".to_string(),
+            last_scan_epoch: 0,
+        },
+        KeyPair::from_bytes([1u8; 32]),
+        scan,
+        done.clone(),
+        Duration::from_millis(10),
+    ));
+    let event = tokio::time::timeout(Duration::from_secs(5), scan_receiver.recv())
+        .await
+        .unwrap();
+    assert!(matches!(event, Some(HeartbeatEvent::Scan(1))));
+    done.record(ScanOutcome {
+        epoch: 1,
+        ok: false,
+    });
+    assert!(!task.is_finished(), "a failed scan stopped the heartbeat");
+    task.abort();
+}
+
+/// A registry scan that fails after the node is up must not end the node: the
+/// failure is logged, the epoch is not acknowledged, and the run keeps going.
+#[tokio::test]
+async fn a_scan_that_fails_after_startup_keeps_the_node_running() {
+    let base = temp_dir("scan-fails-after-startup");
+    // The registry counts the startup scan plus every failing scan, so the
+    // shutdown condition depends on the failures themselves, not on how many
+    // heartbeats happened to run.
+    let registry_hits = Arc::new(AtomicUsize::new(0));
+    let counted = registry_hits.clone();
+    let heartbeat_epoch = registry_hits.clone();
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_JOIN_PATH => StubReply::ok("{}"),
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => {
+            // The startup scan succeeds, so the node gets up; every later
+            // scan finds the registry down.
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                StubReply::ok("[]")
+            } else {
+                StubReply::error(500, "registry down")
+            }
+        }
+        NODE_AGENTS_PATH => StubReply::ok("{}"),
+        NODE_SESSIONS_PATH => StubReply::ok("{}"),
+        NODE_HEARTBEAT_PATH => StubReply::ok(format!(
+            "{{\"ok\":true,\"scan_epoch\":{}}}",
+            heartbeat_epoch.load(Ordering::SeqCst)
+        )),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let mut config = test_config(&hub, base);
+    config.heartbeat_interval = Duration::from_millis(10);
+    let watched = registry_hits.clone();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        run(config, async move {
+            // The startup scan plus three failing scans must all leave the
+            // node running.
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if watched.load(Ordering::SeqCst) >= 4 {
+                    return;
+                }
+            }
+        }),
+    )
+    .await
+    .expect("a failed scan after startup left the node hanging");
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
+    assert!(
+        registry_hits.load(Ordering::SeqCst) >= 4,
+        "the run ended after {} registry scans",
+        registry_hits.load(Ordering::SeqCst)
+    );
+}
+
+/// A shutdown that arrives while a registry scan is still running ends the
+/// node right away instead of waiting for the slow agent to answer.
+#[tokio::test]
+async fn a_shutdown_during_a_scan_does_not_wait_for_the_scan() {
+    let base = temp_dir("scan-done-orphan");
+    let heartbeats = Arc::new(AtomicU64::new(0));
+    // The agent holds the handshake far past the shutdown, so a node that
+    // waited for the scan could never finish in time. Only the scan after the
+    // startup one sees the slow agent, so the node is up before it starts.
+    let slow_agent = node_script(
+        r#"#!/bin/sh
+sleep 8
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub({
+        let agent = slow_agent.to_string_lossy().to_string();
+        let heartbeats = heartbeats.clone();
+        move |path, _body| match path {
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => {
+                // The startup scan finds no agent; the heartbeat then asks for
+                // a scan the slow agent holds open.
+                if heartbeats.load(Ordering::SeqCst) == 0 {
+                    StubReply::ok("[]")
+                } else {
+                    StubReply::ok(format!("[{}]", registry_entry_json("slow", &agent)))
+                }
+            }
+            NODE_AGENTS_PATH | NODE_SESSIONS_PATH => StubReply::ok("{}"),
+            NODE_HEARTBEAT_PATH => {
+                heartbeats.fetch_add(1, Ordering::SeqCst);
+                StubReply::ok("{\"ok\":true,\"scan_epoch\":1}")
+            }
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let mut config = test_config(&hub, base);
+    config.heartbeat_interval = Duration::from_millis(10);
+    // Shut down once the scan is running. Only a node that abandons the scan
+    // at once can return in under two seconds.
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        run(config, async {
+            while heartbeats.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }),
+    )
+    .await
+    .expect("a shutdown during a scan waited for the scan to finish");
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the shutdown waited {:?} for the scan",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_missing_resume_bin_warns_and_the_node_keeps_running() {
+    let base = temp_dir("resume-missing");
+    let (hub, calls) = stub_hub(|path, _body| match path {
+        NODE_JOIN_PATH => StubReply::ok("{}"),
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok("[]"),
+        NODE_AGENTS_PATH => StubReply::ok("{}"),
+        NODE_SESSIONS_PATH => StubReply::error(500, "sessions down"),
+        NODE_HEARTBEAT_PATH => StubReply::ok("{\"ok\":true,\"scan_epoch\":0}"),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = Config {
+        resume_session: Some("s1".to_string()),
+        resume_bin: Some(base.join("does-not-exist")),
+        ..test_config(&hub, base)
+    };
+    let shutdown_calls = calls.clone();
+    let shutdown = async move {
+        loop {
+            let joined = shutdown_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.as_str() == "POST /api/nodes/join")
+                .count();
+            if joined >= 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // A session report the Hub refuses must not stop the node: the next
+    // heartbeat asks the Hub for a fresh scan anyway, and the run keeps
+    // serving commands. The shutdown proves `run` was still alive.
+    let outcome = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
+        .await
+        .unwrap();
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
+    let calls = calls.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .filter(|call| call.as_str() == format!("GET {NODE_REGISTRY_PATH}"))
+            .count()
+            >= 1,
+        "the startup scan ran: {calls:?}"
+    );
+}
+
+/// A command result the Hub never accepts must not end the node, but the
+/// exit status must say the command was left undelivered.
+#[tokio::test]
+async fn a_lost_command_report_keeps_the_node_running_and_marks_the_exit() {
+    let base = temp_dir("command-report-fails");
+    let heartbeats = Arc::new(AtomicU64::new(0));
+    let (hub, calls) = stub_hub({
+        let heartbeats = heartbeats.clone();
+        move |path, _body| match path {
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok("[]"),
+            NODE_AGENTS_PATH | NODE_SESSIONS_PATH => StubReply::ok("{}"),
+            NODE_COMMANDS_PATH => StubReply::error(500, "results down"),
+            NODE_HEARTBEAT_PATH => {
+                let first = heartbeats.fetch_add(1, Ordering::SeqCst) == 0;
+                let commands = if first {
+                    serde_json::json!([{ "id": 7, "kind": "配置同步", "payload": "{}" }])
+                } else {
+                    serde_json::json!([])
+                };
+                StubReply::ok(
+                    serde_json::json!({ "ok": true, "scan_epoch": 0, "commands": commands })
+                        .to_string(),
+                )
+            }
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let mut config = test_config(&hub, base);
+    config.heartbeat_interval = Duration::from_millis(10);
+    let shutdown_calls = calls.clone();
+    let shutdown = async move {
+        loop {
+            let posted = shutdown_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.as_str() == format!("POST {NODE_COMMANDS_PATH}"))
+                .count();
+            // Give the loop a few heartbeats after the failed report.
+            if posted >= 1 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let error = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("command or session report never reached the Hub"),
+        "{error}"
+    );
+    assert!(
+        heartbeats.load(Ordering::SeqCst) >= 3,
+        "the node stopped heartbeating after a failed report"
+    );
+}
+
+/// A session that starts but whose session report the Hub refuses must keep
+/// the node alive and still mark the exit status, so the Hub's empty session
+/// list stays visible instead of looking like "no sessions".
+#[tokio::test]
+async fn a_lost_session_report_after_a_start_keeps_the_node_running() {
+    let base = temp_dir("session-report-fails");
+    let heartbeats = Arc::new(AtomicU64::new(0));
+    let reports = Arc::new(AtomicUsize::new(0));
+    let session_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let agent = agent_script("[]");
+    let (hub, _calls) = stub_hub({
+        let agent = agent.to_string_lossy().to_string();
+        let heartbeats = heartbeats.clone();
+        let reports = reports.clone();
+        let session_bodies = session_bodies.clone();
+        move |path, body| match path {
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(format!("[{}]", registry_entry_json("amp", &agent))),
+            NODE_AGENTS_PATH => StubReply::ok("{}"),
+            NODE_SESSIONS_PATH => {
+                session_bodies
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(body).into_owned());
+                // The startup report lands; the report sent right after the
+                // started session is the one the Hub loses.
+                if reports.fetch_add(1, Ordering::SeqCst) == 0 {
+                    StubReply::ok("{}")
+                } else {
+                    StubReply::error(500, "sessions down")
+                }
+            }
+            NODE_COMMANDS_PATH => StubReply::ok("{}"),
+            NODE_HEARTBEAT_PATH => {
+                let first = heartbeats.fetch_add(1, Ordering::SeqCst) == 0;
+                let commands = if first {
+                    serde_json::json!([{ "id": 5, "kind": "启动会话", "payload": "{\"title\":\"t\",\"agent\":\"\"}" }])
+                } else {
+                    serde_json::json!([])
+                };
+                StubReply::ok(
+                    serde_json::json!({ "ok": true, "scan_epoch": 0, "commands": commands })
+                        .to_string(),
+                )
+            }
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let mut config = test_config(&hub, base);
+    config.heartbeat_interval = Duration::from_millis(10);
+    let shutdown_reports = reports.clone();
+    let shutdown = async move {
+        while shutdown_reports.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Give the loop a few heartbeats after the failed report.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+    let error = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("command or session report never reached the Hub"),
+        "{error}"
+    );
+    assert!(
+        heartbeats.load(Ordering::SeqCst) >= 3,
+        "the node stopped heartbeating after a failed session report"
+    );
+    // The user picked the auto option (blank agent), so the reported row must
+    // carry the agent that was actually started or the Hub cannot resume it.
+    let bodies = session_bodies.lock().unwrap();
+    let last: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(last["sessions"][0]["id"], "new-s1");
+    assert_eq!(last["sessions"][0]["fd_agent"], "amp");
+}
+
+/// A Hub that is still starting refuses the first startup report; the node
+/// must retry with backoff instead of exiting.
+#[tokio::test]
+async fn a_startup_report_that_the_hub_refuses_is_retried() {
+    let base = temp_dir("startup-retry");
+    let reports = Arc::new(AtomicUsize::new(0));
+    let (hub, calls) = stub_hub({
+        let reports = reports.clone();
+        move |path, _body| match path {
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok("[]"),
+            NODE_AGENTS_PATH => {
+                if reports.fetch_add(1, Ordering::SeqCst) == 0 {
+                    StubReply::error(503, "hub starting")
+                } else {
+                    StubReply::ok("{}")
+                }
+            }
+            NODE_SESSIONS_PATH => StubReply::ok("{}"),
+            NODE_HEARTBEAT_PATH => StubReply::ok("{\"ok\":true,\"scan_epoch\":0}"),
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let mut config = test_config(&hub, base);
+    // The backoff starts at one interval, so the retry lands quickly.
+    config.heartbeat_interval = Duration::from_millis(10);
+    let shutdown_calls = calls.clone();
+    let shutdown = async move {
+        loop {
+            let scanned = shutdown_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.as_str() == format!("POST {NODE_SESSIONS_PATH}"))
+                .count();
+            if scanned >= 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
+        .await
+        .expect("the node gave up after one refused startup report");
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
+    assert_eq!(
+        reports.load(Ordering::SeqCst),
+        2,
+        "the first report failed and the retry succeeded"
+    );
 }
 
 #[tokio::test]
@@ -740,7 +1296,7 @@ async fn heartbeats_continue_while_a_registry_scan_runs() {
         r#"#!/bin/sh
 sleep 1
 while read line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  __READ_ID__
   case "$line" in
     *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
     *'"session/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessions\":[]}}" ;;
@@ -756,12 +1312,12 @@ done
         let heartbeats_during_scan = heartbeats_during_scan.clone();
         let agents = Arc::new(AtomicU64::new(0));
         move |path, _body| match path {
-            "/api/nodes/join" => StubReply::ok("{}"),
-            "/api/nodes/registry/bins" => StubReply::ok("[]"),
-            "/api/nodes/registry" => StubReply::ok(
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(
                 serde_json::json!([registry_entry_json("slow", &slow_agent)]).to_string(),
             ),
-            "/api/nodes/agents" => {
+            NODE_AGENTS_PATH => {
                 if agents.fetch_add(1, Ordering::Relaxed) == 1 {
                     // Second report: the heartbeat-triggered scan is done.
                     heartbeats_during_scan
@@ -769,8 +1325,8 @@ done
                 }
                 StubReply::ok("{}")
             }
-            "/api/nodes/sessions" => StubReply::ok("{}"),
-            "/api/nodes/heartbeat" => {
+            NODE_SESSIONS_PATH => StubReply::ok("{}"),
+            NODE_HEARTBEAT_PATH => {
                 heartbeats.fetch_add(1, Ordering::Relaxed);
                 StubReply::ok("{\"ok\":true,\"scan_epoch\":1}")
             }
@@ -796,9 +1352,7 @@ done
         during >= 3,
         "only {during} heartbeats ran while the scan blocked the loop"
     );
-    let unknown =
-        fetch_json::<serde_json::Value>(&reqwest::Client::new(), &format!("{hub}/nope")).await;
-    assert!(unknown.is_err());
+    assert!(stub_is_drained(&hub).await);
 }
 
 #[tokio::test]
@@ -816,6 +1370,7 @@ async fn heartbeat_loop_reports_in_without_waiting_a_period() {
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
+        scan_done(),
         Duration::from_secs(30),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -871,7 +1426,7 @@ fn live_session(script: &std::path::Path, id: &str) -> LiveSession {
             cwd: "/tmp".to_string(),
             fd_node: None,
             fd_agent: None,
-            fd_status: None,
+            fd_updated_at: None,
         },
         process: acp_client::AcpProcess::start(script).unwrap(),
     }
@@ -879,7 +1434,7 @@ fn live_session(script: &std::path::Path, id: &str) -> LiveSession {
 
 #[tokio::test]
 async fn run_executes_hub_commands() {
-    let agent = agent_script(r#"{\"sessions\":[]}"#);
+    let agent = agent_script(r#"{"sessions":[]}"#);
     let base = temp_dir("commands");
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(base.join("agent-config.json"), b"{}").unwrap();
@@ -905,25 +1460,25 @@ async fn run_executes_hub_commands() {
         let results = results.clone();
         let session_reports = session_reports.clone();
         move |path, body| match path {
-            "/api/nodes/join" => StubReply::ok("{}"),
-            "/api/nodes/registry/bins" => StubReply::ok(serde_json::json!([agent]).to_string()),
-            "/api/nodes/registry" => StubReply::ok(
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok(serde_json::json!([agent]).to_string()),
+            NODE_REGISTRY_PATH => StubReply::ok(
                 serde_json::json!([registry_entry_json("amp", &agent)]).to_string(),
             ),
-            "/api/nodes/commands" => {
+            NODE_COMMANDS_PATH => {
                 let posted: serde_json::Value = serde_json::from_slice(body).unwrap();
                 for result in posted["results"].as_array().unwrap() {
                     results.lock().unwrap().push(result.clone());
                 }
                 StubReply::ok("{}")
             }
-            "/api/nodes/sessions" => {
+            NODE_SESSIONS_PATH => {
                 let posted: serde_json::Value = serde_json::from_slice(body).unwrap();
                 session_reports.lock().unwrap().push(posted);
                 StubReply::ok("{}")
             }
-            "/api/nodes/agents" => StubReply::ok("{}"),
-            "/api/nodes/heartbeat" => {
+            NODE_AGENTS_PATH => StubReply::ok("{}"),
+            NODE_HEARTBEAT_PATH => {
                 let first = heartbeats.fetch_add(1, Ordering::Relaxed) == 0;
                 let commands = if first {
                     serde_json::json!([
@@ -1000,10 +1555,8 @@ async fn run_executes_hub_commands() {
     assert!(results[3]["detail"]
         .as_str()
         .unwrap()
-        .contains("unknown command"));
-    let unknown =
-        fetch_json::<serde_json::Value>(&reqwest::Client::new(), &format!("{hub}/nope")).await;
-    assert!(unknown.is_err());
+        .contains("command failed: unknown command"));
+    assert!(stub_is_drained(&hub).await);
     // Each report replaces the Hub's whole list: the initial scan reports
     // nothing, and every session command reports the rows it just started
     // so they stay visible until the next scan.
@@ -1034,7 +1587,7 @@ async fn session_commands_report_agent_and_payload_errors() {
     let broken = node_script(
         r#"#!/bin/sh
 while read line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  __READ_ID__
   case "$line" in
     *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
     *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"cannot create\"}}" ;;
@@ -1048,8 +1601,8 @@ done
         let broken = broken.to_string_lossy().to_string();
         let empty = empty.to_string_lossy().to_string();
         move |path, _body| match path {
-            "/api/nodes/registry/bins" => StubReply::ok("[]"),
-            "/api/nodes/registry" => StubReply::ok(
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(
                 serde_json::json!([
                     registry_entry_json("bad", &broken),
                     registry_entry_json("empty", &empty),
@@ -1070,7 +1623,10 @@ done
     };
     let (ok, detail) = execute_command(&start, &config, &client, &key, &mut sessions).await;
     assert!(!ok);
-    assert!(detail.contains("session/new failed: cannot create"));
+    assert!(
+        detail.contains("session command failed: session/new failed: cannot create"),
+        "{detail}"
+    );
     let resume = NodeCommand {
         id: 2,
         kind: "恢复会话".to_string(),
@@ -1078,7 +1634,10 @@ done
     };
     let (ok, detail) = execute_command(&resume, &config, &client, &key, &mut sessions).await;
     assert!(!ok);
-    assert!(detail.contains("session/resume failed: cannot resume"));
+    assert!(
+        detail.contains("session command failed: session/resume failed: cannot resume"),
+        "{detail}"
+    );
     let missing = NodeCommand {
         id: 3,
         kind: "启动会话".to_string(),
@@ -1105,34 +1664,57 @@ done
     assert!(!ok);
     assert!(detail.contains("session/new did not return a sessionId"));
     assert!(sessions.is_empty());
-    let unknown =
-        fetch_json::<serde_json::Value>(&reqwest::Client::new(), &format!("{hub}/nope")).await;
-    assert!(unknown.is_err());
+    assert!(stub_is_drained(&hub).await);
     std::fs::remove_dir_all(config.base).unwrap();
 }
 
 #[tokio::test]
-async fn run_reports_resume_errors() {
-    let (hub, _calls) = stub_hub(|_, _| StubReply::ok("{}")).await;
+async fn run_skips_a_resume_that_the_agent_refuses() {
+    let (hub, calls) = stub_hub(|path, _body| match path {
+        NODE_JOIN_PATH => StubReply::ok("{}"),
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok("[]"),
+        NODE_AGENTS_PATH | NODE_SESSIONS_PATH => StubReply::ok("{}"),
+        NODE_HEARTBEAT_PATH => StubReply::ok("{\"ok\":true,\"scan_epoch\":1}"),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
     let config = Config {
         resume_session: Some("s1".to_string()),
         resume_bin: Some(agent_with_resume_error()),
         ..test_config(&hub, temp_dir("resume"))
     };
-    let error = run(config, std::future::pending::<()>()).await.unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("session/resume failed: cannot resume"));
+    let shutdown_calls = calls.clone();
+    let shutdown = async move {
+        loop {
+            let joined = shutdown_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.as_str() == "POST /api/nodes/join")
+                .count();
+            if joined >= 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // The refused resume is warned about and skipped: the node still joins
+    // and serves its heartbeat loop.
+    let result = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
+        .await
+        .unwrap();
+    assert!(result.is_ok(), "{:?}", result.err());
 }
 
 #[tokio::test]
 async fn startup_resume_keeps_the_agent_process_alive() {
     let (hub, calls) = stub_hub(|path, _body| match path {
-        "/api/nodes/join" => StubReply::ok("{}"),
-        "/api/nodes/registry/bins" => StubReply::ok("[]"),
-        "/api/nodes/registry" => StubReply::ok("[]"),
-        "/api/nodes/agents" | "/api/nodes/sessions" => StubReply::ok("{}"),
-        "/api/nodes/heartbeat" => {
+        NODE_JOIN_PATH => StubReply::ok("{}"),
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok("[]"),
+        NODE_AGENTS_PATH | NODE_SESSIONS_PATH => StubReply::ok("{}"),
+        NODE_HEARTBEAT_PATH => {
             StubReply::ok("{\"ok\":true,\"scan_epoch\":0,\"commands\":[]}".to_string())
         }
         other => StubReply::error(404, format!("unexpected {other}")),
@@ -1144,7 +1726,7 @@ async fn startup_resume_keeps_the_agent_process_alive() {
         r#"#!/bin/sh
 echo $$ > "{marker}"
 while read line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  __READ_ID__
   case "$line" in
     *'"initialize"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
     *'"session/resume"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"s1\"}}}}" ;;
@@ -1190,9 +1772,7 @@ done
         .await
         .unwrap();
     assert!(result.is_ok(), "{:?}", result.err());
-    let unknown =
-        fetch_json::<serde_json::Value>(&reqwest::Client::new(), &format!("{hub}/nope")).await;
-    assert!(unknown.is_err());
+    assert!(stub_is_drained(&hub).await);
     std::fs::remove_dir_all(base).unwrap();
 }
 
@@ -1247,66 +1827,40 @@ async fn signed_post_reports_unparsable_replies() {
 async fn run_propagates_hub_failures() {
     let base = temp_dir("errors");
 
+    // A Hub that keeps refusing startup reports is retried, so the node only
+    // ends when the shutdown arrives; the run still reports cleanly.
     let (hub, _calls) = stub_hub(|_, _| StubReply::error(500, "join refused")).await;
-    let error = run(
-        test_config(&hub, base.clone()),
-        std::future::pending::<()>(),
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        run(
+            test_config(&hub, base.clone()),
+            tokio::time::sleep(Duration::from_millis(100)),
+        ),
     )
     .await
-    .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!("POST {hub}/api/nodes/join failed: 500 Internal Server Error join refused")
-    );
+    .expect("a refused join ended the node instead of retrying");
+    assert!(result.is_ok(), "{:?}", result.err());
 
+    // An unreadable reply is a failure like any other: it is retried too.
     let (hub, _calls) = stub_hub(|_, _| StubReply::truncated()).await;
-    let error = run(
-        test_config(&hub, base.clone()),
-        std::future::pending::<()>(),
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        run(
+            test_config(&hub, base.clone()),
+            tokio::time::sleep(Duration::from_millis(100)),
+        ),
     )
     .await
-    .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!("POST {hub}/api/nodes/join failed: 500 Internal Server Error <unreadable body: error decoding response body>")
-    );
-
-    let (hub, _calls) = stub_hub(|path, _body| match path {
-        "/api/nodes/join" => StubReply::ok("{}"),
-        _ => StubReply::error(500, "registry down"),
-    })
-    .await;
-    let error = run(
-        test_config(&hub, base.clone()),
-        std::future::pending::<()>(),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "GET /api/nodes/registry/bins failed: 500 Internal Server Error registry down"
-    );
-
-    let (hub, _calls) = stub_hub(|path, _body| match path {
-        "/api/nodes/join" => StubReply::ok("{}"),
-        _ => StubReply::ok("not-json"),
-    })
-    .await;
-    let error = run(
-        test_config(&hub, base.clone()),
-        std::future::pending::<()>(),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("expected"));
+    .expect("a truncated join reply ended the node instead of retrying");
+    assert!(result.is_ok(), "{:?}", result.err());
 
     // A failing heartbeat must not end the node: agents keep running here
     // while the Hub is unreachable.
     let (hub, _calls) = stub_hub(|path, _body| match path {
-        "/api/nodes/join" => StubReply::ok("{}"),
-        "/api/nodes/registry/bins" => StubReply::ok("[]"),
-        "/api/nodes/registry" => StubReply::ok("[]"),
-        "/api/nodes/agents" | "/api/nodes/sessions" => StubReply::ok("{}"),
+        NODE_JOIN_PATH => StubReply::ok("{}"),
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok("[]"),
+        NODE_AGENTS_PATH | NODE_SESSIONS_PATH => StubReply::ok("{}"),
         _ => StubReply::error(500, "heartbeat down"),
     })
     .await;
@@ -1328,28 +1882,41 @@ async fn run_propagates_hub_failures() {
     let (hub, _calls) = stub_hub({
         let scans = scans.clone();
         move |path, _body| match path {
-            "/api/nodes/join" => StubReply::ok("{}"),
-            "/api/nodes/registry/bins" => StubReply::ok("[]"),
-            "/api/nodes/registry" => StubReply::ok("[]"),
-            "/api/nodes/agents" => {
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok("[]"),
+            NODE_AGENTS_PATH => {
                 if scans.fetch_add(1, Ordering::Relaxed) == 0 {
                     StubReply::ok("{}")
                 } else {
                     StubReply::error(500, "scan down")
                 }
             }
-            "/api/nodes/sessions" => StubReply::ok("{}"),
+            NODE_SESSIONS_PATH => StubReply::ok("{}"),
             _ => StubReply::ok("{\"ok\":true,\"scan_epoch\":1}"),
         }
     })
     .await;
-    let error = run(
-        test_config(&hub, base.clone()),
-        std::future::pending::<()>(),
+    // A failing scan must not end the node: the heartbeat retries the same
+    // epoch on its next tick instead of waiting for the Hub to bump it.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        run(test_config(&hub, base.clone()), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }),
     )
     .await
-    .unwrap_err();
-    assert!(error.to_string().contains("scan down"), "{error}");
+    .unwrap();
+    assert!(
+        result.is_ok(),
+        "a failed scan ended the node: {:?}",
+        result.err()
+    );
+    assert!(
+        scans.load(Ordering::Relaxed) >= 3,
+        "the failed scan was not retried ({} attempts)",
+        scans.load(Ordering::Relaxed)
+    );
 
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -1367,6 +1934,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
+        scan_done(),
         Duration::from_millis(10),
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1394,6 +1962,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
+        scan_done(),
         Duration::from_millis(10),
     )
     .await;
@@ -1415,6 +1984,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         },
         KeyPair::from_bytes([1u8; 32]),
         events,
+        scan_done(),
         Duration::from_millis(10),
     )
     .await;

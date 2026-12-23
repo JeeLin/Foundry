@@ -2,7 +2,7 @@
 import { injectApp } from '../app-context'
 import { paneKind } from '../model'
 
-const { message, sqlEditor, activeSavedQuery, savedQueries, loadSavedQuery, saveSqlDraft, expandedPanes, toggleContext, paneMenu, paneMenuAnchor, panes, openForm, runReadOnlySql, sendSshKey, cancelLongPress, openPaneMenu, openActivePaneMenu, openPaneMenuLongPress, closePaneMenu, closePaneTab, closePaneTabsRight, closePaneTabsOthers, copyPaneTabTitle, addPane, closePane } = injectApp()
+const { message, sqlEditor, activeSavedQuery, savedQueries, loadSavedQuery, saveSqlDraft, expandedPanes, toggleContext, paneMenu, paneMenuAnchor, panes, openForm, runReadOnlySql, sendSshKey, cancelLongPress, openPaneMenu, openActivePaneMenu, openPaneMenuLongPress, closePaneTab, closePaneTabsRight, closePaneTabsOthers, copyPaneTabTitle, addPane, closePane, openCreateForm } = injectApp()
 </script>
 
 <template>
@@ -16,10 +16,9 @@ const { message, sqlEditor, activeSavedQuery, savedQueries, loadSavedQuery, save
           <button data-test="pane-menu-close-current" @click="closePaneTab(pane, paneMenu.tabIndex)">关闭当前</button>
           <button data-test="pane-menu-close-right" @click="closePaneTabsRight(pane, paneMenu.tabIndex)">关闭右侧</button>
           <button data-test="pane-menu-close-others" @click="closePaneTabsOthers(pane, paneMenu.tabIndex)">关闭其他</button>
-          <button data-test="pane-menu-new-connection" @click="openForm('tab'); closePaneMenu()">新建连接</button>
+          <button data-test="pane-menu-new-connection" @click="openCreateForm('resource', pane.id)">在当前面板新建连接</button>
           <button data-test="pane-menu-copy-title" @click="copyPaneTabTitle(pane.id, paneMenu.tabIndex)">复制标题</button>
         </div>
-        <button data-test="new-connection" @click="openForm('tab')">＋</button>
         <span class="sp"></span>
         <button v-if="panes.length > 1" data-test="close-pane" @click="closePane(pane.id)">×</button>
       </div>
@@ -68,7 +67,6 @@ const { message, sqlEditor, activeSavedQuery, savedQueries, loadSavedQuery, save
         <div v-else class="pane-empty" data-test="pane-empty">
           <p>还没有打开的会话</p>
           <button @click="openForm('session')">新建 Agent 会话</button>
-          <button @click="openForm('tab')">新建连接</button>
         </div>
       </template>
       <div class="pane-foot" data-test="pane-foot"><span>{{ pane.tabs[pane.active]?.kind ?? '—' }}</span><span>本机确认权限</span><span class="sp"></span><span>{{ pane.tabs[pane.active]?.title ?? '无活动标签' }}</span></div>

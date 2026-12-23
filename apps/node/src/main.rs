@@ -5,10 +5,12 @@ use identity::KeyPair;
 use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
     JoinRequest, NodeCommand, SessionCommand, SessionReportRequest, COMMAND_CONFIG_SYNC,
-    COMMAND_RESUME_SESSION, COMMAND_START_SESSION, NODE_KEY_HEADER, NODE_SIGNATURE_HEADER,
-    SESSION_NEW, SESSION_RESUME,
+    COMMAND_RESUME_SESSION, COMMAND_START_SESSION, NODE_AGENTS_PATH, NODE_COMMANDS_PATH,
+    NODE_HEARTBEAT_PATH, NODE_JOIN_PATH, NODE_KEY_HEADER, NODE_REGISTRY_BINS_PATH,
+    NODE_REGISTRY_PATH, NODE_SESSIONS_PATH, NODE_SIGNATURE_HEADER, SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Hub calls must never hang forever: a silent or unreachable Hub would
@@ -46,7 +48,8 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
         let hub = parse_hub_url(
-            &std::env::var("FDHUB_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
+            &std::env::var("FDHUB_URL")
+                .unwrap_or_else(|_| format!("http://127.0.0.1:{}", protocol::DEFAULT_HUB_PORT)),
         );
         let token = std::env::var("FDJOIN_TOKEN").unwrap_or_default();
         if token.is_empty() {
@@ -263,9 +266,9 @@ impl Registry {
         key: &KeyPair,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let manual_bins: Vec<String> =
-            get_signed(client, hub, "/api/nodes/registry/bins", key).await?;
+            get_signed(client, hub, NODE_REGISTRY_BINS_PATH, key).await?;
         let entries =
-            get_signed::<Vec<RegistryEntry>>(client, hub, "/api/nodes/registry", key).await?;
+            get_signed::<Vec<RegistryEntry>>(client, hub, NODE_REGISTRY_PATH, key).await?;
         Ok(Self {
             entries: merge_registry(entries, &manual_bins),
             manual_bins,
@@ -292,8 +295,125 @@ pub fn heartbeat_interval() -> Duration {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeartbeatEvent {
     /// The Hub announced a new scan epoch: rescan the registry.
-    Scan,
+    Scan(u64),
     Command(NodeCommand),
+}
+
+/// Result of one registry scan, handed back so the heartbeat knows whether
+/// the epoch may be acknowledged or has to be retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanOutcome {
+    pub epoch: u64,
+    pub ok: bool,
+}
+
+/// The last scan result, shared between the heartbeat task and the run loop.
+/// It is a plain value rather than a channel so reporting a scan never blocks:
+/// a slow scan cannot hold up shutdown, and the heartbeat reads the latest
+/// result on each tick.
+#[derive(Clone, Default)]
+pub struct ScanAck(Arc<Mutex<Option<ScanOutcome>>>);
+
+/// Locks the shared slot, recovering a poisoned lock. Only plain assignments
+/// happen while the lock is held, so a poisoned lock still holds a complete
+/// value and recovering it cannot hide a failed scan.
+fn lock_scan_slot(
+    slot: &Mutex<Option<ScanOutcome>>,
+) -> std::sync::MutexGuard<'_, Option<ScanOutcome>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl ScanAck {
+    /// Stores a new result, replacing any result the heartbeat has not read
+    /// yet: only the latest scan matters.
+    pub fn record(&self, outcome: ScanOutcome) {
+        *lock_scan_slot(&self.0) = Some(outcome);
+    }
+
+    fn take(&self) -> Option<ScanOutcome> {
+        lock_scan_slot(&self.0).take()
+    }
+}
+
+/// Retries a startup step until it succeeds. The Hub may still be starting
+/// when the node comes up, so one refused request must not end the node: it
+/// backs off like a failed heartbeat and tries again. `None` means a shutdown
+/// arrived during the wait, so the node was never able to start.
+async fn retry_with_backoff<T, E, F, Fut>(
+    mut step: F,
+    mut backoff: Duration,
+    description: &str,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(shutdown);
+    loop {
+        // A long probe must not hold up a shutdown: the step is abandoned the
+        // moment the node is asked to stop.
+        let step_result = tokio::select! {
+            () = &mut shutdown => return None,
+            outcome = step() => outcome,
+        };
+        match step_result {
+            Ok(value) => return Some(value),
+            Err(error) => {
+                tracing::warn!(error = %error, retry_in = ?backoff, "{} failed; retrying", description);
+                tokio::select! {
+                    () = tokio::time::sleep(backoff) => {}
+                    () = &mut shutdown => return None,
+                }
+                backoff = (backoff * 2).min(MAX_HEARTBEAT_BACKOFF);
+            }
+        }
+    }
+}
+
+/// Joins the Hub, waiting out a Hub that is not up yet. A shutdown during the
+/// wait ends the node instead of joining it later.
+async fn join_hub(
+    client: &reqwest::Client,
+    config: &Config,
+    key: &KeyPair,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Option<()> {
+    let url = format!("{}{NODE_JOIN_PATH}", config.hub);
+    let request = JoinRequest {
+        token: config.token.clone(),
+        node_name: config.name.clone(),
+    };
+    retry_with_backoff(
+        || post_signed(client, &url, &request, key),
+        config.heartbeat_interval,
+        "node join",
+        shutdown,
+    )
+    .await?;
+    tracing::info!(node = %config.name, hub = %config.hub, "node joined hub");
+    Some(())
+}
+
+/// One startup scan; the node keeps retrying instead of exiting, exactly like
+/// a scan that fails later in the run loop.
+async fn startup_scan(
+    client: &reqwest::Client,
+    config: &Config,
+    key: &KeyPair,
+    sessions: &[LiveSession],
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Option<ScanReport> {
+    let base = config.base.to_string_lossy().to_string();
+    let live = live_summaries(sessions);
+    retry_with_backoff(
+        || scan_and_report(client, &config.hub, &config.name, key, &base, &live),
+        config.heartbeat_interval,
+        "startup scan",
+        shutdown,
+    )
+    .await
 }
 
 pub async fn run_heartbeat_loop(
@@ -302,8 +422,13 @@ pub async fn run_heartbeat_loop(
     mut request: HeartbeatRequest,
     key: KeyPair,
     events: tokio::sync::mpsc::Sender<HeartbeatEvent>,
+    scan_done: ScanAck,
     interval_duration: Duration,
 ) {
+    // The epoch a scan was dispatched for but not answered yet. While it is
+    // set no second scan is queued, and a failed scan clears it so the next
+    // heartbeat retries the same epoch.
+    let mut pending_scan: Option<u64> = None;
     let mut interval = tokio::time::interval(interval_duration);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut backoff = interval_duration;
@@ -311,12 +436,18 @@ pub async fn run_heartbeat_loop(
         // The first tick is immediate, so the node reports in right after
         // joining; later ticks wait one period each.
         interval.tick().await;
-        let url = format!("{hub}/api/nodes/heartbeat");
+        while let Some(outcome) = scan_done.take() {
+            if outcome.ok {
+                request.last_scan_epoch = request.last_scan_epoch.max(outcome.epoch);
+            }
+            pending_scan = None;
+        }
+        let url = format!("{hub}{NODE_HEARTBEAT_PATH}");
         // The error is flattened to a string right away: a boxed error is not
         // Send, and this loop runs as a spawned task.
         let outcome = post_signed_json(&client, &url, &request, &key)
             .await
-            .map_err(|error| error.to_string());
+            .map_err(|error| format!("heartbeat request failed: {error}"));
         let response: HeartbeatResponse = match outcome {
             Ok(response) => {
                 backoff = interval_duration;
@@ -331,9 +462,16 @@ pub async fn run_heartbeat_loop(
                 continue;
             }
         };
-        if response.scan_epoch > request.last_scan_epoch {
-            request.last_scan_epoch = response.scan_epoch;
-            if events.send(HeartbeatEvent::Scan).await.is_err() {
+        if pending_scan.is_none() && response.scan_epoch > request.last_scan_epoch {
+            // The epoch is acknowledged only after the scan succeeds: a
+            // failed scan must be retried on the next heartbeat instead of
+            // waiting for the Hub to bump the epoch again.
+            pending_scan = Some(response.scan_epoch);
+            if events
+                .send(HeartbeatEvent::Scan(response.scan_epoch))
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -385,31 +523,46 @@ pub async fn scan_and_report(
     }
     post_signed(
         client,
-        &format!("{hub}/api/nodes/agents"),
+        &format!("{hub}{NODE_AGENTS_PATH}"),
         &AgentReportRequest {
             node_name: node.to_string(),
             agents: report.probes.clone(),
         },
         key,
     )
-    .await?;
+    .await
+    .map_err(|error| format!("agent report failed: {error}"))?;
     report.sessions = merged_sessions(&report.sessions, live);
+    report_sessions(client, hub, node, key, &report.sessions)
+        .await
+        .map_err(|error| format!("session report failed: {error}"))?;
+    Ok(report)
+}
+
+/// POSTs the session list the Hub shows for this node. Both the scan and the
+/// post-command refresh use it, so the request shape has one definition.
+async fn report_sessions(
+    client: &reqwest::Client,
+    hub: &str,
+    node: &str,
+    key: &KeyPair,
+    sessions: &[SessionSummary],
+) -> Result<(), Box<dyn std::error::Error>> {
     post_signed(
         client,
-        &format!("{hub}/api/nodes/sessions"),
+        &format!("{hub}{NODE_SESSIONS_PATH}"),
         &SessionReportRequest {
             node_name: node.to_string(),
-            sessions: report.sessions.clone(),
+            sessions: sessions.to_vec(),
         },
         key,
     )
-    .await?;
-    Ok(report)
+    .await
 }
 
 fn log_scan_errors(report: &ScanReport) {
     for error in &report.errors {
-        tracing::warn!(%error, "scan failed");
+        tracing::warn!(error = %format!("agent scan failed: {error}"), "scan failed");
     }
 }
 
@@ -452,14 +605,19 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Resolve the binary to run plus the agent label to report for it. An empty
+/// label means "pick one", and the picked agent is returned so the session row
+/// carries the real agent instead of the blank the web sent.
 async fn agent_bin(
     client: &reqwest::Client,
     hub: &str,
     agent: &str,
     key: &KeyPair,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> Result<(PathBuf, String), Box<dyn std::error::Error>> {
     let registry = Registry::fetch(client, hub, key).await?;
-    let entry = if agent.is_empty() || agent == "自动选择" {
+    // An empty agent means "pick one": the web sends no label for its auto
+    // option, so matching display text here would be a second source of truth.
+    let entry = if agent.is_empty() {
         registry
             .entries
             .iter()
@@ -473,7 +631,7 @@ async fn agent_bin(
     let entry = entry.ok_or_else(|| format!("agent {agent} not found"))?;
     let bin = bin_for_entry(entry, &registry.manual_bins)
         .ok_or_else(|| format!("agent {} has no binary", entry.id))?;
-    Ok(PathBuf::from(bin))
+    Ok((PathBuf::from(bin), entry.id.clone()))
 }
 
 /// Parse a session command payload, resolve the agent binary and start it.
@@ -482,10 +640,10 @@ async fn start_agent(
     config: &Config,
     client: &reqwest::Client,
     key: &KeyPair,
-) -> Result<(SessionCommand, acp_client::AcpProcess), Box<dyn std::error::Error>> {
+) -> Result<(SessionCommand, String, acp_client::AcpProcess), Box<dyn std::error::Error>> {
     let request: SessionCommand = serde_json::from_str(payload)?;
-    let bin = agent_bin(client, &config.hub, &request.agent, key).await?;
-    Ok((request, acp_client::AcpProcess::start(&bin)?))
+    let (bin, agent) = agent_bin(client, &config.hub, &request.agent, key).await?;
+    Ok((request, agent, acp_client::AcpProcess::start(&bin)?))
 }
 
 /// Turn an agent-level RPC error into a failed command. The process is then
@@ -515,19 +673,22 @@ fn live_summaries(sessions: &[LiveSession]) -> Vec<SessionSummary> {
 
 /// A session report replaces the Hub's whole list, so live sessions must ride
 /// along with every scan result or the Hub would drop them.
+///
+/// A live row and a scanned row for the same session both belong to this
+/// node, and the live row is the newer look, so it replaces the scanned row
+/// instead of showing the same session twice.
 fn merged_sessions(scanned: &[SessionSummary], live: &[SessionSummary]) -> Vec<SessionSummary> {
-    let mut merged = scanned.to_vec();
-    for session in live {
-        if !merged
-            .iter()
-            .any(|row| row.id == session.id && row.fd_agent == session.fd_agent)
-        {
-            merged.push(session.clone());
-        }
-    }
+    let mut merged: Vec<SessionSummary> = scanned
+        .iter()
+        .filter(|row| !live.iter().any(|session| session.id == row.id))
+        .cloned()
+        .collect();
+    merged.extend(live.iter().cloned());
     merged
 }
 
+/// The scan sees `updatedAt` from the agent; `live` rows are written when the
+/// session was started, so the node stamps them itself.
 fn session_summary(id: &str, title: &str, config: &Config, agent: Option<&str>) -> SessionSummary {
     SessionSummary {
         id: id.to_string(),
@@ -535,7 +696,7 @@ fn session_summary(id: &str, title: &str, config: &Config, agent: Option<&str>) 
         cwd: config.base.to_string_lossy().into_owned(),
         fd_node: Some(config.name.clone()),
         fd_agent: agent.map(str::to_string),
-        fd_status: None,
+        fd_updated_at: Some(acp_client::now_unix_seconds()),
     }
 }
 
@@ -546,7 +707,7 @@ async fn start_session(
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let (request, mut process) = start_agent(payload, config, client, key).await?;
+    let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
     let response = session_reply(
         SESSION_NEW,
         process.session_new(&config.base.to_string_lossy())?,
@@ -560,7 +721,7 @@ async fn start_session(
         .and_then(serde_json::Value::as_str)
         .ok_or("session/new did not return a sessionId")?;
     sessions.push(LiveSession {
-        summary: session_summary(agent_session, &request.title, config, Some(&request.agent)),
+        summary: session_summary(agent_session, &request.title, config, Some(&agent)),
         process,
     });
     Ok(format!("会话 {} 已启动：{agent_session}", request.title))
@@ -573,14 +734,14 @@ async fn resume_command(
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let (request, mut process) = start_agent(payload, config, client, key).await?;
+    let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
     session_reply(SESSION_RESUME, process.session_resume(&request.session_id)?)?;
     sessions.push(LiveSession {
         summary: session_summary(
             &request.session_id,
             &request.session_id,
             config,
-            Some(&request.agent),
+            Some(&agent),
         ),
         process,
     });
@@ -606,11 +767,37 @@ async fn execute_command(
         }
         other => Err(format!("unknown command: {other}").into()),
     };
+    // The boxed error is flattened here, so the prefix keeps the operation the
+    // user asked for visible next to the concrete cause.
+    let context = match command.kind.as_str() {
+        COMMAND_CONFIG_SYNC => "config write failed",
+        COMMAND_START_SESSION | COMMAND_RESUME_SESSION => "session command failed",
+        _ => "command failed",
+    };
     match outcome {
         Ok(detail) => (true, detail),
-        Err(error) => (false, error.to_string()),
+        Err(error) => (false, format!("{context}: {error}")),
     }
 }
+
+/// Reports the node lost on the way out: the Hub only moves a command out of
+/// delivered when it sees a result, so the exit status must say one was lost.
+#[derive(Debug)]
+pub struct ReportFailure(String);
+
+impl ReportFailure {
+    fn new() -> Self {
+        Self("a command or session report never reached the Hub".to_string())
+    }
+}
+
+impl std::fmt::Display for ReportFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReportFailure {}
 
 /// Agent processes can exit on their own and the Hub only tracks sessions, so
 /// exited ones are dropped here: Drop reaps the child and frees its queues.
@@ -624,42 +811,39 @@ pub async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let key = load_or_create_key(&config.base)?;
     let client = hub_client(HUB_CONNECT_TIMEOUT, HUB_READ_TIMEOUT, HUB_REQUEST_TIMEOUT)?;
-    post_signed(
-        &client,
-        &format!("{}/api/nodes/join", config.hub),
-        &JoinRequest {
-            token: config.token.clone(),
-            node_name: config.name.clone(),
-        },
-        &key,
-    )
-    .await?;
-    tracing::info!(node = %config.name, hub = %config.hub, "node joined hub");
+    let mut shutdown = std::pin::pin!(shutdown);
+    let Some(()) = join_hub(&client, &config, &key, &mut shutdown).await else {
+        return Ok(());
+    };
     // The resumed process must stay in `sessions`, otherwise dropping it here
-    // kills the agent session the user asked to resume.
+    // kills the agent session the user asked to resume. A bad resume bin is
+    // reported and skipped instead of ending the node: session commands treat
+    // a failed start the same way, and the node is still useful without it.
     let mut sessions: Vec<LiveSession> = Vec::new();
     if let (Some(session_id), Some(bin)) = (&config.resume_session, &config.resume_bin) {
-        let mut process = acp_client::AcpProcess::start(bin)?;
-        session_reply(SESSION_RESUME, process.session_resume(session_id)?)?;
-        sessions.push(LiveSession {
-            summary: session_summary(session_id, session_id, &config, None),
-            process,
+        let resumed = acp_client::AcpProcess::start(bin).and_then(|mut process| {
+            session_reply(SESSION_RESUME, process.session_resume(session_id)?)?;
+            Ok(process)
         });
+        match resumed {
+            Ok(process) => sessions.push(LiveSession {
+                summary: session_summary(session_id, session_id, &config, None),
+                process,
+            }),
+            Err(error) => tracing::warn!(%error, "resume failed; continuing without it"),
+        }
     }
     reap_sessions(&mut sessions);
-    let report = scan_and_report(
-        &client,
-        &config.hub,
-        &config.name,
-        &key,
-        &config.base.to_string_lossy(),
-        &live_summaries(&sessions),
-    )
-    .await?;
+    // The Hub may not answer the first report yet, so the startup scan keeps
+    // retrying instead of ending the node, exactly like a later scan.
+    let Some(report) = startup_scan(&client, &config, &key, &sessions, &mut shutdown).await else {
+        return Ok(());
+    };
     log_scan_errors(&report);
     let mut scanned_sessions = report.sessions;
 
     let (scan_sender, mut scan_receiver) = tokio::sync::mpsc::channel::<HeartbeatEvent>(4);
+    let scan_done = ScanAck::default();
     // The heartbeat runs as its own task so a long registry scan in this loop
     // cannot stop it from reporting the node as online.
     let heartbeat = tokio::spawn(run_heartbeat_loop(
@@ -671,24 +855,43 @@ pub async fn run(
         },
         key.clone(),
         scan_sender,
+        scan_done.clone(),
         config.heartbeat_interval,
     ));
-    tokio::pin!(shutdown);
+    let mut report_failed = false;
     loop {
         tokio::select! {
             () = &mut shutdown => {
                 heartbeat.abort();
-                return Ok(());
+                return if report_failed { Err(Box::new(ReportFailure::new())) } else { Ok(()) };
             }
             Some(event) = scan_receiver.recv() => match event {
-                HeartbeatEvent::Scan => {
-                    match scan_and_report(&client, &config.hub, &config.name, &key, &config.base.to_string_lossy(), &live_summaries(&sessions)).await {
+                HeartbeatEvent::Scan(epoch) => {
+                    // A scan can run for seconds. A shutdown during it must
+                    // not wait for the slow agent to answer.
+                    let base = config.base.to_string_lossy().to_string();
+                    let live = live_summaries(&sessions);
+                    let scan = tokio::select! {
+                        () = &mut shutdown => {
+                            heartbeat.abort();
+                            return if report_failed { Err(Box::new(ReportFailure::new())) } else { Ok(()) };
+                        }
+                        outcome = scan_and_report(&client, &config.hub, &config.name, &key, &base, &live) => outcome,
+                    };
+                    let outcome = match scan {
                         Ok(report) => {
                             log_scan_errors(&report);
                             scanned_sessions = report.sessions;
+                            ScanOutcome { epoch, ok: true }
                         }
-                        Err(error) => return Err(error),
-                    }
+                        // A failed scan keeps the node alive: the heartbeat
+                        // retries the same epoch on its next tick.
+                        Err(error) => {
+                            tracing::warn!(error = %format!("agent scan and report failed: {error}"), "registry scan failed; retrying");
+                            ScanOutcome { epoch, ok: false }
+                        }
+                    };
+                    scan_done.record(outcome);
                 }
                 HeartbeatEvent::Command(command) => {
                     reap_sessions(&mut sessions);
@@ -698,33 +901,35 @@ pub async fn run(
                     );
                     let (ok, detail) =
                         execute_command(&command, &config, &client, &key, &mut sessions).await;
-                    post_signed(
+                    let result = CommandResultRequest {
+                        node_name: config.name.clone(),
+                        results: vec![CommandResult { id: command.id, ok, detail }],
+                    };
+                    if let Err(error) = post_signed(
                         &client,
-                        &format!("{}/api/nodes/commands", config.hub),
-                        &CommandResultRequest {
-                            node_name: config.name.clone(),
-                            results: vec![CommandResult { id: command.id, ok, detail }],
-                        },
+                        &format!("{}{NODE_COMMANDS_PATH}", config.hub),
+                        &result,
                         &key,
                     )
-                    .await?;
+                    .await
+                    {
+                        // The Hub only tracks the commands it saw a result for,
+                        // so a lost result must be visible in the exit status
+                        // instead of leaving the command stuck as delivered.
+                        tracing::warn!(%error, "command report failed; continuing");
+                        report_failed = true;
+                    }
                     if ok && session_command {
                         // The Hub's session list is a projection of these
                         // reports; without this the started session stays
                         // invisible until the next scan.
-                        post_signed(
-                            &client,
-                            &format!("{}/api/nodes/sessions", config.hub),
-                            &SessionReportRequest {
-                                node_name: config.name.clone(),
-                                sessions: merged_sessions(
-                                    &scanned_sessions,
-                                    &live_summaries(&sessions),
-                                ),
-                            },
-                            &key,
-                        )
-                        .await?;
+                        let merged = merged_sessions(&scanned_sessions, &live_summaries(&sessions));
+                        if let Err(error) =
+                            report_sessions(&client, &config.hub, &config.name, &key, &merged).await
+                        {
+                            tracing::warn!(%error, "session report failed; continuing");
+                            report_failed = true;
+                        }
                     }
                 }
             }
@@ -745,5 +950,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await
 }
 
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;

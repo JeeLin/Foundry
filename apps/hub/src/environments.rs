@@ -9,7 +9,7 @@ use protocol::COMMAND_CONFIG_SYNC;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const ADMISSION_ONE_TIME_TOKEN: &str = "一次性令牌";
 const ADMISSION_MANUAL_APPROVAL: &str = "手动批准";
@@ -142,6 +142,10 @@ pub struct ConfigCopyRequest {
     pub source: String,
 }
 
+/// The nodes and agent names per environment, keyed by environment name. Both
+/// part of each pair are ordered lists ready for the environment projection.
+type Fleets = BTreeMap<String, (Vec<String>, Vec<String>)>;
+
 #[derive(Clone)]
 pub struct EnvironmentState {
     pool: SqlitePool,
@@ -152,7 +156,9 @@ impl EnvironmentState {
         Self { pool }
     }
 
-    async fn exists(pool: &SqlitePool, name: &str) -> Result<bool, AppError> {
+    /// Whether an environment with this name exists. Every existence check
+    /// goes through here so the query has one definition.
+    pub(crate) async fn exists(pool: &SqlitePool, name: &str) -> Result<bool, AppError> {
         let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM environments WHERE name = ?1")
             .bind(name)
             .fetch_optional(pool)
@@ -196,40 +202,59 @@ impl EnvironmentState {
         Ok(rows.iter().map(resource_from_row).collect())
     }
 
-    /// Nodes and agents are fleet-wide in this version: an environment selects
-    /// the configuration a project runs with, not which machines serve it.
-    async fn fleet(pool: &SqlitePool) -> Result<(Vec<String>, Vec<String>), AppError> {
-        let nodes: Vec<String> = sqlx::query_scalar("SELECT name FROM nodes ORDER BY name")
-            .fetch_all(pool)
-            .await?;
-        let reports: Vec<String> = sqlx::query_scalar("SELECT agents FROM nodes ORDER BY name")
-            .fetch_all(pool)
-            .await?;
-        let mut agents: Vec<String> = Vec::new();
-        for report in reports {
+    /// The nodes admitted into an environment, ordered by name. Every reader
+    /// of the fleet goes through here so the query has one definition.
+    async fn node_names(pool: &SqlitePool, environment: &str) -> Result<Vec<String>, AppError> {
+        Ok(
+            sqlx::query_scalar("SELECT name FROM nodes WHERE environment = ?1 ORDER BY name")
+                .bind(environment)
+                .fetch_all(pool)
+                .await?,
+        )
+    }
+
+    /// A node belongs to exactly one environment, so the fleet of an
+    /// environment is only the nodes admitted into it. The agent names are the
+    /// distinct probes those nodes reported, in node order.
+    fn fleets_from_rows(rows: Vec<(String, String, String)>) -> Result<Fleets, AppError> {
+        let mut fleets: Fleets = BTreeMap::new();
+        for (environment, node, report) in rows {
+            let entry = fleets.entry(environment).or_default();
+            entry.0.push(node);
             let probes: Vec<acp::AgentProbe> = serde_json::from_str(&report)
                 .map_err(|error| AppError::Internal(format!("invalid agent report: {error}")))?;
             for probe in probes {
-                if !agents.contains(&probe.name) {
-                    agents.push(probe.name);
+                if !entry.1.contains(&probe.name) {
+                    entry.1.push(probe.name);
                 }
             }
         }
-        Ok((nodes, agents))
+        Ok(fleets)
+    }
+
+    /// The fleets of every environment in one query, so listing environments
+    /// costs the same number of node queries however many there are.
+    async fn all_fleets(pool: &SqlitePool) -> Result<Fleets, AppError> {
+        let rows = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT environment, name, agents FROM nodes ORDER BY environment, name",
+        )
+        .fetch_all(pool)
+        .await?;
+        Self::fleets_from_rows(rows)
     }
 
     async fn load(pool: &SqlitePool, name: &str) -> Result<Environment, AppError> {
-        let (nodes, agents) = Self::fleet(pool).await?;
-        Self::load_with_fleet(pool, name, nodes, agents).await
+        let fleet = Self::all_fleets(pool)
+            .await?
+            .remove(name)
+            .unwrap_or_default();
+        Self::assemble(pool, name, fleet).await
     }
 
-    /// The fleet projection is the same for every environment, so listing
-    /// reads it once instead of re-querying and re-parsing it per name.
-    async fn load_with_fleet(
+    async fn assemble(
         pool: &SqlitePool,
         name: &str,
-        nodes: Vec<String>,
-        agents: Vec<String>,
+        (nodes, agents): (Vec<String>, Vec<String>),
     ) -> Result<Environment, AppError> {
         let row = sqlx::query(
             "SELECT name, config_version, sync_status, synced_at, next_resource_id, purpose, admission FROM environments WHERE name = ?1",
@@ -320,12 +345,11 @@ impl EnvironmentState {
         let names = sqlx::query_scalar::<_, String>("SELECT name FROM environments ORDER BY name")
             .fetch_all(&self.pool)
             .await?;
-        let (nodes, agents) = Self::fleet(&self.pool).await?;
-        let mut environments = Vec::new();
+        let mut fleets = Self::all_fleets(&self.pool).await?;
+        let mut environments = Vec::with_capacity(names.len());
         for name in names {
-            environments.push(
-                Self::load_with_fleet(&self.pool, &name, nodes.clone(), agents.clone()).await?,
-            );
+            let fleet = fleets.remove(&name).unwrap_or_default();
+            environments.push(Self::assemble(&self.pool, &name, fleet).await?);
         }
         Ok(environments)
     }
@@ -372,6 +396,18 @@ impl EnvironmentState {
             .execute(&mut *transaction)
             .await?;
         sqlx::query("UPDATE projects SET environment = ?2 WHERE environment = ?1")
+            .bind(from)
+            .bind(&to)
+            .execute(&mut *transaction)
+            .await?;
+        // Nodes and admission tokens are bound to the environment; leaving
+        // them on the old name would orphan them after the rename.
+        sqlx::query("UPDATE nodes SET environment = ?2 WHERE environment = ?1")
+            .bind(from)
+            .bind(&to)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE admission_tokens SET environment = ?2 WHERE environment = ?1")
             .bind(from)
             .bind(&to)
             .execute(&mut *transaction)
@@ -568,12 +604,7 @@ impl EnvironmentState {
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or(AppError::BadRequest("resource not found"))?;
-        sqlx::query(&format!(
-            "UPDATE environments SET sync_status = '{SYNC_PENDING}' WHERE name = ?1"
-        ))
-        .bind(environment)
-        .execute(&mut *transaction)
-        .await?;
+        Self::mark_pending(&mut transaction, environment).await?;
         transaction.commit().await?;
         Ok(resource_from_row(&row))
     }
@@ -604,6 +635,16 @@ impl EnvironmentState {
             .bind(environment)
             .execute(&mut *transaction)
             .await?;
+        // Nodes and tokens only exist inside an environment, so they go with
+        // it instead of dangling on a name that no longer resolves.
+        sqlx::query("DELETE FROM nodes WHERE environment = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM admission_tokens WHERE environment = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
         sqlx::query("DELETE FROM environments WHERE name = ?1")
             .bind(environment)
             .execute(&mut *transaction)
@@ -626,12 +667,7 @@ impl EnvironmentState {
         if removed == 0 {
             return Err(AppError::BadRequest("resource not found"));
         }
-        sqlx::query(&format!(
-            "UPDATE environments SET sync_status = '{SYNC_PENDING}' WHERE name = ?1"
-        ))
-        .bind(environment)
-        .execute(&mut *transaction)
-        .await?;
+        Self::mark_pending(&mut transaction, environment).await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -667,6 +703,21 @@ impl EnvironmentState {
         Ok(())
     }
 
+    /// A resource or config change makes the environment stale until the nodes
+    /// confirm a sync, so every write marks it through this one statement.
+    async fn mark_pending(
+        executor: &mut sqlx::SqliteConnection,
+        environment: &str,
+    ) -> Result<(), AppError> {
+        sqlx::query(&format!(
+            "UPDATE environments SET sync_status = '{SYNC_PENDING}' WHERE name = ?1"
+        ))
+        .bind(environment)
+        .execute(&mut *executor)
+        .await?;
+        Ok(())
+    }
+
     /// Replaces the whole stored configuration in one transaction and marks
     /// the environment as needing a sync, then returns the reloaded view.
     async fn replace_config(
@@ -676,12 +727,11 @@ impl EnvironmentState {
     ) -> Result<Environment, AppError> {
         let mut transaction = self.pool.begin().await?;
         Self::write_config(&mut transaction, environment, config).await?;
-        sqlx::query(
-            &format!("UPDATE environments SET config_version = config_version + 1, sync_status = '{SYNC_PENDING}' WHERE name = ?1"),
-        )
-        .bind(environment)
-        .execute(&mut *transaction)
-        .await?;
+        sqlx::query("UPDATE environments SET config_version = config_version + 1 WHERE name = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        Self::mark_pending(&mut transaction, environment).await?;
         transaction.commit().await?;
         Self::load(&self.pool, environment).await
     }
@@ -734,9 +784,7 @@ impl EnvironmentState {
             return Err(AppError::BadRequest("environment not found"));
         }
         let current = Self::load(&self.pool, environment).await?;
-        let nodes: Vec<String> = sqlx::query_scalar("SELECT name FROM nodes ORDER BY name")
-            .fetch_all(&self.pool)
-            .await?;
+        let nodes = Self::node_names(&self.pool, environment).await?;
         if nodes.is_empty() {
             return Err(AppError::BadRequest(
                 "no connected node to deliver the configuration to",
@@ -1164,7 +1212,7 @@ mod tests {
             .unwrap_err();
         assert!(state.sync("目标").await.is_err());
         sqlx::query(
-            "INSERT INTO nodes (fingerprint, name, last_seen, agents) VALUES ('fp', 'devbox', 1, '[{\"id\":\"claude\",\"name\":\"Claude\",\"status\":\"能用\",\"fd_node\":\"devbox\"}]'), ('fp2', 'laptop', 1, '[{\"id\":\"claude\",\"name\":\"Claude\",\"status\":\"能用\",\"fd_node\":\"laptop\"},{\"id\":\"goose\",\"name\":\"Goose\",\"status\":\"能用\",\"fd_node\":\"laptop\"}]')",
+            "INSERT INTO nodes (fingerprint, name, last_seen, environment, agents) VALUES ('fp', 'devbox', 1, '目标', '[{\"id\":\"claude\",\"name\":\"Claude\",\"status\":\"能用\",\"fd_node\":\"devbox\"}]'), ('fp2', 'laptop', 1, '目标', '[{\"id\":\"claude\",\"name\":\"Claude\",\"status\":\"能用\",\"fd_node\":\"laptop\"},{\"id\":\"goose\",\"name\":\"Goose\",\"status\":\"能用\",\"fd_node\":\"laptop\"}]')",
         )
         .execute(&state.pool)
         .await
@@ -1225,6 +1273,11 @@ mod tests {
         assert_eq!(offline, 2);
 
         // A rename follows the queued commands, so a late report still lands.
+        // Nodes belong to one environment, so move them to the source first.
+        sqlx::query("UPDATE nodes SET environment = '源'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
         state.sync("源").await.unwrap();
         state.rename("源", "源改名".to_string()).await.unwrap();
         let renamed_payloads: Vec<String> = sqlx::query_scalar(

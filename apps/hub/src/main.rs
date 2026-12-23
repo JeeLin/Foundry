@@ -20,6 +20,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 #[cfg(feature = "embed-web")]
 use include_dir::{include_dir, Dir};
+use protocol::{
+    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
+    NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
+};
 use runtime::RuntimeState;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -150,13 +154,13 @@ fn build_app(
     // Node-facing ingest routes authenticate with the admission token and the
     // node fingerprint inside the handlers; they must not require a web cookie.
     let node_router = Router::new()
-        .route("/api/nodes/join", post(runtime::join))
-        .route("/api/nodes/heartbeat", post(runtime::heartbeat))
-        .route("/api/nodes/agents", post(runtime::report_agents))
-        .route("/api/nodes/sessions", post(runtime::report_sessions))
-        .route("/api/nodes/commands", post(runtime::report_commands))
-        .route("/api/nodes/registry", get(runtime::node_registry))
-        .route("/api/nodes/registry/bins", get(runtime::node_manual_bins))
+        .route(NODE_JOIN_PATH, post(runtime::join))
+        .route(NODE_HEARTBEAT_PATH, post(runtime::heartbeat))
+        .route(NODE_AGENTS_PATH, post(runtime::report_agents))
+        .route(NODE_SESSIONS_PATH, post(runtime::report_sessions))
+        .route(NODE_COMMANDS_PATH, post(runtime::report_commands))
+        .route(NODE_REGISTRY_PATH, get(runtime::node_registry))
+        .route(NODE_REGISTRY_BINS_PATH, get(runtime::node_manual_bins))
         .with_state(runtime.clone());
     let runtime_router = Router::new()
         .route("/api/nodes", get(runtime::nodes))
@@ -274,7 +278,8 @@ fn parse_bind(value: &str) -> Result<SocketAddr, AppError> {
 #[cfg(not(test))]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _log = logging::init("hub", &AppState::default_data_dir())?;
-    let bind_value = std::env::var("FDHUB_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    let bind_value = std::env::var("FDHUB_BIND")
+        .unwrap_or_else(|_| format!("0.0.0.0:{}", protocol::DEFAULT_HUB_PORT));
     let bind = parse_bind(&bind_value)?;
     let pool = db::open(&AppState::default_path()).await?;
     let state = Arc::new(AppState::from_pool(pool.clone()));
@@ -703,6 +708,12 @@ mod tests {
 
     async fn authenticated_app() -> (Router, String) {
         let pool = db::open_in_memory().await.unwrap();
+        // Nodes and admission tokens are bound to an environment; most route
+        // tests need one to admit a node into.
+        sqlx::raw_sql("INSERT INTO environments (name) VALUES ('主环境');")
+            .execute(&pool)
+            .await
+            .unwrap();
         let state = Arc::new(AppState::from_pool(pool.clone()));
         let password = || auth::PasswordRequest {
             password: "foundry2026".to_string(),
@@ -773,7 +784,7 @@ mod tests {
 
     /// Admits a node through the real HTTP flow so runtime routes that need a
     /// known node can be exercised end to end.
-    async fn join_node(app: &Router, cookie: &str) -> identity::KeyPair {
+    async fn join_node(app: &Router, cookie: &str, environment: &str) -> identity::KeyPair {
         let response = app
             .clone()
             .oneshot(
@@ -781,7 +792,10 @@ mod tests {
                     .method("POST")
                     .uri("/api/nodes/tokens")
                     .header("cookie", cookie)
-                    .body(Body::empty())
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "environment": environment }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -852,7 +866,7 @@ mod tests {
     #[tokio::test]
     async fn node_command_route_round_trips() {
         let (app, cookie) = authenticated_app().await;
-        let key = join_node(&app, &cookie).await;
+        let key = join_node(&app, &cookie, "主环境").await;
         assert_eq!(
             send(
                 &app,
@@ -1034,7 +1048,7 @@ mod tests {
             .await,
             200
         );
-        join_node(&app, &cookie).await;
+        join_node(&app, &cookie, "renamed").await;
         assert_eq!(
             send(
                 &app,
@@ -1179,8 +1193,14 @@ mod tests {
             send(&app, "GET", "/api/nodes/tokens", &cookie, None).await,
             200
         );
-        let (status, created): (u16, serde_json::Value) =
-            send_json(&app, "POST", "/api/nodes/tokens", &cookie, None).await;
+        let (status, created): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            "/api/nodes/tokens",
+            &cookie,
+            Some(r#"{"environment":"主环境"}"#),
+        )
+        .await;
         assert_eq!(status, 200);
         let token = created["token"].as_str().unwrap_or_default().to_string();
         assert!(!token.is_empty());

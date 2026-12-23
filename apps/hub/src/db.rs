@@ -7,6 +7,14 @@ use std::time::Duration;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// The migration set applied at startup, exposed so tests can assert against
+/// the real count instead of a hardcoded number that goes stale on every new
+/// migration.
+#[cfg(test)]
+pub fn migrator() -> &'static sqlx::migrate::Migrator {
+    &MIGRATOR
+}
+
 const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
@@ -403,7 +411,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(applied, 8);
+        assert_eq!(applied as usize, MIGRATOR.migrations.len());
         pool.close().await;
     }
 

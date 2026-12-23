@@ -1,8 +1,9 @@
 import { computed, onUnmounted, reactive, ref, type Ref } from 'vue'
 import type { RuntimeSession } from './api'
 import type { ViewName } from './model'
+import { copyText } from './clipboard'
 
-export type AgentSession = { id: string; title: string; context: string; agent: string; status: string; node: string; kind?: string }
+export type AgentSession = { id: string; title: string; context: string; agent: string; updatedAt: number; node: string; kind?: string }
 export type Pane = { id: number; tabs: AgentSession[]; active: number }
 export type PaneMenu = { paneId: number; tabIndex: number }
 export type SessionMenu = { session: AgentSession; index: number }
@@ -41,7 +42,6 @@ export function usePanes(deps: PanesDeps) {
 
   const sessions = ref<AgentSession[]>([])
   let paneSeq = 1
-  let localSessionSeq = 0
   const panes = ref<Pane[]>([{ id: paneSeq, tabs: [], active: 0 }])
   const activePaneId = ref(paneSeq)
 
@@ -50,11 +50,6 @@ export function usePanes(deps: PanesDeps) {
 
   /// A tab that only exists in this page (opened from a form) still needs a
   /// stable, unique id.
-  function nextLocalSessionId(): string {
-    localSessionSeq += 1
-    return `local-${localSessionSeq}`
-  }
-
   function openSession(session: AgentSession, newPane = false): void {
     // Resuming an already-running ACP session would start it a second time on
     // the node; an open tab is just focused instead.
@@ -186,19 +181,27 @@ export function usePanes(deps: PanesDeps) {
       deps.message.value = '没有可复制的标题'
       return
     }
-    try {
-      await navigator.clipboard.writeText(title)
+    if (await copyText(title)) {
       deps.message.value = `已复制标题：${title}`
-    } catch {
+    } else {
       deps.showError('复制失败，请手动选择标题文本')
     }
   }
 
   function addPane(): void {
+    openInNewPane(activeTab.value)
+  }
+
+  /// Opens a tab in its own pane on the right; the prototype's "new connection
+  /// in this pane" uses the same split.
+  function openInNewPane(tab: AgentSession | undefined): void {
     paneSeq += 1
-    const tab = activeTab.value
     panes.value.push({ id: paneSeq, tabs: tab ? [{ ...tab }] : [], active: 0 })
     activePaneId.value = paneSeq
+  }
+
+  function focusPane(id: number): void {
+    if (panes.value.some((pane) => pane.id === id)) activePaneId.value = id
   }
 
   function closePane(id: number): void {
@@ -220,9 +223,7 @@ export function usePanes(deps: PanesDeps) {
     sessionMenu,
     sessions,
     panes,
-    activePaneId,
     activePane,
-    nextLocalSessionId,
     openSession,
     openSessionMenu,
     closeSessionMenu,
@@ -239,6 +240,7 @@ export function usePanes(deps: PanesDeps) {
     closePaneTabsOthers,
     copyPaneTabTitle,
     addPane,
+    focusPane,
     closePane,
   }
 }

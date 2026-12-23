@@ -1,16 +1,14 @@
 use crate::api::{AppError, OkResponse};
 use crate::history::{notify, record_audit};
+use crate::status::{
+    TASK_DECISION_APPROVE, TASK_DECISION_REJECT, TASK_DONE, TASK_FAILED, TASK_PENDING_ACCEPTANCE,
+    TASK_PENDING_DECISION, TASK_RUNNING, TASK_TODO,
+};
 use axum::extract::{Path as AxumPath, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
-
-/// Task-board statuses. They are persisted and shown verbatim, so a typo in a
-/// literal would silently create a status no filter or count ever matches.
-const STATUS_TODO: &str = "待办";
-const STATUS_RUNNING: &str = "在跑";
-const STATUS_DONE: &str = "完成";
 
 /// The task projection and the row mapper read columns by position, so the
 /// column list lives in exactly one place.
@@ -171,7 +169,7 @@ impl ProjectState {
         // Allocate and insert in one statement: a separate MAX() read lets two
         // concurrent creates pick the same id, and the loser hits the primary key.
         let id: String = sqlx::query_scalar(
-            "INSERT INTO project_tasks (id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project) SELECT '#' || (COALESCE(MAX(CAST(SUBSTR(id, 2) AS INTEGER)), 0) + 1), ?1, '待办', ?2, '', ?3, '', '', '', '', '', '创建 · 待派发', ?4 FROM project_tasks WHERE id LIKE '#%' RETURNING id",
+            &format!("INSERT INTO project_tasks (id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project) SELECT '#' || (COALESCE(MAX(CAST(SUBSTR(id, 2) AS INTEGER)), 0) + 1), ?1, '{TASK_TODO}', ?2, '', ?3, '', '', '', '', '', '创建 · 待派发', ?4 FROM project_tasks WHERE id LIKE '#%' RETURNING id"),
         )
         .bind(title)
         .bind(request.meta.trim())
@@ -197,13 +195,13 @@ impl ProjectState {
                     return Err(AppError::BadRequest("node is required"));
                 }
                 (
-                    STATUS_TODO,
+                    TASK_TODO,
                     format!("重派 · {node}"),
                     Some(format!("约束 {node}")),
                 )
             }
-            "改任务再跑" => (STATUS_RUNNING, "改任务再跑".to_string(), None),
-            "合入" => (STATUS_DONE, "合入".to_string(), None),
+            "改任务再跑" => (TASK_RUNNING, "改任务再跑".to_string(), None),
+            "合入" => (TASK_DONE, "合入".to_string(), None),
             _ => return Err(AppError::BadRequest("invalid task action")),
         };
         let meta = if let Some(constraint) = constraint {
@@ -245,7 +243,10 @@ impl ProjectState {
         reason: &str,
     ) -> Result<OkResponse, AppError> {
         let task = self.task_owned(project, task_id).await?;
-        let valid = matches!(decision, "审批" | "拒绝" | "完成" | "失败");
+        let valid = matches!(
+            decision,
+            TASK_DECISION_APPROVE | TASK_DECISION_REJECT | TASK_DONE | TASK_FAILED
+        );
         if !valid {
             return Err(AppError::BadRequest("invalid task decision"));
         }
@@ -285,19 +286,22 @@ impl ProjectState {
             archived: row.get::<i64, _>(2) != 0,
         })
         .collect();
-        let count = |status: &'static str| async move {
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM project_tasks WHERE status = ?1")
-                    .bind(status)
-                    .fetch_one(&self.pool)
-                    .await?;
-            Ok::<u64, AppError>(count as u64)
+        // One grouped query instead of one round trip per status.
+        let counts: Vec<(String, i64)> =
+            sqlx::query_as("SELECT status, COUNT(*) FROM project_tasks GROUP BY status")
+                .fetch_all(&self.pool)
+                .await?;
+        let count = |status: &str| -> u64 {
+            counts
+                .iter()
+                .find(|(value, _)| value == status)
+                .map_or(0, |(_, count)| *count as u64)
         };
         let stats = ProjectStats {
-            running: count("在跑").await?,
-            pending_decision: count("等你决定").await?,
-            pending_acceptance: count("待验收").await?,
-            recent_failed: count("失败").await?,
+            running: count(TASK_RUNNING),
+            pending_decision: count(TASK_PENDING_DECISION),
+            pending_acceptance: count(TASK_PENDING_ACCEPTANCE),
+            recent_failed: count(TASK_FAILED),
         };
         let tasks = sqlx::query(&format!(
             "SELECT {TASK_COLUMNS} FROM project_tasks ORDER BY rowid"

@@ -1,18 +1,19 @@
 use crate::api::{AppError, OkResponse};
 use crate::auth::{random_token, unix_seconds};
 use crate::commands::enqueue_command;
+use crate::environments::EnvironmentState;
 use crate::history::{notify, record_audit};
 use crate::status::{
     COMMAND_DELIVERED, COMMAND_DONE, COMMAND_FAILED, COMMAND_PENDING, NODE_OFFLINE, NODE_ONLINE,
-    SYNC_DONE, SYNC_FAILED,
+    SYNC_DONE, SYNC_FAILED, TASK_DONE, TASK_FAILED,
 };
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
-use protocol::PROBE_READY;
 pub use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
     JoinRequest, NodeCommand, SessionReportRequest, COMMAND_CONFIG_SYNC, COMMAND_RESUME_SESSION,
     COMMAND_START_SESSION,
 };
+use protocol::{NOTICE_PROBE, PROBE_READY};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
@@ -20,13 +21,22 @@ use std::path::Path;
 use std::time::Duration;
 
 const OFFLINE_AFTER: Duration = Duration::from_secs(30);
+/// How many pending commands one heartbeat delivers. The same bound marks
+/// them delivered, so it must be one named value rather than a literal.
+const COMMAND_BATCH: i64 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmissionToken {
     pub id: u64,
     pub token: String,
+    pub environment: String,
     pub revoked: bool,
     pub used: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TokenCreateRequest {
+    pub environment: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -38,6 +48,7 @@ pub struct TokenRevokeRequest {
 pub struct TokenView {
     pub id: u64,
     pub token: String,
+    pub environment: String,
     pub revoked: bool,
     pub used: bool,
 }
@@ -48,6 +59,7 @@ impl AdmissionToken {
         TokenView {
             id: self.id,
             token: mask_token(&self.token),
+            environment: self.environment.clone(),
             revoked: self.revoked,
             used: self.used,
         }
@@ -58,6 +70,7 @@ impl AdmissionToken {
         TokenView {
             id: self.id,
             token: self.token,
+            environment: self.environment,
             revoked: self.revoked,
             used: self.used,
         }
@@ -92,6 +105,7 @@ pub struct SessionResumeRequest {
 pub struct NodeProjection {
     pub name: String,
     pub fingerprint: String,
+    pub environment: String,
     pub status: String,
     pub last_seen: u64,
     pub agents: Vec<AgentProbe>,
@@ -123,6 +137,7 @@ pub struct AuditRecord {
 struct TokenRow {
     id: i64,
     token: String,
+    environment: String,
     revoked: bool,
     used: bool,
 }
@@ -132,6 +147,7 @@ impl From<TokenRow> for AdmissionToken {
         Self {
             id: row.id as u64,
             token: row.token,
+            environment: row.environment,
             revoked: row.revoked,
             used: row.used,
         }
@@ -142,6 +158,7 @@ impl From<TokenRow> for AdmissionToken {
 struct NodeRow {
     name: String,
     fingerprint: String,
+    environment: String,
     last_seen: i64,
     agents: String,
 }
@@ -183,8 +200,9 @@ impl RuntimeState {
         Self { pool }
     }
 
-    /// Registry reads sign the request path instead of a body, so the handler
-    /// only has a fingerprint: it must belong to a node that already joined.
+    /// Registry reads sign the request target (path plus query) instead of a
+    /// body, so the handler only has a fingerprint: it must belong to a node
+    /// that already joined.
     pub async fn require_joined_node(&self, fingerprint: &str) -> Result<(), AppError> {
         let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM nodes WHERE fingerprint = ?1")
             .bind(fingerprint)
@@ -197,8 +215,10 @@ impl RuntimeState {
     }
 
     /// Starts a transaction and checks that the signing key belongs to a joined
-    /// node with the claimed name. Every node report begins this way, so the
-    /// two steps cannot drift apart.
+    /// node with the claimed name. Every node report (heartbeat, command and
+    /// session results, agent reports) begins this way, so the two steps
+    /// cannot drift apart. The check also marks the node as seen, so a report
+    /// keeps it online.
     async fn verified_tx(
         &self,
         fingerprint: &str,
@@ -233,17 +253,25 @@ impl RuntimeState {
         }
     }
 
-    pub async fn create_token(&self) -> Result<AdmissionToken, AppError> {
+    /// A token admits into exactly one environment, so the environment must
+    /// exist first: a token for a typo'd name would be unusable and the user
+    /// would only find out when a node fails to join.
+    pub async fn create_token(&self, environment: &str) -> Result<AdmissionToken, AppError> {
+        if !EnvironmentState::exists(&self.pool, environment).await? {
+            return Err(AppError::BadRequest("environment not found"));
+        }
         let token = random_token();
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO admission_tokens (token, revoked, used) VALUES (?1, 0, 0) RETURNING id",
+            "INSERT INTO admission_tokens (token, environment, revoked, used) VALUES (?1, ?2, 0, 0) RETURNING id",
         )
         .bind(&token)
+        .bind(environment)
         .fetch_one(&self.pool)
         .await?;
         Ok(AdmissionToken {
             id: id as u64,
             token,
+            environment: environment.to_string(),
             revoked: false,
             used: false,
         })
@@ -251,7 +279,7 @@ impl RuntimeState {
 
     pub async fn tokens(&self) -> Result<Vec<TokenView>, AppError> {
         let rows = sqlx::query_as::<_, TokenRow>(
-            "SELECT id, token, revoked, used FROM admission_tokens ORDER BY id",
+            "SELECT id, token, environment, revoked, used FROM admission_tokens ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -307,24 +335,28 @@ impl RuntimeState {
         } else {
             // Consume the token in one conditional statement: a check
             // followed by a separate update lets two concurrent joins both
-            // pass the check.
-            let consumed = sqlx::query(
-                "UPDATE admission_tokens SET used = 1 WHERE token = ?1 AND used = 0 AND revoked = 0",
+            // pass the check. The token's environment is read in the same
+            // statement, so the node cannot be admitted into a different one.
+            let consumed: Option<String> = sqlx::query_scalar(
+                "UPDATE admission_tokens SET used = 1 WHERE token = ?1 AND used = 0 AND revoked = 0 AND environment IN (SELECT name FROM environments) RETURNING environment",
             )
             .bind(&request.token)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-            if consumed.rows_affected() == 0 {
-                let known: Option<i64> =
-                    sqlx::query_scalar("SELECT id FROM admission_tokens WHERE token = ?1")
+            let Some(environment) = consumed else {
+                let known: Option<String> =
+                    sqlx::query_scalar("SELECT environment FROM admission_tokens WHERE token = ?1")
                         .bind(&request.token)
                         .fetch_optional(&mut *tx)
                         .await?;
                 return Err(AppError::BadRequest(match known {
+                    Some(environment) if environment.is_empty() => {
+                        "token is not bound to an environment"
+                    }
                     Some(_) => "token unavailable",
                     None => "invalid token",
                 }));
-            }
+            };
             let taken: Option<String> =
                 sqlx::query_scalar("SELECT fingerprint FROM nodes WHERE name = ?1")
                     .bind(&request.node_name)
@@ -335,12 +367,15 @@ impl RuntimeState {
                     "node name is already used by another node",
                 ));
             }
-            sqlx::query("INSERT INTO nodes (fingerprint, name, last_seen) VALUES (?1, ?2, ?3)")
-                .bind(fingerprint)
-                .bind(&request.node_name)
-                .bind(unix_seconds())
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO nodes (fingerprint, name, last_seen, environment) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(fingerprint)
+            .bind(&request.node_name)
+            .bind(unix_seconds())
+            .bind(&environment)
+            .execute(&mut *tx)
+            .await?;
             notify(
                 &mut tx,
                 "系统",
@@ -367,7 +402,7 @@ impl RuntimeState {
                 .fetch_one(&mut *tx)
                 .await?;
         let rows = sqlx::query_as::<_, (i64, String, String)>(
-            &format!("SELECT id, kind, payload FROM node_commands WHERE node_name = ?1 AND status = '{COMMAND_PENDING}' ORDER BY id LIMIT 20"),
+            &format!("SELECT id, kind, payload FROM node_commands WHERE node_name = ?1 AND status = '{COMMAND_PENDING}' ORDER BY id LIMIT {COMMAND_BATCH}"),
         )
         .bind(&request.node_name)
         .fetch_all(&mut *tx)
@@ -521,7 +556,7 @@ impl RuntimeState {
             };
             notify(
                 connection,
-                if result.ok { "完成" } else { "失败" },
+                if result.ok { TASK_DONE } else { TASK_FAILED },
                 &format!(
                     "会话 {} {verb}",
                     text(if started { "title" } else { "session_id" })
@@ -540,17 +575,15 @@ impl RuntimeState {
         request: AgentReportRequest,
         fingerprint: &str,
     ) -> Result<OkResponse, AppError> {
-        let mut tx = self.pool.begin().await?;
-        let previous: Option<String> =
+        let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
+        // `agents` is NOT NULL, and verified_tx just proved the row exists, so
+        // reading it always yields the stored list.
+        let previous: String =
             sqlx::query_scalar("SELECT agents FROM nodes WHERE fingerprint = ?1")
                 .bind(fingerprint)
-                .fetch_optional(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
-        let previous: Vec<AgentProbe> = match previous {
-            Some(body) => serde_json::from_str(&body).map_err(internal)?,
-            None => Vec::new(),
-        };
-        Self::verify_node(&mut tx, fingerprint, &request.node_name).await?;
+        let previous: Vec<AgentProbe> = serde_json::from_str(&previous).map_err(internal)?;
         let body = serde_json::to_string(&request.agents).map_err(internal)?;
         sqlx::query("UPDATE nodes SET agents = ?1 WHERE fingerprint = ?2")
             .bind(body)
@@ -571,9 +604,12 @@ impl RuntimeState {
             }
         }
         for agent in fresh_failures {
+            // "没找到" is a legitimate probe verdict, not a failure, so the
+            // notice carries the verdict itself instead of borrowing a kind
+            // that the failure filter would fold in.
             notify(
                 &mut tx,
-                "失败",
+                NOTICE_PROBE,
                 &format!("Agent {} {}", agent.name, agent.status),
                 &format!("{} · {}", request.node_name, agent.fd_node),
                 "",
@@ -599,7 +635,18 @@ impl RuntimeState {
         fingerprint: &str,
     ) -> Result<OkResponse, AppError> {
         let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
-        let body = serde_json::to_string(&request.sessions).map_err(internal)?;
+        // Older nodes do not stamp a session time; the report itself is the
+        // moment the node saw these sessions, so the 更新 column stays useful.
+        let now = unix_seconds();
+        let sessions: Vec<SessionSummary> = request
+            .sessions
+            .into_iter()
+            .map(|mut session| {
+                session.fd_updated_at = session.fd_updated_at.or(Some(now));
+                session
+            })
+            .collect();
+        let body = serde_json::to_string(&sessions).map_err(internal)?;
         sqlx::query("UPDATE nodes SET sessions = ?1 WHERE fingerprint = ?2")
             .bind(body)
             .bind(fingerprint)
@@ -610,10 +657,11 @@ impl RuntimeState {
     }
 
     pub async fn nodes(&self) -> Result<Vec<NodeProjection>, AppError> {
-        let rows =
-            sqlx::query_as::<_, NodeRow>("SELECT name, fingerprint, last_seen, agents FROM nodes")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query_as::<_, NodeRow>(
+            "SELECT name, fingerprint, environment, last_seen, agents FROM nodes",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let now = unix_seconds() as u64;
         let mut projections = Vec::new();
         for row in rows {
@@ -621,6 +669,7 @@ impl RuntimeState {
             projections.push(NodeProjection {
                 name: row.name,
                 fingerprint: row.fingerprint,
+                environment: row.environment,
                 status: if online(row.last_seen as u64, now) {
                     NODE_ONLINE.to_string()
                 } else {
@@ -849,9 +898,20 @@ mod tests {
         RuntimeState::from_pool(crate::db::open_in_memory().await.unwrap())
     }
 
+    /// A token needs an environment to admit into; tests that only care about
+    /// token behavior use a dedicated one so they never collide with an
+    /// environment a test creates itself.
+    async fn admission(state: &RuntimeState) -> AdmissionToken {
+        sqlx::query("INSERT OR IGNORE INTO environments (name) VALUES ('准入环境')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state.create_token("准入环境").await.unwrap()
+    }
+
     async fn joined() -> RuntimeState {
         let state = state().await;
-        let token = state.create_token().await.unwrap();
+        let token = admission(&state).await;
         state
             .join(
                 JoinRequest {
@@ -868,7 +928,7 @@ mod tests {
     #[tokio::test]
     async fn token_lifecycle_is_one_time() {
         let state = state().await;
-        let token = state.create_token().await.unwrap();
+        let token = admission(&state).await;
         assert_eq!(token.id, 1);
         let listed = state.tokens().await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -881,7 +941,7 @@ mod tests {
         assert!(state.revoke_token(999).await.is_err());
         assert!(state.revoke_token(token.id).await.is_ok());
         assert!(state.revoke_token(token.id).await.is_err());
-        let fresh = state.create_token().await.unwrap();
+        let fresh = admission(&state).await;
         assert_eq!(fresh.id, 2);
         let request = JoinRequest {
             token: fresh.token,
@@ -902,7 +962,7 @@ mod tests {
             )
             .await
             .is_err());
-        let revoked = state.create_token().await.unwrap();
+        let revoked = admission(&state).await;
         state.revoke_token(revoked.id).await.unwrap();
         assert!(state
             .join(
@@ -939,14 +999,14 @@ mod tests {
                         cwd: "/tmp".to_string(),
                         fd_node: None,
                         fd_agent: None,
-                        fd_status: None,
+                        fd_updated_at: None,
                     }],
                 },
                 "fp",
             )
             .await
             .unwrap();
-        let unused = state.create_token().await.unwrap();
+        let unused = admission(&state).await;
         // A restart is authenticated by the registered key, so it must not
         // spend another one-time admission token.
         state
@@ -969,7 +1029,7 @@ mod tests {
         let fresh = tokens.iter().find(|token| token.id == unused.id).unwrap();
         assert!(!fresh.used);
         // The name routes commands, so a second node cannot claim it.
-        let other = state.create_token().await.unwrap();
+        let other = admission(&state).await;
         let hijack = state
             .join(
                 JoinRequest {
@@ -984,7 +1044,7 @@ mod tests {
             Some("node name is already used by another node".to_string())
         );
         // A reconnect cannot rename itself onto another node's name either.
-        let second = state.create_token().await.unwrap();
+        let second = admission(&state).await;
         state
             .join(
                 JoinRequest {
@@ -1016,7 +1076,7 @@ mod tests {
             cwd: "/tmp".to_string(),
             fd_node: None,
             fd_agent: None,
-            fd_status: None,
+            fd_updated_at: None,
         };
         state
             .report_sessions(
@@ -1336,7 +1396,7 @@ mod tests {
     #[tokio::test]
     async fn multi_node_sync_status_never_hides_a_failure() {
         let state = joined().await;
-        let token = state.create_token().await.unwrap();
+        let token = admission(&state).await;
         state
             .join(
                 JoinRequest {
@@ -1430,9 +1490,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_token_needs_an_existing_environment_and_a_usable_token_to_admit() {
+        let state = joined().await;
+        /// The refusal text the node and the web page both show; `Ok` keeps
+        /// the acceptance case explicit instead of hiding it in a bool.
+        fn refusal<T>(result: Result<T, AppError>) -> Result<(), String> {
+            result.map(|_| ()).map_err(|error| error.to_string())
+        }
+        sqlx::query("DELETE FROM environments")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal(state.create_token("不存在").await),
+            Err("environment not found".to_string())
+        );
+        sqlx::query("INSERT INTO environments (name) VALUES ('主环境')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let join = |token: &str| JoinRequest {
+            token: token.to_string(),
+            node_name: "other-node".to_string(),
+        };
+        assert_eq!(
+            refusal(state.join(join("missing"), "fp-missing").await),
+            Err("invalid token".to_string())
+        );
+        let spent = state.create_token("主环境").await.unwrap().token;
+        assert!(state.join(join(&spent), "fp-spent").await.is_ok());
+        assert_eq!(
+            refusal(state.join(join(&spent), "fp-spent-again").await),
+            Err("token unavailable".to_string())
+        );
+        let revoked = state.create_token("主环境").await.unwrap().token;
+        sqlx::query("UPDATE admission_tokens SET revoked = 1 WHERE token = ?1")
+            .bind(&revoked)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal(state.join(join(&revoked), "fp-revoked").await),
+            Err("token unavailable".to_string())
+        );
+        sqlx::query("INSERT INTO admission_tokens (token, environment, revoked, used) VALUES ('unbound', '', 0, 0)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal(state.join(join("unbound"), "fp-unbound").await),
+            Err("token is not bound to an environment".to_string())
+        );
+    }
+
+    #[tokio::test]
     async fn resync_supersedes_a_delivered_command_so_the_latest_report_syncs() {
         let state = joined().await;
         sqlx::query("INSERT INTO environments (name) VALUES ('环境')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        // The joined node was admitted into its own environment; this test is
+        // about command superseding, so move it into the synced one.
+        sqlx::query("UPDATE nodes SET environment = '环境'")
             .execute(&state.pool)
             .await
             .unwrap();
@@ -1463,6 +1583,123 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "已同步");
+    }
+
+    #[tokio::test]
+    async fn not_found_probes_are_not_reported_as_failures() {
+        use protocol::{PROBE_FAILED, PROBE_NOT_FOUND};
+        let state = joined().await;
+        state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![probe(PROBE_NOT_FOUND)],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![probe(PROBE_FAILED)],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let kinds: Vec<String> = state
+            .notifications()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|notice| notice.kind)
+            .collect();
+        // A missing binary is a probe verdict of its own, not a failure: both
+        // verdicts land under the probe kind, never under the failure kind.
+        let probe_kinds: Vec<&String> = kinds
+            .iter()
+            .filter(|kind| kind.as_str() == NOTICE_PROBE)
+            .collect();
+        assert_eq!(probe_kinds.len(), 2);
+        assert!(!kinds
+            .iter()
+            .any(|kind| kind == PROBE_NOT_FOUND || kind == PROBE_FAILED));
+        assert!(!kinds.iter().any(|kind| kind == "失败"));
+        let titles: Vec<String> = state
+            .notifications()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|notice| notice.title)
+            .collect();
+        assert!(
+            titles.iter().any(|title| title.contains(PROBE_NOT_FOUND)),
+            "{titles:?}"
+        );
+        assert!(
+            titles.iter().any(|title| title.contains(PROBE_FAILED)),
+            "{titles:?}"
+        );
+    }
+
+    // An agent report goes through the same verified transaction as every
+    // other report: an unknown key or a mismatched name fails, and a valid
+    // one keeps the node online.
+    #[tokio::test]
+    async fn report_agents_verifies_the_signing_node() {
+        let state = joined().await;
+        assert!(state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![probe(PROBE_READY)],
+                },
+                "other-fp",
+            )
+            .await
+            .is_err());
+        assert!(state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "other".to_string(),
+                    agents: vec![probe(PROBE_READY)],
+                },
+                "fp",
+            )
+            .await
+            .is_err());
+        // A node that has never reported agents stores the default empty list,
+        // so the first report compares against nothing.
+        state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: Vec::new(),
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        assert!(state.nodes().await.unwrap()[0].agents.is_empty());
+        sqlx::query("UPDATE nodes SET last_seen = 0")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![probe(PROBE_READY)],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let nodes = state.nodes().await.unwrap();
+        assert_eq!(nodes[0].status, "在线");
+        assert_eq!(nodes[0].agents.len(), 1);
     }
 
     #[tokio::test]
@@ -1537,7 +1774,7 @@ mod tests {
             cwd: "/tmp".to_string(),
             fd_node: None,
             fd_agent: None,
-            fd_status: None,
+            fd_updated_at: None,
         };
         assert!(state
             .report_sessions(
@@ -1660,7 +1897,7 @@ mod tests {
         let path = dir.join("foundry.db");
         let pool = crate::db::open(&path).await.unwrap();
         let state = RuntimeState::from_pool(pool.clone());
-        let token = state.create_token().await.unwrap();
+        let token = admission(&state).await;
         state
             .join(
                 JoinRequest {

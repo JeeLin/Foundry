@@ -2,10 +2,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
 import { TOAST_MS } from '../src/app'
+import { json } from './helpers'
 
-function json(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
-}
 
 function stubEmptyApi(): void {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
@@ -78,7 +76,7 @@ describe('empty database state', () => {
       await wrapper.get('[data-test="new-session"]').trigger('click')
       await wrapper.get('[data-test="form-name"]').setValue('空库会话')
       await wrapper.get('[data-test="form-submit"]').trigger('click')
-      await expectToast('请先接入节点')
+      await expectToast('请先创建环境')
     } finally {
       vi.useRealTimers()
     }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { injectApp } from '../app-context'
-import { taskStatuses } from '../model'
+import { TASK_FAILED, TASK_PENDING_ACCEPTANCE, TASK_PENDING_DECISION, TASK_RUNNING, taskStatuses } from '../model'
 
 const { runtimeProjectStats, environments, projects, tasks, selectedProjectName, selectedEnvironmentName, openProjects, show, openForm, openTask, currentEnvironment, selectEnvironment, openArchive, openDelete } = injectApp()
 
@@ -16,10 +16,10 @@ const tasksByStatus = computed(() => {
 // The Hub stats are global; a project page derives its own numbers from its tasks.
 const stats = computed(() => (project.value
   ? {
-      running: tasksByStatus.value['在跑']?.length ?? 0,
-      pending_decision: tasksByStatus.value['等你决定']?.length ?? 0,
-      pending_acceptance: tasksByStatus.value['待验收']?.length ?? 0,
-      recent_failed: tasksByStatus.value['失败']?.length ?? 0,
+      running: tasksByStatus.value[TASK_RUNNING]?.length ?? 0,
+      pending_decision: tasksByStatus.value[TASK_PENDING_DECISION]?.length ?? 0,
+      pending_acceptance: tasksByStatus.value[TASK_PENDING_ACCEPTANCE]?.length ?? 0,
+      recent_failed: tasksByStatus.value[TASK_FAILED]?.length ?? 0,
     }
   : runtimeProjectStats.value))
 

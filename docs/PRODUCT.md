@@ -1,6 +1,6 @@
 # Foundry 产品文档
 
-> 最后更新：2026-12-21
+> 最后更新：2026-12-24
 > 产品边界：本文。设计拍板状态：`docs/CONFIRMATIONS.md`。原型像素 / 布局真相源：`docs/design-prototype-final/index.html`。E2E 操作真相源：`docs/design-prototype-final/README.md`。里程碑拆分：`docs/DEVELOPMENT.md`。
 
 Foundry 是个人自托管的项目平台。它把私有网络中的远程节点、AI agent、环境资源、项目任务、通知和审计收束到一个页面体系中。
@@ -234,6 +234,8 @@ Agent 会话界面：
 - `[x]` 通用 ACP 模型与 Registry 元数据 API；不写具体 agent 适配逻辑，首版消费形态待确认。
 - `[x]` node 管理 agent 生命周期；Hub 不 spawn agent 进程。
 - `[x]` 会话导入只用 `session/list` + `session/resume`，不读 agent 私有数据库、不回放历史消息。
+- `[待规划]` 会话对话通道：新建会话接受用户要对 Agent 说的话，并把该消息作为初始 prompt 交给 Agent（`session/prompt`）；会话标题由消息派生或由 Agent 回报；工作区展示 Agent 回复。v0.1.8 只记录，开工见 `docs/BUGS.md` v0.1.8 🟡「新建 Agent 会话只收名称」。
+- `[待规划]` Agent 注册表在线拉取与本地缓存（方案 A）：Hub 从 ACP Registry 拉取元数据存入本地缓存，页面提供与「重新扫描」分开的「刷新 Registry」按钮；拉取失败保留旧缓存并报错；`distribution` 的 binary / npx / uvx 形态显式投影到字符串字段。
 - `[x]` 新 Agent 会话：可选 Agent 下拉、默认自动选择、创建并对话。
 
 ### 4.4 环境 / 资源 / MCP

@@ -37,6 +37,26 @@ pub const PROBE_READY: &str = "能用";
 pub const PROBE_NOT_FOUND: &str = "没找到";
 pub const PROBE_FAILED: &str = "起不来";
 
+/// Notification kind of an agent probe verdict. The verdict itself (one of
+/// [`PROBE_NOT_FOUND`] / [`PROBE_FAILED`]) goes in the notice title, so a
+/// missing binary never shows up in the failure category.
+pub const NOTICE_PROBE: &str = "探针";
+
+/// Default port the Hub listens on and the node dials when nothing overrides
+/// it, so the two defaults cannot drift apart.
+pub const DEFAULT_HUB_PORT: u16 = 8080;
+
+/// Node-facing Hub routes. The node only talks to the Hub, so both sides read
+/// the paths from here instead of repeating literals; the Hub's router uses
+/// them too, which makes a rename a compile error rather than a 404 at runtime.
+pub const NODE_JOIN_PATH: &str = "/api/nodes/join";
+pub const NODE_HEARTBEAT_PATH: &str = "/api/nodes/heartbeat";
+pub const NODE_AGENTS_PATH: &str = "/api/nodes/agents";
+pub const NODE_SESSIONS_PATH: &str = "/api/nodes/sessions";
+pub const NODE_COMMANDS_PATH: &str = "/api/nodes/commands";
+pub const NODE_REGISTRY_PATH: &str = "/api/nodes/registry";
+pub const NODE_REGISTRY_BINS_PATH: &str = "/api/nodes/registry/bins";
+
 /// Payload of the session commands: the Hub names the session and the agent,
 /// the node resolves the binary and runs ACP there.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

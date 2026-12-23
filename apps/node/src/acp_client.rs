@@ -201,7 +201,23 @@ impl AcpProcess {
             .result
             .and_then(|value| value.get("sessions").cloned())
             .ok_or("agent did not return a sessions list")?;
-        Ok(serde_json::from_value(sessions)?)
+        let Some(rows) = sessions.as_array() else {
+            return Err("agent returned a sessions field that is not a list".into());
+        };
+        // One malformed entry must not cost the whole list: keep the rows that
+        // parse and report the rest by index.
+        let mut parsed = Vec::new();
+        let mut skipped = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            match serde_json::from_value::<SessionSummary>(row.clone()) {
+                Ok(session) => parsed.push(session),
+                Err(error) => skipped.push(format!("#{index}: {error}")),
+            }
+        }
+        if !skipped.is_empty() {
+            tracing::warn!(skipped = skipped.join("; "), "skipped malformed sessions");
+        }
+        Ok(parsed)
     }
 
     pub fn session_new(&mut self, cwd: &str) -> Result<RpcResponse, Box<dyn std::error::Error>> {
@@ -344,6 +360,15 @@ fn failed(entry: &RegistryEntry, node: &str, reason: Option<String>) -> EntrySca
     }
 }
 
+/// The Hub's session list shows "when the node last saw this session alive".
+/// Agents are not asked for a timestamp, so the node stamps its own clock.
+pub fn now_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
+}
+
 pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str, cwd: &str) -> EntryScan {
     let Some(bin) = bin.filter(|bin| bin.is_file()) else {
         return not_found(entry, node);
@@ -361,6 +386,9 @@ pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str, cwd: &s
                     for mut session in rows {
                         session.fd_node = Some(node.to_string());
                         session.fd_agent = Some(entry.id.clone());
+                        // This scan is the moment the node saw the session, so
+                        // it is the freshest activity the Hub can show.
+                        session.fd_updated_at = Some(now_unix_seconds());
                         sessions.push(session);
                     }
                 }
@@ -415,29 +443,31 @@ mod tests {
 
     /// Agent loop that echoes the request id in every response.
     fn looping_agent(handlers: &str) -> std::path::PathBuf {
-        script(&format!(
+        let body = format!(
             r#"#!/bin/sh
 while read line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+__READ_ID__
   case "$line" in
 {handlers}
   esac
 done
 "#
-        ))
+        );
+        script(&crate::test_support::with_read_id(&body))
     }
 
     /// Agent that answers exactly one request, echoing its id.
     fn one_shot(payload: &str) -> std::path::PathBuf {
         // The payload sits inside a shell double-quoted string.
         let payload = payload.replace('"', "\\\"");
-        script(&format!(
+        let body = format!(
             r#"#!/bin/sh
 read line
-id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+__READ_ID__
 printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
 "#
-        ))
+        );
+        script(&crate::test_support::with_read_id(&body))
     }
 
     const INIT_OK: &str = r#"    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;"#;
@@ -591,6 +621,29 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             .unwrap()
             .contains("did not return a sessions list"));
         std::fs::remove_file(empty).unwrap();
+    }
+
+    #[test]
+    fn session_list_accepts_acp_session_ids_and_skips_malformed_rows() {
+        let path = looping_agent(&format!(
+            "{INIT_OK}\n{}",
+            r#"    *'"session/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessions":[{"sessionId":"ses_1","cwd":"/tmp","title":"t"},{"title":"no id"}]}}' ;;"#
+        ));
+        let mut process = AcpProcess::start(&path).unwrap();
+        // ACP names the id `sessionId`; one bad row is skipped, not fatal.
+        let sessions = process.session_list("/tmp").unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "ses_1");
+        std::fs::remove_file(path).unwrap();
+
+        let path = looping_agent(&format!(
+            "{INIT_OK}\n{}",
+            r#"    *'"session/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessions":{}}}' ;;"#
+        ));
+        let mut process = AcpProcess::start(&path).unwrap();
+        let error = process.session_list("/tmp").unwrap_err();
+        assert!(error.to_string().contains("not a list"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
