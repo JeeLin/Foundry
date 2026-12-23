@@ -88,7 +88,10 @@ mod route_tests {
                     .uri(uri)
                     .header("content-type", "application/json")
                     .header(NODE_KEY_HEADER, key.public_hex())
-                    .header(NODE_SIGNATURE_HEADER, key.sign(body.as_bytes()))
+                    .header(
+                        NODE_SIGNATURE_HEADER,
+                        key.sign(&protocol::signing_payload("POST", uri, body.as_bytes())),
+                    )
                     .body(Body::from(body.to_string()))
                     .unwrap(),
             )
@@ -104,7 +107,10 @@ mod route_tests {
                     .method("GET")
                     .uri(uri)
                     .header(NODE_KEY_HEADER, key.public_hex())
-                    .header(NODE_SIGNATURE_HEADER, key.sign(uri.as_bytes()))
+                    .header(
+                        NODE_SIGNATURE_HEADER,
+                        key.sign(&protocol::signing_payload("GET", uri, b"")),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -247,6 +253,42 @@ mod route_tests {
     }
 
     #[tokio::test]
+    async fn a_signed_request_cannot_be_replayed_against_another_route() {
+        let (runtime, router) = app().await;
+        let key = key();
+        let token = runtime.create_token().await.unwrap().token;
+        let join = format!(r#"{{"token":"{token}","node_name":"devbox"}}"#);
+        assert_eq!(
+            signed_post(&router, "/api/nodes/join", &join, &key)
+                .await
+                .status(),
+            200
+        );
+        // The body is valid for both routes: HeartbeatRequest ignores the
+        // unknown `token` field and defaults `last_scan_epoch`.
+        let signature = key.sign(&protocol::signing_payload(
+            "POST",
+            "/api/nodes/join",
+            join.as_bytes(),
+        ));
+        let replayed = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes/heartbeat")
+                    .header("content-type", "application/json")
+                    .header(NODE_KEY_HEADER, key.public_hex())
+                    .header(NODE_SIGNATURE_HEADER, signature)
+                    .body(Body::from(join))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed.status(), 401);
+    }
+
+    #[tokio::test]
     async fn rejoin_keeps_existing_node_projection() {
         let (runtime, router) = app().await;
         let key = key();
@@ -373,7 +415,14 @@ mod route_tests {
                     .method("GET")
                     .uri("/api/nodes/registry")
                     .header(NODE_KEY_HEADER, key.public_hex())
-                    .header(NODE_SIGNATURE_HEADER, key.sign(b"/api/nodes/registry/bins"))
+                    .header(
+                        NODE_SIGNATURE_HEADER,
+                        key.sign(&protocol::signing_payload(
+                            "GET",
+                            "/api/nodes/registry/bins",
+                            b"",
+                        )),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )

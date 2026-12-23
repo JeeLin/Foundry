@@ -3,15 +3,22 @@ use crate::auth::{AppError, OkResponse};
 use acp::{RegistryEntry, SessionSummary};
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Method};
 use axum::Json;
 use protocol::{NODE_KEY_HEADER, NODE_SIGNATURE_HEADER};
 use std::collections::HashMap;
 
 /// Node requests prove possession of the ed25519 key behind the advertised
-/// fingerprint: the key is sent in a header and the signature covers the raw
-/// request body. The Hub never trusts a fingerprint from the payload.
-fn verified_node(headers: &HeaderMap, payload: &[u8]) -> Result<String, AppError> {
+/// fingerprint: the key is sent in a header and the signature covers method,
+/// request target and body (see `protocol::signing_payload`). The Hub never
+/// trusts a fingerprint from the payload.
+fn verified_node(
+    headers: &HeaderMap,
+    method: &Method,
+    target: &str,
+    body: &[u8],
+) -> Result<String, AppError> {
+    let payload = protocol::signing_payload(method.as_str(), target, body);
     let key = headers
         .get(NODE_KEY_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -20,7 +27,7 @@ fn verified_node(headers: &HeaderMap, payload: &[u8]) -> Result<String, AppError
         .get(NODE_SIGNATURE_HEADER)
         .and_then(|value| value.to_str().ok())
         .ok_or(AppError::Unauthorized("node signature is required"))?;
-    let valid = identity::verify(key, payload, signature)
+    let valid = identity::verify(key, &payload, signature)
         .map_err(|_| AppError::Unauthorized("invalid node key or signature"))?;
     if !valid {
         return Err(AppError::Unauthorized("invalid node signature"));
@@ -46,18 +53,20 @@ pub async fn nodes(
 pub async fn join(
     State(state): State<RuntimeState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &body)?;
+    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
     Ok(Json(state.join(parse_body(&body)?, &fingerprint).await?))
 }
 
 pub async fn heartbeat(
     State(state): State<RuntimeState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<HeartbeatResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &body)?;
+    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
     Ok(Json(
         state.heartbeat(parse_body(&body)?, &fingerprint).await?,
     ))
@@ -66,9 +75,10 @@ pub async fn heartbeat(
 pub async fn report_commands(
     State(state): State<RuntimeState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &body)?;
+    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
     Ok(Json(
         state
             .report_commands(parse_body(&body)?, &fingerprint)
@@ -79,9 +89,10 @@ pub async fn report_commands(
 pub async fn report_agents(
     State(state): State<RuntimeState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &body)?;
+    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
     Ok(Json(
         state
             .report_agents(parse_body(&body)?, &fingerprint)
@@ -92,9 +103,10 @@ pub async fn report_agents(
 pub async fn report_sessions(
     State(state): State<RuntimeState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Result<Json<OkResponse>, AppError> {
-    let fingerprint = verified_node(&headers, &body)?;
+    let fingerprint = verified_node(&headers, &Method::POST, uri.path(), &body)?;
     Ok(Json(
         state
             .report_sessions(parse_body(&body)?, &fingerprint)
@@ -132,7 +144,7 @@ pub async fn node_registry(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Vec<RegistryEntry>>, AppError> {
-    let fingerprint = verified_node(&headers, uri.path().as_bytes())?;
+    let fingerprint = verified_node(&headers, &Method::GET, uri.path(), b"")?;
     state.require_joined_node(&fingerprint).await?;
     Ok(Json(state.registry().await?))
 }
@@ -142,7 +154,7 @@ pub async fn node_manual_bins(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Vec<String>>, AppError> {
-    let fingerprint = verified_node(&headers, uri.path().as_bytes())?;
+    let fingerprint = verified_node(&headers, &Method::GET, uri.path(), b"")?;
     state.require_joined_node(&fingerprint).await?;
     Ok(Json(state.manual_bins().await?))
 }

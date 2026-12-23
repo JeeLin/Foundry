@@ -11,6 +11,19 @@ pub const PROTOCOL_VERSION: u64 = 1;
 pub const NODE_KEY_HEADER: &str = "x-foundry-node-key";
 pub const NODE_SIGNATURE_HEADER: &str = "x-foundry-node-signature";
 
+/// Bytes a node signs for a Hub request: method, request target (path and
+/// query) and body. Binding method and target keeps a captured request from
+/// being replayed against a different route with the same body.
+pub fn signing_payload(method: &str, target: &str, body: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(method.len() + target.len() + body.len() + 2);
+    payload.extend_from_slice(method.as_bytes());
+    payload.push(b' ');
+    payload.extend_from_slice(target.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(body);
+    payload
+}
+
 /// Kinds of work the Hub queues for a node. The strings are the wire
 /// vocabulary, so both sides must read them from here.
 pub const COMMAND_CONFIG_SYNC: &str = "配置同步";

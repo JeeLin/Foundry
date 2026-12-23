@@ -137,11 +137,13 @@ async fn send_signed<T: serde::Serialize>(
     key: &KeyPair,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let bytes = serde_json::to_vec(body)?;
+    let target = request_target(url);
+    let signature = key.sign(&protocol::signing_payload("POST", &target, &bytes));
     let response = client
         .post(url)
         .header("content-type", "application/json")
         .header(NODE_KEY_HEADER, key.public_hex())
-        .header(NODE_SIGNATURE_HEADER, key.sign(&bytes))
+        .header(NODE_SIGNATURE_HEADER, signature)
         .body(bytes)
         .send()
         .await?;
@@ -177,18 +179,29 @@ pub fn parse_hub_url(hub: &str) -> String {
     hub.trim_end_matches('/').to_string()
 }
 
+/// Path and query of an absolute URL: exactly what the Hub sees as the
+/// request target, and what the signature has to cover.
+fn request_target(url: &str) -> String {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    match after_scheme.find('/') {
+        Some(index) => after_scheme[index..].to_string(),
+        None => "/".to_string(),
+    }
+}
+
 /// Signed GET for node-facing reads: a node has no web cookie, so the
-/// signature covers the request path instead of a body.
+/// signature covers method, request path and the (empty) body.
 async fn get_signed<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     hub: &str,
     path: &str,
     key: &KeyPair,
 ) -> Result<T, Box<dyn std::error::Error>> {
+    let signature = key.sign(&protocol::signing_payload("GET", path, b""));
     let response = client
         .get(format!("{hub}{path}"))
         .header(NODE_KEY_HEADER, key.public_hex())
-        .header(NODE_SIGNATURE_HEADER, key.sign(path.as_bytes()))
+        .header(NODE_SIGNATURE_HEADER, signature)
         .send()
         .await?;
     let status = response.status();
@@ -631,6 +644,15 @@ mod tests {
     #[test]
     fn parse_hub_url_removes_trailing_slash() {
         assert_eq!(parse_hub_url("http://hub:8080/"), "http://hub:8080");
+    }
+
+    #[test]
+    fn request_target_is_the_path_and_query() {
+        assert_eq!(
+            request_target("http://hub:8080/api/nodes/join?retry=1"),
+            "/api/nodes/join?retry=1"
+        );
+        assert_eq!(request_target("http://hub:8080"), "/");
     }
 
     #[test]

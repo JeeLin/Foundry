@@ -430,7 +430,14 @@ mod tests {
                     .uri("/api/nodes/join")
                     .header("content-type", "application/json")
                     .header("x-foundry-node-key", key.public_hex())
-                    .header("x-foundry-node-signature", key.sign(body.as_bytes()))
+                    .header(
+                        "x-foundry-node-signature",
+                        key.sign(&protocol::signing_payload(
+                            "POST",
+                            "/api/nodes/join",
+                            body.as_bytes(),
+                        )),
+                    )
                     .body(Body::from(body))
                     .unwrap(),
             )
@@ -658,7 +665,14 @@ mod tests {
                     .uri("/api/nodes/join")
                     .header("content-type", "application/json")
                     .header("x-foundry-node-key", key.public_hex())
-                    .header("x-foundry-node-signature", key.sign(payload.as_bytes()))
+                    .header(
+                        "x-foundry-node-signature",
+                        key.sign(&protocol::signing_payload(
+                            "POST",
+                            "/api/nodes/join",
+                            payload.as_bytes(),
+                        )),
+                    )
                     .body(Body::from(payload))
                     .unwrap(),
             )
@@ -683,7 +697,10 @@ mod tests {
                     .uri(uri)
                     .header("content-type", "application/json")
                     .header("x-foundry-node-key", key.public_hex())
-                    .header("x-foundry-node-signature", key.sign(body.as_bytes()))
+                    .header(
+                        "x-foundry-node-signature",
+                        key.sign(&protocol::signing_payload("POST", uri, body.as_bytes())),
+                    )
                     .body(Body::from(body.to_string()))
                     .unwrap(),
             )
