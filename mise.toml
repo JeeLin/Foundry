@@ -49,7 +49,7 @@ description = "Full gate suite; every gate is recorded individually"
 depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]
 
 [tasks.dev-hub]
-description = "Rust hub watch; bind derived from packages/web/dev-hub.config.json"
+description = "Rust hub watch; bind from FDHUB_BIND (default 0.0.0.0:8080)"
 run = "cargo watch -x 'run -p foundry-hub'"
 
 [tasks.dev-web]
@@ -59,6 +59,30 @@ run = "cd packages/web && bun run dev"
 [tasks.dev]
 description = "Run dev-hub and dev-web in parallel"
 depends = ["dev-hub", "dev-web"]
+
+[tasks.node]
+description = "Run fdnode against the local dev hub; creates a one-time token when FDJOIN_TOKEN is unset"
+run = '''
+if [ -z "${FDJOIN_TOKEN:-}" ]; then
+  FDJOIN_TOKEN=$(python3 -c '
+import secrets, sqlite3, sys
+try:
+    con = sqlite3.connect("data/foundry.db", timeout=5)
+    token = secrets.token_hex(16)
+    con.execute("INSERT INTO admission_tokens (token, revoked, used) VALUES (?, 0, 0)", (token,))
+    con.commit()
+except sqlite3.Error as error:
+    sys.exit(f"cannot create a token in data/foundry.db ({error}); start the dev hub first")
+print(token)
+')
+  export FDJOIN_TOKEN
+  echo "created a one-time admission token in data/foundry.db"
+fi
+export FDHUB_URL=${FDHUB_URL:-http://127.0.0.1:8080}
+export FDNODE_NAME=${FDNODE_NAME:-local-dev}
+export FDNODE_DATA_DIR=${FDNODE_DATA_DIR:-data/node}
+cargo run -p fdnode
+'''
 
 [tasks.build]
 description = "Build embedded web assets first, then Rust workspace"

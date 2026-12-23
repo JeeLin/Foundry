@@ -44,6 +44,9 @@ import {
   MCP_READ_WRITE,
   TASK_ACTION_REASSIGN,
   TASK_ACTION_RERUN,
+  TASK_FAILED,
+  TASK_RUNNING,
+  NODE_ONLINE,
   pageRoutes,
   resourceKinds,
   shortcutKeys,
@@ -95,7 +98,14 @@ export function useAppState() {
     toast.kind = 'error'
     toast.seq += 1
   }
-  const sqlEditor = ref("select id, title, status\nfrom tasks\nwhere status in ('running', 'failed')\norder by updated_at desc limit 20;")
+  // Saved queries are editor templates: picking one loads it into the editor.
+  // They must match the Hub schema (project_tasks, Chinese status words).
+  const savedQueries: Record<string, string> = {
+    '在线任务状态': `select id, title, status\nfrom project_tasks\nwhere status in ('${TASK_RUNNING}', '${TASK_FAILED}')\norder by id desc limit 20;`,
+    '最近失败任务': `select id, title, why\nfrom project_tasks\nwhere status = '${TASK_FAILED}'\norder by id desc limit 20;`,
+    '节点心跳': 'select name, status, last_seen\nfrom nodes\norder by last_seen desc;',
+  }
+  const sqlEditor = ref(savedQueries['在线任务状态'])
   const activeSavedQuery = ref('在线任务状态')
   const drawerOpen = ref(false)
   const railOpen = ref(false)
@@ -529,7 +539,7 @@ export function useAppState() {
   /// the Hub environment itself carries no status field.
   function environmentOnline(environment: Environment): boolean {
     return (environment.nodes || []).some((name) =>
-      runtimeNodes.value.some((node) => node.name === name && node.status === '在线'),
+      runtimeNodes.value.some((node) => node.name === name && node.status === NODE_ONLINE),
     )
   }
 
@@ -952,12 +962,6 @@ export function useAppState() {
     passwordVisible.renew = false
   }
 
-  // Saved queries are editor templates: picking one loads it into the editor.
-  const savedQueries: Record<string, string> = {
-    '在线任务状态': "select id, title, status\nfrom tasks\nwhere status in ('running', 'failed')\norder by updated_at desc limit 20;",
-    '最近失败任务': "select id, title, why\nfrom tasks\nwhere status = 'failed'\norder by updated_at desc limit 20;",
-    '节点心跳': 'select name, status, last_seen_at\nfrom nodes\norder by last_seen_at desc;',
-  }
   function loadSavedQuery(name: string): void {
     activeSavedQuery.value = name
     sqlEditor.value = savedQueries[name] ?? sqlEditor.value

@@ -1,6 +1,13 @@
+export const TASK_RUNNING = '在跑'
+export const TASK_FAILED = '失败'
+
 /// Task statuses in board order; the board, the stats and the task views all
 /// use this list instead of repeating status strings.
-export const taskStatuses = ['待办', '在跑', '等你决定', '待验收', '失败', '完成'] as const
+export const taskStatuses = ['待办', TASK_RUNNING, '等你决定', '待验收', TASK_FAILED, '完成'] as const
+
+/// Runtime words the Hub sends for nodes and environment sync.
+export const NODE_ONLINE = '在线'
+export const SYNC_PENDING = '待同步' 
 
 /// Domain values shared by the API defaults, the app state and the views.
 export const AUTO_AGENT = '自动选择'

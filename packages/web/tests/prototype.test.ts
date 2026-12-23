@@ -344,7 +344,9 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="sql-editor"]').setValue('select id from tasks;')
     // Picking a saved query loads it into the editor instead of only styling the row.
     await wrapper.findAll('[data-test="sql-saved-query"]')[1].trigger('click')
-    expect(editor()).toContain("where status = 'failed'")
+    // The template must match the Hub schema: project_tasks and its Chinese words.
+    expect(editor()).toContain('from project_tasks')
+    expect(editor()).toContain("where status = '失败'")
     expect(wrapper.get('[data-test="sql-saved-query"]').classes()).not.toContain('on')
     await wrapper.get('[data-test="sql-run"]').trigger('click')
     expect(wrapper.text()).toContain('只读查询：仅允许 SELECT / SHOW / EXPLAIN；DELETE / UPDATE / DROP 等多语句与写操作被拒绝')

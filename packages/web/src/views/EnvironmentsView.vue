@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { injectApp } from '../app-context'
+import { NODE_ONLINE, SYNC_PENDING } from '../model'
 
 const { runtimeNodes, runtimeTokens, admissionPrompt, copyAdmissionPrompt, configGroups, environments, show, openForm, currentEnvironment, environmentOnline, selectEnvironment, setupSteps, addConfigItem, prepareEnvironmentCopy, syncConfig, initToken, revokeToken, openConfigCopy, openRailMenu, scanRegistry, openDelete } = injectApp()
 const agentsSection = ref<HTMLElement | null>(null)
@@ -12,8 +13,8 @@ const configSection = ref<HTMLElement | null>(null)
 const selected = computed(() => currentEnvironment())
 const resources = computed(() => selected.value?.resources ?? [])
 const configVersion = computed(() => selected.value?.config_version ?? 1)
-const syncStatus = computed(() => selected.value?.sync_status ?? '待同步')
-const onlineNodeCount = computed(() => runtimeNodes.value.filter((node) => node.status === '在线').length)
+const syncStatus = computed(() => selected.value?.sync_status || SYNC_PENDING)
+const onlineNodeCount = computed(() => runtimeNodes.value.filter((node) => node.status === NODE_ONLINE).length)
 const agentCount = computed(() => runtimeNodes.value.reduce((sum, node) => sum + (node.agents || []).length, 0))
 
 function deleteCurrentEnvironment() {
@@ -31,7 +32,7 @@ function scrollTo(section: HTMLElement | null) {
   <div class="env-page">
     <aside class="env-list">
       <div class="rail-sec">环境</div>
-      <button v-for="env in environments" :key="env.name" class="env-card" :class="{ on: env.name === selected?.name }" data-test="env-card" @click="selectEnvironment(env.name)" @contextmenu.prevent="openRailMenu('environment', env.name, $event, { environment: env.name })"><span class="t"><span class="dot" :class="environmentOnline(env) ? 'on' : 'off'"></span>{{ env.name }}</span><span class="d">{{ (env.nodes || []).length }} 节点 · {{ (env.agents || []).length }} Agent · {{ env.resources?.length ?? 0 }} 资源</span><span class="v">配置 v{{ env.config_version ?? 1 }} · {{ env.sync_status || '待同步' }}</span></button>
+      <button v-for="env in environments" :key="env.name" class="env-card" :class="{ on: env.name === selected?.name }" data-test="env-card" @click="selectEnvironment(env.name)" @contextmenu.prevent="openRailMenu('environment', env.name, $event, { environment: env.name })"><span class="t"><span class="dot" :class="environmentOnline(env) ? 'on' : 'off'"></span>{{ env.name }}</span><span class="d">{{ (env.nodes || []).length }} 节点 · {{ (env.agents || []).length }} Agent · {{ env.resources?.length ?? 0 }} 资源</span><span class="v">配置 v{{ env.config_version ?? 1 }} · {{ env.sync_status || SYNC_PENDING }}</span></button>
     </aside>
     <div class="env-detail">
       <div class="panel env-section"><h3>从这里开始</h3><p>项目必须选择环境；当前不支持没有环境的项目。按顺序完成四步，环境就能承接项目任务。</p><div class="setup-steps"><div v-for="(step, index) in setupSteps" :key="step.title" class="setup-step" :class="step.state"><div class="step-n">{{ String(index + 1).padStart(2, '0') }} · {{ step.label }}</div><div class="step-t">{{ step.title }}</div><div class="step-d">{{ step.detail }}</div></div></div><div class="env-toc"><button data-test="toc-agents" @click="scrollTo(agentsSection)">查看 Agent</button><button data-test="toc-nodes" @click="scrollTo(nodesSection)">去接入节点</button><button data-test="toc-resources" @click="scrollTo(resourcesSection)">去登记资源</button><button data-test="toc-config" @click="scrollTo(configSection)">去同步配置</button><button @click="show('registry')">查看 Agent 注册表</button></div></div>
