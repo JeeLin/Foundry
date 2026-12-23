@@ -403,7 +403,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(applied, 7);
+        assert_eq!(applied, 8);
         pool.close().await;
     }
 

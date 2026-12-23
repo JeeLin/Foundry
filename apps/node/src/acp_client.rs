@@ -186,9 +186,14 @@ impl AcpProcess {
         }
     }
 
-    pub fn session_list(&mut self) -> Result<Vec<SessionSummary>, Box<dyn std::error::Error>> {
+    pub fn session_list(
+        &mut self,
+        cwd: &str,
+    ) -> Result<Vec<SessionSummary>, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
-        let rpc = self.call(SESSION_LIST, None)?;
+        // Agents reject a bare session/list: the ACP schema gives `cwd` no
+        // default, so it must always be sent.
+        let rpc = self.call(SESSION_LIST, Some(serde_json::json!({ "cwd": cwd })))?;
         if let Some(error) = rpc.error {
             return Err(format!("session/list failed: {}", error.message).into());
         }
@@ -339,7 +344,7 @@ fn failed(entry: &RegistryEntry, node: &str, reason: Option<String>) -> EntrySca
     }
 }
 
-pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str) -> EntryScan {
+pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str, cwd: &str) -> EntryScan {
     let Some(bin) = bin.filter(|bin| bin.is_file()) else {
         return not_found(entry, node);
     };
@@ -351,7 +356,7 @@ pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str) -> Entr
         Ok(response) if response.error.is_none() => {
             let mut sessions = Vec::new();
             let mut error = None;
-            match process.session_list() {
+            match process.session_list(cwd) {
                 Ok(rows) => {
                     for mut session in rows {
                         session.fd_node = Some(node.to_string());
@@ -447,18 +452,18 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
 
     #[test]
     fn missing_binary_is_not_found() {
-        let scan = scan_entry(None, &entry(), "devbox");
+        let scan = scan_entry(None, &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_NOT_FOUND);
         assert_eq!(scan.probe.fd_node, "devbox");
         assert!(scan.sessions.is_empty());
-        let scan = scan_entry(Some(Path::new("missing-agent")), &entry(), "devbox");
+        let scan = scan_entry(Some(Path::new("missing-agent")), &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_NOT_FOUND);
     }
 
     #[test]
     fn failed_start_is_reported() {
         let path = script("not executable\n");
-        let result = scan_entry(Some(&path), &entry(), "devbox");
+        let result = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
         assert_eq!(result.probe.status, PROBE_FAILED);
         std::fs::remove_file(path).unwrap();
     }
@@ -469,10 +474,10 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         let err = looping_agent(
             r#"    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"nope\"}}" ;;"#,
         );
-        let scan = scan_entry(Some(&ok), &entry(), "devbox");
+        let scan = scan_entry(Some(&ok), &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_READY);
         assert!(scan.error.is_none());
-        let failed = scan_entry(Some(&err), &entry(), "devbox");
+        let failed = scan_entry(Some(&err), &entry(), "devbox", "/tmp");
         assert_eq!(failed.probe.status, PROBE_FAILED);
         assert_eq!(failed.probe.fd_reason.as_deref(), Some("nope"));
         std::fs::remove_file(ok).unwrap();
@@ -482,7 +487,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn initialize_bad_json_is_reported() {
         let path = script("#!/bin/sh\nread line\nprintf '%s\\n' 'not-json'\n");
-        let scan = scan_entry(Some(&path), &entry(), "devbox");
+        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_FAILED);
         std::fs::remove_file(path).unwrap();
     }
@@ -524,7 +529,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn initialize_timeout_is_reported() {
         let path = script("#!/bin/sh\nread line\nsleep 3\n");
-        let scan = scan_entry(Some(&path), &entry(), "devbox");
+        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
@@ -538,7 +543,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn unsupported_protocol_version_is_rejected() {
         let path = one_shot(r#""result":{"protocolVersion":99}"#);
-        let scan = scan_entry(Some(&path), &entry(), "devbox");
+        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
@@ -552,7 +557,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn missing_protocol_version_is_rejected() {
         let path = one_shot(r#""result":{}"#);
-        let scan = scan_entry(Some(&path), &entry(), "devbox");
+        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
@@ -568,7 +573,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         let path = looping_agent(&format!(
             "{INIT_OK}\n    *'\"session/list\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"sessions\\\":[{{\\\"id\\\":\\\"s1\\\",\\\"title\\\":\\\"t\\\",\\\"cwd\\\":\\\"/tmp\\\"}}]}}}}\" ;;"
         ));
-        let scan = scan_entry(Some(&path), &entry(), "devbox");
+        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
         assert_eq!(scan.sessions.len(), 1);
         assert_eq!(scan.sessions[0].id, "s1");
         assert_eq!(scan.sessions[0].fd_agent.as_deref(), Some("amp"));
@@ -578,7 +583,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         let empty = looping_agent(&format!(
             "{INIT_OK}\n    *'\"session/list\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{}}}}\" ;;"
         ));
-        let scan = scan_entry(Some(&empty), &entry(), "devbox");
+        let scan = scan_entry(Some(&empty), &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_READY);
         assert!(scan
             .error
@@ -596,9 +601,9 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         ));
         let mut process = AcpProcess::start(&path).unwrap();
         assert!(process.initialize().unwrap().error.is_none());
-        assert!(process.session_list().unwrap().is_empty());
+        assert!(process.session_list("/tmp").unwrap().is_empty());
         // A second request on the same process still works.
-        assert!(process.session_list().unwrap().is_empty());
+        assert!(process.session_list("/tmp").unwrap().is_empty());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -708,12 +713,12 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             counter = counter.display()
         ));
         let mut process = AcpProcess::start(&path).unwrap();
-        let error = process.session_list().unwrap_err();
+        let error = process.session_list("/tmp").unwrap_err();
         assert!(error
             .to_string()
             .contains("unsupported ACP protocol version 99"));
         // The rejected handshake must be retried, not skipped.
-        assert!(process.session_list().unwrap().is_empty());
+        assert!(process.session_list("/tmp").unwrap().is_empty());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(counter).unwrap();
     }
@@ -774,7 +779,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             r#"    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"nope\"}}" ;;"#,
         );
         let mut process = AcpProcess::start(&refusing).unwrap();
-        let error = process.session_list().unwrap_err();
+        let error = process.session_list("/tmp").unwrap_err();
         assert!(error.to_string().contains("initialize failed: nope"));
         std::fs::remove_file(refusing).unwrap();
     }
@@ -785,7 +790,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             "{INIT_OK}\n    *'\"session/list\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"error\\\":{{\\\"code\\\":-1,\\\"message\\\":\\\"no list\\\"}}}}\" ;;"
         ));
         let mut process = AcpProcess::start(&path).unwrap();
-        let error = process.session_list().unwrap_err();
+        let error = process.session_list("/tmp").unwrap_err();
         assert!(error.to_string().contains("session/list failed: no list"));
         std::fs::remove_file(path).unwrap();
     }

@@ -7,12 +7,20 @@ use axum::http::{HeaderMap, Method};
 use axum::Json;
 use protocol::{NODE_KEY_HEADER, NODE_SIGNATURE_HEADER};
 
+/// The exact string a node signs: path plus query, matching the node's
+/// `request_target`. Signing only the path would leave the query unsigned and
+/// reject every signed URL that carries one.
+fn request_target(uri: &axum::http::Uri) -> &str {
+    uri.path_and_query()
+        .map_or(uri.path(), |target| target.as_str())
+}
+
 /// Node requests prove possession of the ed25519 key behind the advertised
 /// fingerprint: the key is sent in a header and the signature covers method,
 /// request target and body (see `protocol::signing_payload`). POSTs sign the
 /// raw body; registry reads have no body, so they sign the empty slice and the
-/// path alone binds the request. The Hub never trusts a fingerprint from the
-/// payload.
+/// request target alone binds the request. The Hub never trusts a fingerprint
+/// from the payload.
 fn verified_node(
     headers: &HeaderMap,
     method: &Method,
@@ -48,7 +56,7 @@ fn verified_body<T: serde::de::DeserializeOwned>(
     uri: &axum::http::Uri,
     body: &Bytes,
 ) -> Result<(String, T), AppError> {
-    let fingerprint = verified_node(headers, &Method::POST, uri.path(), body)?;
+    let fingerprint = verified_node(headers, &Method::POST, request_target(uri), body)?;
     Ok((fingerprint, parse_body(body)?))
 }
 pub async fn nodes(
@@ -137,7 +145,7 @@ pub async fn node_registry(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Vec<RegistryEntry>>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::GET, uri.path(), b"")?;
+    let fingerprint = verified_node(&headers, &Method::GET, request_target(&uri), b"")?;
     state.require_joined_node(&fingerprint).await?;
     Ok(Json(state.registry().await?))
 }
@@ -147,7 +155,7 @@ pub async fn node_manual_bins(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Vec<String>>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::GET, uri.path(), b"")?;
+    let fingerprint = verified_node(&headers, &Method::GET, request_target(&uri), b"")?;
     state.require_joined_node(&fingerprint).await?;
     Ok(Json(state.manual_bins().await?))
 }

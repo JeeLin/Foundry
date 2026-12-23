@@ -3,10 +3,11 @@ use crate::auth::{random_token, unix_seconds};
 use crate::commands::enqueue_command;
 use crate::history::{notify, record_audit};
 use crate::status::{
-    COMMAND_DELIVERED, COMMAND_FAILED, COMMAND_PENDING, NODE_OFFLINE, NODE_ONLINE, SYNC_DONE,
-    SYNC_FAILED,
+    COMMAND_DELIVERED, COMMAND_DONE, COMMAND_FAILED, COMMAND_PENDING, NODE_OFFLINE, NODE_ONLINE,
+    SYNC_DONE, SYNC_FAILED,
 };
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
+use protocol::PROBE_READY;
 pub use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
     JoinRequest, NodeCommand, SessionReportRequest, COMMAND_CONFIG_SYNC, COMMAND_RESUME_SESSION,
@@ -415,7 +416,11 @@ impl RuntimeState {
             if status != COMMAND_PENDING && status != COMMAND_DELIVERED {
                 continue;
             }
-            let status = if result.ok { "完成" } else { COMMAND_FAILED };
+            let status = if result.ok {
+                COMMAND_DONE
+            } else {
+                COMMAND_FAILED
+            };
             sqlx::query(
                 "UPDATE node_commands SET status = ?1, result = ?2, updated_at = ?3 WHERE id = ?4",
             )
@@ -553,7 +558,11 @@ impl RuntimeState {
             .execute(&mut *tx)
             .await?;
         let mut fresh_failures = Vec::new();
-        for agent in request.agents.iter().filter(|agent| agent.status != "能用") {
+        for agent in request
+            .agents
+            .iter()
+            .filter(|agent| agent.status != PROBE_READY)
+        {
             let unchanged = previous
                 .iter()
                 .any(|old| old.id == agent.id && old.status == agent.status);
@@ -701,14 +710,10 @@ impl RuntimeState {
     ) -> Result<OkResponse, AppError> {
         let mut tx = self.pool.begin().await?;
         Self::require_node(&mut tx, &request.node_name).await?;
-        let sequence: i64 = sqlx::query_scalar(
-            "UPDATE runtime_meta SET value = value + 1 WHERE key = 'session_seq' RETURNING value",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let session_id = format!("s{sequence}");
+        // The agent assigns the session id when it creates the session, and
+        // the node reports it back; inventing one here would show the user an
+        // id that no session ever has.
         let payload = serde_json::json!({
-            "session_id": session_id,
             "title": request.title,
             "agent": request.agent,
         });
@@ -719,7 +724,7 @@ impl RuntimeState {
             &payload.to_string(),
         )
         .await?;
-        record_audit(&mut tx, &session_id, "会话创建", "页面", "成功").await?;
+        record_audit(&mut tx, &request.title, "会话创建", "页面", "成功").await?;
         tx.commit().await?;
         Ok(OkResponse { ok: true })
     }
@@ -1620,6 +1625,9 @@ mod tests {
         let audit = state.audit().await.unwrap();
         assert_eq!(audit.len(), 3);
         assert_eq!(audit[0].object, "s1");
+        // The start command has no session id yet, so its audit names the
+        // session by the title the user typed instead of an invented id.
+        assert_eq!(audit[1].object, "新会话");
     }
 
     #[tokio::test]

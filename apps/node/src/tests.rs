@@ -38,6 +38,41 @@ fn request_target_is_the_path_and_query() {
 }
 
 #[test]
+fn merged_sessions_keeps_scans_and_appends_live_rows() {
+    let summary = |id: &str, agent: &str| SessionSummary {
+        id: id.to_string(),
+        title: id.to_string(),
+        cwd: "/tmp".to_string(),
+        fd_node: None,
+        fd_agent: Some(agent.to_string()),
+        fd_status: None,
+    };
+    // A report replaces the Hub's whole list, so a live row the scan already
+    // returned must not be duplicated, while one the scan cannot see (a
+    // session just started) must be appended or the Hub drops it. The same
+    // id under another agent is a different row.
+    let scanned = vec![summary("s1", "amp")];
+    let live = vec![
+        summary("s1", "amp"),
+        summary("s1", "other"),
+        summary("s2", "amp"),
+    ];
+    let merged = merged_sessions(&scanned, &live);
+    let rows: Vec<(&str, Option<&str>)> = merged
+        .iter()
+        .map(|row| (row.id.as_str(), row.fd_agent.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("s1", Some("amp")),
+            ("s1", Some("other")),
+            ("s2", Some("amp"))
+        ]
+    );
+}
+
+#[test]
 fn merge_registry_adds_manual_bins_without_duplicate_ids() {
     let entry = RegistryEntry {
         id: "amp".to_string(),
@@ -278,6 +313,10 @@ fn config_requires_a_token_and_reads_overrides() {
     std::env::remove_var("FDJOIN_TOKEN");
     assert!(Config::from_env().is_err());
     std::env::set_var("FDJOIN_TOKEN", "join-token");
+    // An empty data dir cannot be made absolute, so it is rejected instead of
+    // being passed to agents as their cwd.
+    std::env::set_var("FDNODE_DATA_DIR", "");
+    assert!(Config::from_env().is_err());
     std::env::set_var("FDHUB_URL", "http://hub:8080/");
     std::env::set_var("FDNODE_NAME", "devbox");
     std::env::set_var("FDNODE_DATA_DIR", "/tmp/fdnode-data");
@@ -302,7 +341,13 @@ fn config_requires_a_token_and_reads_overrides() {
     let config = Config::from_env().unwrap();
     assert_eq!(config.hub, "http://127.0.0.1:8080");
     assert_eq!(config.name, "fdnode");
-    assert_eq!(config.base, PathBuf::from("data/node"));
+    // The default data dir is made absolute: agents receive it as their cwd
+    // and reject a relative path.
+    assert_eq!(
+        config.base,
+        std::path::absolute("data/node").unwrap(),
+        "the default data dir must be absolute"
+    );
     assert!(config.resume_session.is_none());
     assert!(config.resume_bin.is_none());
     for key in [
@@ -800,24 +845,36 @@ async fn wait_until_exited(process: &mut acp_client::AcpProcess, attempts: usize
 async fn exited_agent_sessions_are_reaped() {
     let exited = node_script("#!/bin/sh\nexit 0\n");
     let alive = node_script("#!/bin/sh\nsleep 30\n");
-    let mut sessions = vec![
-        acp_client::AcpProcess::start(&exited).unwrap(),
-        acp_client::AcpProcess::start(&alive).unwrap(),
-    ];
+    let mut sessions = vec![live_session(&exited, "s1"), live_session(&alive, "s2")];
     // The request fails only once the agent's output closes, which means
     // the process has exited.
-    assert!(sessions[0].session_list().is_err());
+    assert!(sessions[0].process.session_list("/tmp").is_err());
     assert!(
-        wait_until_exited(&mut sessions[0], 100).await,
+        wait_until_exited(&mut sessions[0].process, 100).await,
         "the agent should have exited"
     );
     assert!(
-        !wait_until_exited(&mut sessions[1], 2).await,
+        !wait_until_exited(&mut sessions[1].process, 2).await,
         "the live agent should be kept"
     );
     reap_sessions(&mut sessions);
     assert_eq!(sessions.len(), 1, "the exited agent was kept");
-    assert!(!sessions[0].has_exited());
+    assert_eq!(sessions[0].summary.id, "s2");
+    assert!(!sessions[0].process.has_exited());
+}
+
+fn live_session(script: &std::path::Path, id: &str) -> LiveSession {
+    LiveSession {
+        summary: SessionSummary {
+            id: id.to_string(),
+            title: id.to_string(),
+            cwd: "/tmp".to_string(),
+            fd_node: None,
+            fd_agent: None,
+            fd_status: None,
+        },
+        process: acp_client::AcpProcess::start(script).unwrap(),
+    }
 }
 
 #[tokio::test]
@@ -839,10 +896,14 @@ async fn run_executes_hub_commands() {
     // The command results the node posts back: the only place where the
     // ok flag and detail text of each executed command are visible.
     let results = Arc::new(Mutex::new(Vec::new()));
+    // The session reports sent after a session command: the Hub's list is
+    // replaced by each report, so it must already contain the started row.
+    let session_reports = Arc::new(Mutex::new(Vec::new()));
     let (hub, calls) = stub_hub({
         let agent = agent.to_string_lossy().to_string();
         let heartbeats = heartbeats.clone();
         let results = results.clone();
+        let session_reports = session_reports.clone();
         move |path, body| match path {
             "/api/nodes/join" => StubReply::ok("{}"),
             "/api/nodes/registry/bins" => StubReply::ok(serde_json::json!([agent]).to_string()),
@@ -856,7 +917,12 @@ async fn run_executes_hub_commands() {
                 }
                 StubReply::ok("{}")
             }
-            "/api/nodes/agents" | "/api/nodes/sessions" => StubReply::ok("{}"),
+            "/api/nodes/sessions" => {
+                let posted: serde_json::Value = serde_json::from_slice(body).unwrap();
+                session_reports.lock().unwrap().push(posted);
+                StubReply::ok("{}")
+            }
+            "/api/nodes/agents" => StubReply::ok("{}"),
             "/api/nodes/heartbeat" => {
                 let first = heartbeats.fetch_add(1, Ordering::Relaxed) == 0;
                 let commands = if first {
@@ -938,6 +1004,27 @@ async fn run_executes_hub_commands() {
     let unknown =
         fetch_json::<serde_json::Value>(&reqwest::Client::new(), &format!("{hub}/nope")).await;
     assert!(unknown.is_err());
+    // Each report replaces the Hub's whole list: the initial scan reports
+    // nothing, and every session command reports the rows it just started
+    // so they stay visible until the next scan.
+    let reports = session_reports.lock().unwrap().clone();
+    let rows = |report: &serde_json::Value| -> Vec<String> {
+        report["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}:{}",
+                    row["id"].as_str().unwrap(),
+                    row["fd_agent"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    assert_eq!(rows(&reports[0]), Vec::<String>::new());
+    assert_eq!(rows(&reports[1]), vec!["new-s1:amp"]);
+    assert_eq!(rows(&reports[2]), vec!["new-s1:amp", "s1:amp"]);
     std::fs::remove_dir_all(base).unwrap();
 }
 

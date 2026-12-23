@@ -53,9 +53,11 @@ impl Config {
             return Err("FDJOIN_TOKEN is required".into());
         }
         let name = std::env::var("FDNODE_NAME").unwrap_or_else(|_| "fdnode".to_string());
-        let base = PathBuf::from(
+        // Agents receive this directory as their cwd, and they reject a
+        // relative path, so resolve it once here.
+        let base = std::path::absolute(PathBuf::from(
             std::env::var("FDNODE_DATA_DIR").unwrap_or_else(|_| "data/node".to_string()),
-        );
+        ))?;
         Ok(Self {
             hub,
             token,
@@ -354,6 +356,8 @@ pub async fn scan_and_report(
     hub: &str,
     node: &str,
     key: &KeyPair,
+    cwd: &str,
+    live: &[SessionSummary],
 ) -> Result<ScanReport, Box<dyn std::error::Error>> {
     let registry = Registry::fetch(client, hub, key).await?;
     let mut report = ScanReport {
@@ -368,8 +372,9 @@ pub async fn scan_and_report(
         let node = node.to_string();
         // Probing spawns a process and waits on its handshake, so it must not
         // run on the runtime thread that also drives heartbeats.
+        let cwd = cwd.to_string();
         let scan = tokio::task::spawn_blocking(move || {
-            acp_client::scan_entry(bin.as_deref(), &entry, &node)
+            acp_client::scan_entry(bin.as_deref(), &entry, &node, &cwd)
         })
         .await?;
         report.probes.push(scan.probe);
@@ -388,6 +393,7 @@ pub async fn scan_and_report(
         key,
     )
     .await?;
+    report.sessions = merged_sessions(&report.sessions, live);
     post_signed(
         client,
         &format!("{hub}/api/nodes/sessions"),
@@ -494,12 +500,51 @@ fn session_reply(
     Ok(response)
 }
 
+/// A started agent process plus the session row the Hub should see for it.
+struct LiveSession {
+    summary: SessionSummary,
+    process: acp_client::AcpProcess,
+}
+
+fn live_summaries(sessions: &[LiveSession]) -> Vec<SessionSummary> {
+    sessions
+        .iter()
+        .map(|session| session.summary.clone())
+        .collect()
+}
+
+/// A session report replaces the Hub's whole list, so live sessions must ride
+/// along with every scan result or the Hub would drop them.
+fn merged_sessions(scanned: &[SessionSummary], live: &[SessionSummary]) -> Vec<SessionSummary> {
+    let mut merged = scanned.to_vec();
+    for session in live {
+        if !merged
+            .iter()
+            .any(|row| row.id == session.id && row.fd_agent == session.fd_agent)
+        {
+            merged.push(session.clone());
+        }
+    }
+    merged
+}
+
+fn session_summary(id: &str, title: &str, config: &Config, agent: Option<&str>) -> SessionSummary {
+    SessionSummary {
+        id: id.to_string(),
+        title: title.to_string(),
+        cwd: config.base.to_string_lossy().into_owned(),
+        fd_node: Some(config.name.clone()),
+        fd_agent: agent.map(str::to_string),
+        fd_status: None,
+    }
+}
+
 async fn start_session(
     payload: &str,
     config: &Config,
     client: &reqwest::Client,
     key: &KeyPair,
-    sessions: &mut Vec<acp_client::AcpProcess>,
+    sessions: &mut Vec<LiveSession>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let (request, mut process) = start_agent(payload, config, client, key).await?;
     let response = session_reply(
@@ -514,7 +559,10 @@ async fn start_session(
         .and_then(|result| result.get("sessionId"))
         .and_then(serde_json::Value::as_str)
         .ok_or("session/new did not return a sessionId")?;
-    sessions.push(process);
+    sessions.push(LiveSession {
+        summary: session_summary(agent_session, &request.title, config, Some(&request.agent)),
+        process,
+    });
     Ok(format!("会话 {} 已启动：{agent_session}", request.title))
 }
 
@@ -523,22 +571,30 @@ async fn resume_command(
     config: &Config,
     client: &reqwest::Client,
     key: &KeyPair,
-    sessions: &mut Vec<acp_client::AcpProcess>,
+    sessions: &mut Vec<LiveSession>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let (request, mut process) = start_agent(payload, config, client, key).await?;
     session_reply(SESSION_RESUME, process.session_resume(&request.session_id)?)?;
-    sessions.push(process);
+    sessions.push(LiveSession {
+        summary: session_summary(
+            &request.session_id,
+            &request.session_id,
+            config,
+            Some(&request.agent),
+        ),
+        process,
+    });
     Ok(format!("会话 {} 已恢复", request.session_id))
 }
 
 /// Execute one Hub command on this node. A failure is reported back rather
 /// than aborting the node: the Hub shows what went wrong to the user.
-pub async fn execute_command(
+async fn execute_command(
     command: &NodeCommand,
     config: &Config,
     client: &reqwest::Client,
     key: &KeyPair,
-    sessions: &mut Vec<acp_client::AcpProcess>,
+    sessions: &mut Vec<LiveSession>,
 ) -> (bool, String) {
     let outcome = match command.kind.as_str() {
         COMMAND_CONFIG_SYNC => sync_config(&command.payload, &config.base),
@@ -558,8 +614,8 @@ pub async fn execute_command(
 
 /// Agent processes can exit on their own and the Hub only tracks sessions, so
 /// exited ones are dropped here: Drop reaps the child and frees its queues.
-fn reap_sessions(sessions: &mut Vec<acp_client::AcpProcess>) {
-    sessions.retain_mut(|session| !session.has_exited());
+fn reap_sessions(sessions: &mut Vec<LiveSession>) {
+    sessions.retain_mut(|session| !session.process.has_exited());
 }
 
 pub async fn run(
@@ -581,14 +637,27 @@ pub async fn run(
     tracing::info!(node = %config.name, hub = %config.hub, "node joined hub");
     // The resumed process must stay in `sessions`, otherwise dropping it here
     // kills the agent session the user asked to resume.
-    let mut sessions: Vec<acp_client::AcpProcess> = Vec::new();
+    let mut sessions: Vec<LiveSession> = Vec::new();
     if let (Some(session_id), Some(bin)) = (&config.resume_session, &config.resume_bin) {
         let mut process = acp_client::AcpProcess::start(bin)?;
         session_reply(SESSION_RESUME, process.session_resume(session_id)?)?;
-        sessions.push(process);
+        sessions.push(LiveSession {
+            summary: session_summary(session_id, session_id, &config, None),
+            process,
+        });
     }
     reap_sessions(&mut sessions);
-    log_scan_errors(&scan_and_report(&client, &config.hub, &config.name, &key).await?);
+    let report = scan_and_report(
+        &client,
+        &config.hub,
+        &config.name,
+        &key,
+        &config.base.to_string_lossy(),
+        &live_summaries(&sessions),
+    )
+    .await?;
+    log_scan_errors(&report);
+    let mut scanned_sessions = report.sessions;
 
     let (scan_sender, mut scan_receiver) = tokio::sync::mpsc::channel::<HeartbeatEvent>(4);
     // The heartbeat runs as its own task so a long registry scan in this loop
@@ -613,13 +682,20 @@ pub async fn run(
             }
             Some(event) = scan_receiver.recv() => match event {
                 HeartbeatEvent::Scan => {
-                    match scan_and_report(&client, &config.hub, &config.name, &key).await {
-                        Ok(report) => log_scan_errors(&report),
+                    match scan_and_report(&client, &config.hub, &config.name, &key, &config.base.to_string_lossy(), &live_summaries(&sessions)).await {
+                        Ok(report) => {
+                            log_scan_errors(&report);
+                            scanned_sessions = report.sessions;
+                        }
                         Err(error) => return Err(error),
                     }
                 }
                 HeartbeatEvent::Command(command) => {
                     reap_sessions(&mut sessions);
+                    let session_command = matches!(
+                        command.kind.as_str(),
+                        COMMAND_START_SESSION | COMMAND_RESUME_SESSION
+                    );
                     let (ok, detail) =
                         execute_command(&command, &config, &client, &key, &mut sessions).await;
                     post_signed(
@@ -632,6 +708,24 @@ pub async fn run(
                         &key,
                     )
                     .await?;
+                    if ok && session_command {
+                        // The Hub's session list is a projection of these
+                        // reports; without this the started session stays
+                        // invisible until the next scan.
+                        post_signed(
+                            &client,
+                            &format!("{}/api/nodes/sessions", config.hub),
+                            &SessionReportRequest {
+                                node_name: config.name.clone(),
+                                sessions: merged_sessions(
+                                    &scanned_sessions,
+                                    &live_summaries(&sessions),
+                                ),
+                            },
+                            &key,
+                        )
+                        .await?;
+                    }
                 }
             }
         }
