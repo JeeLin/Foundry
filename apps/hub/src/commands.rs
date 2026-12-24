@@ -1,7 +1,7 @@
 //! Persistence for the queue of commands sent to nodes.
 //!
-//! Both the runtime (session commands) and the environments domain (config
-//! sync) queue commands, so this lives outside either module.
+//! Session starts and permission decisions both queue commands, so this lives
+//! outside either module.
 
 use crate::api::AppError;
 use crate::auth::unix_seconds;

@@ -1,6 +1,12 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// One agent in the ACP Registry or in our local cache.
+///
+/// The real ACP Registry (`registry.json`) describes `distribution` as an
+/// object keyed by `binary` / `npx` / `uvx`, and usually omits `authMethods`.
+/// We project it explicitly to the string field this struct exposes instead of
+/// passing arbitrary JSON through; see `project_distribution`.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct RegistryEntry {
     pub id: String,
     pub name: String,
@@ -12,6 +18,100 @@ pub struct RegistryEntry {
     pub distribution: String,
     #[serde(rename = "authMethods")]
     pub auth_methods: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawRegistryEntry {
+    id: String,
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    repository: String,
+    #[serde(default)]
+    license: String,
+    #[serde(default)]
+    icon: String,
+    distribution: serde_json::Value,
+    #[serde(default, rename = "authMethods")]
+    auth_methods: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for RegistryEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawRegistryEntry::deserialize(deserializer)?;
+        Ok(RegistryEntry {
+            id: raw.id,
+            name: raw.name,
+            version: raw.version,
+            description: raw.description,
+            repository: raw.repository,
+            license: raw.license,
+            icon: raw.icon,
+            distribution: project_distribution(&raw.distribution)
+                .map_err(serde::de::Error::custom)?,
+            auth_methods: project_auth_methods(raw.auth_methods.as_ref()),
+        })
+    }
+}
+
+/// Explicit projection of an ACP `distribution` value to our string field.
+///
+/// A plain string is kept as-is. The registry's object form becomes the kind
+/// and package it describes, preferring `binary`, then `npx`, then `uvx`:
+/// `binary`, `npx @scope/package`, `uvx package`. Nothing here installs or
+/// upgrades anything; the string is metadata for display and discovery.
+pub fn project_distribution(value: &serde_json::Value) -> Result<String, String> {
+    match value {
+        serde_json::Value::String(text) => Ok(text.clone()),
+        serde_json::Value::Object(map) => {
+            for kind in ["binary", "npx", "uvx"] {
+                if let Some(inner) = map.get(kind) {
+                    let package = inner.get("package").and_then(serde_json::Value::as_str);
+                    return Ok(match (kind, package) {
+                        ("binary", _) => "binary".to_string(),
+                        (_, Some(package)) => format!("{kind} {package}"),
+                        (_, None) => kind.to_string(),
+                    });
+                }
+            }
+            Err("distribution 对象里没有 binary / npx / uvx".to_string())
+        }
+        _ => Err("distribution 必须是字符串或 binary / npx / uvx 对象".to_string()),
+    }
+}
+
+fn project_auth_methods(value: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Object(map) => map
+                .get("id")
+                .or_else(|| map.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct RegistryDocument {
+    agents: Vec<RegistryEntry>,
+}
+
+/// Parses the ACP Registry `registry.json` envelope (`{ "version", "agents" }`)
+/// into our entries; an invalid document is a readable error, never a panic.
+pub fn parse_registry_document(body: &str) -> Result<Vec<RegistryEntry>, String> {
+    let document: RegistryDocument =
+        serde_json::from_str(body).map_err(|error| format!("Registry 数据格式不对：{error}"))?;
+    Ok(document.agents)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -116,6 +216,37 @@ mod tests {
         let entry: RegistryEntry = serde_json::from_str(json).unwrap();
         assert_eq!(entry.id, "amp");
         assert!(entry.auth_methods.is_empty());
+    }
+
+    #[test]
+    fn registry_document_projects_distribution_objects_and_auth_methods() {
+        let body = r#"{
+            "version":"1.0.0",
+            "agents":[
+                {"id":"amp-acp","name":"Amp","version":"0.13.0","distribution":{"binary":{"linux-x86_64":{"archive":"u","cmd":"./amp"}}}},
+                {"id":"auggie","name":"Auggie","version":"1.3.1","repository":"","license":"MIT","icon":"I","distribution":{"npx":{"package":"@augmentcode/auggie@1.3.1","args":["--acp"]}},"authMethods":["browser",{"id":"token","name":"Token"},7]},
+                {"id":"fast","name":"Fast","distribution":{"uvx":{"package":"fast-agent-acp==0.10.66"}}}
+            ]
+        }"#;
+        let entries = parse_registry_document(body).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].distribution, "binary");
+        assert_eq!(entries[0].version, "0.13.0");
+        assert_eq!(entries[1].distribution, "npx @augmentcode/auggie@1.3.1");
+        assert_eq!(entries[1].auth_methods, vec!["browser", "token"]);
+        assert_eq!(entries[2].distribution, "uvx fast-agent-acp==0.10.66");
+        assert!(entries[2].auth_methods.is_empty());
+        let named = serde_json::json!({"id":"t","name":"T","distribution":"","authMethods":[{"name":"OAuth"}]});
+        let entry: RegistryEntry = serde_json::from_value(named).unwrap();
+        assert_eq!(entry.auth_methods, vec!["OAuth"]);
+        assert_eq!(
+            project_distribution(&serde_json::json!({"npx":{}})).unwrap(),
+            "npx"
+        );
+        assert!(project_distribution(&serde_json::json!({"other":{}})).is_err());
+        assert!(project_distribution(&serde_json::json!(7)).is_err());
+        assert!(parse_registry_document("{}").is_err());
+        assert!(parse_registry_document("not json").is_err());
     }
 
     #[test]

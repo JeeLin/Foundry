@@ -185,6 +185,10 @@ describe('object pages and inbox', () => {
     await clickTest(wrapper, '[data-test="nodes-scan"]')
     expect(wrapper.get('[data-test="toast"]').text()).toContain('已通知节点重新扫描')
 
+    expect(wrapper.findAll('[data-test="registry-row"]').length).toBe(1)
+    await clickTest(wrapper, '[data-test="registry-refresh"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('Registry 已更新：1 个 Agent')
+
     await clickTest(wrapper, '[data-test="rail-environments"]')
     expect(wrapper.findAll('[data-test="env-node-row"]').length).toBe(1)
     expect(wrapper.findAll('[data-test="env-resource-row"]').length).toBe(1)

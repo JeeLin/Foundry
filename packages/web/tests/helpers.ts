@@ -153,6 +153,7 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       return json({ ok: true })
     }
     if (path === '/api/registry' && method === 'GET') return json(store.registry)
+    if (path === '/api/registry/refresh') return json({ ok: true, count: store.registry.length })
     if (path === '/api/registry/scan') return json({ ok: true })
     if (path === '/api/registry/bin') return json({ ok: true })
     if (path === '/api/notifications' && method === 'GET') return json(store.notifications)

@@ -9,6 +9,7 @@ mod history;
 mod objects;
 mod permissions;
 mod preview;
+mod registry;
 mod runtime;
 mod status;
 
@@ -176,10 +177,8 @@ fn build_app(
             get(runtime::list_tokens).post(runtime::create_token),
         )
         .route("/api/nodes/tokens/revoke", post(runtime::revoke_token))
-        .route(
-            "/api/registry",
-            get(runtime::registry).post(runtime::set_registry),
-        )
+        .route("/api/registry", get(runtime::registry))
+        .route("/api/registry/refresh", post(runtime::refresh_registry))
         .route("/api/registry/scan", post(runtime::request_scan))
         .route("/api/registry/bin", post(runtime::add_manual_bin))
         .route("/api/registry/bins", get(runtime::manual_bins))
@@ -309,18 +308,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let environments = environments::EnvironmentState::from_pool(pool.clone());
     let objects =
         objects::ObjectStore::from_pool_in_dir(pool.clone(), &AppState::default_data_dir())?;
+    let runtime = RuntimeState::from_pool(pool.clone());
+    if runtime.registry().await?.is_empty() {
+        // A fresh Hub has no cached metadata yet: pull it once in the
+        // background so the first visit shows entries. A failed pull only
+        // logs; the manual refresh button stays available.
+        let startup = runtime.clone();
+        tokio::spawn(async move {
+            if let Err(error) = startup.refresh_registry().await {
+                tracing::warn!(%error, "registry refresh on startup failed");
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "hub listening");
-    axum::serve(
-        listener,
-        build_app(
-            state,
-            RuntimeState::from_pool(pool.clone()),
-            environments,
-            objects,
-        ),
-    )
-    .await?;
+    axum::serve(listener, build_app(state, runtime, environments, objects)).await?;
     Ok(())
 }
 

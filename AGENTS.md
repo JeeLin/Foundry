@@ -5,19 +5,16 @@
 ## 当前状态（先认清，别按旧仓库续写）
 
 - 产品名 **Foundry**：个人自托管项目平台；agent 只是执行细节。
-- 当前 `main` 是从空根切出的孤儿分支；本轮只带过来设计产物：
-  - `docs/design-prototype-final/`（可点击原型、E2E 参考、截图、`shot.sh`）
-  - `docs/CONFIRMATIONS.md`（设计确认单）
-  - `docs/PRODUCT.md`、`docs/DEVELOPMENT.md`、`README.md`、`AGENTS.md`
-- 尚无 Rust workspace、前端生产代码、`.mdflow/milestones/`、`mise.toml`、CI 或其他旧实现。
+- 已按新定位实现 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`）；旧定位的项目 / 看板 / 任务抽屉 / 工作区多 pane / 环境配置同步已下线。
+- 设计产物：`docs/design-prototype-v2/`（v2 可点击原型、E2E 参考、截图、`shot.sh`）、`docs/CONFIRMATIONS.md`、`docs/PRODUCT.md`、`docs/DEVELOPMENT.md`、`README.md`、`AGENTS.md`。
 - 旧 `develop`、`agent/*` 分支与远端分支只作参考；旧文档、约束编号、目录结构、代码一律不继承。
-- 仓库事实以文件树为准。产品边界见 `docs/PRODUCT.md`；设计状态以 `docs/CONFIRMATIONS.md` 为准；原型像素 / 布局真相源是 `docs/design-prototype-final/index.html`；E2E 路径真相源是 `docs/design-prototype-final/README.md`。
-- `docs/CONFIRMATIONS.md` 中 `待确认` 的项不得擅自写成 `已定`；当前主要是 S2 与 ACP Registry 细节。W3、S3、L1/L2/L3 已确认。
+- 仓库事实以文件树为准。产品边界见 `docs/PRODUCT.md`；设计状态以 `docs/CONFIRMATIONS.md` 为准；原型像素 / 布局真相源是 `docs/design-prototype-v2/index.html`；E2E 路径真相源是 `docs/design-prototype-v2/README.md`。
+- `docs/CONFIRMATIONS.md` 中 `待确认` 的项不得擅自写成 `已定`；当前主要是 S2、ACP Registry 细节与 §31 待确认项。W3、S3、L1/L2/L3 与 §31 已确认。
 
 ## 产品是什么
 
-个人自托管的项目平台：设备装一次接入，页面上能看到节点 / agent 并对话，之后按项目派任务、看进度、接通知和审计。
-主轴是**项目**，不是设备 / agent。基本原则：**易用好上手**，复杂度是敌人。
+个人自托管的 agent 调度台：节点装一次接入，打开就是对话；选 agent、模型提供商、模型和标签即可开始，agent 在节点上执行，结果回到 Hub。
+主轴是**对话**；节点、资源 / MCP、批准规则属于环境。基本原则：**易用好上手**，复杂度是敌人。
 
 ## 阶段 0 已拍板的决策（不要重新讨论，照做）
 
@@ -28,7 +25,7 @@
 5. 不代装、不查安装环境、不自动升级；registry 元数据只能作为发现 / 展示 / 启动参数的来源，不自动触发安装或升级。
 6. 发现 = 扫描 + 手填 bin + 页面重新扫描；2s `initialize` 握手判三态（没找到 / 起不来 / 能用）。
 7. Hub 不 spawn agent 进程，node 管生命周期。
-8. 权限确认只在本机应答，绝不经 Hub 中转。
+8. 权限确认经 Hub 在会话内应答（2026-12-24 重新定位裁定取代本条；node 侧硬边界仍生效，bypass 只免去等待用户批准）。
 9. 不给 agent 提供 fs / terminal host capability。
 10. 单用户：Web = 密码 + cookie；node = 密钥对 + 指纹；两套身份互不签发。
 11. SQLite 开库设 `journal_mode=WAL` 和 `busy_timeout`。
@@ -42,7 +39,7 @@
 - 使用「私有网络 / 远程节点主动外联接入」，不要出现敏感网络措辞。
 - 桌面端「SkyDrive 类」能力不是网盘 / 文件同步，而是接入的 Windows / macOS 桌面端由 agent 直接操作电脑。
 - S2（允许操作哪些电脑能力）仍未确认；S3（本机确认策略）已确认；不得借「直接操作电脑」绕过阶段 0 决策，不得擅自实现文件系统 / 终端 / 进程管理。
-- 环境是最大管理项；资源嵌在环境下。项目选择可用环境是单选；任务继承所选环境的配置与资源 MCP；敏感资源仍按任务授权。
+- 环境只负责节点归属、资源 / MCP 归属、可选批准规则和默认环境；资源 / MCP 跟着会话所在环境走；敏感资源按会话授权。项目不再作为产品概念。
 - mdflow 文档是任务流程状态唯一真相源；Foundry 只做只读投影 + 调度 + 通知，不反向改 mdflow 状态。
 
 ## 写代码时就要遵守的约定
@@ -52,7 +49,7 @@
 - 前端 Vite 仅用于本地调试，监听 `0.0.0.0:3002`，可由 `VITE_PORT` 覆盖，并代理到 Hub；发布时前端文件编译期嵌入 Hub 二进制（`embed-web` feature，默认关闭，发布构建必须显式开启），不单独部署。Hub 默认 `0.0.0.0:8080`，可由 `FDHUB_BIND` 覆盖；Docker 默认暴露 `8080`。
 - 编译期嵌入（`embed-web` 开启时）必须保证 `FD_WEB_DIST` 在所有 `build.rs` 返回路径上都已发出，避免 `include_dir!` 报无关错误；未开启时 `build.rs` 不读前端产物。
 - 测试只断言用户可见行为：禁止 `wrapper.vm` 白盒内部断言、禁止直调生产不可达的 guard / 抛异常的 getter / object-shaped payload 直调来凑覆盖率；不可达分支应删除，覆盖率不足用真实 DOM 行为补。
-- 前端 UI 改动必须逐项对比 `docs/design-prototype-final/index.html` 与 `docs/design-prototype-final/README.md`，包括 `show()` 的场景切换是否真的显示目标元素。空白截图不能当布局真值。
+- 前端 UI 改动必须逐项对比 `docs/design-prototype-v2/index.html` 与 `docs/design-prototype-v2/README.md`，包括 `show()` 的场景切换是否真的显示目标元素。空白截图不能当布局真值。
 - 里程碑里的每条 finding / bug 都必须真正修复并用可失败命令复验；禁止仅把 `[x]` 或写「用户裁定不修」当作关闭依据。只有用户明确说过「不修」才能跳过，并要在描述里保留原话与理由。
 - 提交信息（subject 与 body）一律用英文 ASCII，不用中文、emoji 或非 ASCII 标点；`Co-Authored-By` trailer 原样保留，其余 trailer 遵循已有历史。
 

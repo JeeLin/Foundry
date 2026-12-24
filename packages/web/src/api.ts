@@ -112,7 +112,7 @@ export type SessionCreateRequest = {
   bypass: boolean
   environment: string
 }
-export type RuntimeRegistry = { id: string; name: string; version: string; license?: string; distribution?: string; authMethods: string[] }
+export type RuntimeRegistry = { id: string; name: string; version: string; license?: string; distribution?: string; authMethods: string[]; description?: string; repository?: string; icon?: string }
 export type Notification = { id: number; kind: string; title: string; meta: string; read: boolean; taskId?: string; context?: Record<string, string> }
 export type AuditRecord = { id: number; object: string; action: string; source: string; result: string; at: number }
 
@@ -365,6 +365,10 @@ export function revokeToken(id: number): Promise<unknown> {
 
 export function requestRegistryScan(): Promise<unknown> {
   return jsonBody('POST', `${apiPaths.registry}/scan`)
+}
+
+export function refreshRegistry(): Promise<{ ok: boolean; count: number }> {
+  return jsonBody('POST', `${apiPaths.registry}/refresh`)
 }
 
 export function addRegistryBin(bin: string): Promise<unknown> {

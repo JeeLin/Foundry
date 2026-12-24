@@ -278,6 +278,8 @@ fn internal<E: std::fmt::Display>(error: E) -> AppError {
 pub struct RuntimeState {
     pool: SqlitePool,
     cipher: Option<CredentialCipher>,
+    registry_client: reqwest::Client,
+    registry_url: String,
 }
 
 impl RuntimeState {
@@ -286,7 +288,21 @@ impl RuntimeState {
     }
 
     pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool, cipher: None }
+        Self {
+            pool,
+            cipher: None,
+            registry_client: reqwest::Client::new(),
+            registry_url: crate::registry::REGISTRY_URL.to_string(),
+        }
+    }
+
+    /// Overrides the online registry source, so tests can point at a stub
+    /// server instead of the public CDN.
+    #[cfg(test)]
+    pub fn with_registry_fetch(mut self, client: reqwest::Client, url: &str) -> Self {
+        self.registry_client = client;
+        self.registry_url = url.to_string();
+        self
     }
 
     /// Credentials are decrypted only for the start-session command payload.
@@ -829,6 +845,16 @@ impl RuntimeState {
             entries.push(serde_json::from_str(&body).map_err(internal)?);
         }
         Ok(entries)
+    }
+
+    /// Pulls the published metadata and replaces the local cache only when the
+    /// fetch and projection both succeed; a failure leaves the old cache intact.
+    pub async fn refresh_registry(&self) -> Result<usize, AppError> {
+        let entries =
+            crate::registry::fetch_entries(&self.registry_client, &self.registry_url).await?;
+        let count = entries.len();
+        self.set_registry(entries).await?;
+        Ok(count)
     }
 
     pub async fn set_registry(&self, entries: Vec<RegistryEntry>) -> Result<(), AppError> {

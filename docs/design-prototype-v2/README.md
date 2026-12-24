@@ -1,7 +1,7 @@
 # Foundry 重新定位原型 v2
 
 这是 2026-12-24 重新定位（`docs/CONFIRMATIONS.md` §31）的可点击原型，**不是生产实现**。
-它取代 `docs/design-prototype-final/` 作为下一版实现的交互参考；旧原型保留为历史。
+它取代已删除的 `docs/design-prototype-final/` 作为当前实现的交互参考。
 
 ## 原型限制
 

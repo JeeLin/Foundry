@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { injectApp } from '../app-context'
 
-const { runtimeNodes, scanRegistry, addBin, show } = injectApp()
+const { runtimeNodes, runtimeRegistry, scanRegistry, refreshRegistryAction, addBin, show } = injectApp()
 const binText = ref('')
 
 function addBinNow() {
@@ -12,7 +12,7 @@ function addBinNow() {
 
 <template>
   <div class="view-inner" data-test="view-nodes">
-    <div class="page-head"><h1>节点</h1><span class="sub">接入只绑一个环境；节点自己报能跑的 agent 和标签</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="nodes-scan" @click="scanRegistry">重新扫描</button><button type="button" class="btn btn-sm" @click="show('environments')">环境页</button></div>
+    <div class="page-head"><h1>节点</h1><span class="sub">接入只绑一个环境；节点自己报能跑的 agent 和标签</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="registry-refresh" @click="refreshRegistryAction">刷新 Registry</button><button type="button" class="btn btn-sm" data-test="nodes-scan" @click="scanRegistry">重新扫描</button><button type="button" class="btn btn-sm" @click="show('environments')">环境页</button></div>
     <div class="pad">
       <div class="panel">
         <div class="panel-head"><h2>已接入</h2></div>
@@ -27,6 +27,17 @@ function addBinNow() {
         <div class="panel-head"><h2>接入</h2></div>
         <p class="desc">在环境页生成令牌 → 在机器上启动 node → 它自己报上来。没有“绑定环境”、没有“同步配置”、没有预先配置凭据。</p>
         <div class="mono" style="font-size:11px;color:var(--muted)">fdnode --hub https://hub.local:8080 --token fd_ad_8a3f…</div>
+      </div>
+      <div class="panel">
+        <h2>Registry 元数据</h2>
+        <p class="desc">从 ACP Registry 在线拉取并缓存在 Hub；拉取失败保留旧缓存并报错。「刷新 Registry」只更新元数据，「重新扫描」让节点重新探测。</p>
+        <table class="tbl">
+          <thead><tr><th>Agent</th><th>版本</th><th>分发</th><th>许可</th></tr></thead>
+          <tbody>
+            <tr v-for="entry in runtimeRegistry" :key="entry.id" data-test="registry-row"><td>{{ entry.name }}<span class="hint"> · {{ entry.id }}</span></td><td>{{ entry.version }}</td><td>{{ entry.distribution || '—' }}</td><td>{{ entry.license || '—' }}</td></tr>
+            <tr v-if="!runtimeRegistry.length"><td colspan="4">暂无 Registry 元数据；点「刷新 Registry」在线拉取</td></tr>
+          </tbody>
+        </table>
       </div>
       <div class="panel">
         <h2>手填 bin</h2>

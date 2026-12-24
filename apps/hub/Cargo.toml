@@ -16,6 +16,7 @@ logging.workspace = true
 pbkdf2.workspace = true
 protocol.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 ring.workspace = true
 sqlx.workspace = true
 serde.workspace = true

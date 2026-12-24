@@ -47,6 +47,7 @@ import {
   postAuth,
   type AuthPath,
   readAllNotifications,
+  refreshRegistry,
   removeResource,
   requestRegistryScan,
   resumeSession,
@@ -546,6 +547,14 @@ export function useAppState() {
     if (await callApi(() => requestRegistryScan()) !== API_FAILED) toast('已通知节点重新扫描 Agent')
   }
 
+  async function refreshRegistryAction(): Promise<void> {
+    const result = await callApi(() => refreshRegistry())
+    if (result !== API_FAILED) {
+      toast(`Registry 已更新：${result.count} 个 Agent`)
+      await loadRuntime()
+    }
+  }
+
   async function addBin(bin: string): Promise<void> {
     if (!bin.trim()) return
     if (await callApi(() => addRegistryBin(bin.trim())) !== API_FAILED) {
@@ -800,6 +809,7 @@ export function useAppState() {
     openWorkbench,
     openResourceInSession,
     scanRegistry,
+    refreshRegistryAction,
     addBin,
     issueToken,
     revokeTokenAction,

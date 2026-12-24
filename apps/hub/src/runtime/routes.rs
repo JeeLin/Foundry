@@ -184,12 +184,11 @@ pub async fn node_manual_bins(
     Ok(Json(state.manual_bins().await?))
 }
 
-pub async fn set_registry(
+pub async fn refresh_registry(
     State(state): State<RuntimeState>,
-    Json(entries): Json<Vec<RegistryEntry>>,
-) -> Result<Json<OkResponse>, AppError> {
-    state.set_registry(entries).await?;
-    Ok(Json(OkResponse { ok: true }))
+) -> Result<Json<serde_json::Value>, AppError> {
+    let count = state.refresh_registry().await?;
+    Ok(Json(serde_json::json!({ "ok": true, "count": count })))
 }
 
 pub async fn request_scan(

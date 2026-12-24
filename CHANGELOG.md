@@ -110,7 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Frontend Vite server is local-only development tooling on `0.0.0.0:3002` and proxies to Hub on port 8080; production web assets are embedded in the Hub binary. `VITE_PORT`, `FDHUB_PROXY_TARGET`, and `FDHUB_BIND` can override the defaults.
-- Frontend UI follows `docs/design-prototype-final/index.html` as the source of truth for layout and interaction skeletons.
+- Frontend UI followed the prototype at `docs/design-prototype-final/index.html` (since replaced by `docs/design-prototype-v2/index.html`; the old prototype was deleted).
 
 ### Removed
 - `packages/web/dev-hub.config.json` and its obsolete bind indirection.

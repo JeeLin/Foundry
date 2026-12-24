@@ -29,7 +29,8 @@ mod route_tests {
             .route("/api/nodes/registry/bins", get(node_manual_bins))
             .route("/api/nodes/tokens", get(list_tokens).post(create_token))
             .route("/api/nodes/tokens/revoke", post(revoke_token))
-            .route("/api/registry", get(registry).post(set_registry))
+            .route("/api/registry", get(registry))
+            .route("/api/registry/refresh", post(refresh_registry))
             .route("/api/registry/scan", post(request_scan))
             .route("/api/registry/bin", post(add_manual_bin))
             .route("/api/registry/bins", get(manual_bins))
@@ -364,6 +365,63 @@ mod route_tests {
         );
     }
 
+    /// Serves one registry document from a stub server and returns its URL.
+    async fn stub_registry(body: &'static str, status: u16) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/registry.json",
+            get(move || async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }),
+        );
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("stub registry server failed: {error}");
+            }
+        });
+        format!("http://{address}/registry.json")
+    }
+
+    #[tokio::test]
+    async fn registry_refresh_pulls_and_keeps_the_old_cache_on_failure() {
+        let (runtime, _) = app().await;
+        let ok = stub_registry(
+            r#"{"agents":[{"id":"opencode","name":"OpenCode","version":"2.0","distribution":{"binary":{},"npx":{}}}]}"#,
+            200,
+        )
+        .await;
+        let runtime = runtime.with_registry_fetch(reqwest::Client::new(), &ok);
+        let router = Router::new()
+            .route("/api/registry", get(registry))
+            .route("/api/registry/refresh", post(refresh_registry))
+            .with_state(runtime.clone());
+        let response = post_body(&router, "/api/registry/refresh", "").await;
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = json(response).await;
+        assert_eq!(body["count"], 1);
+        let entries: Vec<acp::RegistryEntry> = json(get_body(&router, "/api/registry").await).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "opencode");
+        assert_eq!(entries[0].distribution, "binary");
+
+        let down = stub_registry("down", 503).await;
+        let failing = runtime.with_registry_fetch(reqwest::Client::new(), &down);
+        let router = Router::new()
+            .route("/api/registry", get(registry))
+            .route("/api/registry/refresh", post(refresh_registry))
+            .with_state(failing);
+        let response = post_body(&router, "/api/registry/refresh", "").await;
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value = json(response).await;
+        assert!(body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("HTTP 503"));
+        // The old cache survives a failed refresh.
+        let entries: Vec<acp::RegistryEntry> = json(get_body(&router, "/api/registry").await).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "opencode");
+    }
+
     #[tokio::test]
     async fn runtime_routes_cover_registry_sessions_and_events() {
         let (runtime, router) = app().await;
@@ -459,21 +517,7 @@ mod route_tests {
             .status(),
             200
         );
-        assert_eq!(
-            post_body(
-                &router,
-                "/api/registry",
-                r#"[{"id":"a","name":"Amp","version":"1","description":"d","repository":"r","license":"Apache-2.0","icon":"A","distribution":"binary","authMethods":[]}]"#,
-            )
-            .await
-            .status(),
-            200
-        );
         assert_eq!(get_body(&router, "/api/registry").await.status(), 200);
-        let registry: Vec<acp::RegistryEntry> =
-            json(signed_get(&router, "/api/nodes/registry", &key).await).await;
-        assert_eq!(registry.len(), 1);
-        assert_eq!(registry[0].id, "a");
         let bins: Vec<String> =
             json(signed_get(&router, "/api/nodes/registry/bins", &key).await).await;
         assert!(bins.is_empty());
