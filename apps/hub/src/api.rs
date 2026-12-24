@@ -9,6 +9,7 @@ use serde::Serialize;
 #[derive(Debug)]
 pub enum AppError {
     BadRequest(&'static str),
+    InvalidRequest(String),
     Unauthorized(&'static str),
     Internal(String),
 }
@@ -19,6 +20,7 @@ impl std::fmt::Display for AppError {
             AppError::BadRequest(message) | AppError::Unauthorized(message) => {
                 formatter.write_str(message)
             }
+            AppError::InvalidRequest(message) => formatter.write_str(message),
             AppError::Internal(message) => formatter.write_str(message),
         }
     }
@@ -41,7 +43,7 @@ impl From<sqlx::migrate::MigrateError> for AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = match &self {
-            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::BadRequest(_) | AppError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -55,6 +57,11 @@ impl IntoResponse for AppError {
 #[derive(Serialize)]
 pub struct OkResponse {
     pub ok: bool,
+}
+
+#[derive(Serialize)]
+pub struct IdResponse {
+    pub id: String,
 }
 
 #[derive(Serialize)]
@@ -89,6 +96,18 @@ mod tests {
                 .unwrap(),
             r#"{"error":"login required"}"#
         );
+        let invalid = AppError::InvalidRequest("标签不存在".to_string()).into_response();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            axum::body::to_bytes(invalid.into_body(), 1024)
+                .await
+                .unwrap(),
+            r#"{"error":"标签不存在"}"#
+        );
+        assert_eq!(
+            AppError::InvalidRequest("标签不存在".to_string()).to_string(),
+            "标签不存在"
+        );
         let internal = AppError::Internal("oops".to_string()).into_response();
         assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
@@ -104,6 +123,13 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&OkResponse { ok: true }).unwrap(),
             r#"{"ok":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IdResponse {
+                id: "abc".to_string()
+            })
+            .unwrap(),
+            r#"{"id":"abc"}"#
         );
     }
 }

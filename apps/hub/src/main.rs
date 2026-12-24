@@ -1,10 +1,12 @@
 mod api;
 mod auth;
 mod commands;
+mod crypto;
 mod db;
 mod environments;
+mod events;
 mod history;
-mod projects;
+mod objects;
 mod runtime;
 mod status;
 
@@ -140,7 +142,7 @@ fn build_app(
     state: Arc<AppState>,
     runtime: RuntimeState,
     environments: environments::EnvironmentState,
-    projects: projects::ProjectState,
+    objects: objects::ObjectStore,
 ) -> Router {
     let auth_router = Router::new()
         .route("/api/auth/state", get(auth_state))
@@ -186,15 +188,53 @@ fn build_app(
         .route("/api/audit", get(runtime::audit))
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(runtime.clone());
-    let decision_router = Router::new()
+    let object_router = Router::new()
         .route(
-            "/api/projects/:name/tasks/:id/decision",
-            post(projects::decide_task_handler),
+            "/api/tags",
+            get(objects::list_tags).post(objects::create_tag),
+        )
+        .route(
+            "/api/tags/:name",
+            axum::routing::put(objects::update_tag).delete(objects::delete_tag),
+        )
+        .route(
+            "/api/providers",
+            get(objects::list_providers).post(objects::create_provider),
+        )
+        .route(
+            "/api/providers/:name",
+            axum::routing::put(objects::update_provider).delete(objects::delete_provider),
+        )
+        .route(
+            "/api/skills",
+            get(objects::list_skills).post(objects::create_skill),
+        )
+        .route(
+            "/api/skills/:name",
+            axum::routing::put(objects::update_skill).delete(objects::delete_skill),
+        )
+        .route(
+            "/api/preferences",
+            get(objects::list_preferences).post(objects::create_preference),
+        )
+        .route(
+            "/api/preferences/:id",
+            axum::routing::put(objects::update_preference).delete(objects::delete_preference),
+        )
+        .route(
+            "/api/approval-rules",
+            get(objects::list_approval_rules).post(objects::create_approval_rule),
+        )
+        .route(
+            "/api/approval-rules/:id",
+            axum::routing::delete(objects::delete_approval_rule),
+        )
+        .route(
+            "/api/settings",
+            get(objects::get_settings).put(objects::update_settings),
         )
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
-        .with_state(projects::DecisionState {
-            projects: projects.clone(),
-        });
+        .with_state(objects);
     let environment_router = Router::new()
         .route(
             "/api/environments",
@@ -204,7 +244,6 @@ fn build_app(
             "/api/environments/:name",
             axum::routing::put(environments::rename).delete(environments::delete),
         )
-        .route("/api/environments/:name/copy", post(environments::copy))
         .route(
             "/api/environments/:name/resources",
             post(environments::add_resource),
@@ -221,47 +260,14 @@ fn build_app(
             "/api/environments/:name/resources/:id/access",
             get(environments::resource_access),
         )
-        .route(
-            "/api/environments/:name/agent-config",
-            axum::routing::put(environments::update_config),
-        )
-        .route(
-            "/api/environments/:name/copy-config",
-            post(environments::copy_config),
-        )
-        .route("/api/environments/:name/sync", post(environments::sync))
         .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(environments);
-    let project_router = Router::new()
-        .route(
-            "/api/projects",
-            get(projects::overview).post(projects::create_handler),
-        )
-        .route(
-            "/api/projects/:name",
-            axum::routing::put(projects::rename_handler).delete(projects::delete_handler),
-        )
-        .route(
-            "/api/projects/:name/archive",
-            axum::routing::put(projects::archive_handler),
-        )
-        .route(
-            "/api/projects/:name/tasks",
-            axum::routing::post(projects::create_task_handler),
-        )
-        .route(
-            "/api/projects/:name/tasks/:id/action",
-            axum::routing::post(projects::task_action_handler),
-        )
-        .layer(from_fn_with_state(state.clone(), AppState::require_login))
-        .with_state(projects);
     Router::new()
         .merge(auth_router)
         .merge(node_router)
         .merge(runtime_router)
-        .merge(decision_router)
+        .merge(object_router)
         .merge(environment_router)
-        .merge(project_router)
         .route("/health", get(health))
         .route("/", get(static_asset))
         .fallback(static_asset)
@@ -284,7 +290,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = db::open(&AppState::default_path()).await?;
     let state = Arc::new(AppState::from_pool(pool.clone()));
     let environments = environments::EnvironmentState::from_pool(pool.clone());
-    let projects = projects::ProjectState::from_pool(pool.clone());
+    let objects =
+        objects::ObjectStore::from_pool_in_dir(pool.clone(), &AppState::default_data_dir())?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "hub listening");
     axum::serve(
@@ -293,7 +300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             state,
             RuntimeState::from_pool(pool.clone()),
             environments,
-            projects,
+            objects,
         ),
     )
     .await?;
@@ -313,11 +320,15 @@ mod tests {
     }
 
     async fn test_app() -> Router {
+        let pool = db::open_in_memory().await.unwrap();
         build_app(
             test_state().await,
-            RuntimeState::from_pool(db::open_in_memory().await.unwrap()),
-            environments::EnvironmentState::from_pool(db::open_in_memory().await.unwrap()),
-            projects::ProjectState::from_pool(db::open_in_memory().await.unwrap()),
+            RuntimeState::from_pool(pool.clone()),
+            environments::EnvironmentState::from_pool(pool.clone()),
+            objects::ObjectStore::with_cipher(
+                pool,
+                crypto::CredentialCipher::new(&[4u8; 32]).unwrap(),
+            ),
         )
     }
 
@@ -542,11 +553,15 @@ mod tests {
     #[tokio::test]
     async fn runtime_api_requires_web_login() {
         let state = test_state().await;
+        let pool = db::open_in_memory().await.unwrap();
         let response = build_app(
             state.clone(),
-            RuntimeState::from_pool(db::open_in_memory().await.unwrap()),
-            environments::EnvironmentState::from_pool(db::open_in_memory().await.unwrap()),
-            projects::ProjectState::from_pool(db::open_in_memory().await.unwrap()),
+            RuntimeState::from_pool(pool.clone()),
+            environments::EnvironmentState::from_pool(pool.clone()),
+            objects::ObjectStore::with_cipher(
+                pool,
+                crypto::CredentialCipher::new(&[4u8; 32]).unwrap(),
+            ),
         )
         .oneshot(
             Request::builder()
@@ -616,11 +631,15 @@ mod tests {
             .next()
             .unwrap()
             .to_string();
+        let pool = db::open_in_memory().await.unwrap();
         let response = build_app(
             state,
-            RuntimeState::from_pool(db::open_in_memory().await.unwrap()),
-            environments::EnvironmentState::from_pool(db::open_in_memory().await.unwrap()),
-            projects::ProjectState::from_pool(db::open_in_memory().await.unwrap()),
+            RuntimeState::from_pool(pool.clone()),
+            environments::EnvironmentState::from_pool(pool.clone()),
+            objects::ObjectStore::with_cipher(
+                pool,
+                crypto::CredentialCipher::new(&[4u8; 32]).unwrap(),
+            ),
         )
         .oneshot(
             Request::builder()
@@ -729,11 +748,15 @@ mod tests {
             .next()
             .unwrap()
             .to_string();
+        let objects = objects::ObjectStore::with_cipher(
+            pool.clone(),
+            crypto::CredentialCipher::new(&[4u8; 32]).unwrap(),
+        );
         let app = build_app(
             state,
             RuntimeState::from_pool(pool.clone()),
-            environments::EnvironmentState::from_pool(pool.clone()),
-            projects::ProjectState::from_pool(pool),
+            environments::EnvironmentState::from_pool(pool),
+            objects,
         );
         (app, cookie)
     }
@@ -873,7 +896,7 @@ mod tests {
                 "POST",
                 "/api/sessions",
                 &cookie,
-                Some(r#"{"title":"新会话","node_name":"devbox","agent":"opencode"}"#)
+                Some(r#"{"message":"查一下慢查询","agent":"opencode","node":"devbox"}"#)
             )
             .await,
             200
@@ -899,7 +922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn environment_routes_manage_resources_and_config() {
+    async fn environment_routes_manage_resources_and_session_grants() {
         let (app, cookie) = authenticated_app().await;
         assert_eq!(
             send(
@@ -923,17 +946,6 @@ mod tests {
                 "/api/environments/main",
                 &cookie,
                 Some(r#"{"name":"renamed"}"#)
-            )
-            .await,
-            200
-        );
-        assert_eq!(
-            send(
-                &app,
-                "POST",
-                "/api/environments/renamed/copy",
-                &cookie,
-                Some(r#"{"name":"snapshot"}"#)
             )
             .await,
             200
@@ -966,7 +978,7 @@ mod tests {
                 "POST",
                 "/api/environments/renamed/resources/1/grant",
                 &cookie,
-                Some(r#"{"task_id":"42"}"#)
+                Some(r#"{"session_id":"s1"}"#)
             )
             .await,
             200
@@ -974,23 +986,22 @@ mod tests {
         let (status, access): (u16, serde_json::Value) = send_json(
             &app,
             "GET",
-            "/api/environments/renamed/resources/1/access?task=42",
+            "/api/environments/renamed/resources/1/access?session=s1",
             &cookie,
             None,
         )
         .await;
         assert_eq!(status, 200);
         assert_eq!(access["allowed"], true);
-        let (status, access): (u16, serde_json::Value) = send_json(
+        let (_, denied): (u16, serde_json::Value) = send_json(
             &app,
             "GET",
-            "/api/environments/renamed/resources/1/access?task=other",
+            "/api/environments/renamed/resources/1/access?session=other",
             &cookie,
             None,
         )
         .await;
-        assert_eq!(status, 200);
-        assert_eq!(access["allowed"], false);
+        assert_eq!(denied["allowed"], false);
         assert_eq!(
             send(
                 &app,
@@ -1025,164 +1036,13 @@ mod tests {
             400
         );
         assert_eq!(
-            send(
-                &app,
-                "PUT",
-                "/api/environments/renamed/agent-config",
-                &cookie,
-                Some(
-                    r#"{"providers":[{"name":"openai","value":"x","secret":false}],"skills":[],"rules":[],"context":[]}"#
-                )
-            )
-            .await,
-            200
-        );
-        assert_eq!(
-            send(
-                &app,
-                "POST",
-                "/api/environments/renamed/copy-config",
-                &cookie,
-                Some(r#"{"source":"snapshot"}"#)
-            )
-            .await,
-            200
-        );
-        join_node(&app, &cookie, "renamed").await;
-        assert_eq!(
-            send(
-                &app,
-                "POST",
-                "/api/environments/renamed/sync",
-                &cookie,
-                None
-            )
-            .await,
-            200
-        );
-        assert_eq!(
             send(&app, "DELETE", "/api/environments/missing", &cookie, None).await,
             400
         );
-        assert_eq!(
-            send(
-                &app,
-                "POST",
-                "/api/projects",
-                &cookie,
-                Some(r#"{"name":"uses-env","environment":"renamed"}"#)
-            )
-            .await,
-            200
-        );
-        assert_eq!(
-            send(&app, "DELETE", "/api/environments/renamed", &cookie, None).await,
-            400
-        );
-        assert_eq!(
-            send(&app, "DELETE", "/api/projects/uses-env", &cookie, None).await,
-            200
-        );
-        assert_eq!(
-            send(&app, "DELETE", "/api/projects/uses-env", &cookie, None).await,
-            400
-        );
+        assert_eq!(send(&app, "GET", "/api/projects", &cookie, None).await, 404);
         assert_eq!(
             send(&app, "DELETE", "/api/environments/renamed", &cookie, None).await,
             200
-        );
-    }
-
-    #[tokio::test]
-    async fn project_routes_create_rename_and_archive() {
-        let (app, cookie) = authenticated_app().await;
-        assert_eq!(
-            send(
-                &app,
-                "POST",
-                "/api/environments",
-                &cookie,
-                Some(r#"{"name":"main"}"#)
-            )
-            .await,
-            200
-        );
-        assert_eq!(send(&app, "GET", "/api/projects", &cookie, None).await, 200);
-        assert_eq!(
-            send(
-                &app,
-                "POST",
-                "/api/projects",
-                &cookie,
-                Some(r#"{"name":"alpha","environment":"main"}"#)
-            )
-            .await,
-            200
-        );
-        assert_eq!(
-            send(
-                &app,
-                "PUT",
-                "/api/projects/alpha",
-                &cookie,
-                Some(r#"{"name":"beta"}"#)
-            )
-            .await,
-            200
-        );
-        assert_eq!(
-            send(
-                &app,
-                "PUT",
-                "/api/projects/beta",
-                &cookie,
-                Some(r#"{"name":"beta"}"#)
-            )
-            .await,
-            200
-        );
-        assert_eq!(
-            send(
-                &app,
-                "PUT",
-                "/api/projects/beta/archive",
-                &cookie,
-                Some(r#"{"archived":true}"#)
-            )
-            .await,
-            200
-        );
-        let (status, task): (u16, projects::ProjectTask) = send_json(
-            &app,
-            "POST",
-            "/api/projects/beta/tasks",
-            &cookie,
-            Some(r#"{"title":"新任务","meta":"约束","acceptance":"验收"}"#),
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert_eq!(task.fd_acceptance, "验收");
-        assert_eq!(
-            send(
-                &app,
-                "POST",
-                "/api/projects/beta/tasks/%231/action",
-                &cookie,
-                Some(r#"{"action":"合入"}"#)
-            )
-            .await,
-            200
-        );
-        assert_eq!(
-            send(
-                &app,
-                "POST",
-                "/api/projects/missing/tasks/%231/action",
-                &cookie,
-                Some(r#"{"action":"合入"}"#)
-            )
-            .await,
-            400
         );
     }
 
@@ -1222,5 +1082,120 @@ mod tests {
     #[test]
     fn parse_bind_rejects_bad_address() {
         assert!(parse_bind("not-an-address").is_err());
+    }
+}
+
+#[cfg(test)]
+mod object_route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn object_routes_are_wired_and_require_login() {
+        let pool = db::open_in_memory().await.unwrap();
+        sqlx::query("INSERT INTO environments (name) VALUES ('work')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = Arc::new(AppState::from_pool(pool.clone()));
+        let (headers, _) = state
+            .setup(auth::PasswordRequest {
+                password: "foundry2026".to_string(),
+                confirm: "foundry2026".to_string(),
+            })
+            .await
+            .unwrap();
+        let cookie = headers
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let objects = objects::ObjectStore::with_cipher(
+            pool.clone(),
+            crypto::CredentialCipher::new(&[8u8; 32]).unwrap(),
+        );
+        let app = build_app(
+            state,
+            RuntimeState::from_pool(pool.clone()),
+            environments::EnvironmentState::from_pool(pool),
+            objects,
+        );
+
+        for (method, path, body) in [
+            ("GET", "/api/tags", None),
+            (
+                "POST",
+                "/api/tags",
+                Some(r#"{"name":"infra","environments":["work"]}"#),
+            ),
+            (
+                "PUT",
+                "/api/tags/infra",
+                Some(r#"{"name":"infra","environments":[]}"#),
+            ),
+            ("DELETE", "/api/tags/infra", None),
+            ("GET", "/api/providers", None),
+            (
+                "POST",
+                "/api/providers",
+                Some(r#"{"name":"P","endpoint":"e"}"#),
+            ),
+            (
+                "PUT",
+                "/api/providers/P",
+                Some(r#"{"name":"P","endpoint":"e2"}"#),
+            ),
+            ("DELETE", "/api/providers/P", None),
+            ("GET", "/api/skills", None),
+            ("POST", "/api/skills", Some(r#"{"name":"s","body":"b"}"#)),
+            ("PUT", "/api/skills/s", Some(r#"{"name":"s","body":"b2"}"#)),
+            ("DELETE", "/api/skills/s", None),
+            ("GET", "/api/preferences", None),
+            ("POST", "/api/preferences", Some(r#"{"text":"short"}"#)),
+            ("PUT", "/api/preferences/1", Some(r#"{"text":"shorter"}"#)),
+            ("DELETE", "/api/preferences/1", None),
+            ("GET", "/api/approval-rules", None),
+            (
+                "POST",
+                "/api/approval-rules",
+                Some(r#"{"environment":"work","action":"push"}"#),
+            ),
+            ("DELETE", "/api/approval-rules/1", None),
+            ("GET", "/api/settings", None),
+            (
+                "PUT",
+                "/api/settings",
+                Some(r#"{"default_environment":"work"}"#),
+            ),
+        ] {
+            let builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", &cookie)
+                .header("content-type", "application/json");
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::from(body.unwrap_or(""))).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{method} {path}");
+        }
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tags")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
     }
 }

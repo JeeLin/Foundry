@@ -51,12 +51,13 @@ pub async fn notify(
     task_id: &str,
     context: Option<&HashMap<String, String>>,
 ) -> Result<(), AppError> {
-    let context = match context {
-        Some(value) => Some(
-            serde_json::to_string(value).map_err(|error| AppError::Internal(error.to_string()))?,
-        ),
-        None => None,
-    };
+    let context = context.map(|value| {
+        let map: serde_json::Map<String, serde_json::Value> = value
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
+        serde_json::Value::Object(map).to_string()
+    });
     sqlx::query(
         "INSERT INTO notifications (kind, title, meta, read, task_id, context) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
     )

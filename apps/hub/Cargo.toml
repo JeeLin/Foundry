@@ -16,6 +16,7 @@ logging.workspace = true
 pbkdf2.workspace = true
 protocol.workspace = true
 rand.workspace = true
+ring.workspace = true
 sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,6 +28,10 @@ tracing.workspace = true
 # Serves the built frontend from the binary. Off by default so the Hub can be
 # built and tested without a frontend build; release builds turn it on.
 embed-web = ["dep:include_dir"]
+
+# `logging` is only called from `main()` which is cfg(not(test)); test builds do not link it.
+[lints.cargo]
+unused_dependencies = "allow"
 
 [dev-dependencies]
 tower.workspace = true

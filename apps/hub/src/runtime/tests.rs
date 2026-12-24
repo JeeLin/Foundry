@@ -2,7 +2,6 @@
 mod route_tests {
     use super::super::routes::*;
     use super::super::state::*;
-    use crate::projects::{decide_task_handler, DecisionState, ProjectState};
     use axum::body::Body;
     use axum::http::Request;
     use axum::routing::{get, post};
@@ -14,21 +13,10 @@ mod route_tests {
     async fn app() -> (RuntimeState, Router) {
         let pool = crate::db::open_in_memory().await.unwrap();
         let runtime = RuntimeState::from_pool(pool.clone());
-        sqlx::raw_sql(
-            "INSERT INTO environments (name) VALUES ('主环境');
-             INSERT INTO projects (name, environment, archived) VALUES ('Foundry Core', '主环境', 0);
-             INSERT INTO project_tasks (id, project, title, status, meta, why, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events) VALUES ('#42', 'Foundry Core', '迁移脚本 schema 冲突', '等你决定', '迁移幂等；测试全绿', '残留 worktree', '步骤3 开发', '第1轮', '1（🔴 迁移幂等）', '.mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md', '77b78ad', '审批 · 等待决定');",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let projects = ProjectState::from_pool(pool);
-        let decision_router = Router::new()
-            .route(
-                "/api/projects/:name/tasks/:id/decision",
-                post(decide_task_handler),
-            )
-            .with_state(DecisionState { projects });
+        sqlx::raw_sql("INSERT INTO environments (name) VALUES ('主环境');")
+            .execute(&pool)
+            .await
+            .unwrap();
         let router = Router::new()
             .route("/api/nodes", get(nodes))
             .route("/api/nodes/join", post(join))
@@ -48,8 +36,7 @@ mod route_tests {
             .route("/api/notifications", get(notifications))
             .route("/api/notifications/read-all", post(read_all))
             .route("/api/audit", get(audit))
-            .with_state(runtime.clone())
-            .merge(decision_router);
+            .with_state(runtime.clone());
         (runtime, router)
     }
 
@@ -410,7 +397,7 @@ mod route_tests {
             post_body(
                 &router,
                 "/api/sessions",
-                r#"{"title":"新会话","node_name":"devbox","agent":"opencode"}"#,
+                r#"{"message":"你好","agent":"opencode","node":"devbox"}"#,
             )
             .await
             .status(),
@@ -485,85 +472,6 @@ mod route_tests {
             200
         );
         assert_eq!(get_body(&router, "/api/audit").await.status(), 200);
-        assert_eq!(
-            post_body(
-                &router,
-                "/api/projects/Foundry%20Core/tasks/%2342/decision",
-                r#"{"decision":"审批","reason":"允许使用 staging-mysql"}"#,
-            )
-            .await
-            .status(),
-            200
-        );
-        assert_eq!(
-            post_body(
-                &router,
-                "/api/projects/Foundry%20Core/tasks/%2342/decision",
-                r#"{"decision":"未知","reason":""}"#,
-            )
-            .await
-            .status(),
-            400
-        );
-        assert_eq!(
-            post_body(
-                &router,
-                "/api/projects/Foundry%20Core/tasks/%2342/decision",
-                r#"{"reason":""}"#,
-            )
-            .await
-            .status(),
-            400
-        );
-    }
-
-    #[tokio::test]
-    async fn task_decision_writes_notification_and_audit() {
-        let (_runtime, router) = app().await;
-        let response = post_body(
-            &router,
-            "/api/projects/Foundry%20Core/tasks/%2342/decision",
-            r#"{"decision":"拒绝","reason":"未授权访问敏感资源"}"#,
-        )
-        .await;
-        assert_eq!(response.status(), 200);
-        let notices: Vec<NotificationRecord> =
-            json(get_body(&router, "/api/notifications").await).await;
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].kind, "拒绝");
-        assert_eq!(notices[0].task_id, "#42");
-        assert_eq!(notices[0].title, "任务 #42 拒绝");
-        assert_eq!(notices[0].meta, "未授权访问敏感资源");
-        let context = notices[0].context.as_ref().unwrap();
-        assert_eq!(context.get("step").map(String::as_str), Some("步骤3 开发"));
-        assert_eq!(context.get("review").map(String::as_str), Some("第1轮"));
-        assert_eq!(
-            context.get("bugs").map(String::as_str),
-            Some("1（🔴 迁移幂等）")
-        );
-        assert_eq!(
-            context.get("report").map(String::as_str),
-            Some(".mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md")
-        );
-        assert_eq!(context.get("gitRef").map(String::as_str), Some("77b78ad"));
-        let audit: Vec<AuditRecord> = json(get_body(&router, "/api/audit").await).await;
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].object, "#42");
-        assert_eq!(audit[0].action, "task/拒绝");
-        assert_eq!(audit[0].source, "页面");
-        assert_eq!(audit[0].result, "成功");
-    }
-
-    #[tokio::test]
-    async fn task_decision_rejects_unknown_project() {
-        let (_runtime, router) = app().await;
-        let response = post_body(
-            &router,
-            "/api/projects/Missing/tasks/%2342/decision",
-            r#"{"decision":"审批","reason":""}"#,
-        )
-        .await;
-        assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]

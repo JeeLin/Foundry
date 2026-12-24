@@ -5,13 +5,12 @@ use crate::environments::EnvironmentState;
 use crate::history::{notify, record_audit};
 use crate::status::{
     COMMAND_DELIVERED, COMMAND_DONE, COMMAND_FAILED, COMMAND_PENDING, NODE_OFFLINE, NODE_ONLINE,
-    OUTCOME_FAILED, OUTCOME_OK, SYNC_DONE, SYNC_FAILED, TASK_DONE, TASK_FAILED,
+    OUTCOME_FAILED, OUTCOME_OK, TASK_DONE, TASK_FAILED,
 };
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
 pub use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
-    JoinRequest, NodeCommand, SessionReportRequest, COMMAND_CONFIG_SYNC, COMMAND_RESUME_SESSION,
-    COMMAND_START_SESSION,
+    JoinRequest, NodeCommand, SessionReportRequest, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
 };
 use protocol::{NOTICE_PROBE, PROBE_READY};
 use serde::{Deserialize, Serialize};
@@ -113,11 +112,44 @@ pub struct ManualBinRequest {
     pub bin: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionCreateRequest {
+    #[serde(default)]
     pub title: String,
-    pub node_name: String,
+    #[serde(default, alias = "node_name")]
+    pub node: String,
     pub agent: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub bypass: bool,
+    #[serde(default)]
+    pub environment: String,
+}
+
+impl SessionCreateRequest {
+    pub fn target_node(&self) -> &str {
+        &self.node
+    }
+
+    pub fn display_title(&self) -> String {
+        if self.title.trim().is_empty() {
+            let trimmed = self.message.trim();
+            if trimmed.is_empty() {
+                self.agent.trim().to_string()
+            } else {
+                trimmed.chars().take(30).collect()
+            }
+        } else {
+            self.title.trim().to_string()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -533,40 +565,7 @@ impl RuntimeState {
                 .unwrap_or_default()
                 .to_string()
         };
-        if kind == COMMAND_CONFIG_SYNC {
-            let environment = text("environment");
-            if result.ok {
-                // Several nodes receive the same configuration; only the last
-                // report may flip the environment to synced, and a failure
-                // reported by any node wins over success from another one.
-                sqlx::query(
-                    &format!("UPDATE environments SET sync_status = '{SYNC_DONE}', synced_at = ?1 WHERE name = ?2 AND NOT EXISTS (SELECT 1 FROM node_commands WHERE kind = ?5 AND payload = ?3 AND id != ?4 AND status IN ('{COMMAND_PENDING}', '{COMMAND_DELIVERED}', '{COMMAND_FAILED}'))"),
-                )
-                .bind(unix_seconds())
-                .bind(&environment)
-                .bind(payload)
-                .bind(result.id)
-                .bind(COMMAND_CONFIG_SYNC)
-                .execute(&mut *connection)
-                .await?;
-            } else {
-                sqlx::query(&format!(
-                    "UPDATE environments SET sync_status = '{SYNC_FAILED}' WHERE name = ?1"
-                ))
-                .bind(&environment)
-                .execute(&mut *connection)
-                .await?;
-                notify(
-                    connection,
-                    OUTCOME_FAILED,
-                    &format!("环境 {environment} 配置同步失败"),
-                    &result.detail,
-                    "",
-                    None,
-                )
-                .await?;
-            }
-        } else if kind == COMMAND_START_SESSION || kind == COMMAND_RESUME_SESSION {
+        if kind == COMMAND_START_SESSION || kind == COMMAND_RESUME_SESSION {
             let started = kind == COMMAND_START_SESSION;
             let verb = match (started, result.ok) {
                 (true, true) => "已启动",
@@ -759,43 +758,51 @@ impl RuntimeState {
         Ok(value as u64)
     }
 
-    pub async fn sessions(&self) -> Result<Vec<SessionSummary>, AppError> {
-        let bodies: Vec<String> = sqlx::query_scalar("SELECT sessions FROM nodes")
-            .fetch_all(&self.pool)
-            .await?;
-        let mut rows = Vec::new();
-        for body in bodies {
-            let mut sessions: Vec<SessionSummary> =
-                serde_json::from_str(&body).map_err(internal)?;
-            rows.append(&mut sessions);
-        }
-        rows.sort_by_key(|row| (row.id.clone(), row.fd_node.clone(), row.title.clone()));
-        Ok(rows)
+    pub async fn sessions(&self) -> Result<Vec<crate::events::ChatSession>, AppError> {
+        crate::events::list_sessions(&self.pool).await
     }
 
     pub async fn create_session(
         &self,
         request: SessionCreateRequest,
-    ) -> Result<OkResponse, AppError> {
+    ) -> Result<crate::api::IdResponse, AppError> {
         let mut tx = self.pool.begin().await?;
-        Self::require_node(&mut tx, &request.node_name).await?;
-        // The agent assigns the session id when it creates the session, and
-        // the node reports it back; inventing one here would show the user an
-        // id that no session ever has.
+        Self::require_node(&mut tx, request.target_node()).await?;
+        let id = crate::auth::random_token();
+        let title = request.display_title();
+        let now = unix_seconds();
+        sqlx::query(
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, tag, node, bypass, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+        )
+        .bind(&id)
+        .bind(&title)
+        .bind(&request.message)
+        .bind(&request.environment)
+        .bind(&request.agent)
+        .bind(&request.provider)
+        .bind(&request.model)
+        .bind(&request.tag)
+        .bind(request.target_node())
+        .bind(request.bypass)
+        .bind(crate::status::TASK_RUNNING)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
         let payload = serde_json::json!({
-            "title": request.title,
+            "session_id": id,
+            "title": title,
             "agent": request.agent,
         });
         enqueue_command(
             &mut tx,
-            &request.node_name,
+            request.target_node(),
             COMMAND_START_SESSION,
             &payload.to_string(),
         )
         .await?;
-        record_audit(&mut tx, &request.title, "会话创建", "页面", OUTCOME_OK).await?;
+        record_audit(&mut tx, &id, "会话创建", "页面", OUTCOME_OK).await?;
         tx.commit().await?;
-        Ok(OkResponse { ok: true })
+        Ok(crate::api::IdResponse { id })
     }
 
     pub async fn resume_session(
@@ -1042,9 +1049,12 @@ mod tests {
         let nodes = state.nodes().await.unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].agents.len(), 1);
-        let sessions = state.sessions().await.unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].id, "s1");
+        let reported: String =
+            sqlx::query_scalar("SELECT sessions FROM nodes WHERE fingerprint = 'fp'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(reported.contains("s1"));
         let tokens = state.tokens().await.unwrap();
         let fresh = tokens.iter().find(|token| token.id == unused.id).unwrap();
         assert!(!fresh.used);
@@ -1108,14 +1118,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(state.sessions().await.unwrap().len(), 1);
-
         // Commands for an unknown node would queue forever, so they fail now.
         let create = state
             .create_session(SessionCreateRequest {
                 title: "无处可去".to_string(),
-                node_name: "nope".to_string(),
+                node: "nope".to_string(),
                 agent: "opencode".to_string(),
+                ..Default::default()
             })
             .await;
         assert_eq!(
@@ -1185,13 +1194,6 @@ mod tests {
             .unwrap();
     }
 
-    async fn sync_status(state: &RuntimeState) -> String {
-        sqlx::query_scalar("SELECT sync_status FROM environments WHERE name = '主环境'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap()
-    }
-
     async fn notification_titles(state: &RuntimeState) -> Vec<String> {
         state
             .notifications()
@@ -1207,8 +1209,9 @@ mod tests {
         state
             .create_session(SessionCreateRequest {
                 title: title.to_string(),
-                node_name: "devbox".to_string(),
+                node: "devbox".to_string(),
                 agent: "opencode".to_string(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1262,7 +1265,13 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_delivers_commands_once_and_results_update_visible_state() {
         let state = joined_with_environment().await;
-        queue(&state, "devbox", "配置同步", r#"{"environment":"主环境"}"#).await;
+        queue(
+            &state,
+            "devbox",
+            "自定义命令",
+            r#"{"environment":"主环境"}"#,
+        )
+        .await;
         queue(&state, "devbox", "未知命令", "{}").await;
         let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert_eq!(delivered.commands.len(), 2);
@@ -1303,64 +1312,26 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(sync_status(&state).await, "已同步");
         let statuses: Vec<String> =
             sqlx::query_scalar("SELECT status FROM node_commands ORDER BY id")
                 .fetch_all(&state.pool)
                 .await
                 .unwrap();
         assert_eq!(statuses, vec!["完成".to_string(), "失败".to_string()]);
+        report(
+            &state,
+            vec![CommandResult {
+                id: delivered.commands[0].id,
+                ok: true,
+                detail: "late duplicate".to_string(),
+            }],
+        )
+        .await;
+        assert_eq!(state.audit().await.unwrap().len(), 3);
         let audit = state.audit().await.unwrap();
         assert_eq!(audit.len(), 3);
         assert_eq!(audit[0].action, "未知命令");
-        assert_eq!(audit[1].action, "配置同步");
-    }
-
-    #[tokio::test]
-    async fn a_failed_sync_report_marks_the_environment() {
-        let state = joined_with_environment().await;
-        queue(&state, "devbox", "配置同步", r#"{"environment":"主环境"}"#).await;
-        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
-        report(
-            &state,
-            vec![CommandResult {
-                id: delivered.commands[0].id,
-                ok: false,
-                detail: "write failed".to_string(),
-            }],
-        )
-        .await;
-        assert_eq!(sync_status(&state).await, "同步失败");
-        assert!(notification_titles(&state)
-            .await
-            .iter()
-            .any(|title| title.contains("配置同步失败")));
-    }
-
-    #[tokio::test]
-    async fn a_late_report_for_a_superseded_round_is_ignored() {
-        let state = joined_with_environment().await;
-        queue(&state, "devbox", "配置同步", r#"{"environment":"主环境"}"#).await;
-        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
-        sqlx::query("UPDATE environments SET sync_status = '已同步' WHERE name = '主环境'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE node_commands SET status = '已取代' WHERE id = ?1")
-            .bind(delivered.commands[0].id)
-            .execute(&state.pool)
-            .await
-            .unwrap();
-        report(
-            &state,
-            vec![CommandResult {
-                id: delivered.commands[0].id,
-                ok: false,
-                detail: "late".to_string(),
-            }],
-        )
-        .await;
-        assert_eq!(sync_status(&state).await, "已同步");
+        assert_eq!(audit[1].action, "自定义命令");
     }
 
     #[tokio::test]
@@ -1411,102 +1382,6 @@ mod tests {
             .iter()
             .any(|title| title.contains("第二个会话 已启动")));
         assert!(titles.iter().any(|title| title.contains("会话 s2 已恢复")));
-    }
-
-    #[tokio::test]
-    async fn multi_node_sync_status_never_hides_a_failure() {
-        let state = joined().await;
-        let token = admission(&state).await;
-        state
-            .join(
-                JoinRequest {
-                    token: token.token,
-                    node_name: "box2".to_string(),
-                },
-                "fp2",
-            )
-            .await
-            .unwrap();
-        for environment in ["先成功后失败", "先失败后成功"] {
-            sqlx::query("INSERT INTO environments (name, sync_status) VALUES (?1, '已下发')")
-                .bind(environment)
-                .execute(&state.pool)
-                .await
-                .unwrap();
-        }
-        let payload =
-            |environment: &str| format!(r#"{{"environment":"{environment}","config_version":1}}"#);
-        let mut connection = state.pool.acquire().await.unwrap();
-        enqueue_command(
-            &mut connection,
-            "devbox",
-            "配置同步",
-            &payload("先成功后失败"),
-        )
-        .await
-        .unwrap();
-        enqueue_command(
-            &mut connection,
-            "box2",
-            "配置同步",
-            &payload("先成功后失败"),
-        )
-        .await
-        .unwrap();
-        enqueue_command(
-            &mut connection,
-            "devbox",
-            "配置同步",
-            &payload("先失败后成功"),
-        )
-        .await
-        .unwrap();
-        enqueue_command(
-            &mut connection,
-            "box2",
-            "配置同步",
-            &payload("先失败后成功"),
-        )
-        .await
-        .unwrap();
-        drop(connection);
-        for (node, fingerprint) in [("devbox", "fp"), ("box2", "fp2")] {
-            state.heartbeat(heartbeat(node), fingerprint).await.unwrap();
-        }
-        let report = |node: &str, fingerprint: &str, id: i64, ok: bool| {
-            let state = state.clone();
-            let request = CommandResultRequest {
-                node_name: node.to_string(),
-                results: vec![CommandResult {
-                    id,
-                    ok,
-                    detail: String::new(),
-                }],
-            };
-            let fingerprint = fingerprint.to_string();
-            async move { state.report_commands(request, &fingerprint).await }
-        };
-        let status = |environment: &str| {
-            let pool = state.pool.clone();
-            let environment = environment.to_string();
-            async move {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT sync_status FROM environments WHERE name = ?1",
-                )
-                .bind(environment)
-                .fetch_one(&pool)
-                .await
-                .unwrap()
-            }
-        };
-        report("devbox", "fp", 1, true).await.unwrap();
-        assert_eq!(status("先成功后失败").await, "已下发");
-        report("box2", "fp2", 2, false).await.unwrap();
-        assert_eq!(status("先成功后失败").await, "同步失败");
-        report("devbox", "fp", 3, false).await.unwrap();
-        assert_eq!(status("先失败后成功").await, "同步失败");
-        report("box2", "fp2", 4, true).await.unwrap();
-        assert_eq!(status("先失败后成功").await, "同步失败");
     }
 
     #[tokio::test]
@@ -1596,48 +1471,6 @@ mod tests {
             .join(join(&other, "other-node"), "fp-other")
             .await
             .is_ok());
-    }
-
-    #[tokio::test]
-    async fn resync_supersedes_a_delivered_command_so_the_latest_report_syncs() {
-        let state = joined().await;
-        sqlx::query("INSERT INTO environments (name) VALUES ('环境')")
-            .execute(&state.pool)
-            .await
-            .unwrap();
-        // The joined node was admitted into its own environment; this test is
-        // about command superseding, so move it into the synced one.
-        sqlx::query("UPDATE nodes SET environment = '环境'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
-        let environments = crate::environments::EnvironmentState::from_pool(state.pool.clone());
-        environments.sync("环境").await.unwrap();
-        state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
-        // The node took command 1 but never reported it; a new sync round must
-        // not let that in-flight command keep the environment out of 已同步.
-        environments.sync("环境").await.unwrap();
-        state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
-        state
-            .report_commands(
-                CommandResultRequest {
-                    node_name: "devbox".to_string(),
-                    results: vec![CommandResult {
-                        id: 2,
-                        ok: true,
-                        detail: String::new(),
-                    }],
-                },
-                "fp",
-            )
-            .await
-            .unwrap();
-        let status: String =
-            sqlx::query_scalar("SELECT sync_status FROM environments WHERE name = '环境'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(status, "已同步");
     }
 
     #[tokio::test]
@@ -1845,7 +1678,6 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].status, "在线");
         assert_eq!(nodes[0].agents.len(), 2);
-        assert_eq!(state.sessions().await.unwrap().len(), 1);
         assert!(state.set_registry(vec![entry()]).await.is_ok());
         assert_eq!(state.registry().await.unwrap().len(), 1);
         assert!(state.set_registry(Vec::new()).await.is_ok());
@@ -1890,8 +1722,9 @@ mod tests {
         assert!(state
             .create_session(SessionCreateRequest {
                 title: "新会话".to_string(),
-                node_name: "devbox".to_string(),
+                node: "devbox".to_string(),
                 agent: "opencode".to_string(),
+                ..Default::default()
             })
             .await
             .is_ok());
@@ -1917,9 +1750,18 @@ mod tests {
         let audit = state.audit().await.unwrap();
         assert_eq!(audit.len(), 3);
         assert_eq!(audit[0].object, "s1");
-        // The start command has no session id yet, so its audit names the
-        // session by the title the user typed instead of an invented id.
-        assert_eq!(audit[1].object, "新会话");
+        let sessions = state.sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(audit[1].object, sessions[0].id);
+        assert_eq!(sessions[0].title, "新会话");
+        assert_eq!(
+            SessionCreateRequest {
+                agent: " opencode ".to_string(),
+                ..Default::default()
+            }
+            .display_title(),
+            "opencode"
+        );
     }
 
     #[tokio::test]
@@ -1928,6 +1770,13 @@ mod tests {
         let mut tx = state.pool.begin().await.unwrap();
         for _ in 0..(MAX_NOTIFICATIONS + 1) {
             notify(&mut tx, "系统", "t", "", "", None).await.unwrap();
+        }
+        {
+            let mut map = std::collections::HashMap::new();
+            map.insert("k".to_string(), "v".to_string());
+            notify(&mut tx, "系统", "t", "", "", Some(&map))
+                .await
+                .unwrap();
         }
         tx.commit().await.unwrap();
         assert_eq!(
@@ -1987,11 +1836,10 @@ mod tests {
             .await
             .unwrap();
         assert!(state.nodes().await.is_err());
-        sqlx::query("UPDATE nodes SET sessions = 'not-json'")
+        sqlx::query("INSERT INTO chat_sessions (id, title, created_at, updated_at) VALUES ('bad', 't', 1, 1)")
             .execute(&state.pool)
             .await
             .unwrap();
-        assert!(state.sessions().await.is_err());
         sqlx::query("INSERT INTO registry_entries (position, body) VALUES (0, 'not-json')")
             .execute(&state.pool)
             .await

@@ -501,6 +501,7 @@ dependencies = [
  "include_dir",
  "pbkdf2",
  "rand 0.8.8",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

@@ -1,6 +1,6 @@
 use super::state::*;
 use crate::api::{AppError, OkResponse};
-use acp::{RegistryEntry, SessionSummary};
+use acp::RegistryEntry;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method};
@@ -202,14 +202,14 @@ pub async fn manual_bins(State(state): State<RuntimeState>) -> Result<Json<Vec<S
 
 pub async fn sessions(
     State(state): State<RuntimeState>,
-) -> Result<Json<Vec<SessionSummary>>, AppError> {
+) -> Result<Json<Vec<crate::events::ChatSession>>, AppError> {
     Ok(Json(state.sessions().await?))
 }
 
 pub async fn create_session(
     State(state): State<RuntimeState>,
     Json(request): Json<SessionCreateRequest>,
-) -> Result<Json<OkResponse>, AppError> {
+) -> Result<Json<crate::api::IdResponse>, AppError> {
     Ok(Json(state.create_session(request).await?))
 }
 
