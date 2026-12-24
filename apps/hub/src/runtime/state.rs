@@ -989,7 +989,15 @@ impl RuntimeState {
             request.model.trim().to_string()
         };
         let payload = self
-            .start_session_payload(&id, &title, &request, &model, provider.as_ref())
+            .start_session_payload(
+                &id,
+                &title,
+                &request.agent,
+                &request.message,
+                &model,
+                provider.as_ref(),
+                request.bypass,
+            )
             .await?;
         let payload_text = payload.to_string();
         let mut tx = self.pool.begin().await?;
@@ -1039,13 +1047,16 @@ impl RuntimeState {
         Ok(CreatedSession { session, event })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_session_payload(
         &self,
         id: &str,
         title: &str,
-        request: &SessionCreateRequest,
+        agent: &str,
+        message: &str,
         model: &str,
         provider: Option<&crate::objects::Provider>,
+        bypass: bool,
     ) -> Result<serde_json::Value, AppError> {
         let skills: Vec<SkillSettings> =
             sqlx::query_as::<_, (String, String)>("SELECT name, body FROM skills ORDER BY name")
@@ -1071,12 +1082,12 @@ impl RuntimeState {
         let command = SessionCommand {
             session_id: id.to_string(),
             title: title.to_string(),
-            agent: request.agent.trim().to_string(),
-            fd_message: request.message.clone(),
+            agent: agent.trim().to_string(),
+            fd_message: message.to_string(),
             fd_model: model.to_string(),
             fd_provider,
             fd_skills: skills,
-            fd_bypass: request.bypass,
+            fd_bypass: bypass,
         };
         serde_json::to_value(command).map_err(internal)
     }
@@ -1116,13 +1127,32 @@ impl RuntimeState {
         &self,
         request: SessionResumeRequest,
     ) -> Result<OkResponse, AppError> {
+        let session = find_session_for_resume(&self.pool, &request.session_id).await?;
+        let payload = match session {
+            Some(session) => {
+                let provider = list_provider_records(&self.pool)
+                    .await?
+                    .into_iter()
+                    .find(|provider| provider.name == session.model_provider);
+                self.start_session_payload(
+                    &session.id,
+                    &session.title,
+                    &request.fd_agent,
+                    &request.fd_message,
+                    &session.model,
+                    provider.as_ref(),
+                    session.bypass,
+                )
+                .await?
+            }
+            None => serde_json::json!({
+                "session_id": request.session_id,
+                "agent": request.fd_agent,
+                "fd_message": request.fd_message,
+            }),
+        };
         let mut tx = self.pool.begin().await?;
         Self::require_node(&mut tx, &request.fd_node).await?;
-        let payload = serde_json::json!({
-            "session_id": request.session_id,
-            "agent": request.fd_agent,
-            "fd_message": request.fd_message,
-        });
         enqueue_command(
             &mut tx,
             &request.fd_node,
@@ -1585,10 +1615,10 @@ mod tests {
     }
 
     /// Queues the start and resume commands a session round produces.
-    async fn session_round(state: &RuntimeState, title: &str, session_id: &str) {
+    async fn session_round(state: &RuntimeState, title: &str) {
         ready_opencode(state).await;
         set_default_environment(state, "准入环境").await;
-        state
+        let created = state
             .create_session(SessionCreateRequest {
                 title: title.to_string(),
                 node: "devbox".to_string(),
@@ -1599,7 +1629,7 @@ mod tests {
             .unwrap();
         state
             .resume_session(SessionResumeRequest {
-                session_id: session_id.to_string(),
+                session_id: created.session.id,
                 fd_node: "devbox".to_string(),
                 fd_agent: "opencode".to_string(),
                 fd_message: "继续".to_string(),
@@ -1720,7 +1750,7 @@ mod tests {
     #[tokio::test]
     async fn session_commands_report_start_and_resume_outcomes() {
         let state = joined_with_environment().await;
-        session_round(&state, "新会话", "s1").await;
+        session_round(&state, "新会话").await;
         let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert_eq!(delivered.commands.len(), 2);
         report(
@@ -1740,7 +1770,7 @@ mod tests {
         assert!(titles.iter().any(|title| title.contains("启动失败")));
         assert!(titles.iter().any(|title| title.contains("恢复失败")));
 
-        session_round(&state, "第二个会话", "s2").await;
+        session_round(&state, "第二个会话").await;
         let pending = notification_titles(&state).await;
         assert!(!pending
             .iter()
@@ -1764,7 +1794,7 @@ mod tests {
         assert!(titles
             .iter()
             .any(|title| title.contains("第二个会话 已启动")));
-        assert!(titles.iter().any(|title| title.contains("会话 s2 已恢复")));
+        assert!(titles.iter().any(|title| title.contains("已恢复")));
     }
 
     #[tokio::test]
@@ -2520,12 +2550,42 @@ mod session_start_tests {
         assert_eq!(payload["fd_provider"]["credential"], "sk-secret");
         assert_eq!(payload["fd_skills"][0]["name"], "review");
         drop(connection);
+        state
+            .resume_session(SessionResumeRequest {
+                session_id: created.session.id.clone(),
+                fd_node: "devbox".to_string(),
+                fd_agent: "opencode".to_string(),
+                fd_message: "继续".to_string(),
+            })
+            .await
+            .unwrap();
+        let mut connection = state.pool.acquire().await.unwrap();
+        let resumed: String = sqlx::query_scalar(
+            "SELECT payload FROM node_commands WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(COMMAND_RESUME_SESSION)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let resumed: serde_json::Value = serde_json::from_str(&resumed).unwrap();
+        assert_eq!(resumed["fd_provider"]["credential"], "sk-secret");
+        assert_eq!(resumed["fd_skills"][0]["name"], "review");
+        assert_eq!(resumed["fd_model"], "m1");
+        drop(connection);
         let options = state
             .session_options(preview::SessionInput::default())
             .await
             .unwrap();
         assert_eq!(options.tags.len(), 1);
         assert_eq!(options.tags[0].name, "docs");
+        // The credential must not appear in anything the page, audit or
+        // notification list shows after a refresh.
+        let audit_log = serde_json::to_string(&state.audit().await.unwrap()).unwrap();
+        let notice_log = serde_json::to_string(&state.notifications().await.unwrap()).unwrap();
+        let page = serde_json::to_string(&options).unwrap();
+        assert!(!audit_log.contains("sk-secret"));
+        assert!(!notice_log.contains("sk-secret"));
+        assert!(!page.contains("sk-secret"));
 
         // A provider row whose credential is empty still yields a start payload.
         let bare = RuntimeState::from_pool(crate::db::open_in_memory().await.unwrap());
@@ -2569,4 +2629,19 @@ mod session_start_tests {
         let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(payload["fd_provider"]["credential"], "");
     }
+}
+
+/// Resumes a conversation by its Hub id or the agent session id recorded on
+/// it; a resume without a row still forwards the request verbatim.
+async fn find_session_for_resume(
+    pool: &sqlx::SqlitePool,
+    id: &str,
+) -> Result<Option<crate::events::ChatSession>, AppError> {
+    let rows = sqlx::query(
+        "SELECT id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at FROM chat_sessions WHERE id = ?1 OR agent_session_id = ?1 LIMIT 1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(crate::events::session_from_row).next())
 }

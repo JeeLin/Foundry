@@ -5,7 +5,7 @@ use identity::KeyPair;
 use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
     JoinRequest, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
-    SessionReportRequest, COMMAND_CONFIG_SYNC, COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION,
+    SessionReportRequest, COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION,
     COMMAND_START_SESSION, NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH,
     NODE_HEARTBEAT_PATH, NODE_JOIN_PATH, NODE_KEY_HEADER, NODE_PERMISSION_PATH,
     NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH, NODE_SIGNATURE_HEADER,
@@ -600,45 +600,6 @@ fn log_scan_errors(report: &ScanReport) {
     }
 }
 
-/// Write the environment configuration delivered by the Hub next to the node
-/// data, so agents started here read exactly what the Hub shows.
-fn sync_config(payload: &str, base: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let value: serde_json::Value = serde_json::from_str(payload)?;
-    let environment = value
-        .get("environment")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    std::fs::create_dir_all(base)?;
-    let path = base.join("agent-config.json");
-    let contents = serde_json::to_vec_pretty(&value)?;
-    write_private(&path, &contents)?;
-    Ok(format!("已写入 {}（{environment}）", path.display()))
-}
-
-/// The delivered configuration can contain provider credentials, so the file
-/// is owner-only. The mode is re-applied because `create` ignores it when the
-/// file already exists from an earlier sync; it is applied before any content
-/// is written or truncated, so a failed sync never leaves a readable secret.
-fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.set_len(0)?;
-    file.write_all(contents)?;
-    Ok(())
-}
-
 /// Resolve the binary to run plus the agent label to report for it. An empty
 /// label means "pick one", and the picked agent is returned so the session row
 /// carries the real agent instead of the blank the web sent.
@@ -677,7 +638,77 @@ async fn start_agent(
 ) -> Result<(SessionCommand, String, acp_client::AcpProcess), Box<dyn std::error::Error>> {
     let request: SessionCommand = serde_json::from_str(payload)?;
     let (bin, agent) = agent_bin(client, &config.hub, &request.agent, key).await?;
-    Ok((request, agent, acp_client::AcpProcess::start(&bin)?))
+    let env = session_env(&request, &config.base)?;
+    Ok((
+        request,
+        agent,
+        acp_client::AcpProcess::start_with_env(&bin, &env)?,
+    ))
+}
+
+/// Builds the environment for the agent process started for one session:
+/// the provider credential and model travel only in memory, and skills are
+/// written out as files each session start instead of being pre-synced.
+fn session_env(
+    request: &SessionCommand,
+    base: &Path,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let mut env = Vec::new();
+    if !request.fd_model.is_empty() {
+        env.push(("FD_MODEL".to_string(), request.fd_model.clone()));
+    }
+    if let Some(provider) = &request.fd_provider {
+        env.push(("FD_PROVIDER_NAME".to_string(), provider.name.clone()));
+        env.push((
+            "FD_PROVIDER_ENDPOINT".to_string(),
+            provider.endpoint.clone(),
+        ));
+        env.push(("FD_PROVIDER_MODEL".to_string(), {
+            if request.fd_model.is_empty() {
+                provider.default_model.clone()
+            } else {
+                request.fd_model.clone()
+            }
+        }));
+        if !provider.credential.is_empty() {
+            env.push((
+                "FD_PROVIDER_CREDENTIAL".to_string(),
+                provider.credential.clone(),
+            ));
+        }
+    }
+    if !request.fd_skills.is_empty() {
+        let dir = base.join("skills");
+        std::fs::create_dir_all(&dir)?;
+        for skill in &request.fd_skills {
+            std::fs::write(dir.join(skill_file_name(&skill.name)), &skill.body)?;
+        }
+        env.push((
+            "FD_SKILLS_DIR".to_string(),
+            dir.to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(env)
+}
+
+/// Keeps a skill name safe as a single file name so a name delivered by the
+/// Hub can never write outside the skills directory.
+fn skill_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "skill".to_string()
+    } else {
+        format!("{cleaned}.md")
+    }
 }
 
 /// Turn an agent-level RPC error into a failed command. The process is then
@@ -1076,10 +1107,6 @@ async fn execute_command(
     // the boxed error is flattened below, so the prefix keeps the operation
     // visible next to the concrete cause.
     let (context, outcome) = match command.kind.as_str() {
-        COMMAND_CONFIG_SYNC => (
-            "config write failed",
-            sync_config(&command.payload, &config.base),
-        ),
         COMMAND_START_SESSION => (
             "session command failed",
             start_session(&command.payload, config, client, key, sessions, decisions).await,

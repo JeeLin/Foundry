@@ -210,47 +210,6 @@ fn key_staging_is_owner_only_when_the_write_fails() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn write_private_tightens_the_mode_before_writing() {
-    use std::os::unix::fs::PermissionsExt;
-    let limited_path = std::env::var_os("FD_WRITE_PRIVATE_LIMIT_FILE").map(PathBuf::from);
-    let limited = limited_path.is_some();
-    let child_path = limited_path.unwrap_or_else(|| temp_dir("write-private").join("secret.json"));
-    let own_dir = temp_dir("write-private-own");
-    let mut child = None;
-    if !limited {
-        // A stale config with loose permissions and old content.
-        std::fs::write(&child_path, b"stale").unwrap();
-        std::fs::set_permissions(&child_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        child = Some(spawn_limited_test(
-            "tests::write_private_tightens_the_mode_before_writing",
-            ("FD_WRITE_PRIVATE_LIMIT_FILE", &child_path),
-        ));
-    }
-    let waited = child.map(|mut child| child.wait().unwrap());
-    // In the child this write runs under the zero limit on the stale file;
-    // the parent writes a healthy file so both outcomes run.
-    let target = if limited {
-        child_path.clone()
-    } else {
-        own_dir.join("secret.json")
-    };
-    let result = write_private(&target, b"new secret contents");
-    raise_file_size_limit();
-    assert_eq!(result.is_err(), limited, "unexpected write result");
-    std::fs::remove_dir_all(own_dir).unwrap();
-    if let Some(status) = waited {
-        assert!(status.success(), "the limited child failed: {status:?}");
-        assert_eq!(
-            mode_of(&child_path),
-            0o600,
-            "the old permissions survived a failed write"
-        );
-        std::fs::remove_dir_all(child_path.parent().unwrap()).unwrap();
-    }
-}
-
 #[test]
 fn bin_for_entry_prefers_real_file_and_matches_manual_bins() {
     let dir = std::env::temp_dir().join(format!("foundry-bin-test-{}", std::process::id()));
@@ -1157,7 +1116,7 @@ async fn a_lost_command_report_keeps_the_node_running_and_marks_the_exit() {
             NODE_HEARTBEAT_PATH => {
                 let first = heartbeats.fetch_add(1, Ordering::SeqCst) == 0;
                 let commands = if first {
-                    serde_json::json!([{ "id": 7, "kind": "配置同步", "payload": "{}" }])
+                    serde_json::json!([{ "id": 7, "kind": "未知命令", "payload": "{}" }])
                 } else {
                     serde_json::json!([])
                 };
@@ -1464,16 +1423,6 @@ async fn run_executes_hub_commands() {
     let agent = agent_script(r#"{"sessions":[]}"#);
     let base = temp_dir("commands");
     std::fs::create_dir_all(&base).unwrap();
-    std::fs::write(base.join("agent-config.json"), b"{}").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            base.join("agent-config.json"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-    }
     let heartbeats = Arc::new(AtomicU64::new(0));
     // The command results the node posts back: the only place where the
     // ok flag and detail text of each executed command are visible.
@@ -1509,7 +1458,6 @@ async fn run_executes_hub_commands() {
                 let first = heartbeats.fetch_add(1, Ordering::Relaxed) == 0;
                 let commands = if first {
                     serde_json::json!([
-                        { "id": 1, "kind": "配置同步", "payload": serde_json::json!({"environment":"主环境","config_version":2,"config":{}}).to_string() },
                         { "id": 2, "kind": "启动会话", "payload": serde_json::json!({"session_id":"s1","title":"新会话","agent":"amp"}).to_string() },
                         { "id": 3, "kind": "恢复会话", "payload": serde_json::json!({"session_id":"s1","agent":"amp"}).to_string() },
                         { "id": 4, "kind": "未知命令", "payload": "{}" },
@@ -1531,44 +1479,27 @@ async fn run_executes_hub_commands() {
     let shutdown = async move {
         // The second heartbeat is the empty-command reply, so waiting
         // for it also proves a quiet heartbeat is harmless.
-        shutdown_after(&calls, "POST /api/nodes/commands", 4).await;
+        shutdown_after(&calls, "POST /api/nodes/commands", 3).await;
         until(move || shutdown_heartbeats.load(Ordering::Relaxed) >= 2).await;
     };
     let result = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
         .await
         .unwrap();
     assert!(result.is_ok(), "{:?}", result.err());
-    let delivered: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(base.join("agent-config.json")).unwrap()).unwrap();
-    assert_eq!(delivered["environment"], "主环境");
-    assert_eq!(delivered["config_version"], 2);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(base.join("agent-config.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
     let results = results.lock().unwrap().clone();
-    assert_eq!(results.len(), 4, "one result per command: {results:?}");
-    assert_eq!(results[0]["id"], 1);
-    assert_eq!(results[0]["ok"], true);
-    assert!(results[0]["detail"].as_str().unwrap().contains("已写入"));
-    assert_eq!(results[1]["id"], 2);
-    assert_eq!(results[1]["ok"], true, "{}", results[1]);
-    assert!(results[1]["detail"]
+    assert_eq!(results.len(), 3, "one result per command: {results:?}");
+    assert_eq!(results[0]["id"], 2);
+    assert_eq!(results[0]["ok"], true, "{}", results[0]);
+    assert!(results[0]["detail"]
         .as_str()
         .unwrap()
         .contains("新会话 已启动：new-s1"));
-    assert_eq!(results[2]["id"], 3);
-    assert_eq!(results[2]["ok"], true, "{}", results[2]);
-    assert!(results[2]["detail"].as_str().unwrap().contains("s1 已恢复"));
-    assert_eq!(results[3]["id"], 4);
-    assert_eq!(results[3]["ok"], false);
-    assert!(results[3]["detail"]
+    assert_eq!(results[1]["id"], 3);
+    assert_eq!(results[1]["ok"], true, "{}", results[1]);
+    assert!(results[1]["detail"].as_str().unwrap().contains("s1 已恢复"));
+    assert_eq!(results[2]["id"], 4);
+    assert_eq!(results[2]["ok"], false);
+    assert!(results[2]["detail"]
         .as_str()
         .unwrap()
         .contains("command failed: unknown command"));
@@ -1688,7 +1619,7 @@ done
     assert!(detail.contains("agent missing not found"));
     let bad_payload = NodeCommand {
         id: 4,
-        kind: "配置同步".to_string(),
+        kind: "启动会话".to_string(),
         payload: "not-json".to_string(),
     };
     let (ok, detail) = execute_command(
@@ -2015,7 +1946,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
 
     let (hub, _calls) = stub_hub(|_, _| {
         StubReply::ok(
-            "{\"ok\":true,\"scan_epoch\":0,\"commands\":[{\"id\":1,\"kind\":\"配置同步\",\"payload\":\"{}\"}]}",
+            "{\"ok\":true,\"scan_epoch\":0,\"commands\":[{\"id\":1,\"kind\":\"未知命令\",\"payload\":\"{}\"}]}",
         )
     })
     .await;
@@ -2627,4 +2558,110 @@ fn lock_decisions_recovers_poisoned_mutex() {
         lock_decisions(&table).get("r1").map(String::as_str),
         Some("allow")
     );
+}
+
+#[test]
+fn session_env_carries_provider_credential_and_writes_skills() {
+    let base = temp_dir("session-env");
+    let request: SessionCommand = serde_json::from_str(
+        r#"{"session_id":"s1","title":"t","agent":"amp","fd_model":"m1",
+            "fd_provider":{"name":"openrouter","endpoint":"https://x","default_model":"d","models":["m1"],"credential":"sk-secret"},
+            "fd_skills":[{"name":"review","body":"检查代码"},{"name":"../evil name","body":"b"}]}"#,
+    )
+    .unwrap();
+    let env = session_env(&request, &base).unwrap();
+    let env_map: std::collections::HashMap<_, _> = env.into_iter().collect();
+    assert_eq!(env_map["FD_PROVIDER_CREDENTIAL"], "sk-secret");
+    assert_eq!(env_map["FD_PROVIDER_ENDPOINT"], "https://x");
+    assert_eq!(env_map["FD_PROVIDER_MODEL"], "m1");
+    assert_eq!(env_map["FD_MODEL"], "m1");
+    let skills_dir = PathBuf::from(&env_map["FD_SKILLS_DIR"]);
+    assert_eq!(skills_dir, base.join("skills"));
+    assert_eq!(
+        std::fs::read_to_string(skills_dir.join("review.md")).unwrap(),
+        "检查代码"
+    );
+    assert!(skills_dir.join("___evil_name.md").exists());
+
+    // Without a model the provider default is used; an empty credential is
+    // omitted and no skills directory is created.
+    let bare: SessionCommand = serde_json::from_str(
+        r#"{"agent":"amp","fd_provider":{"name":"p","endpoint":"","default_model":"d","models":[],"credential":""}}"#,
+    )
+    .unwrap();
+    let bare_base = temp_dir("session-env-bare");
+    let env = session_env(&bare, &bare_base).unwrap();
+    let env_map: std::collections::HashMap<_, _> = env.into_iter().collect();
+    assert_eq!(env_map["FD_PROVIDER_MODEL"], "d");
+    assert!(!env_map.contains_key("FD_PROVIDER_CREDENTIAL"));
+    assert!(!env_map.contains_key("FD_SKILLS_DIR"));
+    assert_eq!(skill_file_name(""), "skill");
+    std::fs::remove_dir_all(base).unwrap();
+    std::fs::remove_dir_all(bare_base).unwrap();
+}
+
+#[tokio::test]
+async fn start_session_injects_provider_credential_and_skills_into_the_agent() {
+    let base = temp_dir("inject");
+    let dump = base.join("env-dump.txt");
+    let script = node_script(&format!(
+        r#"#!/bin/sh
+printf '%s|%s|%s\n' "$FD_PROVIDER_CREDENTIAL" "$FD_PROVIDER_ENDPOINT" "$FD_MODEL" > "{}"
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
+    *'"session/new"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"new-s1\"}}}}" ;;
+  esac
+done
+"#,
+        dump.display()
+    ));
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json("amp", &script.to_string_lossy())]).to_string(),
+        ),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, base.clone());
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let start = NodeCommand {
+        id: 1,
+        kind: "启动会话".to_string(),
+        payload: serde_json::json!({
+            "session_id": "s1",
+            "title": "t",
+            "agent": "amp",
+            "fd_model": "m1",
+            "fd_provider": {"name":"openrouter","endpoint":"https://x","default_model":"d","models":["m1"],"credential":"sk-secret"},
+            "fd_skills": [{"name":"review","body":"检查代码"}]
+        })
+        .to_string(),
+    };
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let (ok, detail) = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(ok, "{detail}");
+    assert!(
+        !detail.contains("sk-secret"),
+        "credential leaked into the command detail: {detail}"
+    );
+    let dumped = std::fs::read_to_string(&dump).unwrap();
+    assert_eq!(dumped.trim(), "sk-secret|https://x|m1");
+    assert_eq!(
+        std::fs::read_to_string(base.join("skills/review.md")).unwrap(),
+        "检查代码"
+    );
+    drop(sessions);
+    std::fs::remove_dir_all(base).unwrap();
 }

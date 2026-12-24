@@ -29,7 +29,6 @@ pub fn signing_payload(method: &str, target: &str, body: &[u8]) -> Vec<u8> {
 
 /// Kinds of work the Hub queues for a node. The strings are the wire
 /// vocabulary, so both sides must read them from here.
-pub const COMMAND_CONFIG_SYNC: &str = "配置同步";
 pub const COMMAND_START_SESSION: &str = "启动会话";
 pub const COMMAND_RESUME_SESSION: &str = "恢复会话";
 pub const COMMAND_PERMISSION_DECISION: &str = "permission_decision";

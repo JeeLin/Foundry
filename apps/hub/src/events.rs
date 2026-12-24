@@ -67,7 +67,7 @@ pub(crate) async fn fetch_session(pool: &SqlitePool, id: &str) -> Result<ChatSes
         .ok_or(AppError::BadRequest("会话不存在"))
 }
 
-fn session_from_row(row: sqlx::sqlite::SqliteRow) -> ChatSession {
+pub(crate) fn session_from_row(row: sqlx::sqlite::SqliteRow) -> ChatSession {
     ChatSession {
         id: row.get(0),
         title: row.get(1),

@@ -108,16 +108,30 @@ pub struct AcpProcess {
 
 impl AcpProcess {
     pub fn start(bin: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_env(bin, &[])
+    }
+
+    /// Starts the agent with extra environment variables. Session-start
+    /// provider credentials and skill paths are delivered this way, so they
+    /// reach the agent without ever being persisted on the node.
+    pub fn start_with_env(
+        bin: &Path,
+        env: &[(String, String)],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // ETXTBSY (os error 26) can race with a concurrent fork that inherited
         // the write handle of a freshly written executable; retry briefly.
         let mut attempts = 0;
         let mut child = loop {
-            match Command::new(bin)
+            let mut command = Command::new(bin);
+            command
+                .envs(
+                    env.iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+                .stderr(Stdio::null());
+            match command.spawn() {
                 Ok(child) => break child,
                 Err(error) if attempts < 20 && error.raw_os_error() == Some(26) => {
                     attempts += 1;
