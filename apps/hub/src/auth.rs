@@ -7,7 +7,7 @@ use axum::Json;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,7 +40,6 @@ pub struct PasswordRequest {
 
 enum PasswordCheck {
     Valid,
-    ValidLegacy,
     Invalid,
 }
 
@@ -83,12 +82,6 @@ async fn verify_password_async(
     run_blocking(move || verify_password(&stored, &password)).await?
 }
 
-fn legacy_hash(password: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(password.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -129,12 +122,7 @@ fn verify_password(stored: &str, password: &str) -> Result<PasswordCheck, AppErr
             PasswordCheck::Invalid
         });
     }
-    let legacy = legacy_hash(password);
-    Ok(if constant_time_eq(legacy.as_bytes(), stored.as_bytes()) {
-        PasswordCheck::ValidLegacy
-    } else {
-        PasswordCheck::Invalid
-    })
+    Err(invalid_hash())
 }
 
 pub(crate) fn unix_seconds() -> i64 {
@@ -271,13 +259,6 @@ impl AppState {
             .ok_or(AppError::BadRequest("password is not set"))?;
         match verify_password_async(stored, request.password.clone()).await? {
             PasswordCheck::Valid => {}
-            PasswordCheck::ValidLegacy => {
-                let upgraded = hash_password_async(request.password.clone()).await?;
-                sqlx::query("UPDATE settings SET value = ?1 WHERE key = 'password_hash'")
-                    .bind(upgraded)
-                    .execute(&self.pool)
-                    .await?;
-            }
             PasswordCheck::Invalid => {
                 return Err(AppError::BadRequest("invalid password"));
             }
@@ -461,25 +442,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_password_hash_is_upgraded_on_login() {
-        let app = state().await;
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('password_hash', ?1)")
-            .bind(legacy_hash("foundry2026"))
-            .execute(&app.pool)
-            .await
-            .unwrap();
-        assert!(app
-            .login(PasswordRequest {
-                password: "foundry2026".to_string(),
-                confirm: String::new(),
-            })
-            .await
-            .is_ok());
-        let stored = app.password_hash().await.unwrap().unwrap();
-        assert!(stored.starts_with(&format!("{PASSWORD_SCHEME}$")));
-    }
-
-    #[tokio::test]
     async fn malformed_stored_hash_is_an_error() {
         let app = state().await;
         for stored in [
@@ -511,23 +473,6 @@ mod tests {
                 "stored hash {stored} should be rejected"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn legacy_hash_rejects_wrong_password() {
-        let app = state().await;
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('password_hash', ?1)")
-            .bind(legacy_hash("foundry2026"))
-            .execute(&app.pool)
-            .await
-            .unwrap();
-        let result = app
-            .login(PasswordRequest {
-                password: "not-the-password".to_string(),
-                confirm: String::new(),
-            })
-            .await;
-        assert!(result.is_err());
     }
 
     #[tokio::test]

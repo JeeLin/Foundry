@@ -918,7 +918,7 @@ impl RuntimeState {
             .iter()
             .flat_map(|node| node.agents.iter())
             .filter(|probe| probe.status == PROBE_READY)
-            .map(|probe| probe.name.clone())
+            .map(|probe| probe.id.clone())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -2309,12 +2309,25 @@ mod session_start_tests {
             })
             .await
             .unwrap();
-        assert_eq!(options.agents, vec!["OpenCode".to_string()]);
+        assert_eq!(options.agents, vec!["opencode".to_string()]);
         assert_eq!(options.default_environment, "准入环境");
         assert_eq!(options.nodes.len(), 1);
         assert_eq!(options.nodes[0].tags, Vec::<String>::new());
         assert!(options.preview.can_submit);
         assert_eq!(options.preview.node, "devbox");
+        // Every offered agent must be accepted by preview resolution on a
+        // ready node: name/id drift used to make the UI's own options unusable.
+        let ctx = state.plan_context().await.unwrap();
+        for agent in &options.agents {
+            let resolved = preview::resolve(
+                &preview::SessionInput {
+                    agent: agent.clone(),
+                    ..Default::default()
+                },
+                &ctx,
+            );
+            assert!(resolved.is_ok(), "offered agent {agent} failed: {resolved:?}");
+        }
     }
 
     #[tokio::test]

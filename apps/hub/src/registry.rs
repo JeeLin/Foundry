@@ -48,7 +48,8 @@ mod tests {
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0u8; 1024];
-            socket.read(&mut buffer).await.unwrap();
+            let read_bytes = socket.read(&mut buffer).await.unwrap();
+            assert!(read_bytes > 0, "HTTP request should not be empty");
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{body}"
             );
