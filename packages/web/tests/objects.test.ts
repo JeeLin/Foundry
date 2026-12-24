@@ -1,0 +1,288 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
+import { clickTest, installHub, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
+
+describe('object pages and inbox', () => {
+  beforeEach(() => vi.restoreAllMocks())
+  afterEach(() => {
+    resetDom()
+    vi.unstubAllGlobals()
+  })
+
+  it('groups inbox into pending, failed and done and opens sessions on card click', async () => {
+    const store = makeStore({
+      sessions: [
+        sessionFixture({ id: 'p1', title: '待批', status: '等你决定' }),
+        sessionFixture({ id: 'p2', title: '待批2', status: '等你决定' }),
+        sessionFixture({ id: 'f1', title: '失败单', status: '失败' }),
+        sessionFixture({ id: 'd1', title: '完成单', status: '完成' }),
+        sessionFixture({ id: 'run', title: '在跑单', status: '在跑' }),
+      ],
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-inbox"]')
+    expect(wrapper.get('[data-test="view-inbox"]').text()).toContain('等你决定')
+    expect(wrapper.findAll('[data-test="inbox-pending"]').length).toBe(2)
+    expect(wrapper.findAll('[data-test="inbox-failed"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="inbox-done"]').length).toBe(1)
+
+    await wrapper.findAll('[data-test="inbox-pending"]')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // empty inbox hints
+    installHub({ store: makeStore() })
+    const empty = await mountApp()
+    await clickTest(empty, '[data-test="rail-inbox"]')
+    expect(empty.get('[data-test="view-inbox"]').text()).toContain('没有等你决定的会话')
+    expect(empty.get('[data-test="view-inbox"]').text()).toContain('没有失败的会话')
+    expect(empty.get('[data-test="view-inbox"]').text()).toContain('还没有已完成的会话')
+    await clickTest(empty, '[data-test="inbox-read-all"]')
+    expect(empty.get('[data-test="toast"]').text()).toContain('全部通知已标为已读')
+    empty.unmount()
+  })
+
+  it('manages tags: create, edit, toggle environments and delete', async () => {
+    const { store, calls } = installHub()
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-tags"]')
+    expect(wrapper.findAll('[data-test="tag-row"]').length).toBe(1)
+
+    await clickTest(wrapper, '[data-test="tag-env-work"]')
+    await clickTest(wrapper, '[data-test="tag-env-work"]') // toggle twice
+    await clickTest(wrapper, '[data-test="tag-env-lab"]')
+    await wrapper.get('[data-test="tag-name-input"]').setValue('gpu')
+    await wrapper.get('[data-test="tag-selector-input"]').setValue('gpu')
+    await wrapper.get('[data-test="tag-defaults-input"]').setValue('技能 1 项')
+    await clickTest(wrapper, '[data-test="tag-save"]')
+    expect(store.tags.map((t) => t.name)).toContain('gpu')
+
+    await clickTest(wrapper, '[data-test="tag-edit-gpu"]')
+    expect((wrapper.get('[data-test="tag-name-input"]').element as HTMLInputElement).value).toBe('gpu')
+    await clickTest(wrapper, '[data-test="tag-new"]')
+    expect((wrapper.get('[data-test="tag-name-input"]').element as HTMLInputElement).value).toBe('')
+
+    await clickTest(wrapper, '[data-test="tag-del-gpu"]')
+    expect(store.tags.map((t) => t.name)).toEqual(['foundry'])
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.startsWith('/api/tags/'))).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('manages providers with write-only credentials', async () => {
+    const { store } = installHub()
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-providers"]')
+    expect(wrapper.get('[data-test="provider-credential"]').text()).toContain('已保存')
+    expect(wrapper.get('[data-test="view-providers"]').html()).not.toContain('super-secret')
+
+    await wrapper.get('[data-test="provider-name-input"]').setValue('Ollama')
+    await wrapper.get('[data-test="provider-endpoint-input"]').setValue('http://devbox:11434')
+    await wrapper.get('[data-test="provider-default-input"]').setValue('qwen3')
+    await wrapper.get('[data-test="provider-models-input"]').setValue('qwen3, llama3')
+    await wrapper.get('[data-test="provider-credential-input"]').setValue('super-secret')
+    await clickTest(wrapper, '[data-test="provider-save"]')
+    const row = store.providers.find((p) => p.name === 'Ollama')
+    expect(row?.models).toEqual(['qwen3', 'llama3'])
+
+    await clickTest(wrapper, '[data-test="provider-edit-Ollama"]')
+    await wrapper.get('[data-test="provider-credential-input"]').setValue('new-secret')
+    await clickTest(wrapper, '[data-test="provider-save"]')
+    expect(store.providers.find((p) => p.name === 'Ollama')?.has_credential).toBe(true)
+
+    // edit existing without credential keeps stored credential flag
+    await clickTest(wrapper, '[data-test="provider-new"]')
+    await clickTest(wrapper, '[data-test="provider-edit-Anthropic"]')
+    await clickTest(wrapper, '[data-test="provider-save"]')
+
+    await clickTest(wrapper, '[data-test="provider-del-Ollama"]')
+    expect(store.providers.map((p) => p.name)).not.toContain('Ollama')
+    wrapper.unmount()
+  })
+
+  it('manages skills, preferences, settings and theme toggle', async () => {
+    const { store } = installHub()
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-skills"]')
+    await wrapper.get('[data-test="skill-name-input"]').setValue('sql-review')
+    await wrapper.get('[data-test="skill-body-input"]').setValue('只读评审')
+    await clickTest(wrapper, '[data-test="skill-save"]')
+    expect(store.skills.map((s) => s.name)).toContain('sql-review')
+    await clickTest(wrapper, '[data-test="skill-edit-sql-review"]')
+    await clickTest(wrapper, '[data-test="skill-save"]')
+    await clickTest(wrapper, '[data-test="skill-new"]')
+    await clickTest(wrapper, '[data-test="skill-del-sql-review"]')
+    expect(store.skills.map((s) => s.name)).not.toContain('sql-review')
+
+    await clickTest(wrapper, '[data-test="rail-settings"]')
+    // default environment select
+    await wrapper.get('[data-test="default-env-select"]').setValue('lab')
+    expect(store.settings.default_environment).toBe('lab')
+
+    // add pref (disabled when blank -> test after typing)
+    await wrapper.get('[data-test="pref-tag-input"]').setValue('提交')
+    await wrapper.get('[data-test="pref-text-input"]').setValue('英文 ASCII')
+    await clickTest(wrapper, '[data-test="pref-add"]')
+    expect(store.preferences.length).toBe(2)
+
+    await clickTest(wrapper, '[data-test="pref-edit-1"]')
+    const saveBtn = wrapper.get('[data-test="pref-save-1"]')
+    await saveBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="pref-save-1"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="pref-del-2"]')
+    expect(store.preferences.length).toBe(1)
+
+    // rules table renders
+    expect(wrapper.findAll('[data-test="rule-row"]').length).toBe(1)
+
+    // theme toggle dark->light->dark
+    expect(document.documentElement.dataset.theme).toBe('dark')
+    await clickTest(wrapper, '[data-test="theme-toggle"]')
+    expect(document.documentElement.dataset.theme).toBe('light')
+    await clickTest(wrapper, '[data-test="theme-toggle"]')
+    expect(document.documentElement.dataset.theme).toBe('dark')
+
+    // settings shortcut
+    await wrapper.get('[data-test="settings-renew"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="renew-dialog"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="renew-cancel"]')
+    expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(false)
+
+    await clickTest(wrapper, '[data-test="settings-logout"]')
+    expect(wrapper.find('[data-scene="login"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('renders empty preference rules and empty settings gracefully', async () => {
+    installHub({ store: makeStore({ preferences: [], approvalRules: [], providers: [], skills: [], tags: [] }) })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-settings"]')
+    expect(wrapper.get('[data-test="view-settings"]').text()).toContain('暂无批准规则')
+    await clickTest(wrapper, '[data-test="rail-tags"]')
+    expect(wrapper.get('[data-test="view-tags"]').text()).toContain('暂无标签')
+    await clickTest(wrapper, '[data-test="rail-providers"]')
+    expect(wrapper.get('[data-test="view-providers"]').text()).toContain('暂无模型提供商')
+    await clickTest(wrapper, '[data-test="rail-skills"]')
+    expect(wrapper.get('[data-test="view-skills"]').text()).toContain('暂无技能')
+    wrapper.unmount()
+  })
+
+  it('manages nodes: tokens, revoke, copy, bin and scan', async () => {
+    const { store } = installHub()
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-nodes"]')
+    expect(wrapper.findAll('[data-test="node-row"]').length).toBe(2)
+
+    await wrapper.get('[data-test="bin-input"]').setValue('/usr/local/bin/my-agent')
+    await clickTest(wrapper, '[data-test="bin-add"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已添加手填 bin')
+
+    await wrapper.get('[data-test="token-env-select"]').setValue('work')
+    await clickTest(wrapper, '[data-test="token-create"]')
+    expect(store.tokens.length).toBe(1)
+    await clickTest(wrapper, '[data-test="token-copy"]')
+    expect(wrapper.get('[data-test="toast"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="token-revoke"]')
+    expect(store.tokens[0].revoked).toBe(true)
+
+    await clickTest(wrapper, '[data-test="nodes-scan"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已通知节点重新扫描')
+
+    // empty nodes state
+    wrapper.unmount()
+    installHub({ store: makeStore({ nodes: [] }) })
+    const empty = await mountApp()
+    await clickTest(empty, '[data-test="rail-nodes"]')
+    expect(empty.get('[data-test="view-nodes"]').text()).toContain('暂无接入节点')
+    expect(empty.get('[data-test="view-nodes"]').text()).toContain('暂无准入令牌')
+    empty.unmount()
+  })
+
+  it('manages environments tabs, creation, deletion and resources CRUD', async () => {
+    const { store } = installHub()
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-environments"]')
+    expect(wrapper.findAll('[data-test^="env-pane-"]').length).toBe(2)
+    await clickTest(wrapper, '[data-test="env-tab-lab"]')
+    expect(wrapper.find('[data-test="env-pane-lab"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="env-pane-work"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="env-tab-all"]')
+    expect(wrapper.findAll('[data-test^="env-pane-"]').length).toBe(2)
+
+    await wrapper.get('[data-test="env-name-input"]').setValue('prod')
+    await wrapper.get('[data-test="env-purpose-input"]').setValue('生产')
+    await clickTest(wrapper, '[data-test="env-create"]')
+    expect(store.environments.map((e) => e.name)).toContain('prod')
+    await clickTest(wrapper, '[data-test="env-del-prod"]')
+    expect(store.environments.map((e) => e.name)).not.toContain('prod')
+
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    expect(wrapper.findAll('[data-test="resource-row"]').length).toBe(1)
+    await wrapper.get('[data-test="resource-env-filter"]').setValue('lab')
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="resource-row"]').length).toBe(0)
+    await wrapper.get('[data-test="resource-env-filter"]').setValue('work')
+    await flushPromises()
+
+    await clickTest(wrapper, '[data-test="resource-open-1"]')
+    expect(wrapper.find('[data-test="view-workbench"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="workbench-back"]')
+    expect(wrapper.find('[data-test="view-resources"]').exists()).toBe(true)
+
+    await wrapper.get('[data-test="resource-name-input"]').setValue('redis-1')
+    await wrapper.get('[data-test="resource-address-input"]').setValue('127.0.0.1:6379')
+    await clickTest(wrapper, '[data-test="resource-save"]')
+    await flushPromises()
+    expect(store.environments.find((e) => e.name === 'work')?.resources.length).toBe(2)
+
+    // remove resource id 1
+    await clickTest(wrapper, '[data-test="resource-del-1"]')
+    expect(store.environments.find((e) => e.name === 'work')?.resources.map((r) => r.name)).not.toContain('staging-mysql')
+    wrapper.unmount()
+
+    installHub({ store: makeStore({ environments: [] }) })
+    const empty = await mountApp()
+    await clickTest(empty, '[data-test="rail-environments"]')
+    expect(empty.get('[data-test="view-environments"]').text()).toContain('暂无环境')
+    await clickTest(empty, '[data-test="rail-resources"]')
+    expect(empty.find('[data-test="view-resources"]').exists()).toBe(true)
+    empty.unmount()
+  })
+
+  it('renders audit view rows', async () => {
+    installHub()
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-audit"]')
+    expect(wrapper.get('[data-test="view-audit"]').text()).toContain('会话创建')
+    wrapper.unmount()
+    installHub({ store: makeStore({ audit: [] }) })
+    const empty = await mountApp()
+    await clickTest(empty, '[data-test="rail-audit"]')
+    expect(empty.get('[data-test="view-audit"]').text()).toContain('暂无审计记录')
+    empty.unmount()
+  })
+
+  it('opens sessions view from command palette and opens a row', async () => {
+    installHub({ store: makeStore({ sessions: [sessionFixture()] }) })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    await clickTest(wrapper, '[data-test="command-page-sessions"]')
+    expect(wrapper.find('[data-test="view-sessions"]').exists()).toBe(true)
+    await wrapper.get('[data-test="session-row-s1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    installHub({ store: makeStore() })
+    const empty = await mountApp()
+    await clickTest(empty, '[data-test="open-command-rail"]')
+    await clickTest(empty, '[data-test="command-page-sessions"]')
+    expect(empty.get('[data-test="view-sessions"]').text()).toContain('暂无会话')
+    await clickTest(empty, '[data-test="sessions-new"]')
+    expect(empty.find('[data-test="view-chat"]').exists()).toBe(true)
+    empty.unmount()
+  })
+})

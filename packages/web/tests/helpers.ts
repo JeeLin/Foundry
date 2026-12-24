@@ -1,68 +1,335 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { vi } from 'vitest'
 import App from '../src/App.vue'
-
-/// A JSON response with the content type the app's parser expects.
-/// The one registry row the mocked Hub serves: the prototype's agent, used by
-/// every test that needs the registry list.
-export function registryFixture(): unknown[] {
-  return [{ id: 'goose', name: 'Goose', version: '1.0', description: 'd', repository: 'r', license: 'Apache-2.0', icon: 'G', distribution: 'binary', authMethods: ['none'] }]
-}
+import type {
+  AdmissionToken,
+  ApprovalRule,
+  AuditRecord,
+  ChatSession,
+  Environment,
+  HubSettings,
+  Notification,
+  Preference,
+  Provider,
+  RuntimeNode,
+  RuntimeRegistry,
+  SessionEvent,
+  SessionOptions,
+  Skill,
+  Tag,
+} from '../src/api'
 
 export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 }
 
-/// Mounts the app and lets its startup requests settle.
-export async function app(): Promise<VueWrapper> {
-  const wrapper = mount(App)
+export type HubStore = {
+  auth: { needs_setup: boolean; authenticated: boolean }
+  environments: Environment[]
+  nodes: RuntimeNode[]
+  sessions: ChatSession[]
+  tags: Tag[]
+  providers: Provider[]
+  skills: Skill[]
+  preferences: Preference[]
+  approvalRules: ApprovalRule[]
+  notifications: Notification[]
+  audit: AuditRecord[]
+  registry: RuntimeRegistry[]
+  tokens: AdmissionToken[]
+  events: Record<string, SessionEvent[]>
+  settings: HubSettings
+  optionsOverride?: Partial<SessionOptions>
+}
+
+export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSession {
+  return {
+    id: 's1',
+    title: '修复慢查询',
+    message: '帮我查慢查询',
+    environment: 'work',
+    agent: 'opencode',
+    model_provider: 'Anthropic',
+    model: 'claude-sonnet-4.5',
+    tag: 'foundry',
+    node: 'devbox',
+    agent_session_id: 'agent-s1',
+    bypass: false,
+    status: '在跑',
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_100,
+    ...overrides,
+  }
+}
+
+export function resourceFixture(id: number, name: string) {
+  return { id, name, address: '127.0.0.1:3306', mcp: true, mode: '只读', fd_sensitive: false, fd_session_grants: '', fd_kind: 'SQL', fd_username: '', fd_credential_ref: '' }
+}
+
+export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
+  return {
+    auth: { needs_setup: false, authenticated: true },
+    environments: [
+      { name: 'work', purpose: '日常环境', admission: '一次性令牌', resources: [resourceFixture(1, 'staging-mysql')], next_resource_id: 2, nodes: ['devbox'], agents: ['opencode'] },
+      { name: 'lab', purpose: '实验环境', admission: '一次性令牌', resources: [], next_resource_id: 1, nodes: [], agents: [] },
+    ],
+    nodes: [
+      { name: 'devbox', fingerprint: 'fp-devbox', environment: 'work', status: '在线', last_seen: 1_700_000_000, agents: [{ id: 'opencode', name: 'opencode', status: '能用' }], tags: ['linux'], current: '' },
+      { name: 'mac-mini', fingerprint: 'fp-mac', environment: 'lab', status: '离线', last_seen: 1_699_000_000, agents: [{ id: 'goose', name: 'goose', status: '起不来' }], tags: ['gpu'], current: '任务 #1' },
+    ],
+    sessions: [],
+    tags: [{ name: 'foundry', environments: ['work'], node_selector: 'linux', defaults: '技能 3 项' }],
+    providers: [{ name: 'Anthropic', endpoint: 'https://api.anthropic.com', default_model: 'claude-sonnet-4.5', models: ['claude-sonnet-4.5', 'claude-opus-4'], credential_hint: 'sk-…', has_credential: true }],
+    skills: [{ name: 'rust-review', body: '审 Rust' }],
+    preferences: [{ id: 1, tag: 'bun', text: '用 bun 不用 npm' }],
+    approvalRules: [{ id: 1, environment: 'work', action: 'write', condition: '', enabled: true }],
+    notifications: [{ id: 1, kind: '完成', title: '会话已启动', meta: 'm', read: false }],
+    audit: [{ id: 1, object: 's1', action: '会话创建', source: '页面', result: '成功', at: 1_700_000_000 }],
+    registry: [{ id: 'opencode', name: 'opencode', version: '1.0', authMethods: [] }],
+    tokens: [],
+    events: {},
+    settings: { default_environment: 'work', last_choices: { agent: '', provider: '', model: '', tag: '', node: '' } },
+    ...overrides,
+  }
+}
+
+export type CallRecord = { url: string; method: string; body: Record<string, unknown> }
+
+export type MockOptions = {
+  store?: HubStore
+  /** Return a Response to override a request, or undefined to use the default handler. */
+  intercept?: (url: URL, method: string, body: Record<string, unknown>) => Response | Promise<Response> | undefined | Promise<Response | undefined>
+}
+
+function pathOf(url: URL): string {
+  return url.pathname
+}
+
+export function installHub(options: MockOptions = {}): { store: HubStore; calls: CallRecord[] } {
+  const store = options.store ?? makeStore()
+  const calls: CallRecord[] = []
+  let nextToken = 10
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: NonNullable<Parameters<typeof fetch>[1]>) => {
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const url = new URL(rawUrl, 'http://localhost')
+    const method = init?.method ?? 'GET'
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+    calls.push({ url: `${url.pathname}${url.search}`, method, body })
+
+    const overridden = await options.intercept?.(url, method, body)
+    if (overridden) return overridden
+
+    const path = pathOf(url)
+    const parts = path.split('/').filter(Boolean).map(decodeURIComponent)
+
+    if (path === '/api/auth/state' && method === 'GET') return json(store.auth)
+    if (path === '/api/auth/login' || path === '/api/auth/renew') {
+      if (body.password !== 'right-password') return json({ error: '密码错误' }, 401)
+      store.auth.authenticated = true
+      return json({ ok: true })
+    }
+    if (path === '/api/auth/setup') {
+      store.auth = { needs_setup: false, authenticated: true }
+      return json({ ok: true })
+    }
+    if (path === '/api/auth/logout') {
+      store.auth.authenticated = false
+      return json({ ok: true })
+    }
+
+    if (path === '/api/nodes' && method === 'GET') return json(store.nodes)
+    if (path === '/api/nodes/tokens' && method === 'GET') return json(store.tokens)
+    if (path === '/api/nodes/tokens' && method === 'POST') {
+      const environment = String(body.environment ?? '')
+      const token: AdmissionToken = { id: nextToken++, token: `fd_ad_${nextToken}`, environment, revoked: false, used: false }
+      store.tokens = store.tokens.map((t) => (t.environment === environment ? { ...t, revoked: true } : t)).concat(token)
+      return json(token)
+    }
+    if (path === '/api/nodes/tokens/revoke' && method === 'POST') {
+      store.tokens = store.tokens.map((t) => (t.id === body.id ? { ...t, revoked: true } : t))
+      return json({ ok: true })
+    }
+    if (path === '/api/registry' && method === 'GET') return json(store.registry)
+    if (path === '/api/registry/scan') return json({ ok: true })
+    if (path === '/api/registry/bin') return json({ ok: true })
+    if (path === '/api/notifications' && method === 'GET') return json(store.notifications)
+    if (path === '/api/notifications/read-all') {
+      store.notifications = store.notifications.map((n) => ({ ...n, read: true }))
+      return json({ ok: true })
+    }
+    if (path === '/api/audit' && method === 'GET') return json(store.audit)
+
+    if (path === '/api/session-options') {
+      const preview = store.optionsOverride?.preview ?? {
+        environment: store.settings.default_environment || 'work',
+        node: 'devbox',
+        candidates: ['devbox'],
+        defaults: '',
+        can_submit: true,
+        reason: '',
+      }
+      return json({
+        agents: ['opencode'],
+        providers: store.providers,
+        tags: store.tags,
+        nodes: store.nodes,
+        default_environment: store.settings.default_environment,
+        last_choices: store.settings.last_choices,
+        preview,
+        ...store.optionsOverride,
+      })
+    }
+    if (path === '/api/sessions' && method === 'GET') return json(store.sessions)
+    if (path === '/api/sessions' && method === 'POST') {
+      const message = String(body.message ?? '')
+      const title = body.title ? String(body.title) : message.slice(0, 24)
+      const created = sessionFixture({
+        id: `s${store.sessions.length + 1}`,
+        title,
+        message,
+        agent: String(body.agent ?? '') || 'opencode',
+        model_provider: String(body.provider ?? ''),
+        model: String(body.model ?? ''),
+        tag: String(body.tag ?? ''),
+        environment: String(body.environment ?? 'work'),
+        node: String(body.node ?? '') || 'devbox',
+      })
+      const event: SessionEvent = { id: 1, session_id: created.id, kind: 'user', body: message, tool_name: '', tool_detail: '', diff: '', created_at: created.created_at }
+      store.events[created.id] = [event]
+      store.sessions = [created, ...store.sessions]
+      return json({ session: created, event })
+    }
+    if (path === '/api/sessions/resume' && method === 'POST') return json({ ok: true })
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'events') {
+      return json(store.events[parts[2]] ?? [])
+    }
+
+    if (path === '/api/environments' && method === 'GET') return json(store.environments)
+    if (path === '/api/environments' && method === 'POST') {
+      const env: Environment = { name: String(body.name), purpose: String(body.purpose ?? ''), admission: String(body.admission ?? '一次性令牌'), resources: [], next_resource_id: 1, nodes: [], agents: [] }
+      store.environments = [...store.environments, env]
+      return json(env)
+    }
+    if (parts[1] === 'environments' && parts.length === 3 && method === 'DELETE') {
+      store.environments = store.environments.filter((env) => env.name !== parts[2])
+      return json({ ok: true })
+    }
+    if (parts[1] === 'environments' && parts[3] === 'resources' && parts.length === 4 && method === 'POST') {
+      const env = store.environments.find((e) => e.name === parts[2])
+      const resource = { ...resourceFixture(env ? env.next_resource_id : 1, String(body.name)), ...body } as Environment['resources'][number]
+      if (env) {
+        env.resources = [...env.resources, resource]
+        env.next_resource_id += 1
+      }
+      return json(resource)
+    }
+    if (parts[1] === 'environments' && parts[3] === 'resources' && parts.length === 5 && method === 'DELETE') {
+      const env = store.environments.find((e) => e.name === parts[2])
+      if (env) env.resources = env.resources.filter((r) => r.id !== Number(parts[4]))
+      return json({ ok: true })
+    }
+
+    if (path === '/api/tags' && method === 'GET') return json(store.tags)
+    if (path === '/api/tags' && method === 'POST') {
+      store.tags = [...store.tags, body as unknown as Tag]
+      return json(body)
+    }
+    if (parts[1] === 'tags' && parts.length === 3 && method === 'PUT') {
+      store.tags = store.tags.map((t) => (t.name === parts[2] ? { ...body, name: parts[2] } as Tag : t))
+      return json({ ...body, name: parts[2] })
+    }
+    if (parts[1] === 'tags' && parts.length === 3 && method === 'DELETE') {
+      store.tags = store.tags.filter((t) => t.name !== parts[2])
+      return json({ ok: true })
+    }
+
+    if (path === '/api/providers' && method === 'GET') return json(store.providers)
+    if (path === '/api/providers' && method === 'POST') {
+      const row: Provider = {
+        name: String(body.name),
+        endpoint: String(body.endpoint ?? ''),
+        default_model: String(body.default_model ?? ''),
+        models: Array.isArray(body.models) ? body.models.map(String) : [],
+        credential_hint: body.credential ? 'sk-…' : '',
+        has_credential: Boolean(body.credential),
+      }
+      store.providers = [...store.providers, row]
+      return json(row)
+    }
+    if (parts[1] === 'providers' && parts.length === 3 && method === 'PUT') {
+      const prev = store.providers.find((p) => p.name === parts[2])
+      const updated: Provider = {
+        name: parts[2],
+        endpoint: String(body.endpoint ?? ''),
+        default_model: String(body.default_model ?? ''),
+        models: Array.isArray(body.models) ? body.models.map(String) : [],
+        credential_hint: prev?.credential_hint ?? '',
+        has_credential: prev?.has_credential ?? false,
+      }
+      if (body.credential) {
+        updated.has_credential = true
+        updated.credential_hint = 'sk-…'
+      }
+      store.providers = store.providers.map((p) => (p.name === parts[2] ? updated : p))
+      return json(updated)
+    }
+    if (parts[1] === 'providers' && parts.length === 3 && method === 'DELETE') {
+      store.providers = store.providers.filter((p) => p.name !== parts[2])
+      return json({ ok: true })
+    }
+
+    if (path === '/api/skills' && method === 'GET') return json(store.skills)
+    if (path === '/api/skills' && method === 'POST') {
+      store.skills = [...store.skills, body as unknown as Skill]
+      return json(body)
+    }
+    if (parts[1] === 'skills' && parts.length === 3 && method === 'PUT') {
+      store.skills = store.skills.map((s) => (s.name === parts[2] ? { ...body, name: parts[2] } as Skill : s))
+      return json({ ...body, name: parts[2] })
+    }
+    if (parts[1] === 'skills' && parts.length === 3 && method === 'DELETE') {
+      store.skills = store.skills.filter((s) => s.name !== parts[2])
+      return json({ ok: true })
+    }
+
+    if (path === '/api/preferences' && method === 'GET') return json(store.preferences)
+    if (path === '/api/preferences' && method === 'POST') {
+      const row: Preference = { id: store.preferences.length + 1, tag: String(body.tag ?? ''), text: String(body.text ?? '') }
+      store.preferences = [...store.preferences, row]
+      return json(row)
+    }
+    if (parts[1] === 'preferences' && parts.length === 3 && method === 'PUT') {
+      store.preferences = store.preferences.map((p) => (p.id === Number(parts[2]) ? { ...p, tag: String(body.tag ?? ''), text: String(body.text ?? '') } : p))
+      return json(body)
+    }
+    if (parts[1] === 'preferences' && parts.length === 3 && method === 'DELETE') {
+      store.preferences = store.preferences.filter((p) => p.id !== Number(parts[2]))
+      return json({ ok: true })
+    }
+
+    if (path === '/api/approval-rules' && method === 'GET') return json(store.approvalRules)
+    if (path === '/api/settings' && method === 'GET') return json(store.settings)
+    if (path === '/api/settings' && method === 'PUT') {
+      store.settings = { ...store.settings, default_environment: String(body.default_environment ?? '') }
+      return json(store.settings)
+    }
+    return json({ error: `unhandled ${method} ${path}` }, 500)
+  }))
+  return { store, calls }
+}
+
+export async function mountApp(): Promise<VueWrapper> {
+  const wrapper = mount(App, { attachTo: document.body })
   await flushPromises()
   return wrapper
 }
 
-/// Position passed to contextmenu events that no test asserts on; one shared
-/// value keeps the tests from repeating magic coordinates.
-export const contextMenuAt = { clientX: 104, clientY: 214 }
-
-/// Opens the token renewal dialog from the settings page.
-export async function openRenewDialog(wrapper: VueWrapper): Promise<void> {
-  await wrapper.get('[data-test="rail-more"]').trigger('click')
-  await wrapper.get('[data-test="more-settings"]').trigger('click')
-  await wrapper.get('[data-test="renew-open"]').trigger('click')
+export async function clickTest(wrapper: VueWrapper, selector: string): Promise<void> {
+  await wrapper.get(selector).trigger('click')
+  await flushPromises()
 }
 
-export type ProjectStats = {
-  running: number
-  pending_decision: number
-  pending_acceptance: number
-  recent_failed: number
-}
-
-/// The stats block the Hub always returns with the project overview.
-export function projectStats(overrides: Partial<ProjectStats> = {}): ProjectStats {
-  return { running: 0, pending_decision: 0, pending_acceptance: 0, recent_failed: 0, ...overrides }
-}
-
-export const sampleTask = {
-  id: '#42',
-  project: 'Foundry Core',
-  title: '迁移脚本 schema 冲突',
-  status: '失败',
-  meta: '残留 worktree',
-  why: '残留 worktree 导致旧 schema',
-  fd_step: '步骤3 开发',
-  fd_review: '第1轮',
-  fd_bugs: '1（🔴 迁移幂等）',
-  fd_report: '.mdflow/milestones/v0.1.7-reports/round1/step4b-code-review.md',
-  fd_git_ref: '77b78ad',
-  fd_events: '审批 · 等待决定',
-}
-
-/// One project overview response: a single project and task unless overridden.
-export function projectOverview(overrides: Record<string, unknown> = {}): unknown {
-  return {
-    projects: [{ name: 'Foundry Core', environment: '主环境', archived: false }],
-    stats: projectStats(),
-    tasks: [sampleTask],
-    ...overrides,
-  }
+export function resetDom(): void {
+  document.body.innerHTML = ''
+  document.documentElement.dataset.theme = ''
 }

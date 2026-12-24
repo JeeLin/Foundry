@@ -158,6 +158,8 @@ pub struct SessionResumeRequest {
     pub session_id: String,
     pub fd_node: String,
     pub fd_agent: String,
+    #[serde(default)]
+    pub fd_message: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1114,6 +1116,7 @@ impl RuntimeState {
         let payload = serde_json::json!({
             "session_id": request.session_id,
             "agent": request.fd_agent,
+            "fd_message": request.fd_message,
         });
         enqueue_command(
             &mut tx,
@@ -1437,6 +1440,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 fd_node: "nope".to_string(),
                 fd_agent: "opencode".to_string(),
+                fd_message: String::new(),
             })
             .await;
         assert_eq!(
@@ -1553,6 +1557,7 @@ mod tests {
                 session_id: session_id.to_string(),
                 fd_node: "devbox".to_string(),
                 fd_agent: "opencode".to_string(),
+                fd_message: "继续".to_string(),
             })
             .await
             .unwrap();
@@ -2067,6 +2072,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 fd_node: "devbox".to_string(),
                 fd_agent: "opencode".to_string(),
+                fd_message: "继续".to_string(),
             })
             .await
             .is_ok());

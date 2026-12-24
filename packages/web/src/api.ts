@@ -1,12 +1,8 @@
-import { ADMISSION_ONE_TIME } from './model'
-
 export type ApiError = { status: number; message: string }
 
 async function apiError(response: Response): Promise<ApiError> {
-  let message = ''
-  // Read the body once: after response.json() consumes it, text() can only
-  // fail, so a plain-text error would degrade to a bare status code.
   const text = await response.text().catch(() => '')
+  let message = ''
   try {
     const body: unknown = JSON.parse(text)
     if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') {
@@ -27,61 +23,106 @@ export type Resource = {
   address: string
   mcp: boolean
   mode: string
-  fd_sensitive?: boolean
-  fd_task_grants?: string
-  fd_kind?: string
-  fd_username?: string
-  fd_credential_ref?: string
+  fd_sensitive: boolean
+  fd_session_grants: string
+  fd_kind: string
+  fd_username: string
+  fd_credential_ref: string
 }
-export type ConfigItem = { name: string; value: string; secret: boolean }
-export type AgentConfig = { providers: ConfigItem[]; skills: ConfigItem[]; rules: ConfigItem[]; context: ConfigItem[] }
 export type Environment = {
   name: string
   purpose: string
   admission: string
   resources: Resource[]
-  config: AgentConfig
-  config_version: number
-  sync_status: string
-  synced_at: number
   next_resource_id: number
   nodes: string[]
   agents: string[]
 }
-export type Project = { name: string; environment: string; archived: boolean }
-export type ProjectTask = {
+export type RuntimeAgent = { id: string; name: string; status: string; fd_node?: string; fd_reason?: string | null }
+export type RuntimeNode = {
+  name: string
+  fingerprint: string
+  environment: string
+  status: string
+  last_seen: number
+  agents: RuntimeAgent[]
+  tags: string[]
+  current: string
+}
+export type ChatSession = {
   id: string
   title: string
+  message: string
+  environment: string
+  agent: string
+  model_provider: string
+  model: string
+  tag: string
+  node: string
+  agent_session_id: string
+  bypass: boolean
   status: string
-  meta: string
-  why: string
-  fd_acceptance?: string
-  fd_step?: string
-  fd_review?: string
-  fd_bugs?: string
-  fd_report?: string
-  fd_git_ref?: string
-  fd_events?: string
-  project?: string
+  created_at: number
+  updated_at: number
 }
-export type ProjectOverview = {
-  projects: Project[]
-  stats: { running: number; pending_decision: number; pending_acceptance: number; recent_failed: number }
-  tasks: ProjectTask[]
+export type SessionEvent = {
+  id: number
+  session_id: string
+  kind: string
+  body: string
+  tool_name: string
+  tool_detail: string
+  diff: string
+  created_at: number
 }
-export type RuntimeAgent = { id?: string; name: string; status: string; fd_node?: string; fd_reason?: string }
-export type RuntimeNode = { name: string; status: string; agents: RuntimeAgent[]; environment?: string }
-export type RuntimeSession = { id: string; title: string; cwd: string; fd_node?: string; fd_agent?: string; fd_updated_at?: number }
+export type CreatedSession = { session: ChatSession; event: SessionEvent }
+export type SessionInput = { agent: string; provider: string; model: string; tag: string; node: string; environment: string }
+export type SessionPlan = {
+  environment: string
+  node: string
+  candidates: string[]
+  defaults: string
+  can_submit: boolean
+  reason: string
+}
+export type Provider = { name: string; endpoint: string; default_model: string; models: string[]; credential_hint: string; has_credential: boolean }
+export type Tag = { name: string; environments: string[]; node_selector: string; defaults: string }
+export type Skill = { name: string; body: string }
+export type Preference = { id: number; tag: string; text: string }
+export type ApprovalRule = { id: number; environment: string; action: string; condition: string; enabled: boolean }
+export type LastSessionChoices = { agent: string; provider: string; model: string; tag: string; node: string }
+export type HubSettings = { default_environment: string; last_choices: LastSessionChoices }
+export type SessionOptions = {
+  agents: string[]
+  providers: Provider[]
+  tags: Tag[]
+  nodes: RuntimeNode[]
+  default_environment: string
+  last_choices: LastSessionChoices
+  preview: SessionPlan
+}
+export type SessionCreateRequest = {
+  title?: string
+  node: string
+  agent: string
+  message: string
+  provider: string
+  model: string
+  tag: string
+  bypass: boolean
+  environment: string
+}
 export type RuntimeRegistry = { id: string; name: string; version: string; license?: string; distribution?: string; authMethods: string[] }
 export type Notification = { id: number; kind: string; title: string; meta: string; read: boolean; taskId?: string; context?: Record<string, string> }
 export type AuditRecord = { id: number; object: string; action: string; source: string; result: string; at: number }
 
 const apiPaths = {
-  projects: '/api/projects',
   environments: '/api/environments',
   sessions: '/api/sessions',
+  sessionOptions: '/api/session-options',
   registry: '/api/registry',
   nodeTokens: '/api/nodes/tokens',
+  settings: '/api/settings',
 } as const
 
 function malformed(field: string): ApiError {
@@ -89,34 +130,8 @@ function malformed(field: string): ApiError {
 }
 
 function runtimeArray<T>(value: unknown, field: string): T[] {
-  // An absent field can come from an older Hub and reads as empty; a present
-  // field of the wrong shape is a bug and must not silently become [].
-  if (value === undefined || value === null) return []
   if (!Array.isArray(value)) throw malformed(field)
   return value as T[]
-}
-
-function runtimeStats(value: unknown): ProjectOverview['stats'] {
-  if (value !== undefined && value !== null && typeof value !== 'object') throw malformed('stats')
-  const stats = (value && typeof value === 'object' ? value : {}) as Partial<ProjectOverview['stats']>
-  return {
-    running: typeof stats.running === 'number' ? stats.running : 0,
-    pending_decision: typeof stats.pending_decision === 'number' ? stats.pending_decision : 0,
-    pending_acceptance: typeof stats.pending_acceptance === 'number' ? stats.pending_acceptance : 0,
-    recent_failed: typeof stats.recent_failed === 'number' ? stats.recent_failed : 0,
-  }
-}
-
-/// The runtime payload is the only place where untyped JSON becomes app state;
-/// normalize it here so consumers can trust the types instead of re-checking
-/// every field themselves.
-function runtimeProjects(value: unknown): ProjectOverview {
-  const overview = (value && typeof value === 'object' ? value : {}) as Partial<ProjectOverview>
-  return {
-    projects: runtimeArray<Project>(overview.projects, 'projects'),
-    stats: runtimeStats(overview.stats),
-    tasks: runtimeArray<ProjectTask>(overview.tasks, 'tasks'),
-  }
 }
 
 type FetchOptions = NonNullable<Parameters<typeof fetch>[1]>
@@ -132,20 +147,16 @@ async function request<T>(path: string, init?: FetchOptions): Promise<T> {
   return await response.json() as T
 }
 
-function jsonBody<T>(method: 'POST' | 'PUT', path: string, body: unknown): Promise<T> {
+function jsonBody<T>(method: 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
   return request<T>(path, {
     method,
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify(body ?? {}),
   })
 }
 
 function segment(value: string): string {
   return encodeURIComponent(value)
-}
-
-async function requestVoid(path: string, init?: FetchOptions): Promise<void> {
-  await send(path, init)
 }
 
 export function getAuthState(): Promise<AuthState> {
@@ -159,19 +170,22 @@ export function postAuth(path: AuthPath, password: string, confirm = ''): Promis
 }
 
 export function logout(): Promise<void> {
-  return requestVoid('/api/auth/logout', { method: 'POST' })
+  return send('/api/auth/logout', { method: 'POST' }).then(() => undefined)
 }
 
-export async function loadRuntimeData(): Promise<{
+export type RuntimeData = {
   nodes: RuntimeNode[]
-  sessions: RuntimeSession[]
+  sessions: ChatSession[]
   registry: RuntimeRegistry[]
   tokens: AdmissionToken[]
   notifications: Notification[]
   audit: AuditRecord[]
   environments: Environment[]
-  projects: ProjectOverview
-}> {
+  sessionOptions: SessionOptions
+  settings: HubSettings
+}
+
+export async function loadRuntimeData(): Promise<RuntimeData> {
   const paths = [
     '/api/nodes',
     apiPaths.sessions,
@@ -180,116 +194,142 @@ export async function loadRuntimeData(): Promise<{
     '/api/notifications',
     '/api/audit',
     apiPaths.environments,
-    apiPaths.projects,
+    apiPaths.sessionOptions,
+    apiPaths.settings,
   ]
+  const results = await Promise.allSettled(paths.map((path) => request<unknown>(path)))
   const failures: string[] = []
-  const results = await Promise.all(paths.map(async (url) => {
-    try {
-      const response = await send(url)
-      const body = await response.json() as unknown
-      // An empty JSON body (Hub answer "null") is a failure of that endpoint,
-      // not data: report which one so the user can tell them apart.
-      if (body === null) {
-        failures.push(`${url}: 响应为空`)
-        return null
-      }
-      return body
-    } catch (error) {
-      const failure = error as Partial<ApiError>
-      failures.push(
-        typeof failure.status === 'number'
-          ? `${url} ${failure.status}: ${failure.message ?? ''}`
-          : `${url}: ${error instanceof SyntaxError ? '响应不是 JSON' : failure.message ?? '请求失败'}`,
-      )
-      return null
-    }
-  }))
-  const [nodes, sessions, registry, tokens, notifications, audit, environments, projects] = results
+  results.forEach((result, index) => {
+    if (result.status === 'rejected') failures.push(`${paths[index]}（${(result.reason as Partial<ApiError> | undefined)?.message ?? ''}）`)
+  })
   if (failures.length > 0) {
-    throw { status: 0, message: `无法读取运行时数据（${failures.join('；')}）` } satisfies ApiError
+    const rejected = results.find((result) => result.status === 'rejected') as PromiseRejectedResult | undefined
+    const wrapped = new Error(`无法读取运行时数据（${failures.join('、')}）`) as Error & { status?: number }
+    if (rejected && typeof rejected.reason === 'object' && rejected.reason !== null && 'status' in rejected.reason && typeof (rejected.reason as { status: unknown }).status === 'number') {
+      wrapped.status = (rejected.reason as { status: number }).status
+    }
+    throw wrapped
   }
+  const values = results.map((result) => (result as PromiseFulfilledResult<unknown>).value)
   return {
-    nodes: runtimeArray<RuntimeNode>(nodes, 'nodes'),
-    sessions: runtimeArray<RuntimeSession>(sessions, 'sessions'),
-    registry: runtimeArray<RuntimeRegistry>(registry, 'registry'),
-    tokens: runtimeArray<AdmissionToken>(tokens, 'tokens'),
-    notifications: runtimeArray<Notification>(notifications, 'notifications'),
-    audit: runtimeArray<AuditRecord>(audit, 'audit'),
-    environments: runtimeArray<Environment>(environments, 'environments'),
-    projects: runtimeProjects(projects),
+    nodes: runtimeArray<RuntimeNode>(values[0], 'nodes'),
+    sessions: runtimeArray<ChatSession>(values[1], 'sessions'),
+    registry: runtimeArray<RuntimeRegistry>(values[2], 'registry'),
+    tokens: runtimeArray<AdmissionToken>(values[3], 'tokens'),
+    notifications: runtimeArray<Notification>(values[4], 'notifications'),
+    audit: runtimeArray<AuditRecord>(values[5], 'audit'),
+    environments: runtimeArray<Environment>(values[6], 'environments'),
+    sessionOptions: values[7] as SessionOptions,
+    settings: values[8] as HubSettings,
   }
 }
 
-export function createProject(name: string, environment: string): Promise<Project> {
-  return jsonBody('POST', apiPaths.projects, { name, environment })
+export function getSessionOptions(input: Partial<SessionInput> = {}): Promise<SessionOptions> {
+  const query = new URLSearchParams()
+  for (const key of ['agent', 'provider', 'model', 'tag', 'node', 'environment'] as const) {
+    const value = input[key]
+    if (value && !(key === 'node' && value === '自动')) query.set(key, value)
+  }
+  const suffix = query.toString()
+  return request<SessionOptions>(`${apiPaths.sessionOptions}${suffix ? `?${suffix}` : ''}`)
 }
 
-export function deleteProject(name: string): Promise<unknown> {
-  return request(`${apiPaths.projects}/${segment(name)}`, { method: 'DELETE' })
+export function createSession(body: SessionCreateRequest): Promise<CreatedSession> {
+  return jsonBody('POST', apiPaths.sessions, body)
 }
 
-export function deleteEnvironment(name: string): Promise<unknown> {
-  return request(`${apiPaths.environments}/${segment(name)}`, { method: 'DELETE' })
+export function sessionEvents(id: string): Promise<SessionEvent[]> {
+  return request<SessionEvent[]>(`${apiPaths.sessions}/${segment(id)}/events`)
 }
 
-export function archiveProject(name: string): Promise<unknown> {
-  return jsonBody('PUT', `${apiPaths.projects}/${segment(name)}/archive`, { archived: true })
+export function resumeSession(sessionId: string, node: string, agent: string, message = ''): Promise<unknown> {
+  return jsonBody('POST', `${apiPaths.sessions}/resume`, { session_id: sessionId, fd_node: node, fd_agent: agent, fd_message: message })
 }
 
-export function renameProject(name: string, next: string): Promise<Project> {
-  return jsonBody('PUT', `${apiPaths.projects}/${segment(name)}`, { name: next })
+export function listSessions(): Promise<ChatSession[]> {
+  return request<ChatSession[]>(apiPaths.sessions)
 }
 
-export function decideTask(project: string, taskId: string, decision: string, reason: string): Promise<unknown> {
-  return jsonBody('POST', `${apiPaths.projects}/${segment(project)}/tasks/${segment(taskId)}/decision`, { decision, reason })
+export function listTags(): Promise<Tag[]> {
+  return request<Tag[]>('/api/tags')
 }
 
-export function createEnvironment(name: string, purpose = '', admission = ADMISSION_ONE_TIME): Promise<Environment> {
+export function saveTag(tag: Tag, previous?: string): Promise<Tag> {
+  return previous
+    ? jsonBody('PUT', `/api/tags/${segment(previous)}`, tag)
+    : jsonBody('POST', '/api/tags', tag)
+}
+
+export function deleteTag(name: string): Promise<unknown> {
+  return jsonBody('DELETE', `/api/tags/${segment(name)}`)
+}
+
+export function listProviders(): Promise<Provider[]> {
+  return request<Provider[]>('/api/providers')
+}
+
+export function saveProvider(provider: Omit<Provider, 'has_credential' | 'credential_hint'> & { credential?: string }, previous?: string): Promise<Provider> {
+  return previous
+    ? jsonBody('PUT', `/api/providers/${segment(previous)}`, provider)
+    : jsonBody('POST', '/api/providers', provider)
+}
+
+export function deleteProvider(name: string): Promise<unknown> {
+  return jsonBody('DELETE', `/api/providers/${segment(name)}`)
+}
+
+export function listSkills(): Promise<Skill[]> {
+  return request<Skill[]>('/api/skills')
+}
+
+export function saveSkill(skill: Skill, previous?: string): Promise<Skill> {
+  return previous
+    ? jsonBody('PUT', `/api/skills/${segment(previous)}`, skill)
+    : jsonBody('POST', '/api/skills', skill)
+}
+
+export function deleteSkill(name: string): Promise<unknown> {
+  return jsonBody('DELETE', `/api/skills/${segment(name)}`)
+}
+
+export function listPreferences(): Promise<Preference[]> {
+  return request<Preference[]>('/api/preferences')
+}
+
+export function savePreference(preference: { tag: string; text: string }, id?: number): Promise<Preference> {
+  return id ? jsonBody('PUT', `/api/preferences/${id}`, preference) : jsonBody('POST', '/api/preferences', preference)
+}
+
+export function deletePreference(id: number): Promise<unknown> {
+  return jsonBody('DELETE', `/api/preferences/${id}`)
+}
+
+export function listApprovalRules(): Promise<ApprovalRule[]> {
+  return request<ApprovalRule[]>('/api/approval-rules')
+}
+
+export function createEnvironment(name: string, purpose: string, admission = '一次性令牌'): Promise<Environment> {
   return jsonBody('POST', apiPaths.environments, { name, purpose, admission })
 }
 
-export function copyEnvironment(source: string, name: string): Promise<Environment> {
-  return jsonBody('POST', `${apiPaths.environments}/${segment(source)}/copy`, { name })
+export function deleteEnvironment(name: string): Promise<unknown> {
+  return jsonBody('DELETE', `${apiPaths.environments}/${segment(name)}`)
 }
 
-export function syncEnvironment(name: string): Promise<Environment> {
-  return request(`${apiPaths.environments}/${segment(name)}/sync`, { method: 'POST' })
-}
-
-export function copyEnvironmentConfig(name: string, source: string): Promise<Environment> {
-  return jsonBody('POST', `${apiPaths.environments}/${segment(name)}/copy-config`, { source })
-}
-
-export function updateEnvironmentConfig(name: string, config: AgentConfig): Promise<Environment> {
-  return jsonBody('PUT', `${apiPaths.environments}/${segment(name)}/agent-config`, config)
-}
-
-export function addResource(environment: string, payload: unknown): Promise<Resource> {
-  return jsonBody('POST', `${apiPaths.environments}/${segment(environment)}/resources`, payload)
-}
-
-export function updateResource(environment: string, id: number, payload: unknown): Promise<Resource> {
-  return jsonBody('PUT', `${apiPaths.environments}/${segment(environment)}/resources/${id}`, payload)
+export function addResource(environment: string, resource: Omit<Resource, 'id' | 'fd_session_grants'>): Promise<Resource> {
+  return jsonBody('POST', `${apiPaths.environments}/${segment(environment)}/resources`, resource)
 }
 
 export function removeResource(environment: string, id: number): Promise<unknown> {
-  return request(`${apiPaths.environments}/${segment(environment)}/resources/${id}`, { method: 'DELETE' })
+  return jsonBody('DELETE', `${apiPaths.environments}/${segment(environment)}/resources/${id}`)
 }
 
-export function createTask(project: string, title: string, meta: string, acceptance: string): Promise<ProjectTask> {
-  return jsonBody('POST', `${apiPaths.projects}/${segment(project)}/tasks`, { title, meta, acceptance })
-}
-
-export function taskAction(project: string, taskId: string, action: string, values: { node?: string; meta?: string; acceptance?: string } = {}): Promise<ProjectTask> {
-  return jsonBody('POST', `${apiPaths.projects}/${segment(project)}/tasks/${segment(taskId)}/action`, { action, ...values })
-}
-
-export function grantResource(environment: string, id: number, taskId: string): Promise<Resource> {
-  return jsonBody('POST', `${apiPaths.environments}/${segment(environment)}/resources/${id}/grant`, { task_id: taskId })
-}
-
-export function resourceAccess(environment: string, id: number, taskId: string): Promise<{ allowed: boolean }> {
-  return request(`${apiPaths.environments}/${segment(environment)}/resources/${id}/access?task=${segment(taskId)}`)
+export function updateSettings(defaultEnvironment: string): Promise<HubSettings> {
+  return request<HubSettings>(apiPaths.settings, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ default_environment: defaultEnvironment }),
+  })
 }
 
 export function createToken(environment: string): Promise<AdmissionToken> {
@@ -301,21 +341,13 @@ export function revokeToken(id: number): Promise<unknown> {
 }
 
 export function requestRegistryScan(): Promise<unknown> {
-  return request(`${apiPaths.registry}/scan`, { method: 'POST' })
+  return jsonBody('POST', `${apiPaths.registry}/scan`)
 }
 
 export function addRegistryBin(bin: string): Promise<unknown> {
   return jsonBody('POST', `${apiPaths.registry}/bin`, { bin })
 }
 
-export function createSession(title: string, nodeName: string, agent: string): Promise<unknown> {
-  return jsonBody('POST', apiPaths.sessions, { title, node_name: nodeName, agent })
-}
-
-export function resumeSession(sessionId: string, fdNode: string, fdAgent: string): Promise<unknown> {
-  return jsonBody('POST', `${apiPaths.sessions}/resume`, { session_id: sessionId, fd_node: fdNode, fd_agent: fdAgent })
-}
-
 export function readAllNotifications(): Promise<unknown> {
-  return request('/api/notifications/read-all', { method: 'POST' })
+  return jsonBody('POST', '/api/notifications/read-all')
 }

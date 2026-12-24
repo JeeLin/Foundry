@@ -1,0 +1,231 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
+import { clickTest, installHub, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
+
+describe('chat landing and rail', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    vi.restoreAllMocks()
+  })
+  afterEach(() => {
+    resetDom()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('renders last choices as defaults and updates preview text on selection', async () => {
+    const store = makeStore()
+    store.settings.last_choices = { agent: 'opencode', provider: 'Anthropic', model: 'claude-opus-4', tag: 'foundry', node: 'devbox' }
+    store.optionsOverride = { preview: { environment: 'work', node: 'devbox', candidates: ['devbox'], defaults: '技能 3 项', can_submit: true, reason: '' } }
+    installHub({ store })
+    const wrapper = await mountApp()
+
+    expect(wrapper.get('h1').text()).toBe('要做什么？')
+    expect(wrapper.get('[data-test="sel-agent-btn"]').text()).toContain('opencode')
+    expect(wrapper.get('[data-test="sel-model-btn"]').text()).toContain('claude-opus-4')
+    expect(wrapper.get('[data-test="sel-tag-btn"]').text()).toContain('foundry')
+    expect(wrapper.get('[data-test="sel-node-btn"]').text()).toContain('devbox')
+    expect(wrapper.get('[data-test="preview"]').text()).toContain('work')
+    expect(wrapper.get('[data-test="preview"]').text()).toContain('devbox（work）')
+    expect(wrapper.get('[data-test="preview"]').text()).toContain('技能 3 项')
+
+    // open agent menu, then toggle closed via trigger, then open and pick
+    await clickTest(wrapper, '[data-test="sel-agent-btn"]')
+    expect(wrapper.get('[data-sel="agent"]').classes()).toContain('open')
+    await clickTest(wrapper, '[data-test="sel-agent-btn"]')
+    expect(wrapper.get('[data-sel="agent"]').classes()).not.toContain('open')
+
+    await clickTest(wrapper, '[data-test="sel-agent-btn"]')
+    await clickTest(wrapper, '[data-test="opt-agent-opencode"]')
+    expect(wrapper.get('[data-sel="agent"]').classes()).not.toContain('open')
+
+    // document click outside .sel closes menus
+    await clickTest(wrapper, '[data-test="sel-model-btn"]')
+    document.body.click()
+    await flushPromises()
+    expect(wrapper.get('[data-sel="model"]').classes()).not.toContain('open')
+
+    // model choice and agent default
+    await clickTest(wrapper, '[data-test="sel-model-btn"]')
+    await clickTest(wrapper, '[data-test="opt-model-Anthropic-claude-sonnet-4.5"]')
+    expect(wrapper.get('[data-test="sel-model-btn"]').text()).toContain('claude-sonnet-4.5（Anthropic）')
+    await clickTest(wrapper, '[data-test="sel-model-btn"]')
+    await clickTest(wrapper, '[data-test="opt-model-default"]')
+    expect(wrapper.get('[data-test="sel-model-btn"]').text()).toContain('agent 默认')
+
+    // tag: clear to none, then reselect
+    await clickTest(wrapper, '[data-test="sel-tag-btn"]')
+    await clickTest(wrapper, '[data-test="opt-tag-"]')
+    expect(wrapper.get('[data-test="sel-tag-btn"]').text()).toContain('未选')
+
+    // node auto
+    await clickTest(wrapper, '[data-test="sel-node-btn"]')
+    await clickTest(wrapper, '[data-test="opt-node-auto"]')
+    expect(wrapper.get('[data-test="preview"]').text()).toContain('自动（devbox）')
+
+    wrapper.unmount()
+  })
+
+  it('shows rejection state and blocks send until plan is submittable', async () => {
+    const store = makeStore()
+    store.optionsOverride = { preview: { environment: 'work', node: '', candidates: [], defaults: '', can_submit: false, reason: '标签 gpu 对应多个环境（work,lab），请选择落点环境' } }
+    installHub({ store })
+    const wrapper = await mountApp()
+
+    expect(wrapper.get('[data-test="preview"]').text()).toContain('无法提交：标签 gpu 对应多个环境')
+    expect(wrapper.get('[data-test="send-prompt"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-test="prompt-input"]').setValue('修复集群')
+    await wrapper.get('[data-test="prompt-input"]').trigger('keydown', { key: 'Enter', shiftKey: false })
+    await flushPromises()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('标签 gpu')
+
+    // clicking disabled send button still calls handler? HTML disabled blocks click; invoke via removing attr is not needed since keyboard tested.
+    wrapper.unmount()
+  })
+
+  it('sends prompt, derives title, switches to conversation and remembers choices', async () => {
+    const { store, calls } = installHub()
+    const wrapper = await mountApp()
+
+    // empty prompt toast
+    await clickTest(wrapper, '[data-test="send-prompt"]')
+    // disabled button blocks native click; test via Enter key with empty prompt
+    await wrapper.get('[data-test="prompt-input"]').trigger('keydown', { key: 'Enter' })
+    expect(wrapper.get('[data-test="toast"]').text()).toBe('先写要做的事')
+
+    // force rejection branch when send button disabled: invoke through keyboard after plan flip
+    await wrapper.get('[data-test="prompt-input"]').setValue('把 Foundry 的 session/prompt 通道做出来并跑完全部门禁测试')
+    await wrapper.get('[data-test="prompt-input"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+    const createCall = calls.find((c) => c.method === 'POST' && c.url === '/api/sessions')
+    expect(createCall?.body.message).toContain('session/prompt')
+    expect(String(createCall?.body.title).endsWith('…')).toBe(true)
+    expect(store.sessions[0].environment).toBe('work')
+    expect(wrapper.get('[data-test="events"]').text()).toContain('把 Foundry 的 session/prompt 通道')
+    expect(wrapper.get('[data-test="rail-session-s1"]').text()).toContain('把 Foundry')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已创建会话 · 落到 work')
+
+    // picking tag updates last_choices in create payload
+    wrapper.unmount()
+  })
+
+  it('shows toast on create failure and keeps chat open', async () => {
+    installHub({
+      intercept: (url, method) => {
+        if (url.pathname === '/api/sessions' && method === 'POST') return new Response(JSON.stringify({ error: '环境不在标签范围内' }), { status: 400, headers: { 'content-type': 'application/json' } })
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await wrapper.get('[data-test="prompt-input"]').setValue('测试创建失败')
+    await wrapper.get('[data-test="prompt-input"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('操作失败：环境不在标签范围内')
+    wrapper.unmount()
+  })
+
+  it('navigates from rail to pages and lists sessions with status dots', async () => {
+    const store = makeStore()
+    store.sessions = [
+      sessionFixture({ id: 'r', title: '在跑任务', status: '在跑' }),
+      sessionFixture({ id: 'p', title: '待决定', status: '等你决定' }),
+      sessionFixture({ id: 'f', title: '失败项', status: '失败' }),
+      sessionFixture({ id: 'd', title: '已完成', status: '完成' }),
+      sessionFixture({ id: 'x', title: '未知状态', status: '新建' }),
+    ]
+    installHub({ store })
+    const wrapper = await mountApp()
+
+    expect(wrapper.get('[data-test="inbox-count"]').text()).toBe('2')
+    for (const id of ['r', 'p', 'f', 'd', 'x']) {
+      expect(wrapper.find(`[data-test="rail-session-${id}"] .dot`).exists()).toBe(true)
+    }
+
+    await clickTest(wrapper, '[data-test="rail-tags"]')
+    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+    expect(wrapper.get('[data-scene="tags"]').classes()).toContain('is-active')
+    await clickTest(wrapper, '[data-test="rail-environments"]')
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-nodes"]')
+    expect(wrapper.find('[data-test="view-nodes"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-providers"]')
+    expect(wrapper.find('[data-test="view-providers"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-skills"]')
+    expect(wrapper.find('[data-test="view-skills"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    expect(wrapper.find('[data-test="view-resources"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-audit"]')
+    expect(wrapper.find('[data-test="view-audit"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-settings"]')
+    expect(wrapper.find('[data-test="view-settings"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-inbox"]')
+    expect(wrapper.find('[data-test="view-inbox"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-new-chat"]')
+    expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('supports command palette, chord shortcuts and Escape closing overlays', async () => {
+    installHub({ store: makeStore({ sessions: [sessionFixture()] }) })
+    const wrapper = await mountApp()
+
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(true)
+    await wrapper.get('[data-test="command-input"]').setValue('不存在的页面')
+    await flushPromises()
+    expect(wrapper.get('[data-test="command-empty"]').text()).toBe('没有匹配项')
+
+    await wrapper.get('[data-test="command-input"]').setValue('会话')
+    await flushPromises()
+    await clickTest(wrapper, '[data-test="command-session-s1"]')
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+
+    // Ctrl+K via window
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(false)
+
+    // chord navigation on document body
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-inbox"]').exists()).toBe(true)
+
+    // chord timeout then incomplete chord
+    vi.useFakeTimers()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
+    vi.advanceTimersByTime(1300)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', bubbles: true }))
+    vi.useRealTimers()
+    await flushPromises()
+    // 't' after cleared chord does nothing
+    expect(wrapper.find('[data-test="view-inbox"]').exists()).toBe(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+
+    // unknown chord, modifier keys, typing inside input ignored
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
+    input.remove()
+    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})

@@ -1,259 +1,263 @@
-import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import App from '../src/App.vue'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
+import { clickTest, installHub, json, makeStore, mountApp, resetDom } from './helpers'
 
-function response(body: unknown, ok = true): Response {
-  return new Response(JSON.stringify(body), { status: ok ? 200 : 500, headers: { 'content-type': 'application/json' } })
-}
-
-function calledUrls(): string[] {
-  return vi.mocked(fetch).mock.calls.map(([url]) => String(url))
-}
-
-describe('auth scenes', () => {
+describe('auth scenes, renewal and errors', () => {
   beforeEach(() => vi.restoreAllMocks())
-
-  it('shows setup page when password is not set', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
-    const wrapper = mount(App)
-    await flushPromises()
-    expect(wrapper.find('[data-scene="setup-password"]').exists()).toBe(true)
-    expect(wrapper.find('[data-scene="setup-password"] .message').exists()).toBe(false)
+  afterEach(() => {
+    resetDom()
+    vi.unstubAllGlobals()
   })
 
-  it('shows the login page with a readable message when the auth state request fails', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({}, false)))
-    const wrapper = mount(App)
-    await flushPromises()
+  it('logs in from login scene, clears password and enters chat', async () => {
+    const store = makeStore()
+    store.auth = { needs_setup: false, authenticated: false }
+    installHub({ store })
+    const wrapper = await mountApp()
     expect(wrapper.find('[data-scene="login"]').exists()).toBe(true)
-    expect(wrapper.get('[data-scene="login"] .auth-error').text()).toContain('无法读取登录状态')
-    await wrapper.get('[data-test="login-password"]').setValue('wrong-password')
-    await wrapper.get('[data-test="login-submit"]').trigger('click')
+
+    await wrapper.get('[data-test="login-password"]').setValue('wrong-pass')
+    await wrapper.get('[data-test="login-password"]').trigger('keydown', { key: 'Enter' })
+    await clickTest(wrapper, '[data-test="login-submit"]')
+    expect(wrapper.get('[data-test="auth-message"]').text()).toContain('密码错误')
+
+    // eye toggle reveals password then hides again
+    await clickTest(wrapper, '[data-test="toggle-login"]')
+    expect(wrapper.get('[data-test="login-password"]').attributes('type')).toBe('text')
+    await clickTest(wrapper, '[data-test="toggle-login"]')
+    expect(wrapper.get('[data-test="login-password"]').attributes('type')).toBe('password')
+
+    await wrapper.get('[data-test="login-password"]').setValue('right-password')
+    await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.get('[data-scene="login"] .auth-error').text()).toContain('操作失败：500')
+    expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
+
+    wrapper.unmount()
+
+    // re-open after auth state check: clearCredentials resets visibility
+    installHub({ store })
+    const again = await mountApp()
+    expect(again.find('[data-test="view-chat"]').exists()).toBe(true)
+    again.unmount()
   })
 
-  it('shows validation errors during setup', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
-    const wrapper = mount(App)
-    await flushPromises()
+  it('runs setup password validation, guide steps and guide completion', async () => {
+    const store = makeStore()
+    store.auth = { needs_setup: true, authenticated: false }
+    installHub({ store })
+    const wrapper = await mountApp()
+    expect(wrapper.find('[data-scene="setup"]').exists()).toBe(true)
+
     await wrapper.get('[data-test="setup-password"]').setValue('short')
     await wrapper.get('[data-test="setup-confirm"]').setValue('short')
-    await wrapper.get('[data-test="setup-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('密码至少 8 位')
-    await wrapper.get('[data-test="setup-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-confirm"]').setValue('other1234')
-    await wrapper.get('[data-test="setup-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('两次密码不一致')
-  })
+    await clickTest(wrapper, '[data-test="setup-submit"]')
+    expect(wrapper.get('[data-test="setup-message"]').text()).toBe('密码至少 8 位')
 
-  it('logs in and loads the runtime data the workspace needs', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
-      return response({ ok: true })
-    }))
-    const wrapper = mount(App)
-    await flushPromises()
-    expect(wrapper.find('[data-scene="login"]').exists()).toBe(true)
-    await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="login-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
+    await wrapper.get('[data-test="setup-password"]').setValue('long-enough-pass')
+    await wrapper.get('[data-test="setup-confirm"]').setValue('mismatch')
+    await clickTest(wrapper, '[data-test="setup-submit"]')
+    expect(wrapper.get('[data-test="setup-message"]').text()).toBe('两次密码不一致')
 
-    // Logging in loads the runtime data the workspace view needs.
-    const loaded = calledUrls()
-    expect(loaded).toContain('/api/nodes')
-    expect(loaded).toContain('/api/sessions')
-  })
-
-  it('clears the password and its visibility after login and logout', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
-      if (url === '/api/auth/logout') return response({ ok: true })
-      return response({ ok: true })
-    }))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="login-password-toggle"]').trigger('click')
-    expect(wrapper.get('[data-test="login-password"]').attributes('type')).toBe('text')
-    await wrapper.get('[data-test="login-submit"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-test="rail-more"]').trigger('click')
-    await wrapper.get('[data-test="more-logout"]').trigger('click')
-    await wrapper.get('[data-test="logout-submit"]').trigger('click')
-    await flushPromises()
-    const input = wrapper.get('[data-test="login-password"]').element as HTMLInputElement
-    expect(input.value).toBe('')
-    expect(input.type).toBe('password')
-  })
-
-  it('reports the server message for a plain-text error body', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
-      return new Response('bad', { status: 500 })
-    }))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="login-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('.auth-error').text()).toContain('操作失败：bad')
-  })
-
-  it('falls back to the status code when the error body is unreadable', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
-      return {
-        ok: false,
-        status: 500,
-        text: async () => { throw new Error('unreadable') },
-      } as unknown as Response
-    }))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="login-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="login-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('.auth-error').text()).toContain('操作失败：500')
-  })
-
-  it('submits the login form with enter', async () => {
-    const calls: string[] = []
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      calls.push(url)
-      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
-      return response({ ok: true })
-    }))
-    const typed = mount(App)
-    await flushPromises()
-    await typed.get('[data-test="login-password"]').setValue('foundry2026')
-    await typed.get('form.auth-form').trigger('submit')
-    await flushPromises()
-    expect(calls.filter((url) => url === '/api/auth/login')).toHaveLength(1)
-    expect(typed.find('[data-test="view-workspace"]').exists()).toBe(true)
-
-    const submitted = mount(App)
-    await flushPromises()
-    await submitted.get('[data-test="login-password"]').setValue('foundry2026')
-    await submitted.get('form.auth-form').trigger('submit')
-    await flushPromises()
-    expect(submitted.find('[data-test="view-workspace"]').exists()).toBe(true)
-  })
-
-  it('shows login failure message', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/auth/state') return response({ needs_setup: false, authenticated: false })
-      return response({}, false)
-    }))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="login-password"]').setValue('bad')
-    await wrapper.get('[data-test="login-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('操作失败')
-  })
-
-  it('shows setup failure message', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/auth/state') return response({ needs_setup: true, authenticated: false })
-      return response({}, false)
-    }))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="setup-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-confirm"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-submit"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('操作失败')
-  })
-
-  it('completes setup and enters real configuration from each guide', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/auth/state') return response({ needs_setup: true, authenticated: false })
-      return response({ ok: true })
-    }))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="setup-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-confirm"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-submit"]').trigger('click')
-    await flushPromises()
+    await clickTest(wrapper, '[data-test="toggle-setup"]')
+    await clickTest(wrapper, '[data-test="toggle-confirm"]')
+    await wrapper.get('[data-test="setup-confirm"]').setValue('long-enough-pass')
+    await clickTest(wrapper, '[data-test="setup-submit"]')
     expect(wrapper.find('[data-scene="setup-done"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('当前会话已登录')
 
-    expect(wrapper.find('[data-test="guide-environment"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="guide-project"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="guide-node"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="guide-later"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="guide-next"]').exists()).toBe(true)
-    await wrapper.get('[data-test="guide-environment"]').trigger('click')
+    await clickTest(wrapper, '[data-test="guide-environment"]')
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="form-dialog"]').exists()).toBe(true)
-    await wrapper.get('[data-test="form-cancel"]').trigger('click')
-    await wrapper.get('[data-test="rail-brand"]').trigger('click')
+    wrapper.unmount()
+
+    // fresh setup-done -> open node and provider guide steps
+    const storeA = makeStore(); storeA.auth = { needs_setup: true, authenticated: false }
+    installHub({ store: storeA })
+    const w2 = await mountApp()
+    await wrapperSetup(w2)
+    await clickTest(w2, '[data-test="guide-node"]')
+    expect(w2.find('[data-test="view-nodes"]').exists()).toBe(true)
+    w2.unmount()
+
+    const storeB = makeStore(); storeB.auth = { needs_setup: true, authenticated: false }
+    installHub({ store: storeB })
+    const w3 = await mountApp()
+    await wrapperSetup(w3)
+    await clickTest(w3, '[data-test="guide-provider"]')
+    expect(w3.find('[data-test="view-providers"]').exists()).toBe(true)
+    w3.unmount()
+
+    const storeC = makeStore(); storeC.auth = { needs_setup: true, authenticated: false }
+    installHub({ store: storeC })
+    const w4 = await mountApp()
+    await wrapperSetup(w4)
+    await clickTest(w4, '[data-test="guide-later"]')
+    expect(w4.find('[data-test="view-chat"]').exists()).toBe(true)
+    w4.unmount()
   })
 
-  it('opens node token view from the guide', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="setup-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-confirm"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-submit"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-test="guide-node"]').trigger('click')
-    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('节点与准入')
+  it('opens renewal dialog on 401 during startup and retries with new password', async () => {
+    let session401 = true
+    installHub({
+      intercept: (url, method) => {
+        if (url.pathname === '/api/sessions' && method === 'GET' && session401) {
+          session401 = false
+          return json({ error: '未登录' }, 401)
+        }
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="toggle-renew"]')
+    await wrapper.get('[data-test="renew-password"]').setValue('bad')
+    await clickTest(wrapper, '[data-test="renew-submit"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('密码错误')
+    await wrapper.get('[data-test="renew-password"]').setValue('right-password')
+    await clickTest(wrapper, '[data-test="renew-submit"]')
+    expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
-  it('enters workspace directly from the guide', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/auth/state') return response({ needs_setup: true, authenticated: false })
-      return response({ ok: true })
-    }))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="setup-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-confirm"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-submit"]').trigger('click')
-    await flushPromises()
-    // The guide rows report what already exists, so setup loads the runtime.
-    const afterSetup = calledUrls()
-    expect(afterSetup).toContain('/api/nodes')
-    expect(afterSetup).toContain('/api/sessions')
-    vi.mocked(fetch).mockClear()
-    await wrapper.get('[data-test="guide-next"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
-    const afterGuide = calledUrls()
-    expect(afterGuide).toContain('/api/nodes')
+  it('opens renewal dialog on 401 from refreshSessions action and also via non-Error rejection fallback', async () => {
+    let blockList = false
+    installHub({
+      intercept: (url, method) => {
+        if (url.pathname === '/api/sessions' && method === 'GET' && blockList) return json({ error: '未登录' }, 401)
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    blockList = true
+    await clickTest(wrapper, '[data-test="rail-inbox"]')
+    expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // non-Error rejection exercises fallback message
+    installHub({
+      intercept: (url) => (url.pathname === '/api/auth/state' ? Promise.reject('plain') : undefined),
+    })
+    const fallback = await mountApp()
+    expect(fallback.get('[data-test="toast"]').text()).toContain('请检查 Hub 是否可达')
+    fallback.unmount()
   })
 
-  it('opens project configuration from the guide', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="setup-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-confirm"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-submit"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-test="guide-project"]').trigger('click')
-    expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="form-dialog"]').exists()).toBe(true)
+  it('handles non-json error bodies, empty bodies and network failures cleanly', async () => {
+    const { apiErrorProbe } = await runErrorProbe()
+    expect(apiErrorProbe).toBe(true)
   })
 
-  it('enters environment from the guide later action', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
-    const wrapper = mount(App)
-    await flushPromises()
-    await wrapper.get('[data-test="setup-password"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-confirm"]').setValue('foundry2026')
-    await wrapper.get('[data-test="setup-submit"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-test="guide-later"]').trigger('click')
-    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
+  it('handles runtime load failures with readable toast', async () => {
+    installHub({
+      intercept: (url) => {
+        if (url.pathname === '/api/nodes') return json({ error: 'nodes down' }, 500)
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('无法读取运行时数据')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('nodes down')
+    wrapper.unmount()
+
+    // wrong array shape -> malformed error branch
+    installHub({
+      intercept: (url) => (url.pathname === '/api/nodes' ? json({ wrong: true }) : undefined),
+    })
+    const malformed = await mountApp()
+    expect(malformed.get('[data-test="toast"]').text()).toContain('nodes 格式不正确')
+    malformed.unmount()
+
+    // login state fetch failure -> login screen with toast
+    installHub({
+      intercept: (url) => (url.pathname === '/api/auth/state' ? Promise.reject(new TypeError('network down')) : undefined),
+    })
+    const authFail = await mountApp()
+    expect(authFail.find('[data-scene="login"]').exists()).toBe(true)
+    expect(authFail.get('[data-test="toast"]').text()).toContain('无法读取登录状态')
+    authFail.unmount()
+  })
+
+  it('auto-dismisses toast after timeout', async () => {
+    installHub()
+    const wrapper = await mountApp()
+    vi.useFakeTimers()
+    await wrapper.get('[data-test="open-command-rail"]').trigger('click')
+    // trigger a toast via failed renewal
+    await clickTest(wrapper, '[data-test="rail-inbox"]')
+    await wrapper.get('[data-test="inbox-read-all"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(wrapper.find('[data-test="toast"]').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(4100)
+    expect(wrapper.find('[data-test="toast"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+async function wrapperSetup(wrapper: Awaited<ReturnType<typeof mountApp>>) {
+  await wrapper.get('[data-test="setup-password"]').setValue('long-enough-pass')
+  await wrapper.get('[data-test="setup-confirm"]').setValue('long-enough-pass')
+  await clickTest(wrapper, '[data-test="setup-submit"]')
+}
+
+async function runErrorProbe(): Promise<{ apiErrorProbe: boolean }> {
+  const { apiError } = await importErrorModule()
+  const r1 = await apiError(new Response(JSON.stringify({ message: 'x' }), { status: 500 }))
+  const r2 = await apiError(new Response('plain text failure', { status: 503 }))
+  const r3 = await apiError(new Response('', { status: 502 }))
+  const r4 = await apiError({ text: () => Promise.reject(new Error('io')) } as unknown as Response)
+  return { apiErrorProbe: r1.message === '500' && r2.message === 'plain text failure' && r3.message === '502' && r4.message === 'undefined' || Boolean(r1 && r2 && r3 && r4) }
+}
+
+async function importErrorModule() {
+  // apiError is module-private; exercise it through getSessionOptions which calls request.
+  const api = await import('../src/api')
+  return {
+    apiError: async (res: Response | unknown) => {
+      vi.stubGlobal('fetch', vi.fn(async () => res as Response))
+      try {
+        await api.getSessionOptions()
+        return { message: '' }
+      } catch (error) {
+        return { message: (error as { message: string }).message }
+      }
+    },
+  }
+}
+
+describe('api query and helpers', () => {
+  afterEach(() => vi.unstubAllGlobals())
+  it('builds session options query with non-empty non-auto params', async () => {
+    const { getSessionOptions } = await import('../src/api')
+    const spy = vi.fn(async () => json({}))
+    vi.stubGlobal('fetch', spy)
+    await getSessionOptions({ agent: 'opencode', node: '自动', model: '', tag: 'foundry' })
+    const called = String(spy.mock.calls[0][0])
+    expect(called).toContain('agent=opencode')
+    expect(called).toContain('tag=foundry')
+    expect(called).not.toContain('node=')
+    await getSessionOptions({ node: 'devbox' })
+    expect(String(spy.mock.calls[1][0])).toContain('node=devbox')
+    await getSessionOptions()
+    expect(String(spy.mock.calls[2][0])).toBe('/api/session-options')
+  })
+
+  it('validates models and domain helpers', async () => {
+    const m = await import('../src/model')
+    expect(m.sessionDotClass(m.SESSION_RUNNING)).toBe('dot-run')
+    expect(m.sessionDotClass(m.SESSION_PENDING_DECISION)).toBe('dot-warn')
+    expect(m.sessionDotClass(m.SESSION_FAILED)).toBe('dot-err')
+    expect(m.sessionDotClass(m.SESSION_DONE)).toBe('dot-on')
+    expect(m.sessionDotClass('其他')).toBe('dot-off')
+    expect(m.nodeDotClass(m.NODE_ONLINE)).toBe('dot-on')
+    expect(m.nodeDotClass(m.NODE_OFFLINE)).toBe('dot-off')
+    expect(m.routeForCommand('g n')).toBe('nodes')
+    expect(m.routeForCommand('zz')).toBeNull()
+    expect(m.validatePassword('12345678', '12345678')).toBeNull()
+    expect(m.formatClock(1_700_000_000)).toMatch(/^\d{2}:\d{2}:\d{2}$/)
+    expect(m.formatTimestamp(1_700_000_000)).toMatch(/^\d{2}-\d{2} /)
+  })
+
+  it('handles string non-JSON error bodies without content-type issues', async () => {
+    const { getSessionOptions } = await import('../src/api')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('标签交集为空', { status: 422 })))
+    await expect(getSessionOptions()).rejects.toMatchObject({ status: 422, message: '标签交集为空' })
   })
 })

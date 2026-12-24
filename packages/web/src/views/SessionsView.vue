@@ -1,22 +1,21 @@
 <script setup lang="ts">
 import { injectApp } from '../app-context'
 
-const { sessions, formatTimestamp, openForm, openSession, openSessionMenu } = injectApp()
+const { sessions, openSession, formatTimestamp, sessionDotClass, show } = injectApp()
 </script>
 
 <template>
-  <div class="page-head" data-test="view-sessions"><h2>会话列表</h2><span>最近会话入口；点击会话在工作区当前 pane 打开；支持新分栏打开</span><span class="sp"></span><button data-test="new-session" @click="openForm('session')">＋ 新 Agent 会话</button></div>
-  <div class="panel">
-    <h3>最近会话</h3>
-    <table class="tbl">
-      <thead><tr><th>会话</th><th>上下文</th><th>Agent</th><th>更新</th><th>操作</th></tr></thead>
-      <tbody>
-        <tr v-for="(session, index) in sessions" :key="session.id">
-          <td>{{ session.title }}</td><td>{{ session.context }}</td><td>{{ session.agent }}</td><td>{{ session.updatedAt ? formatTimestamp(session.updatedAt) : '—' }}</td>
-          <td><button data-test="session-continue" @click="openSession(session)">继续</button><button data-test="session-new-pane" @click="openSession(session, true)">新分栏打开</button><button data-test="session-row-menu" @click="openSessionMenu(session, index)">⋯</button></td>
-        </tr>
-        <tr v-if="sessions.length === 0"><td colspan="5">暂无会话；节点接入后 ACP 会话会出现在这里</td></tr>
-      </tbody>
-    </table>
+  <div class="view-inner" data-test="view-sessions">
+    <div class="page-head"><h1>会话列表</h1><span class="sub">按最近更新排序；点击打开会话详情</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="sessions-new" @click="show('chat')">新对话</button></div>
+    <div class="pad">
+      <div class="panel">
+        <table class="tbl">
+          <thead><tr><th>状态</th><th>会话</th><th>环境</th><th>Agent / 模型</th><th>节点</th><th>更新</th></tr></thead><tbody>
+            <tr v-for="s in sessions" :key="s.id" :data-test="`session-row-${s.id}`" @click="openSession(s)"><td><span class="dot" :class="sessionDotClass(s.status)"></span>{{ s.status }}</td><td>{{ s.title }}</td><td>{{ s.environment }}</td><td>{{ s.agent }} · {{ s.model }}</td><td>{{ s.node }}</td><td>{{ formatTimestamp(s.updated_at) }}</td></tr>
+            <tr v-if="!sessions.length"><td colspan="6">暂无会话</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </div>
 </template>

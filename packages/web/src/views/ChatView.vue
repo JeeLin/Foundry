@@ -1,0 +1,79 @@
+<script setup lang="ts">
+import { injectApp } from '../app-context'
+
+const {
+  prompt,
+  sel,
+  openSel,
+  sessionOptions,
+  preview,
+  canSend,
+  composeError,
+  nodePreviewText,
+  modelPreviewText,
+  toggleSel,
+  pick,
+  onPromptKey,
+  submitPrompt,
+} = injectApp()
+</script>
+
+<template>
+  <div class="compose" data-test="view-chat">
+    <div class="compose-inner">
+      <h1>要做什么？</h1>
+      <p class="lead">选好 Agent、模型、标签就能开始；不选标签就落到默认环境「{{ sessionOptions?.default_environment || '未设置' }}」。各项默认记住上次选择。</p>
+      <div class="composer">
+        <textarea v-model="prompt" data-test="prompt-input" placeholder="写下要做的事…" @keydown="onPromptKey"></textarea>
+        <div class="sel-row">
+          <div class="sel" :class="{ open: openSel === 'agent' }" data-sel="agent">
+            <button type="button" data-test="sel-agent-btn" @click.stop="toggleSel('agent')"><span class="k">Agent</span><b>{{ sel.agent || '未选' }}</b>▾</button>
+            <div class="menu" data-options="agent">
+              <button v-for="agent in sessionOptions?.agents ?? []" :key="agent" type="button" :class="{ on: sel.agent === agent }" :data-test="`opt-agent-${agent}`" @click.stop="pick('agent', agent)">{{ agent }}</button>
+              <div class="note">从会话可落到的节点里挑；不可用的不会出现</div>
+            </div>
+          </div>
+          <div class="sel" :class="{ open: openSel === 'model' }" data-sel="model">
+            <button type="button" data-test="sel-model-btn" @click.stop="toggleSel('model')"><span class="k">模型</span><b>{{ modelPreviewText }}</b>▾</button>
+            <div class="menu" data-options="model">
+              <template v-for="provider in sessionOptions?.providers ?? []" :key="provider.name">
+                <button v-for="model in provider.models" :key="`${provider.name}-${model}`" type="button" :class="{ on: sel.model === model && sel.provider === provider.name }" :data-test="`opt-model-${provider.name}-${model}`" @click.stop="pick('model', model, provider.name)">{{ provider.name }} · {{ model }}</button>
+              </template>
+              <button type="button" :class="{ on: !sel.model }" data-test="opt-model-default" @click.stop="pick('model', '', '')">使用该 agent 的默认</button>
+              <div class="note">凭据随会话下发给落点节点，不落 node 库</div>
+            </div>
+          </div>
+          <div class="sel" :class="{ open: openSel === 'tag' }" data-sel="tag">
+            <button type="button" data-test="sel-tag-btn" @click.stop="toggleSel('tag')"><span class="k">标签</span><b>{{ sel.tag || '未选' }}</b>▾</button>
+            <div class="menu" data-options="tag">
+              <button type="button" :class="{ on: sel.tag === '' }" data-test="opt-tag-" @click.stop="pick('tag', '')">不选（落默认环境 {{ sessionOptions?.default_environment || '—' }}）</button>
+              <button v-for="tag in sessionOptions?.tags ?? []" :key="tag.name" type="button" :class="{ on: sel.tag === tag.name }" :data-test="`opt-tag-${tag.name}`" @click.stop="pick('tag', tag.name)"># {{ tag.name }} <span class="hint">{{ tag.environments.join(' / ') || '无环境' }}<template v-if="tag.defaults"> · {{ tag.defaults }}</template></span></button>
+              <div class="note">标签名全局唯一；贴多个用逗号分隔取交集</div>
+            </div>
+          </div>
+          <div class="sel" :class="{ open: openSel === 'node' }" data-sel="node">
+            <button type="button" data-test="sel-node-btn" @click.stop="toggleSel('node')"><span class="k">节点</span><b>{{ sel.node || '自动' }}</b>▾</button>
+            <div class="menu" data-options="node">
+              <button type="button" :class="{ on: !sel.node || sel.node === '自动' }" data-test="opt-node-auto" @click.stop="pick('node', '自动')">自动</button>
+              <button v-for="node in sessionOptions?.nodes ?? []" :key="node.name" type="button" :class="{ on: sel.node === node.name }" :data-test="`opt-node-${node.name}`" @click.stop="pick('node', node.name)">{{ node.name }}（{{ node.environment }}）</button>
+              <div class="note">手动节点必须在落点环境内且能跑该 Agent</div>
+            </div>
+          </div>
+        </div>
+        <div class="preview" data-test="preview">
+          <template v-if="preview">
+            <span>将落到</span><b>{{ preview.can_submit ? preview.environment : '—' }}</b><span>·</span><span>节点</span><b>{{ preview.can_submit ? nodePreviewText : '无' }}</b><span>·</span><span>agent</span><b>{{ sel.agent || '默认' }}</b><span>·</span><span>模型</span><b>{{ modelPreviewText }}</b>
+            <span v-if="preview.defaults">·</span><span v-if="preview.defaults">默认做法：{{ preview.defaults }}</span>
+            <span v-if="!preview.can_submit" class="bad">无法提交：{{ preview.reason }}</span>
+          </template>
+        </div>
+        <div class="err" data-test="compose-err">{{ composeError }}</div>
+        <div class="composer-foot">
+          <span class="hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
+          <button class="btn btn-primary btn-sm" type="button" data-test="send-prompt" :disabled="!canSend" @click="submitPrompt">发送</button>
+        </div>
+      </div>
+      <p class="hint hint-block">开始时会带上：全局的技能与规则、选择的提供商与凭据、会话所在环境的资源。资源只在对话里用，不会自动变成提示词。</p>
+    </div>
+  </div>
+</template>
