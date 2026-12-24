@@ -141,9 +141,8 @@ describe('callback coverage', () => {
     await clickTest(wrapper, '[data-test="send-prompt"]')
     await clickTest(wrapper, '[data-test="rail-new-chat"]')
 
-    await clickTest(wrapper, '[data-test="rail-nodes"]')
-    await wrapper.get('[data-test="token-env-select"]').setValue('work')
-    await clickTest(wrapper, '[data-test="token-create"]') // filter predicate over existing tokens
+    await clickTest(wrapper, '[data-test="rail-environments"]')
+    await clickTest(wrapper, '[data-test="token-create-work"]') // filter predicate over existing tokens
 
     // preferences: edit input v-model, save, then delete (filter over existing prefs)
     await clickTest(wrapper, '[data-test="rail-settings"]')

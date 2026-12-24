@@ -199,6 +199,10 @@ fn build_app(
             post(runtime::decide_permission),
         )
         .route("/api/sessions/:id/bypass", post(runtime::toggle_bypass))
+        .route(
+            "/api/sessions/:id/resources/:resource_id/grant",
+            post(runtime::grant_session_resource),
+        )
         .route("/api/notifications", get(runtime::notifications))
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))
@@ -268,10 +272,7 @@ fn build_app(
             "/api/environments/:name/resources/:id",
             axum::routing::put(environments::update_resource).delete(environments::remove_resource),
         )
-        .route(
-            "/api/environments/:name/resources/:id/grant",
-            post(environments::grant_resource),
-        )
+        .route("/api/resources", get(environments::list_resources))
         .route(
             "/api/environments/:name/resources/:id/access",
             get(environments::resource_access),
@@ -996,13 +997,23 @@ mod tests {
             .await,
             200
         );
+        let (status, denied): (u16, serde_json::Value) = send_json(
+            &app,
+            "GET",
+            "/api/environments/renamed/resources/1/access?session=s1",
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(denied["allowed"], false);
         assert_eq!(
             send(
                 &app,
-                "POST",
-                "/api/environments/renamed/resources/1/grant",
+                "PUT",
+                "/api/environments/renamed/resources/1",
                 &cookie,
-                Some(r#"{"session_id":"s1"}"#)
+                Some(r#"{"name":"db2","address":"mysql://db2","fd_sensitive":true,"fd_session_grants":"s1"}"#)
             )
             .await,
             200
@@ -1063,10 +1074,106 @@ mod tests {
             send(&app, "DELETE", "/api/environments/missing", &cookie, None).await,
             400
         );
+        let (status, all_resources): (u16, serde_json::Value) =
+            send_json(&app, "GET", "/api/resources", &cookie, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(all_resources.as_array().map(Vec::len), Some(0));
         assert_eq!(send(&app, "GET", "/api/projects", &cookie, None).await, 404);
         assert_eq!(
             send(&app, "DELETE", "/api/environments/renamed", &cookie, None).await,
             200
+        );
+    }
+
+    #[tokio::test]
+    async fn session_resource_grant_route_binds_grant_to_session_environment() {
+        let (app, cookie) = authenticated_app().await;
+        let key = join_node(&app, &cookie, "主环境").await;
+        let (status, _) = signed_post(
+            &app,
+            "/api/nodes/agents",
+            &key,
+            r#"{"node_name":"devbox","agents":[{"id":"opencode","name":"OpenCode","status":"能用","fd_node":"devbox"}]}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments",
+                &cookie,
+                Some(r#"{"name":"other"}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments/主环境/resources",
+                &cookie,
+                Some(r#"{"name":"db","address":"mysql://db","fd_sensitive":true}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/environments/other/resources",
+                &cookie,
+                Some(r#"{"name":"far","address":"mysql://far","fd_sensitive":true}"#)
+            )
+            .await,
+            200
+        );
+        let (status, created): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            "/api/sessions",
+            &cookie,
+            Some(r#"{"message":"查一下慢查询","agent":"opencode","node":"devbox","environment":"主环境"}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{created}");
+        let session_id = created["session"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let (status, granted): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{session_id}/resources/1/grant"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(granted["fd_session_grants"], session_id);
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                &format!("/api/sessions/{session_id}/resources/2/grant"),
+                &cookie,
+                None
+            )
+            .await,
+            400
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/sessions/missing/resources/1/grant",
+                &cookie,
+                None
+            )
+            .await,
+            400
         );
     }
 

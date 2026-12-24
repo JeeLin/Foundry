@@ -2,7 +2,7 @@
 import { reactive, ref } from 'vue'
 import { injectApp } from '../app-context'
 
-const { settings, environments, setDefaultEnvironment, renewOpen, logout, toggleTheme, preferences, savePreferenceAction, deletePreferenceAction, approvalRules } = injectApp()
+const { settings, environments, setDefaultEnvironment, renewOpen, logout, toggleTheme, preferences, savePreferenceAction, deletePreferenceAction } = injectApp()
 const prefText = ref('')
 const prefTag = ref('')
 const prefEdit = reactive<Record<number, string>>({})
@@ -17,7 +17,7 @@ async function addPref() {
 
 <template>
   <div class="view-inner" data-test="view-settings">
-    <div class="page-head"><h1>设置</h1><span class="sub">默认环境、用户偏好、权限默认与登录状态</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="theme-toggle" @click="toggleTheme">切换深浅色</button></div>
+    <div class="page-head"><h1>设置</h1><span class="sub">默认环境、用户偏好、会话默认、登录与节点</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="theme-toggle" @click="toggleTheme">切换深浅色</button></div>
     <div class="pad">
       <div class="panel">
         <h2>默认环境</h2>
@@ -44,15 +44,6 @@ async function addPref() {
       <div class="panel">
         <h2>会话默认</h2>
         <p class="desc">默认权限是「需要批准」，并记住上次的 Agent（{{ settings.last_choices.agent || '—' }}）/ 模型（{{ settings.last_choices.model || '—' }}）/ 标签（{{ settings.last_choices.tag || '—' }}）/ 节点（{{ settings.last_choices.node || '自动' }}）。</p>
-      </div>
-      <div class="panel">
-        <h2>环境批准规则</h2>
-        <table class="tbl">
-          <thead><tr><th>环境</th><th>动作</th><th>条件</th><th>启用</th></tr></thead><tbody>
-            <tr v-for="rule in approvalRules" :key="rule.id" data-test="rule-row"><td>{{ rule.environment }}</td><td>{{ rule.action }}</td><td>{{ rule.condition || '—' }}</td><td>{{ rule.enabled ? '是' : '否' }}</td></tr>
-            <tr v-if="!approvalRules.length"><td colspan="4">暂无批准规则</td></tr>
-          </tbody>
-        </table>
       </div>
       <div class="panel">
         <h2>登录与节点</h2>

@@ -1,8 +1,8 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { injectApp } from '../app-context'
 
-const { environments, environmentRows, environmentTab, selectEnvironmentTab, createEnvAction, deleteEnvAction } = injectApp()
-import { ref } from 'vue'
+const { environments, environmentTab, selectEnvironmentTab, runtimeNodes, approvalRules, tokens, settings, createEnvAction, deleteEnvAction, issueToken, revokeTokenAction, copyAdmission } = injectApp()
 const name = ref('')
 const purpose = ref('')
 
@@ -12,27 +12,71 @@ async function submit() {
     purpose.value = ''
   }
 }
+
+function envNodes(env: string) {
+  return runtimeNodes.value.filter((node) => node.environment === env)
+}
+function envTokens(env: string) {
+  return tokens.value.filter((token) => token.environment === env)
+}
+function envRules(env: string) {
+  return approvalRules.value.filter((rule) => rule.environment === env)
+}
 </script>
 
 <template>
   <div class="view-inner" data-test="view-environments">
-    <div class="page-head"><h1>环境</h1><span class="sub">资源与节点的作用域；会话按标签与默认环境落到具体环境</span></div>
-    <div class="tabs" role="tablist">
-      <button type="button" class="tab" :class="{ on: environmentTab === '' }" data-test="env-tab-all" @click="selectEnvironmentTab('')">全部</button>
-      <button v-for="env in environments" :key="env.name" type="button" class="tab" :class="{ on: environmentTab === env.name }" :data-test="`env-tab-${env.name}`" @click="selectEnvironmentTab(env.name)">{{ env.name }}</button>
-    </div>
+    <div class="page-head"><h1>环境</h1><span class="sub">只做归属和隔离：节点、资源 / MCP、批准规则、默认环境</span></div>
     <div class="pad">
-      <div v-for="env in environmentRows" :key="env.name" class="panel" :data-test="`env-pane-${env.name}`">
-        <div class="panel-head"><h2>{{ env.name }}</h2><span class="sub">{{ env.purpose || '—' }}</span><span class="sp"></span><button type="button" class="btn btn-sm" :data-test="`env-del-${env.name}`" @click="deleteEnvAction(env.name)">删除环境</button></div>
-        <p class="desc">准入：{{ env.admission }} · 节点 {{ env.nodes.length }} 个 · Agent {{ env.agents.length }} 个 · 资源 {{ env.resources.length }} 项</p>
+      <div class="tabs" role="tablist" aria-label="环境">
+        <button v-for="env in environments" :key="env.name" type="button" class="tab" :class="{ on: environmentTab === env.name }" role="tab" :data-test="`env-tab-${env.name}`" @click="selectEnvironmentTab(env.name)">{{ env.name }}<span v-if="settings.default_environment === env.name" class="chip">默认</span></button>
       </div>
-      <p v-if="!environmentRows.length" class="hint">暂无环境；先在下面创建第一个环境。</p>
+      <div v-for="env in environments.filter((item) => !environmentTab || item.name === environmentTab)" :key="env.name" class="panel" :data-test="`env-pane-${env.name}`">
+        <div class="panel-head"><h2>{{ env.name }}</h2><span v-if="settings.default_environment === env.name" class="chip">默认环境</span><span class="sp"></span><span class="hint">{{ envNodes(env.name).length }} 节点 · {{ env.resources.length }} 资源 · {{ envRules(env.name).length }} 条批准规则</span><button type="button" class="btn btn-sm" :data-test="`env-del-${env.name}`" @click="deleteEnvAction(env.name)">删除环境</button></div>
+        <p class="desc">{{ env.purpose || '—' }} · 准入：{{ env.admission }}</p>
+        <table class="tbl">
+          <thead><tr><th>节点</th><th>状态</th><th>可运行 agent</th><th>当前执行</th></tr></thead><tbody>
+            <tr v-for="node in envNodes(env.name)" :key="node.name" data-test="env-node-row"><td>{{ node.name }}</td><td>{{ node.status }}</td><td>{{ node.agents.filter((a) => a.status === '能用').map((a) => a.name).join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td></tr>
+            <tr v-if="!envNodes(env.name).length"><td colspan="4">暂无节点</td></tr>
+          </tbody>
+        </table>
+        <div style="margin-top:10px">
+          <b style="font-size:12px">资源 / MCP</b>
+          <table class="tbl">
+            <thead><tr><th>资源</th><th>类型</th><th>作为 MCP</th><th>模式</th></tr></thead><tbody>
+              <tr v-for="r in env.resources" :key="r.id" data-test="env-resource-row"><td>{{ r.name }}</td><td>{{ r.fd_kind }}</td><td>{{ r.mcp ? '是' : '否' }}</td><td>{{ r.mode }}</td></tr>
+              <tr v-if="!env.resources.length"><td colspan="4">暂无资源</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div style="margin-top:10px">
+          <b style="font-size:12px">批准规则</b>
+          <table v-if="envRules(env.name).length" class="tbl">
+            <thead><tr><th>动作</th><th>条件</th></tr></thead><tbody>
+              <tr v-for="rule in envRules(env.name)" :key="rule.id" data-test="rule-row"><td>{{ rule.action }}</td><td>{{ rule.condition || '需要人工确认' }}</td></tr>
+            </tbody>
+          </table>
+          <p v-else class="hint">没有规则；会话内照常确认。</p>
+        </div>
+        <div style="margin-top:10px">
+          <b style="font-size:12px">准入令牌</b>
+          <table class="tbl">
+            <thead><tr><th>令牌</th><th>状态</th><th></th></tr></thead><tbody>
+              <tr v-for="token in envTokens(env.name)" :key="token.id" data-test="env-token-row"><td class="mono">{{ token.revoked ? '••••' : token.token }}</td><td>{{ token.revoked ? '已撤销' : token.used ? '已使用' : '有效' }}</td><td><button v-if="!token.revoked" type="button" class="btn btn-sm" data-test="token-revoke" @click="revokeTokenAction(token.id)">撤销</button> <button type="button" class="btn btn-sm" data-test="token-copy" @click="copyAdmission(token)">复制接入命令</button></td></tr>
+              <tr v-if="!envTokens(env.name).length"><td colspan="3">暂无准入令牌</td></tr>
+            </tbody>
+          </table>
+          <button type="button" class="btn btn-sm" :data-test="`token-create-${env.name}`" @click="issueToken(env.name)">＋ 初始化新令牌</button>
+        </div>
+      </div>
+      <p v-if="!environments.length" class="hint">暂无环境；先在下面创建第一个环境。</p>
       <div class="panel">
         <h2>新建环境</h2>
         <div class="field"><label>环境名</label><input v-model="name" data-test="env-name-input" placeholder="work" /></div>
         <div class="field"><label>用途</label><input v-model="purpose" data-test="env-purpose-input" placeholder="日常工作机环境" /></div>
         <button type="button" class="btn btn-primary btn-sm" data-test="env-create" :disabled="!name.trim()" @click="submit">创建环境</button>
       </div>
+      <p class="hint">环境不再有配置同步、提供商 / 技能清单、项目绑定。</p>
     </div>
   </div>
 </template>

@@ -281,7 +281,6 @@ pub struct RuntimeState {
 }
 
 impl RuntimeState {
-    #[cfg(test)]
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
@@ -1643,11 +1642,11 @@ mod tests {
         let state = joined().await;
         let mut connection = state.pool.acquire().await.unwrap();
         // One pending command, then more finished ones than the limit allows.
-        enqueue_command(&mut connection, "devbox", "配置同步", "{}")
+        enqueue_command(&mut connection, "devbox", "会话开始", "{}")
             .await
             .unwrap();
         for _ in 0..4 {
-            enqueue_command(&mut connection, "devbox", "配置同步", "{}")
+            enqueue_command(&mut connection, "devbox", "会话开始", "{}")
                 .await
                 .unwrap();
         }

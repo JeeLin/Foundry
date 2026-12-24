@@ -49,6 +49,8 @@ describe('object pages and inbox', () => {
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-tags"]')
     expect(wrapper.findAll('[data-test="tag-row"]').length).toBe(1)
+    // foundry is bound to work and its linux selector matches the online devbox
+    expect(wrapper.get('[data-test="tag-hint-foundry"]').text()).toBe('1 个节点可接')
 
     await clickTest(wrapper, '[data-test="tag-env-work"]')
     await clickTest(wrapper, '[data-test="tag-env-work"]') // toggle twice
@@ -134,9 +136,6 @@ describe('object pages and inbox', () => {
     await clickTest(wrapper, '[data-test="pref-del-2"]')
     expect(store.preferences.length).toBe(1)
 
-    // rules table renders
-    expect(wrapper.findAll('[data-test="rule-row"]').length).toBe(1)
-
     // theme toggle dark->light->dark
     expect(document.documentElement.dataset.theme).toBe('dark')
     await clickTest(wrapper, '[data-test="theme-toggle"]')
@@ -160,7 +159,6 @@ describe('object pages and inbox', () => {
     installHub({ store: makeStore({ preferences: [], approvalRules: [], providers: [], skills: [], tags: [] }) })
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-settings"]')
-    expect(wrapper.get('[data-test="view-settings"]').text()).toContain('暂无批准规则')
     await clickTest(wrapper, '[data-test="rail-tags"]')
     expect(wrapper.get('[data-test="view-tags"]').text()).toContain('暂无标签')
     await clickTest(wrapper, '[data-test="rail-providers"]')
@@ -170,26 +168,39 @@ describe('object pages and inbox', () => {
     wrapper.unmount()
   })
 
-  it('manages nodes: tokens, revoke, copy, bin and scan', async () => {
+  it('manages nodes list, bin and scan; env page hosts tokens, rules and resources', async () => {
     const { store } = installHub()
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-nodes"]')
     expect(wrapper.findAll('[data-test="node-row"]').length).toBe(2)
+    expect(wrapper.get('[data-test="view-nodes"]').text()).toContain('devbox')
+    expect(wrapper.get('[data-test="view-nodes"]').text()).toContain('opencode')
+    expect(wrapper.get('[data-test="view-nodes"]').text()).toContain('fdnode --hub')
+    expect(wrapper.findAll('[data-test="node-row"]').at(0)?.text()).toContain('work')
 
     await wrapper.get('[data-test="bin-input"]').setValue('/usr/local/bin/my-agent')
     await clickTest(wrapper, '[data-test="bin-add"]')
     expect(wrapper.get('[data-test="toast"]').text()).toContain('已添加手填 bin')
 
-    await wrapper.get('[data-test="token-env-select"]').setValue('work')
-    await clickTest(wrapper, '[data-test="token-create"]')
+    await clickTest(wrapper, '[data-test="nodes-scan"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已通知节点重新扫描')
+
+    await clickTest(wrapper, '[data-test="rail-environments"]')
+    expect(wrapper.findAll('[data-test="env-node-row"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="env-resource-row"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="rule-row"]').length).toBe(1)
+    await clickTest(wrapper, '[data-test="token-create-work"]')
     expect(store.tokens.length).toBe(1)
+    expect(wrapper.findAll('[data-test="env-token-row"]').length).toBe(1)
     await clickTest(wrapper, '[data-test="token-copy"]')
-    expect(wrapper.get('[data-test="toast"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('接入命令已复制')
     await clickTest(wrapper, '[data-test="token-revoke"]')
     expect(store.tokens[0].revoked).toBe(true)
 
-    await clickTest(wrapper, '[data-test="nodes-scan"]')
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('已通知节点重新扫描')
+    await clickTest(wrapper, '[data-test="env-tab-lab"]')
+    expect(wrapper.get('[data-test="env-pane-lab"]').text()).toContain('mac-mini')
+    expect(wrapper.get('[data-test="env-pane-lab"]').text()).toContain('没有规则；会话内照常确认')
+    expect(wrapper.get('[data-test="env-pane-lab"]').text()).toContain('暂无准入令牌')
 
     // empty nodes state
     wrapper.unmount()
@@ -197,7 +208,6 @@ describe('object pages and inbox', () => {
     const empty = await mountApp()
     await clickTest(empty, '[data-test="rail-nodes"]')
     expect(empty.get('[data-test="view-nodes"]').text()).toContain('暂无接入节点')
-    expect(empty.get('[data-test="view-nodes"]').text()).toContain('暂无准入令牌')
     empty.unmount()
   })
 
@@ -205,43 +215,56 @@ describe('object pages and inbox', () => {
     const { store } = installHub()
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-environments"]')
-    expect(wrapper.findAll('[data-test^="env-pane-"]').length).toBe(2)
+    expect(wrapper.findAll('[data-test^="env-pane-"]').length).toBe(1)
+    expect(wrapper.find('[data-test="env-pane-work"]').exists()).toBe(true)
     await clickTest(wrapper, '[data-test="env-tab-lab"]')
     expect(wrapper.find('[data-test="env-pane-lab"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="env-pane-work"]').exists()).toBe(false)
-    await clickTest(wrapper, '[data-test="env-tab-all"]')
-    expect(wrapper.findAll('[data-test^="env-pane-"]').length).toBe(2)
+    expect(wrapper.find('[data-test="env-tab-all"]').exists()).toBe(false)
 
     await wrapper.get('[data-test="env-name-input"]').setValue('prod')
     await wrapper.get('[data-test="env-purpose-input"]').setValue('生产')
     await clickTest(wrapper, '[data-test="env-create"]')
     expect(store.environments.map((e) => e.name)).toContain('prod')
+    expect(wrapper.find('[data-test="env-pane-prod"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="env-tab-lab"]')
+    await clickTest(wrapper, '[data-test="env-tab-prod"]')
     await clickTest(wrapper, '[data-test="env-del-prod"]')
     expect(store.environments.map((e) => e.name)).not.toContain('prod')
+    expect(wrapper.find('[data-test="env-tab-prod"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="env-pane-work"]').exists()).toBe(true)
+    wrapper.unmount()
 
-    await clickTest(wrapper, '[data-test="rail-resources"]')
-    expect(wrapper.findAll('[data-test="resource-row"]').length).toBe(1)
-    await wrapper.get('[data-test="resource-env-filter"]').setValue('lab')
-    await flushPromises()
-    expect(wrapper.findAll('[data-test="resource-row"]').length).toBe(0)
-    await wrapper.get('[data-test="resource-env-filter"]').setValue('work')
-    await flushPromises()
+    const { store: resStore } = installHub()
+    const res = await mountApp()
+    await clickTest(res, '[data-test="rail-resources"]')
+    expect(res.findAll('[data-test="resource-row"]').length).toBe(1)
+    await clickTest(res, '[data-test="resource-tab-lab"]')
+    expect(res.findAll('[data-test="resource-row"]').length).toBe(0)
+    expect(res.get('[data-test="resource-env-lab"]').text()).toContain('暂无资源')
+    await clickTest(res, '[data-test="resource-tab-work"]')
+    expect(res.findAll('[data-test="resource-row"]').length).toBe(1)
 
-    await clickTest(wrapper, '[data-test="resource-open-1"]')
-    expect(wrapper.find('[data-test="view-workbench"]').exists()).toBe(true)
-    await clickTest(wrapper, '[data-test="workbench-back"]')
-    expect(wrapper.find('[data-test="view-resources"]').exists()).toBe(true)
+    await clickTest(res, '[data-test="resource-open-1"]')
+    expect(res.find('[data-test="view-workbench"]').exists()).toBe(true)
+    expect(res.find('[data-test="workbench-pane-sql"]').exists()).toBe(true)
+    expect(res.get('[data-test="workbench-title"]').text()).toBe('staging-mysql')
+    expect(res.get('[data-test="workbench-env"]').text()).toBe('work')
+    expect(res.get('[data-test="workbench-visible"]').text()).toContain('仅你可见')
+    expect(res.get('[data-test="view-workbench"]').text()).toContain('不经 agent')
+    await clickTest(res, '[data-test="workbench-back"]')
+    expect(res.find('[data-test="view-resources"]').exists()).toBe(true)
 
-    await wrapper.get('[data-test="resource-name-input"]').setValue('redis-1')
-    await wrapper.get('[data-test="resource-address-input"]').setValue('127.0.0.1:6379')
-    await clickTest(wrapper, '[data-test="resource-save"]')
+    await res.get('[data-test="resource-name-input"]').setValue('redis-1')
+    await res.get('[data-test="resource-address-input"]').setValue('127.0.0.1:6379')
+    await clickTest(res, '[data-test="resource-save"]')
     await flushPromises()
-    expect(store.environments.find((e) => e.name === 'work')?.resources.length).toBe(2)
+    expect(resStore.environments.find((e) => e.name === 'work')?.resources.length).toBe(2)
 
     // remove resource id 1
-    await clickTest(wrapper, '[data-test="resource-del-1"]')
-    expect(store.environments.find((e) => e.name === 'work')?.resources.map((r) => r.name)).not.toContain('staging-mysql')
-    wrapper.unmount()
+    await clickTest(res, '[data-test="resource-del-1"]')
+    expect(resStore.environments.find((e) => e.name === 'work')?.resources.map((r) => r.name)).not.toContain('staging-mysql')
+    res.unmount()
 
     installHub({ store: makeStore({ environments: [] }) })
     const empty = await mountApp()
@@ -249,6 +272,47 @@ describe('object pages and inbox', () => {
     expect(empty.get('[data-test="view-environments"]').text()).toContain('暂无环境')
     await clickTest(empty, '[data-test="rail-resources"]')
     expect(empty.find('[data-test="view-resources"]').exists()).toBe(true)
+    empty.unmount()
+  })
+
+  it('workbench renders ssh and s3 panes and opens resources in sessions', async () => {
+    const store = makeStore()
+    store.environments[0].resources = [
+      { ...store.environments[0].resources[0], id: 1, name: 'staging-mysql', fd_kind: 'SQL' },
+      { ...store.environments[0].resources[0], id: 2, name: 'devbox shell', fd_kind: 'SSH', mcp: false },
+      { ...store.environments[0].resources[0], id: 3, name: 'nas-s3', fd_kind: 'S3', mcp: false },
+    ]
+    store.sessions = [sessionFixture({ id: 's1', environment: 'work' })]
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-open-2"]')
+    expect(wrapper.find('[data-test="workbench-pane-ssh"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="view-workbench"]').text()).toContain('重新连接')
+    await clickTest(wrapper, '[data-test="workbench-back"]')
+    await clickTest(wrapper, '[data-test="resource-open-3"]')
+    expect(wrapper.find('[data-test="workbench-pane-s3"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="workbench-mode"]').text()).toBe('只读')
+    await clickTest(wrapper, '[data-test="workbench-back"]')
+
+    // 在会话中打开：exists only for MCP resources
+    expect(wrapper.find('[data-test="resource-session-2"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="resource-session-1"]')
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="dock-tab-sql"]').classes()).toContain('on')
+    // clicking again with the same active session skips re-opening
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-session-1"]')
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // no session in that environment -> error toast
+    installHub({ store: makeStore() })
+    const empty = await mountApp()
+    await clickTest(empty, '[data-test="rail-resources"]')
+    await clickTest(empty, '[data-test="resource-session-1"]')
+    expect(empty.get('[data-test="toast"]').text()).toContain('这个环境还没有会话')
     empty.unmount()
   })
 

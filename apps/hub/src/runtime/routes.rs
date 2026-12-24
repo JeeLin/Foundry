@@ -308,3 +308,21 @@ pub async fn toggle_bypass(
     state.set_session_bypass(&id, body.enabled).await?;
     Ok(Json(OkResponse { ok: true }))
 }
+
+/// Grants a sensitive resource to the session it belongs to. The session's
+/// environment must own the resource; the grant is stored on the resource as
+/// a comma-separated session id list.
+pub async fn grant_session_resource(
+    State(state): State<RuntimeState>,
+    axum::extract::Path((session_id, resource_id)): axum::extract::Path<(String, u64)>,
+) -> Result<Json<crate::environments::Resource>, AppError> {
+    let session = crate::events::get_session(state.pool(), &session_id)
+        .await?
+        .ok_or_else(|| AppError::InvalidRequest(format!("会话 {session_id} 不存在")))?;
+    let environments = crate::environments::EnvironmentState::from_pool(state.pool().clone());
+    Ok(Json(
+        environments
+            .grant_resource(&session.environment, resource_id, &session_id)
+            .await?,
+    ))
+}

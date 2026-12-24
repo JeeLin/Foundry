@@ -17,6 +17,7 @@ import {
   type Notification,
   type PermissionRequestView,
   type Preference,
+  type Resource,
   type Provider,
   type RuntimeNode,
   type RuntimeRegistry,
@@ -127,6 +128,7 @@ export function useAppState() {
   const permNote = ref('')
   const permRequest = ref<PermissionRequestView | null>(null)
   const environmentTab = ref('')
+  const workbenchResource = ref<{ environment: string; resource: Resource } | null>(null)
 
   function toast(text: string, kind: ToastKind = 'info'): void {
     message.value = text
@@ -205,6 +207,9 @@ export function useAppState() {
       settings.value = data.settings
       sessionOptions.value = data.sessionOptions
       applyLastChoices()
+      if (!environmentTab.value && environments.value.length) {
+        environmentTab.value = settings.value.default_environment || environments.value[0].name
+      }
       await loadObjects()
     } catch (error) {
       if (isUnauthorized(error)) {
@@ -516,10 +521,6 @@ export function useAppState() {
     toast(`主题：${next}`)
   }
 
-  const environmentRows = computed(() => environmentTab.value
-    ? environments.value.filter((env) => env.name === environmentTab.value)
-    : environments.value)
-
   function selectEnvironmentTab(name: string): void {
     environmentTab.value = name
   }
@@ -528,6 +529,7 @@ export function useAppState() {
     const result = await callApi(() => createEnvironment(name, purpose))
     if (result === API_FAILED) return false
     toast(`已创建环境 ${name}`)
+    environmentTab.value = result.name
     await loadRuntime()
     return true
   }
@@ -535,6 +537,7 @@ export function useAppState() {
   async function deleteEnvAction(name: string): Promise<void> {
     if ((await callApi(() => deleteEnvironment(name))) !== API_FAILED) {
       toast(`已删除环境 ${name}`)
+      if (environmentTab.value === name) environmentTab.value = ''
       await loadRuntime()
     }
   }
@@ -651,6 +654,22 @@ export function useAppState() {
     return true
   }
 
+  function openWorkbench(environment: string, resource: Resource): void {
+    workbenchResource.value = { environment, resource }
+    show('workbench')
+  }
+
+  async function openResourceInSession(environment: string, resource: Resource): Promise<void> {
+    const session = sessions.value.find((item) => item.environment === environment)
+    if (!session) {
+      toast('这个环境还没有会话；先在「新对话」里开始一个会话', 'error')
+      return
+    }
+    if (!activeSession.value || activeSession.value.id !== session.id) await openSession(session)
+    else show('conversation')
+    openDock(resource.fd_kind === 'SSH' ? 'term' : 'sql')
+  }
+
   async function removeResourceAction(envName: string, id: number): Promise<void> {
     if ((await callApi(() => removeResource(envName, id))) !== API_FAILED) {
       await loadRuntime()
@@ -712,7 +731,6 @@ export function useAppState() {
     runtimeNotifications,
     runtimeAudit,
     environments,
-    environmentRows,
     environmentTab,
     tokens,
     settings,
@@ -778,6 +796,9 @@ export function useAppState() {
     deleteEnvAction,
     addResourceAction,
     removeResourceAction,
+    workbenchResource,
+    openWorkbench,
+    openResourceInSession,
     scanRegistry,
     addBin,
     issueToken,

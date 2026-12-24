@@ -1,38 +1,39 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { reactive } from 'vue'
 import { injectApp } from '../app-context'
 import { MCP_READ_ONLY } from '../model'
 
-const { environments, environments: envList, addResourceAction, removeResourceAction, show } = injectApp()
-const selectedEnv = ref('')
+const { environments, environmentTab, selectEnvironmentTab, addResourceAction, removeResourceAction, openWorkbench, openResourceInSession } = injectApp()
 const form = reactive({ name: '', address: '', fd_kind: 'SQL', mcp: true, mode: MCP_READ_ONLY })
 
 function currentEnv() {
-  return selectedEnv.value || envList.value[0]?.name || ''
+  return environmentTab.value
 }
 
-function openWorkbench() {
-  show('workbench')
+function paneEnvs() {
+  return environments.value.filter((env) => env.name === environmentTab.value)
 }
 </script>
 
 <template>
   <div class="view-inner" data-test="view-resources">
-    <div class="page-head"><h1>资源 / MCP</h1><span class="sub">资源嵌在环境下；会话开始时作为可用工具下发，不自动塞进提示词</span></div>
+    <div class="page-head"><h1>资源 / MCP</h1><span class="sub">按环境分组；会话落在哪个环境，就只能用那个环境的资源</span></div>
+    <div class="tabs" role="tablist" aria-label="环境">
+      <button v-for="env in environments" :key="env.name" type="button" class="tab" :class="{ on: currentEnv() === env.name }" :data-test="`resource-tab-${env.name}`" @click="selectEnvironmentTab(env.name)">{{ env.name }}</button>
+    </div>
     <div class="pad">
-      <div class="panel">
-        <div class="panel-head"><h2>已登记资源</h2><span class="sp"></span><select v-model="selectedEnv" class="inline-input" data-test="resource-env-filter"><option value="">全部环境</option><option v-for="env in environments" :key="env.name" :value="env.name">{{ env.name }}</option></select></div>
+      <div v-for="env in paneEnvs()" :key="env.name" class="panel" :data-test="`resource-env-${env.name}`">
         <table class="tbl">
-          <thead><tr><th>环境</th><th>资源</th><th>类型</th><th>地址</th><th>作为 MCP</th><th>模式</th><th></th></tr></thead><tbody>
-            <template v-for="env in environments" :key="env.name">
-              <tr v-for="r in (selectedEnv && selectedEnv !== env.name ? [] : env.resources)" :key="r.id" data-test="resource-row"><td>{{ env.name }}</td><td>{{ r.name }}</td><td>{{ r.fd_kind }}</td><td class="mono">{{ r.address }}</td><td>{{ r.mcp ? '是' : '否' }}</td><td>{{ r.mode }}</td><td><button type="button" class="btn btn-sm" :data-test="`resource-open-${r.id}`" @click="openWorkbench">打开工作台</button> <button type="button" class="btn btn-sm" :data-test="`resource-del-${r.id}`" @click="removeResourceAction(env.name, r.id)">移除</button></td></tr>
-            </template>
+          <thead><tr><th>资源</th><th>类型</th><th>地址</th><th>作为 MCP</th><th>模式</th><th></th></tr></thead><tbody>
+            <tr v-for="r in env.resources" :key="r.id" data-test="resource-row"><td>{{ r.name }}</td><td>{{ r.fd_kind }}</td><td class="mono">{{ r.address }}</td><td>{{ r.mcp ? '是' : '否' }}</td><td>{{ r.mode }}</td><td><button type="button" class="btn btn-sm btn-primary" :data-test="`resource-open-${r.id}`" @click="openWorkbench(env.name, r)">打开工作台</button><button v-if="r.mcp" type="button" class="btn btn-sm" :data-test="`resource-session-${r.id}`" @click="openResourceInSession(env.name, r)">在会话中打开</button><button type="button" class="btn btn-sm" :data-test="`resource-del-${r.id}`" @click="removeResourceAction(env.name, r.id)">移除</button></td></tr>
+            <tr v-if="!env.resources.length"><td colspan="6">暂无资源</td></tr>
           </tbody>
         </table>
       </div>
+      <p class="hint">三种打开方式：事件流里的 tool 行（点开看返回）、会话内右侧停靠面板、资源整页工作台（无需开会话）。手动打开 ≠ agent 可用。</p>
       <div class="panel">
         <h2>登记资源</h2>
-        <div class="field"><label>所属环境</label><select v-model="selectedEnv" class="inline-input" data-test="resource-add-env"><option value="">默认环境</option><option v-for="env in environments" :key="env.name" :value="env.name">{{ env.name }}</option></select></div>
+        <div class="field"><label>所属环境</label><input class="inline-input" :value="currentEnv()" disabled data-test="resource-add-env" /></div>
         <div class="field"><label>名称</label><input v-model="form.name" data-test="resource-name-input" /></div>
         <div class="field"><label>类型</label><select v-model="form.fd_kind" class="inline-input" data-test="resource-kind-input"><option>SQL</option><option>SSH</option><option>MySQL</option><option>S3</option></select></div>
         <div class="field"><label>地址</label><input v-model="form.address" data-test="resource-address-input" /></div>

@@ -148,7 +148,7 @@ Foundry 是个人自托管的 agent 调度台：节点随时接入，用户打�
 - `[x]` 敏感资源作为 MCP 暴露与任务授权边界
 
 v0.1.9（🔄 当前）纳入：
-（数据层已按新定位重建：SQLite 迁移不兼容旧库，全局对象与 `chat_sessions` / `session_events` 表已建，凭据以 Hub 本地主密钥加密存储）
+（数据层已按新定位重建：SQLite 迁移不兼容旧库，全局对象与 `chat_sessions` / `session_events` 表已建，凭据以 Hub 本地主密钥加密存储；环境 / 节点 / 资源与工作台页面按 v2 原型实现，敏感资源按会话授权由 `POST /api/sessions/:id/resources/:resource_id/grant` 写入）
 
 - `[已规划]` 对话入口：Agent / 提供商·模型 / 标签 / 节点四个选择、提交预览、发送前拒绝
 - `[已规划]` 会话详情：单列事件流（user / agent / tool / warn / error）、步骤清单、输入区（v0.1.9 子任务 4 前端已建，权限应答后端待子任务 5）

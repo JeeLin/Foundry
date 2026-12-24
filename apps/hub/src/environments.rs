@@ -39,6 +39,13 @@ pub struct Resource {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct EnvironmentResource {
+    pub environment: String,
+    #[serde(flatten)]
+    pub resource: Resource,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Environment {
     pub name: String,
     pub purpose: String,
@@ -85,11 +92,6 @@ pub struct ResourceRequest {
     pub fd_username: String,
     #[serde(default)]
     pub fd_credential_ref: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ResourceGrantRequest {
-    pub session_id: String,
 }
 
 fn default_mode() -> String {
@@ -405,6 +407,31 @@ impl EnvironmentState {
         Ok(resource_from_row(&row))
     }
 
+    /// Lists resources across environments, optionally narrowed to one
+    /// environment. The resource page and workbench read this projection.
+    pub async fn list_resources(
+        &self,
+        environment: Option<&str>,
+    ) -> Result<Vec<EnvironmentResource>, AppError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {RESOURCE_COLUMNS}, environment FROM resources ORDER BY environment, id",
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut resources = Vec::new();
+        for row in rows {
+            let env: String = row.get(10);
+            if environment.is_some_and(|wanted| wanted != env) {
+                continue;
+            }
+            resources.push(EnvironmentResource {
+                environment: env,
+                resource: resource_from_row(&row),
+            });
+        }
+        Ok(resources)
+    }
+
     pub async fn grant_resource(
         &self,
         environment: &str,
@@ -614,14 +641,12 @@ pub async fn remove_resource(
     Ok(Json(crate::api::OkResponse { ok: true }))
 }
 
-pub async fn grant_resource(
+pub async fn list_resources(
     State(state): State<EnvironmentState>,
-    axum::extract::Path((name, id)): axum::extract::Path<(String, u64)>,
-    Json(request): Json<ResourceGrantRequest>,
-) -> Result<Json<Resource>, AppError> {
-    Ok(Json(
-        state.grant_resource(&name, id, &request.session_id).await?,
-    ))
+    axum::extract::Query(query): axum::extract::Query<std::collections::BTreeMap<String, String>>,
+) -> Result<Json<Vec<EnvironmentResource>>, AppError> {
+    let environment = query.get("environment").map(String::as_str);
+    Ok(Json(state.list_resources(environment).await?))
 }
 
 pub async fn resource_access(
@@ -662,6 +687,31 @@ mod tests {
             fd_username: "reader".to_string(),
             fd_credential_ref: "env:MYSQL_PASSWORD".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn list_resources_projects_environment_and_filters() {
+        let state = state().await;
+        state.create(create_request("work")).await.unwrap();
+        state.create(create_request("lab")).await.unwrap();
+        state.add_resource("work", request()).await.unwrap();
+        state.add_resource("lab", request()).await.unwrap();
+        let all = state.list_resources(None).await.unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|item| item.environment.as_str())
+                .collect::<Vec<_>>(),
+            vec!["lab", "work"]
+        );
+        assert_eq!(all[0].resource.name, "staging-mysql");
+        let work = state.list_resources(Some("work")).await.unwrap();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].environment, "work");
+        assert!(state
+            .list_resources(Some("missing"))
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
