@@ -20,7 +20,6 @@ use protocol::{NOTICE_PROBE, PROBE_READY};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::Duration;
 
 const OFFLINE_AFTER: Duration = Duration::from_secs(30);
@@ -875,14 +874,18 @@ impl RuntimeState {
         Ok(())
     }
 
+    /// The bin path lives on the node's machine, not the Hub's, so it cannot
+    /// be checked here. Adding one bumps the scan epoch so the node immediately
+    /// probes it, matching the "添加并扫描" button.
     pub async fn add_manual_bin(&self, bin: String) -> Result<OkResponse, AppError> {
-        if !Path::new(&bin).is_file() {
-            return Err(AppError::BadRequest("bin not found"));
+        if bin.trim().is_empty() {
+            return Err(AppError::BadRequest("bin is required"));
         }
         sqlx::query("INSERT OR IGNORE INTO manual_bins (bin) VALUES (?1)")
-            .bind(bin)
+            .bind(bin.trim())
             .execute(&self.pool)
             .await?;
+        self.request_scan().await?;
         Ok(OkResponse { ok: true })
     }
 
@@ -2139,22 +2142,16 @@ mod tests {
     #[tokio::test]
     async fn scan_and_manual_bin_flow() {
         let state = joined().await;
-        let path = std::env::temp_dir().join(format!("foundry-test-bin-{}", std::process::id()));
-        let mut file = std::fs::File::create(&path).unwrap();
-        file.write_all(b"#!/bin/sh\n").unwrap();
-        drop(file);
-        let bin = path.to_string_lossy().to_string();
-        assert!(state
-            .add_manual_bin("missing-bin".to_string())
-            .await
-            .is_err());
-        assert!(state.add_manual_bin(bin.clone()).await.is_ok());
+        let bin = "/usr/local/bin/opencode".to_string();
+        assert!(state.add_manual_bin("  ".to_string()).await.is_err());
+        let response = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
+        assert_eq!(response.scan_epoch, 0);
         assert!(state.add_manual_bin(bin.clone()).await.is_ok());
         assert_eq!(state.manual_bins().await.unwrap(), vec![bin]);
-        assert_eq!(state.request_scan().await.unwrap(), 1);
+        // Adding a bin triggers a scan epoch bump so the node re-probes it.
         let response = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert_eq!(response.scan_epoch, 1);
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(state.request_scan().await.unwrap(), 2);
     }
 
     #[tokio::test]
