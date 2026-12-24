@@ -62,6 +62,7 @@ import {
 import {
   NODE_AUTO,
   NODE_ONLINE,
+  pageRoutes,
   SESSION_DONE,
   SESSION_FAILED,
   SESSION_PENDING_DECISION,
@@ -508,8 +509,7 @@ export function useAppState() {
 
 
   const commandItems = computed(() => {
-    const pages: ViewName[] = ['chat', 'inbox', 'tags', 'environments', 'nodes', 'providers', 'skills', 'resources', 'settings', 'audit', 'sessions']
-    const pageCommands = pages.map((name) => ({ key: `page-${name}`, label: `页面：${pageLabel(name)}`, run: () => show(name) }))
+    const pageCommands = (Object.keys(pageRoutes) as ViewName[]).filter((name) => name !== 'conversation' && name !== 'workbench').map((name) => ({ key: `page-${name}`, label: `页面：${pageRoutes[name]}`, run: () => show(name) }))
     const sessionCommands = sessions.value.map((s) => ({ key: `session-${s.id}`, label: `会话：${s.title}`, run: () => void openSession(s) }))
     const keyword = commandText.value.trim().toLowerCase()
     const all = [...pageCommands, ...sessionCommands]
@@ -737,7 +737,6 @@ export function useAppState() {
     runtimeNodes,
     sessions,
     runtimeRegistry,
-    runtimeNotifications,
     runtimeAudit,
     environments,
     environmentTab,
@@ -753,7 +752,6 @@ export function useAppState() {
     openSel,
     prompt,
     composeError,
-    sending,
     activeSession,
     events,
     stepsClosed,
@@ -778,9 +776,6 @@ export function useAppState() {
     commandItems,
     toast,
     callApi,
-    loadRuntime,
-    loadAuth,
-    loadObjects,
     submitLogin,
     submitSetup,
     renewSession,
@@ -838,10 +833,3 @@ export function useAppState() {
   return bag
 }
 
-function pageLabel(name: ViewName): string {
-  if (name === 'chat') return '新对话'
-  if (name === 'inbox') return '收件箱'
-  if (name === 'sessions') return '会话列表'
-  if (name === 'audit') return '审计日志'
-  return name
-}

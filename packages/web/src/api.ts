@@ -15,7 +15,7 @@ async function apiError(response: Response): Promise<ApiError> {
   return { status: response.status, message }
 }
 
-export type AuthState = { needs_setup: boolean; authenticated: boolean }
+type AuthState = { needs_setup: boolean; authenticated: boolean }
 export type AdmissionToken = { id: number; token: string; environment: string; revoked: boolean; used: boolean }
 export type Resource = {
   id: number
@@ -38,7 +38,7 @@ export type Environment = {
   nodes: string[]
   agents: string[]
 }
-export type RuntimeAgent = { id: string; name: string; status: string; fd_node?: string; fd_reason?: string | null }
+type RuntimeAgent = { id: string; name: string; status: string; fd_node?: string; fd_reason?: string | null }
 export type RuntimeNode = {
   name: string
   fingerprint: string
@@ -75,9 +75,9 @@ export type SessionEvent = {
   diff: string
   created_at: number
 }
-export type CreatedSession = { session: ChatSession; event: SessionEvent }
-export type SessionInput = { agent: string; provider: string; model: string; tag: string; node: string; environment: string }
-export type SessionPlan = {
+type CreatedSession = { session: ChatSession; event: SessionEvent }
+type SessionInput = { agent: string; provider: string; model: string; tag: string; node: string; environment: string }
+type SessionPlan = {
   environment: string
   node: string
   candidates: string[]
@@ -90,7 +90,7 @@ export type Tag = { name: string; environments: string[]; node_selector: string;
 export type Skill = { name: string; body: string }
 export type Preference = { id: number; tag: string; text: string }
 export type ApprovalRule = { id: number; environment: string; action: string; condition: string; enabled: boolean }
-export type LastSessionChoices = { agent: string; provider: string; model: string; tag: string; node: string }
+type LastSessionChoices = { agent: string; provider: string; model: string; tag: string; node: string }
 export type HubSettings = { default_environment: string; last_choices: LastSessionChoices }
 export type SessionOptions = {
   agents: string[]
@@ -101,7 +101,7 @@ export type SessionOptions = {
   last_choices: LastSessionChoices
   preview: SessionPlan
 }
-export type SessionCreateRequest = {
+type SessionCreateRequest = {
   title?: string
   node: string
   agent: string
@@ -173,7 +173,7 @@ export function logout(): Promise<void> {
   return send('/api/auth/logout', { method: 'POST' }).then(() => undefined)
 }
 
-export type RuntimeData = {
+type RuntimeData = {
   nodes: RuntimeNode[]
   sessions: ChatSession[]
   registry: RuntimeRegistry[]

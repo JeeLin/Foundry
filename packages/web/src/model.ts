@@ -5,14 +5,12 @@ export const SESSION_DONE = '完成'
 
 export const NODE_ONLINE = '在线'
 export const NODE_OFFLINE = '离线'
-export const PROBE_READY = '能用'
 export const NODE_AUTO = '自动'
-export const ADMISSION_ONE_TIME = '一次性令牌'
+export const PROBE_READY = '能用'
 export const CHORD_MS = 1200
 
 export const MCP_READ_ONLY = '只读'
-export const DEFAULT_RESOURCE_KIND = 'SSH'
-export const resourceKinds = [DEFAULT_RESOURCE_KIND, 'SQL', 'MySQL', 'Redis', 'S3'] as const
+export const resourceKinds = ['SQL', 'SSH', 'MySQL', 'S3'] as const
 
 export type ViewName =
   | 'chat'
@@ -28,8 +26,6 @@ export type ViewName =
   | 'settings'
   | 'audit'
   | 'sessions'
-
-export const viewNames: ViewName[] = ['chat', 'conversation', 'inbox', 'tags', 'environments', 'resources', 'workbench', 'nodes', 'providers', 'skills', 'settings', 'audit', 'sessions']
 
 export const pageRoutes: Record<ViewName, string> = {
   chat: '新对话',
@@ -71,13 +67,6 @@ export function formatClock(at: number): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
-export const shortcutKeys = [
-  { keys: '⌘K / Ctrl+K', action: '命令面板', note: '跳页面 / 找会话' },
-  { keys: 'Esc', action: '关闭浮层', note: '选择菜单 / 命令面板 / 续期' },
-  { keys: 'g c / g i / g e / g n / g t', action: '新对话 / 收件箱 / 环境 / 节点 / 标签', note: '输入框内不触发' },
-  { keys: 'Enter', action: '发送', note: 'Shift+Enter 换行' },
-] as const
-
 export function routeForCommand(command: string): ViewName | null {
   const map: Record<string, ViewName> = {
     'g c': 'chat',
@@ -95,7 +84,7 @@ export function validatePassword(password: string, confirm: string): string | nu
   return null
 }
 
-export function truncateTitle(text: string, max = 24): string {
+export function truncateTitle(text: string, max = 30): string {
   const trimmed = text.trim()
   return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed
 }

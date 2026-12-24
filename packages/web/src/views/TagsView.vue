@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
 import { injectApp } from '../app-context'
+import { NODE_ONLINE } from '../model'
 
 const { tags, environments, runtimeNodes, saveTagAction, deleteTagAction } = injectApp()
 const editing = ref<string | undefined>(undefined)
@@ -26,7 +27,7 @@ function nodeHint(tag: { environments: string[]; node_selector: string }): strin
     const selector = tag.node_selector.trim()
     return inEnv && (!selector || node.tags.some((t) => t.includes(selector)))
   })
-  const online = matched.filter((node) => node.status === '在线').length
+  const online = matched.filter((node) => node.status === NODE_ONLINE).length
   return matched.length && !online ? '0 个节点在线' : `${online} 个节点可接`
 }
 

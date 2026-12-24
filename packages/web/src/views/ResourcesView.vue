@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { reactive } from 'vue'
 import { injectApp } from '../app-context'
-import { MCP_READ_ONLY } from '../model'
+import { MCP_READ_ONLY, resourceKinds } from '../model'
 
 const { environments, environmentTab, selectEnvironmentTab, addResourceAction, removeResourceAction, openWorkbench, openResourceInSession } = injectApp()
 const form = reactive({ name: '', address: '', fd_kind: 'SQL', mcp: true, mode: MCP_READ_ONLY })
@@ -35,7 +35,7 @@ function paneEnvs() {
         <h2>登记资源</h2>
         <div class="field"><label>所属环境</label><input class="inline-input" :value="currentEnv()" disabled data-test="resource-add-env" /></div>
         <div class="field"><label>名称</label><input v-model="form.name" data-test="resource-name-input" /></div>
-        <div class="field"><label>类型</label><select v-model="form.fd_kind" class="inline-input" data-test="resource-kind-input"><option>SQL</option><option>SSH</option><option>MySQL</option><option>S3</option></select></div>
+        <div class="field"><label>类型</label><select v-model="form.fd_kind" class="inline-input" data-test="resource-kind-input"><option v-for="kind in resourceKinds" :key="kind">{{ kind }}</option></select></div>
         <div class="field"><label>地址</label><input v-model="form.address" data-test="resource-address-input" /></div>
         <div class="field"><label>模式</label><select v-model="form.mode" class="inline-input" data-test="resource-mode-input"><option>只读</option><option>可写</option></select></div>
         <button type="button" class="btn btn-primary btn-sm" data-test="resource-save" :disabled="!form.name.trim() || !currentEnv()" @click="addResourceAction(currentEnv(), form)">登记资源</button>

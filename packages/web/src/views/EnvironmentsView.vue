@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { injectApp } from '../app-context'
+import { PROBE_READY } from '../model'
 
 const { environments, environmentTab, selectEnvironmentTab, runtimeNodes, approvalRules, tokens, settings, createEnvAction, deleteEnvAction, issueToken, revokeTokenAction, copyAdmission } = injectApp()
+const probeReady = PROBE_READY
 const name = ref('')
 const purpose = ref('')
 
@@ -36,7 +38,7 @@ function envRules(env: string) {
         <p class="desc">{{ env.purpose || '—' }} · 准入：{{ env.admission }}</p>
         <table class="tbl">
           <thead><tr><th>节点</th><th>状态</th><th>可运行 agent</th><th>当前执行</th></tr></thead><tbody>
-            <tr v-for="node in envNodes(env.name)" :key="node.name" data-test="env-node-row"><td>{{ node.name }}</td><td>{{ node.status }}</td><td>{{ node.agents.filter((a) => a.status === '能用').map((a) => a.name).join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td></tr>
+            <tr v-for="node in envNodes(env.name)" :key="node.name" data-test="env-node-row"><td>{{ node.name }}</td><td>{{ node.status }}</td><td>{{ node.agents.filter((a) => a.status === probeReady).map((a) => a.name).join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td></tr>
             <tr v-if="!envNodes(env.name).length"><td colspan="4">暂无节点</td></tr>
           </tbody>
         </table>
