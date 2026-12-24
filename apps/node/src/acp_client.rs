@@ -267,6 +267,48 @@ impl AcpProcess {
         timeout: Duration,
         on_event: &mut dyn FnMut(AcpEvent),
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        self.request_streaming_with(request, timeout, on_event, &mut |_, _| None)
+    }
+
+    /// Answers an agent-initiated `session/request_permission` call when
+    /// `value` is one. Returns true when the line was consumed.
+    fn handle_agent_request(
+        &mut self,
+        value: &serde_json::Value,
+        on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let id = value.get("id").and_then(serde_json::Value::as_u64);
+        let method = value
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if method != "session/request_permission" {
+            return Ok(false);
+        }
+        let params = value.get("params").cloned().unwrap_or_default();
+        if let Some(reply) = on_request(id.unwrap_or(0), &params) {
+            let mut payload = reply.as_object().cloned().unwrap_or_default();
+            payload.insert(
+                "jsonrpc".to_string(),
+                serde_json::Value::String("2.0".to_string()),
+            );
+            payload.insert("id".to_string(), serde_json::Value::from(id.unwrap_or(0)));
+            let encoded = serde_json::to_string(&serde_json::Value::Object(payload))?;
+            let stdin = self.stdin.as_mut().ok_or("agent stdin is unavailable")?;
+            stdin.write_all(encoded.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
+        }
+        Ok(true)
+    }
+
+    fn request_streaming_with(
+        &mut self,
+        request: &RpcRequest,
+        timeout: Duration,
+        on_event: &mut dyn FnMut(AcpEvent),
+        on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let stdin = self.stdin.as_mut().ok_or("agent stdin is unavailable")?;
         let payload = serde_json::to_string(request)?;
         stdin.write_all(payload.as_bytes())?;
@@ -300,6 +342,9 @@ impl AcpProcess {
             if id == Some(request.id) {
                 return Ok(value);
             }
+            if self.handle_agent_request(&value, on_request)? {
+                continue;
+            }
             if id.is_none() {
                 if let Some(params) = value.get("params") {
                     if let Some(event) = acp::project_update(params) {
@@ -319,6 +364,7 @@ impl AcpProcess {
         session_id: &str,
         prompt: &str,
         on_event: &mut dyn FnMut(AcpEvent),
+        on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
     ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
         let params = serde_json::json!({
@@ -326,7 +372,7 @@ impl AcpProcess {
             "prompt": [{ "type": "text", "text": prompt }],
         });
         let request = RpcRequest::new(SESSION_PROMPT, Some(params));
-        let value = self.request_streaming(&request, PROMPT_TIMEOUT, on_event)?;
+        let value = self.request_streaming_with(&request, PROMPT_TIMEOUT, on_event, on_request)?;
         Ok(serde_json::from_value(value)?)
     }
 }
@@ -938,6 +984,34 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     }
 
     #[test]
+    fn permission_reply_handles_non_object_and_none() {
+        for reply in [Some(serde_json::Value::Null), None] {
+            let script_body = concat!(
+                "#!/usr/bin/env python3\n",
+                "import sys, json, select\n",
+                "for line in sys.stdin:\n",
+                "    msg = json.loads(line)\n",
+                "    if msg.get('method') == 'initialize':\n",
+                "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1}}), flush=True)\n",
+                "    elif msg.get('method') == 'session/prompt':\n",
+                "        print(json.dumps({'jsonrpc':'2.0','id':91,'method':'session/request_permission','params':{}}), flush=True)\n",
+                "        ready, _, _ = select.select([sys.stdin], [], [], 0.5)\n",
+                "        if ready: sys.stdin.readline()\n",
+                "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'stopReason':'end_turn'}}), flush=True)\n",
+            );
+            let path = script(script_body);
+            let mut p = AcpProcess::start(&path).unwrap();
+            let r = reply.clone();
+            let response = p
+                .session_prompt("s", "x", &mut |_| {}, &mut |_, _| r.clone())
+                .unwrap();
+            assert!(response.error.is_none(), "{response:?}");
+            drop(p);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn drop_reports_a_panicked_reader_and_handles_a_missing_one() {
         let path = script("#!/bin/sh\nexit 0\n");
         let mut process = AcpProcess::start(&path).unwrap();
@@ -966,5 +1040,47 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(blank).unwrap();
+    }
+
+    #[test]
+    fn prompt_answers_permission_requests_and_ignores_non_objects() {
+        let body = crate::test_support::with_read_id(
+            r##"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":101,"method":"other"}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"title":"t"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":100,"method":"session/request_permission","params":{"title":"u"}}'
+      read reply1
+      case "$reply1" in
+        *'"id":99'*selected*|*selected*'"id":99'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+        *) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"bad reply\"}}" ;;
+      esac
+      ;;
+  esac
+done
+"##,
+        );
+        let path = script(&body);
+        let mut process = AcpProcess::start(&path).unwrap();
+        let mut requests = Vec::new();
+        let response = process
+            .session_prompt("s1", "go", &mut |_| {}, &mut |id, _| {
+                requests.push(id);
+                if id == 99 {
+                    Some(serde_json::json!({"outcome": {"outcome": "selected"}}))
+                } else {
+                    Some(serde_json::Value::Null)
+                }
+            })
+            .unwrap();
+        assert!(response.error.is_none(), "{response:?}");
+        assert_eq!(requests, vec![99, 100]);
+        drop(process);
+        std::fs::remove_file(path).unwrap();
     }
 }

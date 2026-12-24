@@ -79,12 +79,16 @@ describe('conversation detail', () => {
     const store = makeStore({
       sessions: [sessionFixture({ status: '等你决定', tag: '' })],
       events: { s1: [ev(1, 'tool', '', { tool_name: '', tool_detail: 'in_progress' })] },
+      permissions: {
+        s1: { request_id: 'req-1', session_id: 's1', title: '运行 cargo test', tool_name: 'bash', options: ['allow_once', 'reject_once'], status: '待批准', decision: '', auto: false },
+      },
     })
     installHub({ store })
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-session-s1"]')
 
     expect(wrapper.get('[data-test="perm-card"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="perm-card"] .pm').text()).toBe('运行 cargo test')
     expect(wrapper.get('.meta').text()).toContain('· devbox') // no tag suffix
     expect(wrapper.findAll('[data-test="step-item"]')[0].text()).toContain('进行中')
 
@@ -149,6 +153,51 @@ describe('conversation detail', () => {
     await wrapper.get('[data-test="draft-input"]').setValue('hi')
     await clickTest(wrapper, '[data-test="send-draft"]')
     expect(wrapper.get('[data-test="toast"]').text()).toContain('boom')
+    wrapper.unmount()
+  })
+})
+
+describe('permission hub integration failures', () => {
+  it('keeps card and switch unchanged when Hub rejects permission or bypass calls', async () => {
+    const perm = { request_id: 'req-9', session_id: 's1', title: '写文件', tool_name: 'edit', options: [], status: '待批准', decision: '', auto: false }
+    const store = makeStore({
+      sessions: [sessionFixture({ status: '等你决定' })],
+      permissions: { s1: { ...perm } },
+    })
+    let failNext = false
+    installHub({
+      store,
+      intercept: (url) => {
+        if (!url.pathname.includes('/permission') && !url.pathname.includes('/bypass')) return undefined
+        if (failNext) return new Response(JSON.stringify({ error: 'boom' }), { status: 500 })
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="perm-card"]').text()).toContain('写文件')
+    failNext = true
+    await clickTest(wrapper, '[data-test="perm-reject"]')
+    expect(wrapper.get('[data-test="perm-card"]').classes()).not.toContain('bypassed')
+    await clickTest(wrapper, '[data-test="bypass-toggle"]')
+    expect(wrapper.get('[data-test="perm-chip"]').text()).toBe('权限：需要批准')
+
+    failNext = true
+    // loadPermission failure when opening a session is surfaced via toast.
+    await clickTest(wrapper, '[data-test="rail-new-chat"]')
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('boom')
+
+    failNext = false
+    await clickTest(wrapper, '[data-test="bypass-toggle"]')
+    expect(wrapper.get('[data-test="perm-card"] .auto').text()).toContain('已开启 bypass')
+    await clickTest(wrapper, '[data-test="bypass-toggle"]')
+    expect(wrapper.get('[data-test="perm-chip"]').text()).toBe('权限：需要批准')
+
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="perm-card"]').text()).toContain('写文件')
+    await clickTest(wrapper, '[data-test="perm-session"]')
+    expect(wrapper.get('[data-test="perm-card"]').text()).toContain('本会话都允许此类')
     wrapper.unmount()
   })
 })

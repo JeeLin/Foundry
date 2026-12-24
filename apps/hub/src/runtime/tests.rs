@@ -24,6 +24,7 @@ mod route_tests {
             .route("/api/nodes/agents", post(report_agents))
             .route("/api/nodes/sessions", post(report_sessions))
             .route("/api/nodes/events", post(report_events))
+            .route(protocol::NODE_PERMISSION_PATH, post(report_permission))
             .route("/api/nodes/registry", get(node_registry))
             .route("/api/nodes/registry/bins", get(node_manual_bins))
             .route("/api/nodes/tokens", get(list_tokens).post(create_token))
@@ -36,6 +37,12 @@ mod route_tests {
             .route("/api/sessions/resume", post(resume_session))
             .route("/api/session-options", get(session_options))
             .route("/api/sessions/:id/events", get(session_events))
+            .route("/api/sessions/:id/permission", get(session_permission))
+            .route(
+                "/api/sessions/:id/permission/decision",
+                post(decide_permission),
+            )
+            .route("/api/sessions/:id/bypass", post(toggle_bypass))
             .route("/api/notifications", get(notifications))
             .route("/api/notifications/read-all", post(read_all))
             .route("/api/audit", get(audit))
@@ -533,5 +540,129 @@ mod route_tests {
         assert_eq!(unknown.status(), 400);
         let signed = signed_post(&router, "/api/nodes/events", &body, &key()).await;
         assert_eq!(signed.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn permission_routes_require_signature_and_drive_session_state() {
+        let (runtime, router) = app().await;
+        let key = key();
+        join_node(&router, &runtime, &key).await;
+        runtime
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![acp::AgentProbe {
+                        id: "opencode".to_string(),
+                        name: "OpenCode".to_string(),
+                        status: "能用".to_string(),
+                        fd_node: "devbox".to_string(),
+                        fd_reason: None,
+                    }],
+                },
+                &key.fingerprint(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('default_environment', '主环境')")
+            .execute(runtime.pool())
+            .await
+            .unwrap();
+        runtime
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                node: "devbox".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let session = runtime.sessions().await.unwrap().pop().unwrap();
+        assert_eq!(
+            get_body(&router, &format!("/api/sessions/{}/permission", session.id))
+                .await
+                .status(),
+            200
+        );
+
+        let report = serde_json::json!({
+            "node_name": "devbox",
+            "request": {
+                "request_id": "r1",
+                "title": "运行 cargo",
+                "options": ["allow_once", "reject_once"],
+                "fd_tool": "bash",
+                "fd_session_id": session.id
+            }
+        })
+        .to_string();
+        assert_eq!(
+            signed_post(&router, protocol::NODE_PERMISSION_PATH, &report, &key)
+                .await
+                .status(),
+            200
+        );
+        // Stranger signature is rejected.
+        assert_ne!(
+            signed_post(
+                &router,
+                protocol::NODE_PERMISSION_PATH,
+                &report,
+                &other_key()
+            )
+            .await
+            .status(),
+            200
+        );
+        let pending: serde_json::Value =
+            json(get_body(&router, &format!("/api/sessions/{}/permission", session.id)).await)
+                .await;
+        assert_eq!(pending["request_id"], "r1");
+        assert_eq!(pending["status"], "待批准");
+
+        let approved: serde_json::Value = json(
+            post_body(
+                &router,
+                &format!("/api/sessions/{}/permission/decision", session.id),
+                r#"{"decision":"approve_once"}"#,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(approved["status"], "已批准");
+        let bad = post_body(
+            &router,
+            &format!("/api/sessions/{}/permission/decision", session.id),
+            r#"{"decision":"nope"}"#,
+        )
+        .await;
+        assert_eq!(bad.status(), 400);
+
+        assert_eq!(
+            post_body(
+                &router,
+                &format!("/api/sessions/{}/bypass", session.id),
+                r#"{"enabled":true}"#,
+            )
+            .await
+            .status(),
+            200
+        );
+        assert_eq!(
+            post_body(&router, "/api/sessions/nope/bypass", r#"{"enabled":true}"#)
+                .await
+                .status(),
+            400
+        );
+        assert_eq!(
+            get_body(&router, "/api/sessions/nope/permission")
+                .await
+                .status(),
+            400
+        );
+        assert_eq!(
+            get_body(&router, &format!("/api/sessions/{}/events", session.id))
+                .await
+                .status(),
+            200
+        );
     }
 }

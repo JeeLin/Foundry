@@ -301,6 +301,7 @@ async fn heartbeat_loop_retries_after_hub_errors() {
         scan,
         scan_done(),
         Duration::from_millis(10),
+        Default::default(),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while calls.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
@@ -962,6 +963,7 @@ async fn a_failed_registry_scan_keeps_the_heartbeat_running() {
         scan,
         done.clone(),
         Duration::from_millis(10),
+        Default::default(),
     ));
     let event = tokio::time::timeout(Duration::from_secs(5), scan_receiver.recv())
         .await
@@ -1396,6 +1398,7 @@ async fn heartbeat_loop_reports_in_without_waiting_a_period() {
         scan,
         scan_done(),
         Duration::from_secs(30),
+        Default::default(),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while calls.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
@@ -1634,7 +1637,15 @@ done
         kind: "启动会话".to_string(),
         payload: serde_json::json!({ "title": "t", "agent": "bad" }).to_string(),
     };
-    let (ok, detail) = execute_command(&start, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(!ok);
     assert!(
         detail.contains("session command failed: session/new failed: cannot create"),
@@ -1645,7 +1656,15 @@ done
         kind: "恢复会话".to_string(),
         payload: serde_json::json!({ "session_id": "s1", "agent": "bad" }).to_string(),
     };
-    let (ok, detail) = execute_command(&resume, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(!ok);
     assert!(
         detail.contains("session command failed: session/resume failed: cannot resume"),
@@ -1656,7 +1675,15 @@ done
         kind: "启动会话".to_string(),
         payload: serde_json::json!({ "agent": "missing" }).to_string(),
     };
-    let (ok, detail) = execute_command(&missing, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &missing,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(!ok);
     assert!(detail.contains("agent missing not found"));
     let bad_payload = NodeCommand {
@@ -1664,7 +1691,15 @@ done
         kind: "配置同步".to_string(),
         payload: "not-json".to_string(),
     };
-    let (ok, detail) = execute_command(&bad_payload, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &bad_payload,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(!ok);
     assert!(!detail.is_empty());
     // A reply without a session id is not a started session.
@@ -1673,7 +1708,15 @@ done
         kind: "启动会话".to_string(),
         payload: serde_json::json!({ "title": "t", "agent": "empty" }).to_string(),
     };
-    let (ok, detail) = execute_command(&empty, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &empty,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(!ok);
     assert!(detail.contains("session/new did not return a sessionId"));
     assert!(sessions.is_empty());
@@ -1936,6 +1979,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         scan,
         scan_done(),
         Duration::from_millis(10),
+        Default::default(),
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(calls.lock().unwrap().len() >= 2);
@@ -1965,6 +2009,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         scan,
         scan_done(),
         Duration::from_millis(10),
+        Default::default(),
     )
     .await;
 
@@ -1988,6 +2033,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         events,
         scan_done(),
         Duration::from_millis(10),
+        Default::default(),
     )
     .await;
 }
@@ -2039,7 +2085,15 @@ async fn start_session_sends_the_prompt_and_reports_streamed_events() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(&start, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(ok, "{detail}");
     assert!(detail.contains("new-s1"), "{detail}");
     assert!(calls
@@ -2079,7 +2133,15 @@ async fn resume_prompt_error_reports_the_stream_then_fails_the_command() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(&resume, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(!ok);
     assert!(
         detail.contains("session/prompt failed: prompt broke"),
@@ -2123,7 +2185,15 @@ async fn start_prompt_error_reports_the_stream_then_fails_the_command() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(&start, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(!ok);
     assert!(
         detail.contains("session/prompt failed: prompt broke"),
@@ -2173,7 +2243,15 @@ done
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(&start, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(!ok);
     assert!(detail.contains("session/prompt failed"), "{detail}");
     assert!(sessions.is_empty());
@@ -2209,7 +2287,15 @@ async fn resume_with_a_message_sends_the_prompt_and_reports_events() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(&resume, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(ok, "{detail}");
     assert!(detail.contains("已恢复"), "{detail}");
     assert!(calls
@@ -2248,7 +2334,15 @@ async fn resume_prompt_without_updates_reports_no_events() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(&resume, &config, &client, &key, &mut sessions).await;
+    let (ok, detail) = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
     assert!(ok, "{detail}");
     assert!(!calls
         .lock()
@@ -2256,4 +2350,281 @@ async fn resume_prompt_without_updates_reports_no_events() {
         .iter()
         .any(|call| call == "POST /api/nodes/events"));
     std::fs::remove_dir_all(config.base).unwrap();
+}
+
+fn no_option_agent_script() -> PathBuf {
+    node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"ps1\"}}" ;;
+    *'"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"title":"运行 bash","options":[]}}'
+      read reply
+      echo "$reply" > "$0.out"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#,
+    )
+}
+
+fn permission_agent_script() -> PathBuf {
+    node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"ps1\"}}" ;;
+    *'"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"title":"运行 bash","options":[{"optionId":"opt-deny","kind":"reject_once"},{"optionId":"opt-allow","kind":"allow_once"}],"toolCall":{"title":"运行 bash","kind":"execute"}}}'
+      read reply
+      echo "$reply" > "$0.out"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+      ;;
+  esac
+done
+"#,
+    )
+}
+
+fn node_with_permission_bin(script: &std::path::Path) -> String {
+    serde_json::to_string(&serde_json::json!([{
+        "id": "agent", "name": "agent", "version": "1", "description": "",
+        "repository": "", "license": "", "icon": "",
+        "distribution": script.to_string_lossy(), "authMethods": []
+    }]))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
+    std::env::set_var("FDNODE_PERMISSION_TIMEOUT_MS", "500");
+    for mode in ["approve", "deny", "fail", "timeout", "no_options"] {
+        let mode_owned = mode.to_string();
+        let script = if mode == "no_options" {
+            no_option_agent_script()
+        } else {
+            permission_agent_script()
+        };
+        let registry_json = node_with_permission_bin(&script);
+        let (hub, _calls) = stub_hub(move |path, _body| {
+            match path {
+                NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+                NODE_REGISTRY_PATH => StubReply::ok(registry_json.clone()),
+                NODE_PERMISSION_PATH => match mode_owned.as_str() {
+                    "fail" => StubReply::error(500, "hub down"),
+                    _ => StubReply::ok(r#"{"request_id":"ps1:7","session_id":"s","title":"t","tool_name":"","options":[],"status":"待批准","decision":"","auto":false}"#),
+                },
+                _ => StubReply::ok("{}"),
+            }
+        })
+        .await;
+        let config = test_config(&hub, temp_dir(&format!("perm-{mode}")));
+        let client = reqwest::Client::new();
+        let key = KeyPair::from_bytes([1u8; 32]);
+        let decisions: DecisionTable = Default::default();
+        if mode == "approve" || mode == "deny" {
+            let d = decisions.clone();
+            let value = if mode == "approve" {
+                protocol::DECISION_APPROVE_ONCE
+            } else {
+                protocol::DECISION_DENY
+            };
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                lock_decisions(&d).insert("ps1:7".to_string(), value.to_string());
+            });
+        }
+        let mut sessions = Vec::new();
+        let start = NodeCommand {
+            id: 1,
+            kind: COMMAND_START_SESSION.to_string(),
+            payload: serde_json::json!({ "title": "t", "agent": "agent", "fd_message": "go" })
+                .to_string(),
+        };
+        let (ok, detail) =
+            execute_command(&start, &config, &client, &key, &mut sessions, &decisions).await;
+        assert!(ok, "{mode}: {detail}");
+        let reply = std::fs::read_to_string(format!("{}.out", script.to_string_lossy()))
+            .unwrap_or_default();
+        match mode {
+            "approve" => assert!(reply.contains("opt-allow"), "{mode}: {reply}"),
+            "deny" | "timeout" => assert!(reply.contains("opt-deny"), "{mode}: {reply}"),
+            _ => assert!(reply.contains("cancelled"), "{mode}: {reply}"),
+        }
+        std::fs::remove_dir_all(&config.base).unwrap();
+        let _ = std::fs::remove_file(format!("{}.out", script.to_string_lossy()));
+        let _ = std::fs::remove_file(&script);
+        std::fs::remove_dir_all(script.parent().unwrap()).ok();
+    }
+    std::env::remove_var("FDNODE_PERMISSION_TIMEOUT_MS");
+
+    let (hub, _calls) = stub_hub(|path, _| match path {
+        NODE_HEARTBEAT_PATH => StubReply::ok(r#"{"ok":true,"scan_epoch":0,"commands":[{"id":9,"kind":"permission_decision","payload":"{\"request_id\":\"k1\",\"decision\":\"deny\"}"},{"id":12,"kind":"permission_decision","payload":"bad"}]}"#),
+        _ => StubReply::ok("{}"),
+    }).await;
+    let decisions: DecisionTable = Default::default();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let hb = tokio::spawn(run_heartbeat_loop(
+        reqwest::Client::new(),
+        hub,
+        HeartbeatRequest {
+            node_name: "n".to_string(),
+            last_scan_epoch: 0,
+            tags: vec![],
+        },
+        KeyPair::from_bytes([1u8; 32]),
+        tx,
+        ScanAck::default(),
+        Duration::from_millis(10),
+        decisions.clone(),
+    ));
+    for _ in 0..50 {
+        if lock_decisions(&decisions).contains_key("k1") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    hb.abort();
+    assert_eq!(
+        lock_decisions(&decisions).get("k1").map(String::as_str),
+        Some("deny")
+    );
+
+    let cfg = test_config("http://127.0.0.1:1", temp_dir("pd-cmd"));
+    let (ok3, detail3) = execute_command(
+        &NodeCommand {
+            id: 10,
+            kind: COMMAND_PERMISSION_DECISION.to_string(),
+            payload: r#"{"request_id":"k2","decision":"approve_once"}"#.to_string(),
+        },
+        &cfg,
+        &reqwest::Client::new(),
+        &KeyPair::from_bytes([1u8; 32]),
+        &mut Vec::new(),
+        &decisions,
+    )
+    .await;
+    assert!(ok3, "{detail3}");
+    let (ok4, _) = execute_command(
+        &NodeCommand {
+            id: 11,
+            kind: COMMAND_PERMISSION_DECISION.to_string(),
+            payload: "bad json".to_string(),
+        },
+        &cfg,
+        &reqwest::Client::new(),
+        &KeyPair::from_bytes([1u8; 32]),
+        &mut Vec::new(),
+        &decisions,
+    )
+    .await;
+    assert!(!ok4);
+    std::fs::remove_dir_all(&cfg.base).ok();
+}
+
+#[test]
+fn permission_option_helpers_cover_fallbacks_and_default_timeout() {
+    std::env::remove_var("FDNODE_PERMISSION_TIMEOUT_MS");
+    assert_eq!(permission_wait_timeout(), Duration::from_secs(120));
+    std::env::set_var("FDNODE_PERMISSION_TIMEOUT_MS", "bad");
+    assert_eq!(permission_wait_timeout(), Duration::from_secs(120));
+    std::env::set_var("FDNODE_PERMISSION_TIMEOUT_MS", "25");
+    assert_eq!(permission_wait_timeout(), Duration::from_millis(25));
+    std::env::remove_var("FDNODE_PERMISSION_TIMEOUT_MS");
+
+    let opts = vec!["a".to_string(), "b".to_string()];
+    assert_eq!(allow_option(&opts, &[]), "a");
+    let with_allow = vec!["x".to_string(), "allow_always".to_string()];
+    assert_eq!(allow_option(&with_allow, &[]), "allow_always");
+    assert_eq!(allow_option(&[], &[]), "");
+    assert_eq!(
+        allow_option(&opts, &[("k".to_string(), "allow_once".to_string())]),
+        "k"
+    );
+
+    assert_eq!(deny_option(&opts), "b");
+    assert_eq!(
+        deny_option(&["keep".to_string(), "my_deny".to_string()]),
+        "my_deny"
+    );
+    assert_eq!(deny_option(&[]), "");
+    assert_eq!(
+        deny_pick(&opts, &[("r1".to_string(), "reject_once".to_string())]),
+        "r1"
+    );
+    assert_eq!(deny_pick(&opts, &[]), "b");
+
+    let p = serde_json::json!({ "toolCall": { "title": "工具标题" }, "options": [{"id":"i1"}, {"optionId":"i2"}, {"optionId":""}] });
+    let params_only_tool = p.clone();
+    assert_eq!(
+        permission_options(&params_only_tool),
+        vec!["i1".to_string(), "i2".to_string()]
+    );
+    assert_eq!(option_kinds(&params_only_tool).len(), 2);
+    assert_eq!(
+        permission_options(&serde_json::json!({})),
+        Vec::<String>::new()
+    );
+    assert_eq!(option_kinds(&serde_json::json!({})).len(), 0);
+    assert_eq!(
+        permission_title(&serde_json::json!({ "toolCall": { "title": "t2" } })),
+        "t2"
+    );
+    assert_eq!(
+        permission_title(&serde_json::json!({ "title": 1 })),
+        "权限确认"
+    );
+    assert_eq!(option_id(&serde_json::json!({ "id": 5 })), None);
+    assert_eq!(
+        option_id(&serde_json::json!({ "optionId": "a", "id": "b" })),
+        Some("a".to_string())
+    );
+}
+
+#[test]
+fn permission_reply_write_fails_when_agent_closes_stdin() {
+    let path = node_script(
+        r##"#!/usr/bin/env python3
+import sys, json, os
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get('method') == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1}}), flush=True)
+    elif msg.get('method') == 'session/prompt':
+        os.close(0)
+        print(json.dumps({'jsonrpc':'2.0','id':55,'method':'session/request_permission','params':{'title':'x'}}), flush=True)
+"##,
+    );
+    let mut process = acp_client::AcpProcess::start(&path).unwrap();
+    let result = process.session_prompt("s", "x", &mut |_| {}, &mut |_, _| {
+        Some(serde_json::json!({"outcome":{"outcome":"selected"}}))
+    });
+    assert!(result.is_err());
+    drop(process);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(path.parent().unwrap()).ok();
+}
+
+#[test]
+fn lock_decisions_recovers_poisoned_mutex() {
+    let table: DecisionTable = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let poison = table.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = poison.lock().unwrap();
+        panic!("poison");
+    })
+    .join();
+    {
+        let mut guard = lock_decisions(&table);
+        guard.insert("r1".to_string(), "allow".to_string());
+    }
+    assert_eq!(
+        lock_decisions(&table).get("r1").map(String::as_str),
+        Some("allow")
+    );
 }

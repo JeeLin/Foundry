@@ -257,3 +257,54 @@ pub async fn read_all(State(state): State<RuntimeState>) -> Result<Json<OkRespon
 pub async fn audit(State(state): State<RuntimeState>) -> Result<Json<Vec<AuditRecord>>, AppError> {
     Ok(Json(state.audit().await?))
 }
+
+pub async fn report_permission(
+    State(state): State<RuntimeState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Result<Json<crate::permissions::PermissionView>, AppError> {
+    let (fingerprint, request): (String, protocol::PermissionReport) =
+        verified_body(&headers, &uri, &body)?;
+    Ok(Json(state.report_permission(request, &fingerprint).await?))
+}
+
+pub async fn session_permission(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Option<crate::permissions::PermissionView>>, AppError> {
+    Ok(Json(state.session_permission(&id).await?))
+}
+
+#[derive(serde::Deserialize)]
+pub struct PermissionDecisionBody {
+    pub decision: String,
+    #[serde(default)]
+    pub request_id: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct BypassBody {
+    pub enabled: bool,
+}
+
+pub async fn decide_permission(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<PermissionDecisionBody>,
+) -> Result<Json<crate::permissions::PermissionView>, AppError> {
+    Ok(Json(
+        state
+            .decide_permission(&id, &body.request_id, &body.decision)
+            .await?,
+    ))
+}
+
+pub async fn toggle_bypass(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<BypassBody>,
+) -> Result<Json<OkResponse>, AppError> {
+    state.set_session_bypass(&id, body.enabled).await?;
+    Ok(Json(OkResponse { ok: true }))
+}

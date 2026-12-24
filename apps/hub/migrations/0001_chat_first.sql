@@ -165,3 +165,18 @@ CREATE UNIQUE INDEX nodes_name_unique ON nodes (name);
 CREATE INDEX node_commands_pending ON node_commands (node_name, status, id);
 CREATE INDEX idx_nodes_environment ON nodes (environment);
 CREATE INDEX idx_admission_tokens_environment ON admission_tokens (environment);
+
+CREATE TABLE permission_requests (
+    request_id TEXT NOT NULL,
+    node_name TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    tool_name TEXT NOT NULL DEFAULT '',
+    options TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'pending',
+    decision TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_name, request_id)
+);
+CREATE INDEX idx_permission_session ON permission_requests (session_id, status);

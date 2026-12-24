@@ -2,6 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { vi } from 'vitest'
 import App from '../src/App.vue'
 import type {
+  PermissionRequestView,
   AdmissionToken,
   ApprovalRule,
   AuditRecord,
@@ -40,6 +41,8 @@ export type HubStore = {
   events: Record<string, SessionEvent[]>
   settings: HubSettings
   optionsOverride?: Partial<SessionOptions>
+  permissions?: Record<string, PermissionRequestView>
+  failPermissions?: boolean
 }
 
 export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSession {
@@ -200,6 +203,26 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       return json({ session: created, event })
     }
     if (path === '/api/sessions/resume' && method === 'POST') return json({ ok: true })
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'permission') {
+      const found = store.permissions?.[parts[2]] ?? null
+      if (method === 'GET') return json(found)
+      const decision = String(body.decision ?? '')
+      const statusMap: Record<string, string> = { approve_once: '已批准', allow_session: '本会话允许此类', deny: '已拒绝' }
+      const status = statusMap[decision] ?? '已批准'
+      const s = store.sessions.find((row) => row.id === parts[2])
+      if (s) s.status = '完成'
+      const result = found ? { ...found, status, decision } : { request_id: 'r1', session_id: parts[2], title: 't', tool_name: 'bash', options: [], status, decision, auto: false }
+      if (store.permissions) delete store.permissions[parts[2]]
+      store.events[parts[2]] = [...(store.events[parts[2]] ?? []), { id: 99, session_id: parts[2], kind: 'warn', body: `${status}：t`, tool_name: '', tool_detail: '', diff: '', created_at: 1700000001 }]
+      return json(result)
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'bypass' && method === 'POST') {
+      const s = store.sessions.find((row) => row.id === parts[2])
+      if (!s) return json({ error: '会话不存在' }, 400)
+      s.bypass = Boolean(body.enabled)
+      store.events[parts[2]] = [...(store.events[parts[2]] ?? []), { id: 100, session_id: parts[2], kind: 'warn', body: s.bypass ? '已开启 bypass：权限自动放行' : '已关闭 bypass：恢复需要批准', tool_name: '', tool_detail: '', diff: '', created_at: 1700000002 }]
+      return json({ ok: true })
+    }
     if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'events') {
       return json(store.events[parts[2]] ?? [])
     }

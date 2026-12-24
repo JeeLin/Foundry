@@ -32,6 +32,46 @@ pub fn signing_payload(method: &str, target: &str, body: &[u8]) -> Vec<u8> {
 pub const COMMAND_CONFIG_SYNC: &str = "配置同步";
 pub const COMMAND_START_SESSION: &str = "启动会话";
 pub const COMMAND_RESUME_SESSION: &str = "恢复会话";
+pub const COMMAND_PERMISSION_DECISION: &str = "permission_decision";
+
+pub const DECISION_APPROVE_ONCE: &str = "approve_once";
+pub const DECISION_ALLOW_SESSION: &str = "allow_session";
+pub const DECISION_DENY: &str = "deny";
+
+/// Permission request forwarded by a node to the Hub. Fields mirror ACP
+/// `session/request_permission` where they overlap (`request_id` is the RPC
+/// id and `title` is the tool title); Foundry-added fields carry `fd_`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub fd_tool: String,
+    pub fd_session_id: String,
+}
+
+/// Node -> Hub signed report of an agent permission request.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PermissionReport {
+    pub node_name: String,
+    pub request: PermissionRequest,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PermissionDecision {
+    pub request_id: String,
+    pub decision: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PermissionDecisionCommand {
+    pub request_id: String,
+    pub decision: String,
+    #[serde(default)]
+    pub fd_session_id: String,
+}
 
 /// Agent probe verdicts reported by a node. The Hub compares against
 /// [`PROBE_READY`] to decide whether an agent can be offered, so both sides
@@ -58,6 +98,7 @@ pub const NODE_AGENTS_PATH: &str = "/api/nodes/agents";
 pub const NODE_SESSIONS_PATH: &str = "/api/nodes/sessions";
 pub const NODE_COMMANDS_PATH: &str = "/api/nodes/commands";
 pub const NODE_EVENTS_PATH: &str = "/api/nodes/events";
+pub const NODE_PERMISSION_PATH: &str = "/api/node/permission-request";
 pub const NODE_REGISTRY_PATH: &str = "/api/nodes/registry";
 pub const NODE_REGISTRY_BINS_PATH: &str = "/api/nodes/registry/bins";
 

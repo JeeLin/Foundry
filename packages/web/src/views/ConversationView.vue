@@ -11,6 +11,7 @@ const {
   sessionMeta,
   permVisible,
   permNote,
+  permRequest,
   draft,
   dockOpen,
   dockTab,
@@ -70,7 +71,7 @@ watch(() => events.value.length, async () => {
         </div>
         <div v-if="permVisible" class="perm" :class="{ bypassed: activeSession.bypass || permNote !== '' }" data-test="perm-card">
           <div class="ph"><span class="dot dot-warn"></span><b>权限请求</b><span class="sp"></span><span class="hint">来自 {{ activeSession.agent }} · {{ activeSession.node }}</span></div>
-          <div class="pm">{{ activeSession.message }}</div>
+          <div class="pm">{{ permRequest ? permRequest.title : activeSession.message }}</div>
           <div class="pa">
             <button type="button" class="btn btn-primary btn-sm" data-test="perm-approve" @click="decidePermission('once')">批准这次</button>
             <button type="button" class="btn btn-sm" data-test="perm-session" @click="decidePermission('session')">本会话都允许此类</button>

@@ -281,6 +281,11 @@ pub struct RuntimeState {
 }
 
 impl RuntimeState {
+    #[cfg(test)]
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub fn from_pool(pool: SqlitePool) -> Self {
         Self { pool, cipher: None }
     }
@@ -1135,6 +1140,46 @@ impl RuntimeState {
         .await?;
         tx.commit().await?;
         Ok(OkResponse { ok: true })
+    }
+
+    pub async fn report_permission(
+        &self,
+        report: protocol::PermissionReport,
+        fingerprint: &str,
+    ) -> Result<crate::permissions::PermissionView, AppError> {
+        let tx = self.verified_tx(fingerprint, &report.node_name).await?;
+        tx.commit().await?;
+        crate::permissions::record_request(&self.pool, &report.node_name, &report.request).await
+    }
+
+    pub async fn session_permission(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::permissions::PermissionView>, AppError> {
+        if crate::events::get_session(&self.pool, session_id)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::BadRequest("会话不存在"));
+        }
+        crate::permissions::current(&self.pool, session_id).await
+    }
+
+    pub async fn decide_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<crate::permissions::PermissionView, AppError> {
+        crate::permissions::decide(&self.pool, session_id, request_id, decision).await
+    }
+
+    pub async fn set_session_bypass(
+        &self,
+        session_id: &str,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        crate::permissions::set_bypass(&self.pool, session_id, enabled).await
     }
 
     pub async fn notifications(&self) -> Result<Vec<NotificationRecord>, AppError> {

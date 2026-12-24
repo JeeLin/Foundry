@@ -7,6 +7,7 @@ mod environments;
 mod events;
 mod history;
 mod objects;
+mod permissions;
 mod preview;
 mod runtime;
 mod status;
@@ -25,7 +26,7 @@ use axum::{Json, Router};
 use include_dir::{include_dir, Dir};
 use protocol::{
     NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
-    NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
+    NODE_PERMISSION_PATH, NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
 };
 use runtime::RuntimeState;
 use std::net::SocketAddr;
@@ -163,6 +164,7 @@ fn build_app(
         .route(NODE_SESSIONS_PATH, post(runtime::report_sessions))
         .route(NODE_COMMANDS_PATH, post(runtime::report_commands))
         .route(NODE_EVENTS_PATH, post(runtime::report_events))
+        .route(NODE_PERMISSION_PATH, post(runtime::report_permission))
         .route(NODE_REGISTRY_PATH, get(runtime::node_registry))
         .route(NODE_REGISTRY_BINS_PATH, get(runtime::node_manual_bins))
         .with_state(runtime.clone());
@@ -188,6 +190,15 @@ fn build_app(
         .route("/api/sessions/resume", post(runtime::resume_session))
         .route("/api/session-options", get(runtime::session_options))
         .route("/api/sessions/:id/events", get(runtime::session_events))
+        .route(
+            "/api/sessions/:id/permission",
+            get(runtime::session_permission),
+        )
+        .route(
+            "/api/sessions/:id/permission/decision",
+            post(runtime::decide_permission),
+        )
+        .route("/api/sessions/:id/bypass", post(runtime::toggle_bypass))
         .route("/api/notifications", get(runtime::notifications))
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))

@@ -5,10 +5,11 @@ use identity::KeyPair;
 use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
     JoinRequest, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
-    SessionReportRequest, COMMAND_CONFIG_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
-    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
-    NODE_KEY_HEADER, NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
-    NODE_SIGNATURE_HEADER, SESSION_NEW, SESSION_RESUME,
+    SessionReportRequest, COMMAND_CONFIG_SYNC, COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION,
+    COMMAND_START_SESSION, NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH,
+    NODE_HEARTBEAT_PATH, NODE_JOIN_PATH, NODE_KEY_HEADER, NODE_PERMISSION_PATH,
+    NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH, NODE_SIGNATURE_HEADER,
+    SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -310,6 +311,11 @@ pub enum HeartbeatEvent {
     Command(NodeCommand),
 }
 
+/// Decisions already applied on this node for the current run: lets an
+/// in-flight prompt answer a permission request without waiting for a
+/// heartbeat round trip.
+type DecisionTable = Arc<Mutex<std::collections::HashMap<String, String>>>;
+
 /// Result of one registry scan, handed back so the heartbeat knows whether
 /// the epoch may be acknowledged or has to be retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +334,14 @@ pub struct ScanAck(Arc<Mutex<Option<ScanOutcome>>>);
 /// Locks the shared slot, recovering a poisoned lock. Only plain assignments
 /// happen while the lock is held, so a poisoned lock still holds a complete
 /// value and recovering it cannot hide a failed scan.
+fn lock_decisions(
+    table: &DecisionTable,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, String>> {
+    table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn lock_scan_slot(
     slot: &Mutex<Option<ScanOutcome>>,
 ) -> std::sync::MutexGuard<'_, Option<ScanOutcome>> {
@@ -427,6 +441,7 @@ async fn startup_scan(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_heartbeat_loop(
     client: reqwest::Client,
     hub: String,
@@ -435,6 +450,7 @@ pub async fn run_heartbeat_loop(
     events: tokio::sync::mpsc::Sender<HeartbeatEvent>,
     scan_done: ScanAck,
     interval_duration: Duration,
+    decisions: DecisionTable,
 ) {
     // The epoch a scan was dispatched for but not answered yet. While it is
     // set no second scan is queued, and a failed scan clears it so the next
@@ -487,6 +503,13 @@ pub async fn run_heartbeat_loop(
             }
         }
         for command in response.commands {
+            if command.kind == COMMAND_PERMISSION_DECISION {
+                if let Ok(payload) =
+                    serde_json::from_str::<protocol::PermissionDecisionCommand>(&command.payload)
+                {
+                    lock_decisions(&decisions).insert(payload.request_id, payload.decision);
+                }
+            }
             if events.send(HeartbeatEvent::Command(command)).await.is_err() {
                 return;
             }
@@ -718,16 +741,35 @@ fn prompt_session(
     process: &mut acp_client::AcpProcess,
     session_id: &str,
     message: &str,
+    hub_ctx: (&reqwest::Client, &str, &str, &KeyPair, &DecisionTable),
 ) -> (Result<(), String>, Vec<SessionEventInput>) {
     let mut events = Vec::new();
-    let outcome = process.session_prompt(session_id, message, &mut |event| {
-        events.push(SessionEventInput {
-            kind: event.kind,
-            body: event.body,
-            tool_name: event.tool_name,
-            tool_detail: event.tool_detail,
-        });
-    });
+    let outcome = process.session_prompt(
+        session_id,
+        message,
+        &mut |event| {
+            events.push(SessionEventInput {
+                kind: event.kind,
+                body: event.body,
+                tool_name: event.tool_name,
+                tool_detail: event.tool_detail,
+            });
+        },
+        &mut |rpc_id, params| {
+            let (client, hub, node, key, decisions) = hub_ctx;
+            match ask_permission(
+                client, hub, node, key, decisions, session_id, rpc_id, params,
+            ) {
+                Ok(option_id) => Some(serde_json::json!({
+                    "outcome": { "outcome": "selected", "optionId": option_id }
+                })),
+                Err(error) => {
+                    tracing::warn!(%error, "permission request failed; denying");
+                    Some(serde_json::json!({ "outcome": { "outcome": "cancelled" } }))
+                }
+            }
+        },
+    );
     let result = match outcome {
         Ok(response) => match response.error {
             Some(error) => {
@@ -769,6 +811,7 @@ async fn start_session(
     client: &reqwest::Client,
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
+    decisions: &DecisionTable,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
     let response = session_reply(
@@ -784,7 +827,12 @@ async fn start_session(
         .and_then(serde_json::Value::as_str)
         .ok_or("session/new did not return a sessionId")?;
     if !request.fd_message.is_empty() {
-        let (outcome, events) = prompt_session(&mut process, agent_session, &request.fd_message);
+        let (outcome, events) = prompt_session(
+            &mut process,
+            agent_session,
+            &request.fd_message,
+            (client, &config.hub, &config.name, key, decisions),
+        );
         if !events.is_empty() {
             report_events(
                 client,
@@ -813,12 +861,17 @@ async fn resume_command(
     client: &reqwest::Client,
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
+    decisions: &DecisionTable,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
     session_reply(SESSION_RESUME, process.session_resume(&request.session_id)?)?;
     if !request.fd_message.is_empty() {
-        let (outcome, events) =
-            prompt_session(&mut process, &request.session_id, &request.fd_message);
+        let (outcome, events) = prompt_session(
+            &mut process,
+            &request.session_id,
+            &request.fd_message,
+            (client, &config.hub, &config.name, key, decisions),
+        );
         if !events.is_empty() {
             report_events(
                 client,
@@ -846,6 +899,169 @@ async fn resume_command(
     Ok(format!("会话 {} 已恢复", request.session_id))
 }
 
+fn apply_permission_decision(
+    payload: &str,
+    decisions: &DecisionTable,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let parsed: protocol::PermissionDecisionCommand = serde_json::from_str(payload)?;
+    lock_decisions(decisions).insert(parsed.request_id.clone(), parsed.decision.clone());
+    Ok(format!("权限决策 {} 已记录", parsed.decision))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ask_permission(
+    client: &reqwest::Client,
+    hub: &str,
+    node: &str,
+    key: &KeyPair,
+    decisions: &DecisionTable,
+    session_id: &str,
+    rpc_id: u64,
+    params: &serde_json::Value,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let request = protocol::PermissionRequest {
+        request_id: format!("{session_id}:{rpc_id}"),
+        title: permission_title(params),
+        options: permission_options(params),
+        fd_tool: params
+            .get("toolCall")
+            .and_then(|tc| tc.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        fd_session_id: session_id.to_string(),
+    };
+    if request.options.is_empty() {
+        return Err("permission request has no options".into());
+    }
+    let report = protocol::PermissionReport {
+        node_name: node.to_string(),
+        request: request.clone(),
+    };
+    let url = format!("{hub}{NODE_PERMISSION_PATH}");
+    let client = client.clone();
+    let key = key.clone();
+    // This runs on a tokio worker thread inside block_in_place; using
+    // block_in_place + block_on bridges the blocking ACP loop to async HTTP.
+    let bridge = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current()
+            .block_on(async { post_signed(&client, &url, &report, &key).await })
+    });
+    bridge?;
+    let kinds = option_kinds(params);
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(decision) = lock_decisions(decisions).get(&request.request_id).cloned() {
+            return Ok(if decision == protocol::DECISION_DENY {
+                deny_pick(&request.options, &kinds)
+            } else {
+                allow_option(&request.options, &kinds)
+            });
+        }
+        if started.elapsed() >= permission_wait_timeout() {
+            return Ok(deny_pick(&request.options, &kinds));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn permission_title(params: &serde_json::Value) -> String {
+    if let Some(title) = params.get("title").and_then(serde_json::Value::as_str) {
+        return title.to_string();
+    }
+    let fallback = params
+        .get("toolCall")
+        .and_then(|tc| tc.get("title"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("权限确认");
+    fallback.to_string()
+}
+
+fn option_id(opt: &serde_json::Value) -> Option<String> {
+    if let Some(id) = opt.get("optionId").and_then(serde_json::Value::as_str) {
+        return Some(id.to_string());
+    }
+    opt.get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn permission_options(params: &serde_json::Value) -> Vec<String> {
+    params
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|opt| {
+                    let id = option_id(opt)?;
+                    if id.is_empty() {
+                        None
+                    } else {
+                        Some(id)
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn option_kinds(params: &serde_json::Value) -> Vec<(String, String)> {
+    params
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|opt| {
+            let id = option_id(opt)?;
+            if id.is_empty() {
+                return None;
+            }
+            let kind = opt
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some((id, kind))
+        })
+        .collect()
+}
+
+fn permission_wait_timeout() -> Duration {
+    std::env::var("FDNODE_PERMISSION_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(120))
+}
+
+fn deny_option(options: &[String]) -> String {
+    options
+        .iter()
+        .find(|id| id.contains("reject") || id.contains("deny"))
+        .or_else(|| options.last())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn allow_option(options: &[String], kinds: &[(String, String)]) -> String {
+    if let Some((id, _)) = kinds.iter().find(|(_, kind)| kind == "allow_once") {
+        return id.clone();
+    }
+    options
+        .iter()
+        .find(|id| id.contains("allow"))
+        .cloned()
+        .or_else(|| options.first().cloned())
+        .unwrap_or_default()
+}
+
+fn deny_pick(options: &[String], kinds: &[(String, String)]) -> String {
+    if let Some((id, _)) = kinds.iter().find(|(_, kind)| kind.starts_with("reject")) {
+        return id.clone();
+    }
+    deny_option(options)
+}
+
 /// Execute one Hub command on this node. A failure is reported back rather
 /// than aborting the node: the Hub shows what went wrong to the user.
 async fn execute_command(
@@ -854,6 +1070,7 @@ async fn execute_command(
     client: &reqwest::Client,
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
+    decisions: &DecisionTable,
 ) -> (bool, String) {
     // Each command names the operation it wanted, and its own failure prefix:
     // the boxed error is flattened below, so the prefix keeps the operation
@@ -865,11 +1082,15 @@ async fn execute_command(
         ),
         COMMAND_START_SESSION => (
             "session command failed",
-            start_session(&command.payload, config, client, key, sessions).await,
+            start_session(&command.payload, config, client, key, sessions, decisions).await,
         ),
         COMMAND_RESUME_SESSION => (
             "session command failed",
-            resume_command(&command.payload, config, client, key, sessions).await,
+            resume_command(&command.payload, config, client, key, sessions, decisions).await,
+        ),
+        COMMAND_PERMISSION_DECISION => (
+            "permission decision failed",
+            apply_permission_decision(&command.payload, decisions),
         ),
         other => (
             "command failed",
@@ -957,6 +1178,7 @@ pub async fn run(
     };
     log_scan_errors(&report);
     let mut scanned_sessions = report.sessions;
+    let decisions: DecisionTable = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
     let (scan_sender, mut scan_receiver) = tokio::sync::mpsc::channel::<HeartbeatEvent>(4);
     let scan_done = ScanAck::default();
@@ -974,6 +1196,7 @@ pub async fn run(
         scan_sender,
         scan_done.clone(),
         config.heartbeat_interval,
+        decisions.clone(),
     ));
     let mut report_failed = false;
     loop {
@@ -1015,7 +1238,7 @@ pub async fn run(
                         COMMAND_START_SESSION | COMMAND_RESUME_SESSION
                     );
                     let (ok, detail) =
-                        execute_command(&command, &config, &client, &key, &mut sessions).await;
+                        execute_command(&command, &config, &client, &key, &mut sessions, &decisions).await;
                     let result = CommandResultRequest {
                         node_name: config.name.clone(),
                         results: vec![CommandResult { id: command.id, ok, detail }],

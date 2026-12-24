@@ -4,7 +4,10 @@ import { API_FAILED } from './api-failed'
 import { copyText } from './clipboard'
 import { errorMessage, isUnauthorized } from './errors'
 import {
+  decidePermissionRequest,
+  getPermission,
   listSessions,
+  setSessionBypass,
   type AdmissionToken,
   type ApprovalRule,
   type AuditRecord,
@@ -12,6 +15,7 @@ import {
   type Environment,
   type HubSettings,
   type Notification,
+  type PermissionRequestView,
   type Preference,
   type Provider,
   type RuntimeNode,
@@ -121,6 +125,7 @@ export function useAppState() {
   const dockTab = ref<'sql' | 'term'>('sql')
   const toolOpen = reactive<Record<number, boolean>>({})
   const permNote = ref('')
+  const permRequest = ref<PermissionRequestView | null>(null)
   const environmentTab = ref('')
 
   function toast(text: string, kind: ToastKind = 'info'): void {
@@ -349,6 +354,7 @@ export function useAppState() {
     activeSession.value = created.session
     events.value = [created.event]
     permNote.value = ''
+    permRequest.value = null
     prompt.value = ''
     composeError.value = ''
     show('conversation')
@@ -360,13 +366,21 @@ export function useAppState() {
     if (result !== API_FAILED) sessions.value = result
   }
 
+  async function loadPermission(sessionId: string): Promise<void> {
+    const current = await callApi(() => getPermission(sessionId))
+    if (current === API_FAILED) return
+    permRequest.value = current
+  }
+
   async function openSession(session: ChatSession): Promise<void> {
     activeSession.value = session
     permNote.value = ''
+    permRequest.value = null
     events.value = []
     show('conversation')
     const rows = await callApi(() => sessionEvents(session.id))
     if (rows !== API_FAILED) events.value = rows
+    await loadPermission(session.id)
   }
 
 
@@ -397,22 +411,48 @@ export function useAppState() {
     }
   }
 
-  function toggleBypass(): void {
+  async function toggleBypass(): Promise<void> {
     const session = activeSession.value
     if (!session) return
-    session.bypass = !session.bypass
-    permNote.value = session.bypass ? '已开启 bypass：Hub 自动回复允许，审计照写。' : ''
+    const next = !session.bypass
+    const result = await callApi(() => setSessionBypass(session.id, next))
+    if (result === API_FAILED) return
+    session.bypass = next
+    if (session.bypass) {
+      permRequest.value = null
+      permNote.value = '已开启 bypass：Hub 自动回复允许，审计照写。'
+    } else {
+      permNote.value = ''
+    }
     toast(session.bypass ? '已开启 bypass：Hub 将自动回复允许，并记审计' : '已关闭 bypass：恢复需要批准')
+    await refreshSessionState(session)
   }
 
-  function decidePermission(action: 'once' | 'session' | 'reject'): void {
-    const notes = {
+  async function decidePermission(action: 'once' | 'session' | 'reject'): Promise<void> {
+    const session = activeSession.value
+    if (!session) return
+    const wire = { once: 'approve_once', session: 'allow_session', reject: 'deny' } as const
+    const result = await callApi(() => decidePermissionRequest(session.id, wire[action], permRequest.value?.request_id ?? ''))
+    if (result === API_FAILED) return
+    permRequest.value = null
+    permNote.value = {
       once: '已批准这次：记入审计。',
       session: '本会话都允许此类：记入审计。',
       reject: '已拒绝：记入审计。',
-    }
-    permNote.value = notes[action]
+    }[action]
     toast(permNote.value)
+    await refreshSessionState(session)
+  }
+
+  async function refreshSessionState(session: ChatSession): Promise<void> {
+    const rows = await callApi(() => sessionEvents(session.id))
+    if (rows !== API_FAILED) events.value = rows
+    const list = await callApi(() => listSessions())
+    if (list !== API_FAILED) {
+      sessions.value = list
+      const fresh = list.find((row) => row.id === session.id)
+      if (fresh) session.status = fresh.status
+    }
   }
 
   function openDock(tab: 'sql' | 'term' = 'sql'): void {
@@ -453,7 +493,7 @@ export function useAppState() {
     return `${s.id} · ${s.environment} · ${s.agent} · ${s.model_provider} ${s.model} · ${s.node}${s.tag ? ` · 标签 #${s.tag}` : ''}`
   })
 
-  const permVisible = computed(() => activeSession.value?.status === SESSION_PENDING_DECISION || permNote.value !== '')
+  const permVisible = computed(() => permRequest.value !== null || permNote.value !== '')
 
   const inboxPending = computed(() => sessions.value.filter((s) => s.status === SESSION_PENDING_DECISION))
   const inboxFailed = computed(() => sessions.value.filter((s) => s.status === SESSION_FAILED))
@@ -695,6 +735,7 @@ export function useAppState() {
     dockTab,
     toolOpen,
     permNote,
+    permRequest,
     permVisible,
     preview,
     canSend,

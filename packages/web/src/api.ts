@@ -246,6 +246,29 @@ export function resumeSession(sessionId: string, node: string, agent: string, me
   return jsonBody('POST', `${apiPaths.sessions}/resume`, { session_id: sessionId, fd_node: node, fd_agent: agent, fd_message: message })
 }
 
+export interface PermissionRequestView {
+  request_id: string
+  session_id: string
+  title: string
+  tool_name: string
+  options: string[]
+  status: string
+  decision: string
+  auto: boolean
+}
+
+export function getPermission(sessionId: string): Promise<PermissionRequestView | null> {
+  return request<PermissionRequestView | null>(`/api/sessions/${segment(sessionId)}/permission`)
+}
+
+export function decidePermissionRequest(sessionId: string, decision: 'approve_once' | 'allow_session' | 'deny', requestId = ''): Promise<PermissionRequestView> {
+  return jsonBody('POST', `/api/sessions/${segment(sessionId)}/permission/decision`, { decision, request_id: requestId }) as Promise<PermissionRequestView>
+}
+
+export function setSessionBypass(sessionId: string, enabled: boolean): Promise<unknown> {
+  return jsonBody('POST', `/api/sessions/${segment(sessionId)}/bypass`, { enabled })
+}
+
 export function listSessions(): Promise<ChatSession[]> {
   return request<ChatSession[]>(apiPaths.sessions)
 }
