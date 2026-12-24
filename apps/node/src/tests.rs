@@ -1059,13 +1059,13 @@ async fn a_missing_resume_bin_warns_and_the_node_keeps_running() {
     let shutdown_calls = calls.clone();
     let shutdown = async move {
         loop {
-            let joined = shutdown_calls
+            let scanned = shutdown_calls
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|call| call.as_str() == "POST /api/nodes/join")
+                .filter(|call| call.as_str() == format!("GET {NODE_REGISTRY_PATH}"))
                 .count();
-            if joined >= 1 {
+            if scanned >= 1 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1687,13 +1687,13 @@ async fn run_skips_a_resume_that_the_agent_refuses() {
     let shutdown_calls = calls.clone();
     let shutdown = async move {
         loop {
-            let joined = shutdown_calls
+            let scanned = shutdown_calls
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|call| call.as_str() == "POST /api/nodes/join")
+                .filter(|call| call.as_str() == format!("GET {NODE_REGISTRY_PATH}"))
                 .count();
-            if joined >= 1 {
+            if scanned >= 1 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

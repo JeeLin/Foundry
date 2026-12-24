@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 pub const INITIALIZE: &str = "initialize";
 pub const SESSION_LIST: &str = "session/list";
 pub const SESSION_NEW: &str = "session/new";
@@ -68,8 +70,6 @@ pub struct SessionCommand {
     #[serde(default)]
     pub agent: String,
 }
-
-use serde::{Deserialize, Serialize};
 
 /// Wire requests shared by the Hub and the node. The node only ever reaches
 /// the Hub outbound, so these are the exact shapes both sides exchange.

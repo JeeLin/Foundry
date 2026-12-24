@@ -251,27 +251,24 @@ export function useAppState() {
     openResourcePane(resource, currentEnvironment()?.name ?? '')
   }
 
-  const noticeList = computed<Notice[]>(() => {
-    const source = runtimeNotifications.value.map((item) => ({
+  const noticeList = computed<Notice[]>(() => runtimeNotifications.value.map((item) => {
+    const context = item.context ?? {}
+    return {
       id: item.id,
       kind: item.kind,
       title: item.title,
       meta: item.meta,
       read: item.read,
-      context: item.context ?? {},
       taskId: item.taskId ?? '',
-    }))
-    return source.map((item) => ({
-      ...item,
       context: {
-        step: item.context.step || '未记录',
-        review: item.context.review || '未记录',
-        bugs: item.context.bugs || '未记录',
-        report: item.context.report || '未记录',
-        gitRef: item.context.gitRef || '未记录',
+        step: context.step || '未记录',
+        review: context.review || '未记录',
+        bugs: context.bugs || '未记录',
+        report: context.report || '未记录',
+        gitRef: context.gitRef || '未记录',
       },
-    }))
-  })
+    }
+  }))
 
   function noticeContextText(context: NoticeContext): string {
     return `mdflow · ${context.step} · ${context.review} · Bugs ${context.bugs} · 报告 ${context.report} · git ${context.gitRef}`
@@ -420,6 +417,9 @@ export function useAppState() {
     message.value = ''
     if (!await callAuth('/api/auth/setup', password.value, confirm.value)) return
     scene.value = 'guide'
+    // The guide rows report what already exists, so the counts must be loaded
+    // before the user reaches the guide.
+    await loadRuntime()
   }
 
   function openGuideStep(index: number): void {
@@ -433,6 +433,9 @@ export function useAppState() {
 
   function completeGuideStep(): void {
     scene.value = 'app'
+    // The workspace view is the starting view, so its watcher never fires;
+    // load here so the rail badges and recent sessions are present.
+    void loadRuntime()
     show('workspace')
   }
 
@@ -1181,7 +1184,6 @@ export function useAppState() {
     environmentTokens,
     admissionPrompt,
     copyAdmissionPrompt,
-    copyEnvironmentName,
     formData,
     formTitles,
     resourceForm,

@@ -59,6 +59,18 @@ fn verified_body<T: serde::de::DeserializeOwned>(
     let fingerprint = verified_node(headers, &Method::POST, request_target(uri), body)?;
     Ok((fingerprint, parse_body(body)?))
 }
+
+/// Verifies a signed GET from a joined node: the signature covers the request
+/// target and an empty body, and the fingerprint must be a known node.
+async fn joined_node_get(
+    state: &RuntimeState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Result<String, AppError> {
+    let fingerprint = verified_node(headers, &Method::GET, request_target(uri), b"")?;
+    state.require_joined_node(&fingerprint).await?;
+    Ok(fingerprint)
+}
 pub async fn nodes(
     State(state): State<RuntimeState>,
 ) -> Result<Json<Vec<NodeProjection>>, AppError> {
@@ -150,8 +162,7 @@ pub async fn node_registry(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Vec<RegistryEntry>>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::GET, request_target(&uri), b"")?;
-    state.require_joined_node(&fingerprint).await?;
+    joined_node_get(&state, &headers, &uri).await?;
     Ok(Json(state.registry().await?))
 }
 
@@ -160,8 +171,7 @@ pub async fn node_manual_bins(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Vec<String>>, AppError> {
-    let fingerprint = verified_node(&headers, &Method::GET, request_target(&uri), b"")?;
-    state.require_joined_node(&fingerprint).await?;
+    joined_node_get(&state, &headers, &uri).await?;
     Ok(Json(state.manual_bins().await?))
 }
 

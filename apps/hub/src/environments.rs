@@ -641,7 +641,15 @@ impl EnvironmentState {
             .execute(&mut *transaction)
             .await?;
         // Nodes and tokens only exist inside an environment, so they go with
-        // it instead of dangling on a name that no longer resolves.
+        // it instead of dangling on a name that no longer resolves. Their
+        // queued commands go too: a later node with the same name must not
+        // receive work meant for the deleted environment.
+        sqlx::query(
+            "DELETE FROM node_commands WHERE node_name IN (SELECT name FROM nodes WHERE environment = ?1)",
+        )
+        .bind(environment)
+        .execute(&mut *transaction)
+        .await?;
         sqlx::query("DELETE FROM nodes WHERE environment = ?1")
             .bind(environment)
             .execute(&mut *transaction)
@@ -1501,7 +1509,25 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes (fingerprint, name, last_seen, environment, agents) VALUES ('fp-1', 'devbox', 1, '主环境', '[]'), ('fp-2', 'laptop', 1, '别的环境', '[]')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        for node in ["devbox", "laptop"] {
+            let mut connection = state.pool.acquire().await.unwrap();
+            crate::commands::enqueue_command(&mut connection, node, "sync", "{}")
+                .await
+                .unwrap();
+        }
         state.delete("主环境").await.unwrap();
+        let queued: Vec<String> =
+            sqlx::query_scalar("SELECT node_name FROM node_commands ORDER BY id")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, vec!["laptop".to_string()]);
         assert!(state.list().await.unwrap().is_empty());
         let resources: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM resources WHERE environment = ?1")

@@ -38,6 +38,19 @@ async fn node_named(conn: &mut SqliteConnection, name: &str) -> Result<Option<St
     )
 }
 
+/// The name the node with this fingerprint registered under, if it has joined.
+async fn node_name_for(
+    conn: &mut SqliteConnection,
+    fingerprint: &str,
+) -> Result<Option<String>, AppError> {
+    Ok(
+        sqlx::query_scalar("SELECT name FROM nodes WHERE fingerprint = ?1")
+            .bind(fingerprint)
+            .fetch_optional(conn)
+            .await?,
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmissionToken {
     pub id: u64,
@@ -247,12 +260,7 @@ impl RuntimeState {
         fingerprint: &str,
         node_name: &str,
     ) -> Result<(), AppError> {
-        let name: Option<String> =
-            sqlx::query_scalar("SELECT name FROM nodes WHERE fingerprint = ?1")
-                .bind(fingerprint)
-                .fetch_optional(&mut *connection)
-                .await?;
-        match name {
+        match node_name_for(&mut *connection, fingerprint).await? {
             None => Err(AppError::BadRequest("unknown node")),
             Some(name) if name != node_name => Err(AppError::BadRequest("node name mismatch")),
             Some(_) => {
@@ -333,11 +341,7 @@ impl RuntimeState {
         fingerprint: &str,
     ) -> Result<OkResponse, AppError> {
         let mut tx = self.pool.begin().await?;
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT name FROM nodes WHERE fingerprint = ?1")
-                .bind(fingerprint)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let existing = node_name_for(&mut tx, fingerprint).await?;
         if existing.is_some() {
             // The signature already proves this node owns the registered key,
             // so a restart must not spend another one-time admission token.
@@ -521,10 +525,9 @@ impl RuntimeState {
         payload: &str,
         result: &CommandResult,
     ) -> Result<(), AppError> {
-        let payload_text = payload;
-        let payload: serde_json::Value = serde_json::from_str(payload).map_err(internal)?;
+        let payload_json: serde_json::Value = serde_json::from_str(payload).map_err(internal)?;
         let text = |field: &str| {
-            payload
+            payload_json
                 .get(field)
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
@@ -541,7 +544,7 @@ impl RuntimeState {
                 )
                 .bind(unix_seconds())
                 .bind(&environment)
-                .bind(payload_text)
+                .bind(payload)
                 .bind(result.id)
                 .bind(COMMAND_CONFIG_SYNC)
                 .execute(&mut *connection)

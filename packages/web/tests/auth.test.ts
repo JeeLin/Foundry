@@ -206,15 +206,26 @@ describe('auth scenes', () => {
   })
 
   it('enters workspace directly from the guide', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => response({ needs_setup: true, authenticated: false })))
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/state') return response({ needs_setup: true, authenticated: false })
+      return response({ ok: true })
+    }))
     const wrapper = mount(App)
     await flushPromises()
     await wrapper.get('[data-test="setup-password"]').setValue('foundry2026')
     await wrapper.get('[data-test="setup-confirm"]').setValue('foundry2026')
     await wrapper.get('[data-test="setup-submit"]').trigger('click')
     await flushPromises()
+    // The guide rows report what already exists, so setup loads the runtime.
+    const afterSetup = vi.mocked(fetch).mock.calls.map(([url]) => String(url))
+    expect(afterSetup).toContain('/api/nodes')
+    expect(afterSetup).toContain('/api/sessions')
+    vi.mocked(fetch).mockClear()
     await wrapper.get('[data-test="guide-next"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
+    const afterGuide = vi.mocked(fetch).mock.calls.map(([url]) => String(url))
+    expect(afterGuide).toContain('/api/nodes')
   })
 
   it('opens project configuration from the guide', async () => {
