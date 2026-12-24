@@ -339,6 +339,18 @@ impl EnvironmentState {
             .bind(&to)
             .execute(&mut *transaction)
             .await?;
+        // Sessions and the default environment also name this environment;
+        // leaving them on `from` would orphan them after the rename.
+        sqlx::query("UPDATE chat_sessions SET environment = ?2 WHERE environment = ?1")
+            .bind(from)
+            .bind(&to)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE settings SET value = ?2 WHERE key = 'default_environment' AND value = ?1")
+            .bind(from)
+            .bind(&to)
+            .execute(&mut *transaction)
+            .await?;
         let rows: Vec<(i64, String)> = sqlx::query_as("SELECT rowid, environments FROM tags")
             .fetch_all(&mut *transaction)
             .await?;
@@ -561,6 +573,47 @@ impl EnvironmentState {
             .bind(environment)
             .execute(&mut *transaction)
             .await?;
+        // Sessions in a deleted environment cannot resolve their landing
+        // environment any more; remove their events and permission requests
+        // with them instead of leaving orphans behind.
+        sqlx::query(
+            "DELETE FROM session_events WHERE session_id IN (SELECT id FROM chat_sessions WHERE environment = ?1)",
+        )
+        .bind(environment)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "DELETE FROM permission_requests WHERE session_id IN (SELECT id FROM chat_sessions WHERE environment = ?1)",
+        )
+        .bind(environment)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("DELETE FROM chat_sessions WHERE environment = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE settings SET value = '' WHERE key = 'default_environment' AND value = ?1")
+            .bind(environment)
+            .execute(&mut *transaction)
+            .await?;
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT rowid, environments FROM tags")
+            .fetch_all(&mut *transaction)
+            .await?;
+        for (rowid, raw) in rows {
+            let mut envs: Vec<String> = serde_json::from_str(&raw).map_err(|error| {
+                AppError::Internal(format!("invalid tag environments: {error}"))
+            })?;
+            let before = envs.len();
+            envs.retain(|item| item != environment);
+            if envs.len() != before {
+                let body = serde_json::Value::from(envs).to_string();
+                sqlx::query("UPDATE tags SET environments = ?1 WHERE rowid = ?2")
+                    .bind(body)
+                    .bind(rowid)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
         sqlx::query("DELETE FROM environments WHERE name = ?1")
             .bind(environment)
             .execute(&mut *transaction)
@@ -950,6 +1003,90 @@ mod tests {
         state.remove_resource("别的环境", 1).await.unwrap_err();
         state.create(create_request("别的环境")).await.unwrap();
         state.delete("别的环境").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_and_delete_propagate_to_sessions_settings_and_tags() {
+        let state = state().await;
+        state.create(create_request("work")).await.unwrap();
+        state.create(create_request("lab")).await.unwrap();
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('default_environment', 'work')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tags (name, environments) VALUES ('#gpu', '[\"work\",\"lab\"]')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO chat_sessions (id, title, environment, status, created_at, updated_at) VALUES ('s1', '会话', 'work', '在跑', 1, 1)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_events (session_id, kind, body, created_at) VALUES ('s1', 'user', '你好', 1)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO permission_requests (request_id, node_name, session_id, title, created_at, updated_at) VALUES ('r1', 'devbox', 's1', '写文件', 1, 1)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        state.rename("work", "main".to_string()).await.unwrap();
+        let env: String = sqlx::query_scalar("SELECT environment FROM chat_sessions WHERE id = 's1'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(env, "main");
+        let default: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'default_environment'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(default, "main");
+        let tag_envs: String =
+            sqlx::query_scalar("SELECT environments FROM tags WHERE name = '#gpu'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(tag_envs, "[\"main\",\"lab\"]");
+        assert_eq!(
+            crate::objects::read_settings(&state.pool)
+                .await
+                .unwrap()
+                .default_environment,
+            "main"
+        );
+
+        state.delete("main").await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_sessions")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM session_events")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_requests")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let tag_envs: String =
+            sqlx::query_scalar("SELECT environments FROM tags WHERE name = '#gpu'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(tag_envs, "[\"lab\"]");
+        let settings = crate::objects::read_settings(&state.pool).await.unwrap();
+        assert_eq!(settings.default_environment, "lab");
     }
 
     #[tokio::test]

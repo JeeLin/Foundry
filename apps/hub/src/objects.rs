@@ -708,6 +708,11 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> Result<HubSettings, AppE
             .fetch_optional(pool)
             .await?;
     let mut default_environment = stored_env.unwrap_or_default();
+    if !default_environment.is_empty()
+        && !crate::environments::EnvironmentState::exists(pool, &default_environment).await?
+    {
+        default_environment.clear();
+    }
     if default_environment.is_empty() {
         let environments: Vec<String> =
             sqlx::query_scalar("SELECT name FROM environments ORDER BY name LIMIT 2")
