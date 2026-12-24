@@ -24,7 +24,7 @@ use axum::{Json, Router};
 #[cfg(feature = "embed-web")]
 use include_dir::{include_dir, Dir};
 use protocol::{
-    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
+    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
     NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
 };
 use runtime::RuntimeState;
@@ -162,6 +162,7 @@ fn build_app(
         .route(NODE_AGENTS_PATH, post(runtime::report_agents))
         .route(NODE_SESSIONS_PATH, post(runtime::report_sessions))
         .route(NODE_COMMANDS_PATH, post(runtime::report_commands))
+        .route(NODE_EVENTS_PATH, post(runtime::report_events))
         .route(NODE_REGISTRY_PATH, get(runtime::node_registry))
         .route(NODE_REGISTRY_BINS_PATH, get(runtime::node_manual_bins))
         .with_state(runtime.clone());

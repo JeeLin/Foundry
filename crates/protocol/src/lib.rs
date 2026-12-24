@@ -4,6 +4,7 @@ pub const INITIALIZE: &str = "initialize";
 pub const SESSION_LIST: &str = "session/list";
 pub const SESSION_NEW: &str = "session/new";
 pub const SESSION_RESUME: &str = "session/resume";
+pub const SESSION_PROMPT: &str = "session/prompt";
 pub const DEFAULT_INITIALIZE_TIMEOUT_MS: u64 = 2000;
 
 /// ACP protocol version implemented by this client.
@@ -56,6 +57,7 @@ pub const NODE_HEARTBEAT_PATH: &str = "/api/nodes/heartbeat";
 pub const NODE_AGENTS_PATH: &str = "/api/nodes/agents";
 pub const NODE_SESSIONS_PATH: &str = "/api/nodes/sessions";
 pub const NODE_COMMANDS_PATH: &str = "/api/nodes/commands";
+pub const NODE_EVENTS_PATH: &str = "/api/nodes/events";
 pub const NODE_REGISTRY_PATH: &str = "/api/nodes/registry";
 pub const NODE_REGISTRY_BINS_PATH: &str = "/api/nodes/registry/bins";
 
@@ -158,6 +160,26 @@ pub struct AgentReportRequest {
 pub struct SessionReportRequest {
     pub node_name: String,
     pub sessions: Vec<acp::SessionSummary>,
+}
+
+/// One projected conversation event streamed back to the Hub while an agent
+/// answers a prompt. `kind` is one of the Hub's event stream kinds.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionEventInput {
+    pub kind: String,
+    pub body: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub tool_detail: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionEventReport {
+    pub node_name: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub events: Vec<SessionEventInput>,
 }
 
 #[cfg(test)]

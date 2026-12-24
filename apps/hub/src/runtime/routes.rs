@@ -116,6 +116,16 @@ pub async fn report_agents(
     Ok(Json(state.report_agents(request, &fingerprint).await?))
 }
 
+pub async fn report_events(
+    State(state): State<RuntimeState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Result<Json<OkResponse>, AppError> {
+    let (fingerprint, request) = verified_body(&headers, &uri, &body)?;
+    Ok(Json(state.report_events(request, &fingerprint).await?))
+}
+
 pub async fn report_sessions(
     State(state): State<RuntimeState>,
     headers: HeaderMap,

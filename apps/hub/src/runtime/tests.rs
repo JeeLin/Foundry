@@ -23,6 +23,7 @@ mod route_tests {
             .route("/api/nodes/heartbeat", post(heartbeat))
             .route("/api/nodes/agents", post(report_agents))
             .route("/api/nodes/sessions", post(report_sessions))
+            .route("/api/nodes/events", post(report_events))
             .route("/api/nodes/registry", get(node_registry))
             .route("/api/nodes/registry/bins", get(node_manual_bins))
             .route("/api/nodes/tokens", get(list_tokens).post(create_token))
@@ -517,5 +518,20 @@ mod route_tests {
         let (_runtime, router) = app().await;
         let response = post_body(&router, "/api/nodes/tokens/revoke", r#"{"id":999}"#).await;
         assert_eq!(response.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn node_event_reports_are_signed_and_need_a_linked_session() {
+        let (_runtime, router) = app().await;
+        let body = serde_json::json!({
+            "node_name": "devbox",
+            "session_id": "agent-s1",
+            "events": [{"kind": "agent", "body": "hi"}]
+        })
+        .to_string();
+        let unknown = signed_post(&router, "/api/nodes/events", &body, &other_key()).await;
+        assert_eq!(unknown.status(), 400);
+        let signed = signed_post(&router, "/api/nodes/events", &body, &key()).await;
+        assert_eq!(signed.status(), 400);
     }
 }

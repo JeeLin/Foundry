@@ -4,10 +4,11 @@ use acp::{AgentProbe, RegistryEntry, SessionSummary};
 use identity::KeyPair;
 use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
-    JoinRequest, NodeCommand, SessionCommand, SessionReportRequest, COMMAND_CONFIG_SYNC,
-    COMMAND_RESUME_SESSION, COMMAND_START_SESSION, NODE_AGENTS_PATH, NODE_COMMANDS_PATH,
-    NODE_HEARTBEAT_PATH, NODE_JOIN_PATH, NODE_KEY_HEADER, NODE_REGISTRY_BINS_PATH,
-    NODE_REGISTRY_PATH, NODE_SESSIONS_PATH, NODE_SIGNATURE_HEADER, SESSION_NEW, SESSION_RESUME,
+    JoinRequest, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
+    SessionReportRequest, COMMAND_CONFIG_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
+    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
+    NODE_KEY_HEADER, NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
+    NODE_SIGNATURE_HEADER, SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -710,6 +711,58 @@ fn session_summary(id: &str, title: &str, config: &Config, agent: Option<&str>) 
     }
 }
 
+/// Sends one prompt and collects the projected events the agent produced. An
+/// agent-level prompt error becomes an error event and a failed command so the
+/// Hub shows it; the events collected before the error are still returned.
+fn prompt_session(
+    process: &mut acp_client::AcpProcess,
+    session_id: &str,
+    message: &str,
+) -> (Result<(), String>, Vec<SessionEventInput>) {
+    let mut events = Vec::new();
+    let outcome = process.session_prompt(session_id, message, &mut |event| {
+        events.push(SessionEventInput {
+            kind: event.kind,
+            body: event.body,
+            tool_name: event.tool_name,
+            tool_detail: event.tool_detail,
+        });
+    });
+    let result = match outcome {
+        Ok(response) => match response.error {
+            Some(error) => {
+                events.push(SessionEventInput {
+                    kind: "error".to_string(),
+                    body: error.message.clone(),
+                    tool_name: String::new(),
+                    tool_detail: String::new(),
+                });
+                Err(format!("session/prompt failed: {}", error.message))
+            }
+            None => Ok(()),
+        },
+        Err(error) => Err(format!("session/prompt failed: {error}")),
+    };
+    (result, events)
+}
+
+async fn report_events(
+    client: &reqwest::Client,
+    hub: &str,
+    node: &str,
+    key: &KeyPair,
+    session_id: &str,
+    events: &[SessionEventInput],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = SessionEventReport {
+        node_name: node.to_string(),
+        session_id: session_id.to_string(),
+        events: events.to_vec(),
+    };
+    post_signed(client, &format!("{hub}{NODE_EVENTS_PATH}"), &report, key).await?;
+    Ok(())
+}
+
 async fn start_session(
     payload: &str,
     config: &Config,
@@ -730,6 +783,23 @@ async fn start_session(
         .and_then(|result| result.get("sessionId"))
         .and_then(serde_json::Value::as_str)
         .ok_or("session/new did not return a sessionId")?;
+    if !request.fd_message.is_empty() {
+        let (outcome, events) = prompt_session(&mut process, agent_session, &request.fd_message);
+        if !events.is_empty() {
+            report_events(
+                client,
+                &config.hub,
+                &config.name,
+                key,
+                agent_session,
+                &events,
+            )
+            .await?;
+        }
+        if let Err(reason) = outcome {
+            return Err(reason.into());
+        }
+    }
     sessions.push(LiveSession {
         summary: session_summary(agent_session, &request.title, config, Some(&agent)),
         process,
@@ -746,6 +816,24 @@ async fn resume_command(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
     session_reply(SESSION_RESUME, process.session_resume(&request.session_id)?)?;
+    if !request.fd_message.is_empty() {
+        let (outcome, events) =
+            prompt_session(&mut process, &request.session_id, &request.fd_message);
+        if !events.is_empty() {
+            report_events(
+                client,
+                &config.hub,
+                &config.name,
+                key,
+                &request.session_id,
+                &events,
+            )
+            .await?;
+        }
+        if let Err(reason) = outcome {
+            return Err(reason.into());
+        }
+    }
     sessions.push(LiveSession {
         summary: session_summary(
             &request.session_id,

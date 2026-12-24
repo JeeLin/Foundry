@@ -1,7 +1,7 @@
-use acp::{AgentProbe, RegistryEntry, SessionSummary};
+use acp::{AcpEvent, AgentProbe, RegistryEntry, SessionSummary};
 use protocol::{
     DEFAULT_INITIALIZE_TIMEOUT_MS, INITIALIZE, PROBE_FAILED, PROBE_NOT_FOUND, PROBE_READY,
-    PROTOCOL_VERSION, SESSION_LIST, SESSION_NEW, SESSION_RESUME,
+    PROTOCOL_VERSION, SESSION_LIST, SESSION_NEW, SESSION_PROMPT, SESSION_RESUME,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -27,6 +27,10 @@ const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Deadline for one ACP request after the handshake. The handshake has its own
 /// protocol-level timeout, but a wedged agent must not hang the node either.
 const ACP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A prompt streams for as long as the agent works, so it gets a longer
+/// deadline than a control request.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn output_queue() -> (mpsc::SyncSender<String>, mpsc::Receiver<String>) {
     mpsc::sync_channel(OUTPUT_QUEUE_LINES)
@@ -252,6 +256,17 @@ impl AcpProcess {
         request: &RpcRequest,
         timeout: Duration,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        self.request_streaming(request, timeout, &mut |_| {})
+    }
+
+    /// Sends one request and feeds every `session/update` notification the
+    /// agent emits before the matching response into `on_event`.
+    pub fn request_streaming(
+        &mut self,
+        request: &RpcRequest,
+        timeout: Duration,
+        on_event: &mut dyn FnMut(AcpEvent),
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let stdin = self.stdin.as_mut().ok_or("agent stdin is unavailable")?;
         let payload = serde_json::to_string(request)?;
         stdin.write_all(payload.as_bytes())?;
@@ -285,9 +300,34 @@ impl AcpProcess {
             if id == Some(request.id) {
                 return Ok(value);
             }
+            if id.is_none() {
+                if let Some(params) = value.get("params") {
+                    if let Some(event) = acp::project_update(params) {
+                        on_event(event);
+                    }
+                }
+            }
             // Notifications and responses to other ids are not ours; keep
             // reading until the matching response arrives or time runs out.
         }
+    }
+
+    /// Sends `session/prompt` and streams each projected update through the
+    /// callback. Returns the RPC envelope once the agent reports completion.
+    pub fn session_prompt(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+        on_event: &mut dyn FnMut(AcpEvent),
+    ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
+        self.ensure_initialized()?;
+        let params = serde_json::json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": prompt }],
+        });
+        let request = RpcRequest::new(SESSION_PROMPT, Some(params));
+        let value = self.request_streaming(&request, PROMPT_TIMEOUT, on_event)?;
+        Ok(serde_json::from_value(value)?)
     }
 }
 

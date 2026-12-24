@@ -552,6 +552,9 @@ impl RuntimeState {
             .execute(&mut *tx)
             .await?;
             Self::apply_command_result(&mut tx, &kind, &payload, result).await?;
+            if kind == COMMAND_START_SESSION && result.ok {
+                Self::link_agent_session(&mut tx, &payload, &result.detail).await?;
+            }
             record_audit(
                 &mut tx,
                 &request.node_name,
@@ -586,6 +589,33 @@ impl RuntimeState {
             Some(_) => Ok(()),
             None => Err(AppError::BadRequest("node not found")),
         }
+    }
+
+    /// The node reports `会话 {title} 已启动：{agent_session}`; the trailing id
+    /// is what lets streamed events find their chat session.
+    async fn link_agent_session(
+        connection: &mut SqliteConnection,
+        payload: &str,
+        detail: &str,
+    ) -> Result<(), AppError> {
+        let payload_json: serde_json::Value = serde_json::from_str(payload).map_err(internal)?;
+        let id = payload_json
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let agent_session = detail
+            .rsplit_once('：')
+            .map(|(_, tail)| tail.trim())
+            .unwrap_or_default();
+        if id.is_empty() || agent_session.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE chat_sessions SET agent_session_id = ?1 WHERE id = ?2")
+            .bind(agent_session)
+            .bind(id)
+            .execute(connection)
+            .await?;
+        Ok(())
     }
 
     async fn apply_command_result(
@@ -624,6 +654,33 @@ impl RuntimeState {
             .await?;
         }
         Ok(())
+    }
+
+    pub async fn report_events(
+        &self,
+        request: protocol::SessionEventReport,
+        fingerprint: &str,
+    ) -> Result<OkResponse, AppError> {
+        let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
+        let session = crate::events::find_session_by_agent_id(&mut tx, &request.session_id).await?;
+        let Some(session_id) = session else {
+            return Err(AppError::BadRequest(
+                "agent session is not linked to a chat session",
+            ));
+        };
+        for event in &request.events {
+            crate::events::insert_event_full(
+                &mut tx,
+                &session_id,
+                &event.kind,
+                &event.body,
+                &event.tool_name,
+                &event.tool_detail,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(OkResponse { ok: true })
     }
 
     pub async fn report_agents(
@@ -971,12 +1028,7 @@ impl RuntimeState {
         .await?;
         record_audit(&mut tx, &id, "会话创建", "页面", OUTCOME_OK).await?;
         tx.commit().await?;
-        let session = self
-            .sessions()
-            .await?
-            .into_iter()
-            .find(|session| session.id == id)
-            .ok_or_else(|| internal("created session is missing"))?;
+        let session = crate::events::fetch_session(&self.pool, &id).await?;
         Ok(CreatedSession { session, event })
     }
 
@@ -1032,10 +1084,8 @@ impl RuntimeState {
         if encrypted.is_empty() {
             return Ok(String::new());
         }
-        let cipher = self
-            .cipher
-            .as_ref()
-            .ok_or_else(|| AppError::Internal("credential cipher is not configured".to_string()))?;
+        let failure = AppError::Internal("credential cipher is not configured".to_string());
+        let cipher = self.cipher.as_ref().ok_or(failure)?;
         cipher.decrypt(&encrypted)
     }
 
@@ -1462,7 +1512,7 @@ mod tests {
             .unwrap();
     }
 
-    async fn report(state: &RuntimeState, results: Vec<CommandResult>) {
+    pub(super) async fn report(state: &RuntimeState, results: Vec<CommandResult>) {
         state
             .report_commands(
                 CommandResultRequest {
@@ -2139,7 +2189,7 @@ mod tests {
 
 #[cfg(test)]
 mod session_start_tests {
-    use super::tests::{joined, ready_opencode};
+    use super::tests::{heartbeat, joined, ready_opencode, report};
     use super::*;
 
     #[tokio::test]
@@ -2280,5 +2330,192 @@ mod session_start_tests {
                 .to_string(),
             "会话 missing 不存在"
         );
+    }
+
+    #[tokio::test]
+    async fn node_streamed_events_are_persisted_against_the_linked_session() {
+        let state = joined().await;
+        ready_opencode(&state).await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "你好".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
+        let start = delivered
+            .commands
+            .iter()
+            .find(|command| command.kind == COMMAND_START_SESSION)
+            .unwrap();
+        report(
+            &state,
+            vec![CommandResult {
+                id: start.id,
+                ok: true,
+                detail: "会话 新会话 已启动：agent-s1".to_string(),
+            }],
+        )
+        .await;
+        let unlinked = state
+            .report_events(
+                protocol::SessionEventReport {
+                    node_name: "devbox".to_string(),
+                    session_id: "other".to_string(),
+                    events: Vec::new(),
+                },
+                "fp",
+            )
+            .await;
+        assert!(unlinked.is_err());
+        state
+            .report_events(
+                protocol::SessionEventReport {
+                    node_name: "devbox".to_string(),
+                    session_id: "agent-s1".to_string(),
+                    events: vec![
+                        protocol::SessionEventInput {
+                            kind: "agent".to_string(),
+                            body: "回复".to_string(),
+                            tool_name: String::new(),
+                            tool_detail: String::new(),
+                        },
+                        protocol::SessionEventInput {
+                            kind: "tool".to_string(),
+                            body: "读取文件".to_string(),
+                            tool_name: "读取文件".to_string(),
+                            tool_detail: "in_progress".to_string(),
+                        },
+                        protocol::SessionEventInput {
+                            kind: "error".to_string(),
+                            body: "出错".to_string(),
+                            tool_name: String::new(),
+                            tool_detail: String::new(),
+                        },
+                    ],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let events = state.session_events(&created.session.id).await.unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[1].kind, "agent");
+        assert_eq!(events[2].tool_name, "读取文件");
+        assert_eq!(events[3].kind, "error");
+    }
+
+    #[tokio::test]
+    async fn create_session_sends_sealed_credentials_skills_and_provider_default_model() {
+        let pool = crate::db::open_in_memory().await.unwrap();
+        sqlx::query("INSERT INTO environments (name) VALUES ('主环境')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cipher = crate::crypto::CredentialCipher::new(&[7u8; 32]).unwrap();
+        let state = RuntimeState::from_pool(pool).with_cipher(cipher.clone());
+        let token = state.create_token("主环境").await.unwrap();
+        state
+            .join(
+                JoinRequest {
+                    token: token.token,
+                    node_name: "devbox".to_string(),
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        ready_opencode(&state).await;
+        let sealed = cipher.encrypt("sk-secret").unwrap();
+        sqlx::query(
+            "INSERT INTO providers (name, endpoint, default_model, models, credential_enc, credential_hint) VALUES ('openrouter', 'https://example.invalid', 'm1', '[\"m1\"]', ?1, 'sk-… 已保存')",
+        )
+        .bind(&sealed)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO skills (name, body) VALUES ('review', '先读测试')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tags (name, environments, node_selector, defaults) VALUES ('docs', '[\"主环境\"]', '', '{}')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "看一下".to_string(),
+                provider: "openrouter".to_string(),
+                tag: "docs".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.session.model, "m1");
+        let mut connection = state.pool.acquire().await.unwrap();
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload FROM node_commands WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(COMMAND_START_SESSION)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["fd_provider"]["credential"], "sk-secret");
+        assert_eq!(payload["fd_skills"][0]["name"], "review");
+        drop(connection);
+        let options = state
+            .session_options(preview::SessionInput::default())
+            .await
+            .unwrap();
+        assert_eq!(options.tags.len(), 1);
+        assert_eq!(options.tags[0].name, "docs");
+
+        // A provider row whose credential is empty still yields a start payload.
+        let bare = RuntimeState::from_pool(crate::db::open_in_memory().await.unwrap());
+        sqlx::query("INSERT INTO environments (name) VALUES ('主环境')")
+            .execute(&bare.pool)
+            .await
+            .unwrap();
+        let token = bare.create_token("主环境").await.unwrap();
+        bare.join(
+            JoinRequest {
+                token: token.token,
+                node_name: "devbox".to_string(),
+            },
+            "fp",
+        )
+        .await
+        .unwrap();
+        ready_opencode(&bare).await;
+        sqlx::query(
+            "INSERT INTO providers (name, endpoint, default_model, models, credential_hint) VALUES ('openrouter', 'https://example.invalid', 'm1', '[\"m1\"]', '')",
+        )
+        .execute(&bare.pool)
+        .await
+        .unwrap();
+        bare.create_session(SessionCreateRequest {
+            agent: "opencode".to_string(),
+            message: "你好".to_string(),
+            provider: "openrouter".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut connection = bare.pool.acquire().await.unwrap();
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload FROM node_commands WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(COMMAND_START_SESSION)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["fd_provider"]["credential"], "");
     }
 }

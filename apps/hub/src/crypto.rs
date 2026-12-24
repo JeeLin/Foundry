@@ -118,9 +118,11 @@ impl CredentialCipher {
         let mut buffer = bytes.to_vec();
         let nonce_value = Nonce::assume_unique_for_key(nonce);
         // In-memory buffers cannot exceed ring's 2^36-byte sealing limit.
-        self.key
-            .seal_in_place_append_tag(nonce_value, Aad::empty(), &mut buffer)
-            .map_err(|_| internal("credential encryption failed"))?;
+        let sealed = self
+            .key
+            .seal_in_place_append_tag(nonce_value, Aad::empty(), &mut buffer);
+        let failure = internal("credential encryption failed");
+        sealed.map_err(|_| failure)?;
         Ok(format!(
             "{PREFIX}:{}:{}",
             hex_encode(&nonce),
