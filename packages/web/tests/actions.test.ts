@@ -1115,7 +1115,11 @@ describe('honest projections', () => {
       return json([])
     }))
     const wrapper = await app()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('无法读取运行时数据')
+    const toast = wrapper.get('[data-test="toast"]').text()
+    expect(toast).toContain('无法读取运行时数据')
+    // The toast names the endpoint that came back empty, not just that something failed.
+    expect(toast).toContain('/api/nodes')
+    expect(toast).toContain('响应为空')
   })
 
   it('shows the last-seen time of a session instead of a made-up status', async () => {

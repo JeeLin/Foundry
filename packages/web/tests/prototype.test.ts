@@ -152,6 +152,9 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="rail-sessions"]').trigger('click')
     await wrapper.get('[data-test="session-new-pane"]').trigger('click')
     expect(wrapper.findAll('[data-test="close-pane"]')).toHaveLength(2)
+    const splitTabs = wrapper.findAll('.ws-panes .pane')[1].findAll('[data-test="pane-tab"]')
+    expect(splitTabs).toHaveLength(1)
+    expect(splitTabs[0].text()).toContain('API 会话')
     await wrapper.get('[data-test="rail-session"]').trigger('click')
     await wrapper.get('[data-test="rail-session"]').trigger('click')
     await wrapper.get('[data-test="rail-session"]').trigger('click')
@@ -168,7 +171,11 @@ describe('prototype-aligned shell', () => {
     await wrapper.get('[data-test="session-row-menu"]').trigger('click')
     expect(wrapper.find('[data-test="session-context-menu"]').exists()).toBe(true)
     await wrapper.get('[data-test="session-menu-new-pane"]').trigger('click')
-    expect(wrapper.findAll('[data-test="close-pane"]').length).toBeGreaterThanOrEqual(2)
+    const panesAfterMenu = wrapper.findAll('.ws-panes .pane')
+    expect(panesAfterMenu.length).toBeGreaterThanOrEqual(2)
+    const menuSplitTabs = panesAfterMenu[panesAfterMenu.length - 1].findAll('[data-test="pane-tab"]')
+    expect(menuSplitTabs).toHaveLength(1)
+    expect(menuSplitTabs[0].text()).toContain('API 会话')
   })
 
   it('positions the rail menu at the click and opens environment creation', async () => {

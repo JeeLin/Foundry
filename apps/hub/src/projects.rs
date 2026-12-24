@@ -1,5 +1,5 @@
 use crate::api::{AppError, OkResponse};
-use crate::environments::ENVIRONMENT_NOT_FOUND;
+use crate::environments::{EnvironmentState, ENVIRONMENT_NOT_FOUND};
 use crate::history::{notify, record_audit};
 use crate::status::{
     OUTCOME_OK, TASK_DECISION_APPROVE, TASK_DECISION_REJECT, TASK_DONE, TASK_FAILED,
@@ -11,13 +11,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 
-/// The task projection and the row mapper read columns by position, so the
-/// column list lives in exactly one place.
 const PROJECT_NOT_FOUND: &str = "project not found";
 const TASK_NOT_FOUND: &str = "task not found";
 const PROJECT_NAME_REQUIRED: &str = "project name is required";
 const PROJECT_ALREADY_EXISTS: &str = "project already exists";
 
+/// The task projection and the row mapper read columns by position, so the
+/// column list lives in exactly one place.
 const TASK_COLUMNS: &str = "id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -343,12 +343,7 @@ impl ProjectState {
             return Err(AppError::BadRequest(PROJECT_ALREADY_EXISTS));
         }
         let environment = request.environment.trim();
-        let environment_exists: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM environments WHERE name = ?1")
-                .bind(environment)
-                .fetch_optional(&self.pool)
-                .await?;
-        if environment_exists.is_none() {
+        if !EnvironmentState::exists(&self.pool, environment).await? {
             return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         sqlx::query("INSERT INTO projects (name, environment, archived) VALUES (?1, ?2, 0)")

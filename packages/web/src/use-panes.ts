@@ -190,14 +190,8 @@ export function usePanes(deps: PanesDeps) {
   /// Splits the workspace with an empty new pane: the user then picks a tab
   /// for it, rather than getting a copy of the tab that happened to be active.
   function addPane(): void {
-    openInNewPane(undefined)
-  }
-
-  /// Opens a tab in its own pane on the right; the prototype's "new connection
-  /// in this pane" uses the same split.
-  function openInNewPane(tab: AgentSession | undefined): void {
     paneSeq += 1
-    panes.value.push({ id: paneSeq, tabs: tab ? [{ ...tab }] : [], active: 0 })
+    panes.value.push({ id: paneSeq, tabs: [], active: 0 })
     activePaneId.value = paneSeq
   }
 

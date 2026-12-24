@@ -24,6 +24,19 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(30);
 /// How many pending commands one heartbeat delivers. The same bound marks
 /// them delivered, so it must be one named value rather than a literal.
 const COMMAND_BATCH: i64 = 20;
+/// The name routes commands, so two nodes must not answer to the same one.
+const NODE_NAME_TAKEN: &str = "node name is already used by another node";
+
+/// The fingerprint of the node registered under `name`, if any. Callers decide
+/// whether that owner is the joining node itself.
+async fn node_named(conn: &mut SqliteConnection, name: &str) -> Result<Option<String>, AppError> {
+    Ok(
+        sqlx::query_scalar("SELECT fingerprint FROM nodes WHERE name = ?1")
+            .bind(name)
+            .fetch_optional(conn)
+            .await?,
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmissionToken {
@@ -329,15 +342,9 @@ impl RuntimeState {
             // The signature already proves this node owns the registered key,
             // so a restart must not spend another one-time admission token.
             // The name, however, routes commands: it must stay unique.
-            let taken: Option<String> =
-                sqlx::query_scalar("SELECT fingerprint FROM nodes WHERE name = ?1")
-                    .bind(&request.node_name)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let taken = node_named(&mut tx, &request.node_name).await?;
             if taken.as_deref().is_some_and(|owner| owner != fingerprint) {
-                return Err(AppError::BadRequest(
-                    "node name is already used by another node",
-                ));
+                return Err(AppError::BadRequest(NODE_NAME_TAKEN));
             }
             sqlx::query("UPDATE nodes SET name = ?1, last_seen = ?2 WHERE fingerprint = ?3")
                 .bind(&request.node_name)
@@ -370,15 +377,8 @@ impl RuntimeState {
                     None => "invalid token",
                 }));
             };
-            let taken: Option<String> =
-                sqlx::query_scalar("SELECT fingerprint FROM nodes WHERE name = ?1")
-                    .bind(&request.node_name)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if taken.is_some() {
-                return Err(AppError::BadRequest(
-                    "node name is already used by another node",
-                ));
+            if node_named(&mut tx, &request.node_name).await?.is_some() {
+                return Err(AppError::BadRequest(NODE_NAME_TAKEN));
             }
             sqlx::query(
                 "INSERT INTO nodes (fingerprint, name, last_seen, environment) VALUES (?1, ?2, ?3, ?4)",

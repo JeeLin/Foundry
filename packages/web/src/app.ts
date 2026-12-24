@@ -1145,7 +1145,7 @@ export function useAppState() {
   const state = {
     shortcutKeys,
     formatSessionClock,
-  formatTimestamp,
+    formatTimestamp,
     scene,
     view,
     password,
