@@ -60,11 +60,6 @@ pub struct OkResponse {
 }
 
 #[derive(Serialize)]
-pub struct IdResponse {
-    pub id: String,
-}
-
-#[derive(Serialize)]
 struct ErrorResponse {
     error: String,
 }
@@ -123,13 +118,6 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&OkResponse { ok: true }).unwrap(),
             r#"{"ok":true}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&IdResponse {
-                id: "abc".to_string()
-            })
-            .unwrap(),
-            r#"{"id":"abc"}"#
         );
     }
 }

@@ -120,7 +120,7 @@ impl CredentialCipher {
         // In-memory buffers cannot exceed ring's 2^36-byte sealing limit.
         self.key
             .seal_in_place_append_tag(nonce_value, Aad::empty(), &mut buffer)
-            .unwrap_or(());
+            .map_err(|_| internal("credential encryption failed"))?;
         Ok(format!(
             "{PREFIX}:{}:{}",
             hex_encode(&nonce),
@@ -128,7 +128,6 @@ impl CredentialCipher {
         ))
     }
 
-    #[cfg(test)]
     pub fn decrypt(&self, encoded: &str) -> Result<String, AppError> {
         let mut parts = encoded.split(':');
         let version = parts.next().unwrap_or_default();

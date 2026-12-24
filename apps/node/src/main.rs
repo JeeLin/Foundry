@@ -43,6 +43,7 @@ pub struct Config {
     pub resume_session: Option<String>,
     pub resume_bin: Option<PathBuf>,
     pub heartbeat_interval: Duration,
+    pub tags: Vec<String>,
 }
 
 impl Config {
@@ -69,8 +70,17 @@ impl Config {
             resume_session: std::env::var("FDRESUME_SESSION").ok(),
             resume_bin: std::env::var("FDRESUME_BIN").ok().map(PathBuf::from),
             heartbeat_interval: heartbeat_interval(),
+            tags: parse_tags(&std::env::var("FDNODE_TAGS").unwrap_or_default()),
         })
     }
+}
+
+pub fn parse_tags(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn identity_key_path(base: &Path) -> PathBuf {
@@ -870,6 +880,7 @@ pub async fn run(
         HeartbeatRequest {
             node_name: config.name.clone(),
             last_scan_epoch: 0,
+            tags: config.tags.clone(),
         },
         key.clone(),
         scan_sender,

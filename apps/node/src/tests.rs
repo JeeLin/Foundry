@@ -17,7 +17,7 @@ fn session_command_reads_the_hub_wire_payload() {
     let value = serde_json::to_value(&command).unwrap();
     assert_eq!(
         value,
-        serde_json::json!({"session_id":"s1","title":"t","agent":"amp"})
+        serde_json::json!({"session_id":"s1","title":"t","agent":"amp","fd_bypass":false})
     );
     // Missing fields mean "no session/title/agent", never a parse error.
     let empty: SessionCommand = serde_json::from_str("{}").unwrap();
@@ -295,6 +295,7 @@ async fn heartbeat_loop_retries_after_hub_errors() {
         HeartbeatRequest {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
+            tags: Vec::new(),
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -759,6 +760,7 @@ fn test_config(hub: &str, base: PathBuf) -> Config {
         resume_session: None,
         resume_bin: None,
         heartbeat_interval: Duration::from_millis(20),
+        tags: Vec::new(),
     }
 }
 
@@ -914,6 +916,7 @@ async fn a_failed_registry_scan_keeps_the_heartbeat_running() {
         HeartbeatRequest {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
+            tags: Vec::new(),
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -1347,6 +1350,7 @@ async fn heartbeat_loop_reports_in_without_waiting_a_period() {
         HeartbeatRequest {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
+            tags: Vec::new(),
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -1886,6 +1890,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         HeartbeatRequest {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
+            tags: Vec::new(),
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -1914,6 +1919,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         HeartbeatRequest {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
+            tags: Vec::new(),
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -1936,6 +1942,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         HeartbeatRequest {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
+            tags: Vec::new(),
         },
         KeyPair::from_bytes([1u8; 32]),
         events,

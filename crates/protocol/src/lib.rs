@@ -69,6 +69,34 @@ pub struct SessionCommand {
     pub title: String,
     #[serde(default)]
     pub agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_provider: Option<ProviderSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fd_skills: Vec<SkillSettings>,
+    #[serde(default)]
+    pub fd_bypass: bool,
+}
+
+/// Provider chosen for a session. The credential is handed to the node only
+/// inside this command payload and is never persisted on the node.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProviderSettings {
+    pub name: String,
+    pub endpoint: String,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub credential: String,
+}
+
+/// Skill body injected into the agent at session start.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SkillSettings {
+    pub name: String,
+    pub body: String,
 }
 
 /// Wire requests shared by the Hub and the node. The node only ever reaches
@@ -85,6 +113,8 @@ pub struct HeartbeatRequest {
     pub node_name: String,
     #[serde(default)]
     pub last_scan_epoch: u64,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

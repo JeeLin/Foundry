@@ -209,7 +209,7 @@
 - **版本类型**：minor
 - **版本号**：v0.1.9
 - **缺陷池 bug**：2 个（新建 Agent 会话只收名称而不是用户要对 Agent 说的话（🟡）、Registry 元数据始终为空（🟡）——步骤1 创建里程碑文档时原样搬入 `## Bugs` 表，写入行数 == 缺陷池条目数后从 `docs/BUGS.md` 删行）
-- **实施进度**：子任务 1（数据层与 schema 重建）完成 —— 迁移合并为 `apps/hub/migrations/0001_chat_first.sql`（含 `chat_sessions`、`session_events`、`tags`、`providers`、`skills`、`preferences`、`approval_rules`、`settings` 等表，无 `projects` / `project_tasks`）；`db.rs` 只保留全新库建表，旧 `legacy_upgrade_*` 兼容路径已删除；新增 `crypto.rs`（ChaCha20-Poly1305，主密钥存数据目录 `credential-master.key`，0600）与 `objects.rs`（标签 / 提供商 / 技能 / 偏好 / 批准规则 / 设置的 CRUD 与校验，凭据只存密文、读取不回显明文）；`chat_sessions` 与鉴权 `sessions` 分表，避免语义冲突。
+- **实施进度**：子任务 1（数据层与 schema 重建）完成 —— 迁移合并为 `apps/hub/migrations/0001_chat_first.sql`（含 `chat_sessions`、`session_events`、`tags`、`providers`、`skills`、`preferences`、`approval_rules`、`settings` 等表，无 `projects` / `project_tasks`）；`db.rs` 只保留全新库建表，旧 `legacy_upgrade_*` 兼容路径已删除；新增 `crypto.rs`（ChaCha20-Poly1305，主密钥存数据目录 `credential-master.key`，0600）与 `objects.rs`（标签 / 提供商 / 技能 / 偏好 / 批准规则 / 设置的 CRUD 与校验，凭据只存密文、读取不回显明文）；`chat_sessions` 与鉴权 `sessions` 分表，避免语义冲突；子任务 2（开始会话的四个选择、提交预览与拒绝规则）完成 —— 新增 `apps/hub/src/preview.rs` 纯函数（落点环境 / 候选节点 / 默认做法 / 可读拒绝原因，支持多标签环境交集），`GET /api/session-options` 返回选项与预览，`POST /api/sessions` 校验并写入初始 `user` 事件，记住上次选择（`settings.session_last_choices`），`start_session` 载荷下发 `fd_message` / `fd_model` / `fd_provider`（仅命令载荷含解密凭据）/ `fd_skills` / `fd_bypass`。
 - **不在范围**：S2 电脑能力边界、桌面端操作电脑、mdflow 反向写入、跨环境选择资源、Hub 中转模型请求或按请求签发临时密钥、凭据预先同步到节点、项目 / 任务 / 看板恢复、Registry 自动安装或升级、node 自动升级。
 - **待确认项**：标签节点条件第一版暴露程度、标签默认做法字段范围、资源面板宽度可否拖动、plan 模式兼容方式（`docs/PRODUCT.md` §10）；不擅自定案。
 - **完成判据**：

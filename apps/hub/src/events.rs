@@ -1,6 +1,6 @@
 use crate::api::AppError;
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ChatSession {
@@ -26,23 +26,94 @@ pub(crate) async fn list_sessions(pool: &SqlitePool) -> Result<Vec<ChatSession>,
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| ChatSession {
-            id: row.get(0),
-            title: row.get(1),
-            message: row.get(2),
-            environment: row.get(3),
-            agent: row.get(4),
-            model_provider: row.get(5),
-            model: row.get(6),
-            tag: row.get(7),
-            node: row.get(8),
-            agent_session_id: row.get(9),
-            bypass: row.get::<i64, _>(10) != 0,
-            status: row.get(11),
-            created_at: row.get::<i64, _>(12) as u64,
-            updated_at: row.get::<i64, _>(13) as u64,
-        })
-        .collect())
+    Ok(rows.into_iter().map(session_from_row).collect())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionEvent {
+    pub id: u64,
+    pub session_id: String,
+    pub kind: String,
+    pub body: String,
+    pub tool_name: String,
+    pub tool_detail: String,
+    pub diff: String,
+    pub created_at: u64,
+}
+
+pub(crate) async fn get_session(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<ChatSession>, AppError> {
+    let rows = sqlx::query(
+        "SELECT id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at FROM chat_sessions WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(session_from_row).next())
+}
+
+fn session_from_row(row: sqlx::sqlite::SqliteRow) -> ChatSession {
+    ChatSession {
+        id: row.get(0),
+        title: row.get(1),
+        message: row.get(2),
+        environment: row.get(3),
+        agent: row.get(4),
+        model_provider: row.get(5),
+        model: row.get(6),
+        tag: row.get(7),
+        node: row.get(8),
+        agent_session_id: row.get(9),
+        bypass: row.get::<i64, _>(10) != 0,
+        status: row.get(11),
+        created_at: row.get::<i64, _>(12) as u64,
+        updated_at: row.get::<i64, _>(13) as u64,
+    }
+}
+
+pub(crate) async fn insert_event(
+    connection: &mut SqliteConnection,
+    session_id: &str,
+    kind: &str,
+    body: &str,
+) -> Result<SessionEvent, AppError> {
+    let created_at = crate::auth::unix_seconds();
+    let row = sqlx::query(
+        "INSERT INTO session_events (session_id, kind, body, created_at) VALUES (?1, ?2, ?3, ?4) RETURNING id, session_id, kind, body, tool_name, tool_detail, diff, created_at",
+    )
+    .bind(session_id)
+    .bind(kind)
+    .bind(body)
+    .bind(created_at)
+    .fetch_one(connection)
+    .await?;
+    Ok(event_from_row(&row))
+}
+
+pub(crate) async fn list_events(
+    connection: &mut SqliteConnection,
+    session_id: &str,
+) -> Result<Vec<SessionEvent>, AppError> {
+    let rows = sqlx::query(
+        "SELECT id, session_id, kind, body, tool_name, tool_detail, diff, created_at FROM session_events WHERE session_id = ?1 ORDER BY id",
+    )
+    .bind(session_id)
+    .fetch_all(connection)
+    .await?;
+    Ok(rows.iter().map(event_from_row).collect())
+}
+
+fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> SessionEvent {
+    SessionEvent {
+        id: row.get::<i64, _>(0) as u64,
+        session_id: row.get(1),
+        kind: row.get(2),
+        body: row.get(3),
+        tool_name: row.get(4),
+        tool_detail: row.get(5),
+        diff: row.get(6),
+        created_at: row.get::<i64, _>(7) as u64,
+    }
 }

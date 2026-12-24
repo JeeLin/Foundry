@@ -7,6 +7,7 @@ mod environments;
 mod events;
 mod history;
 mod objects;
+mod preview;
 mod runtime;
 mod status;
 
@@ -164,6 +165,7 @@ fn build_app(
         .route(NODE_REGISTRY_PATH, get(runtime::node_registry))
         .route(NODE_REGISTRY_BINS_PATH, get(runtime::node_manual_bins))
         .with_state(runtime.clone());
+    let runtime = runtime.with_cipher(objects.cipher());
     let runtime_router = Router::new()
         .route("/api/nodes", get(runtime::nodes))
         .route(
@@ -183,6 +185,8 @@ fn build_app(
             get(runtime::sessions).post(runtime::create_session),
         )
         .route("/api/sessions/resume", post(runtime::resume_session))
+        .route("/api/session-options", get(runtime::session_options))
+        .route("/api/sessions/:id/events", get(runtime::session_events))
         .route("/api/notifications", get(runtime::notifications))
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))
@@ -890,6 +894,14 @@ mod tests {
     async fn node_command_route_round_trips() {
         let (app, cookie) = authenticated_app().await;
         let key = join_node(&app, &cookie, "主环境").await;
+        let (status, _) = signed_post(
+            &app,
+            "/api/nodes/agents",
+            &key,
+            r#"{"node_name":"devbox","agents":[{"id":"opencode","name":"OpenCode","status":"能用","fd_node":"devbox"}]}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
         assert_eq!(
             send(
                 &app,

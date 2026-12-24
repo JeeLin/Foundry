@@ -43,7 +43,7 @@ pub struct TagRequest {
     pub defaults: String,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Provider {
     pub name: String,
     pub endpoint: String,
@@ -149,7 +149,7 @@ pub struct ObjectStore {
     cipher: CredentialCipher,
 }
 
-fn normalize_tag_name(raw: &str) -> String {
+pub(crate) fn normalize_tag_name(raw: &str) -> String {
     raw.trim().trim_start_matches('#').trim().to_string()
 }
 
@@ -183,7 +183,7 @@ async fn environment_exists(pool: &SqlitePool, name: &str) -> Result<bool, AppEr
     Ok(found.is_some())
 }
 
-fn tag_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Tag, AppError> {
+pub(crate) fn tag_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Tag, AppError> {
     let environments: String = row.get(1);
     Ok(Tag {
         name: row.get(0),
@@ -193,7 +193,7 @@ fn tag_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Tag, AppError> {
     })
 }
 
-fn provider_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Provider, AppError> {
+pub(crate) fn provider_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Provider, AppError> {
     let models: String = row.get(3);
     let hint: String = row.get(4);
     Ok(Provider {
@@ -657,33 +657,7 @@ impl ObjectStore {
     }
 
     pub(crate) async fn settings(&self) -> Result<HubSettings, AppError> {
-        let stored_env: Option<String> =
-            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'default_environment'")
-                .fetch_optional(&self.pool)
-                .await?;
-        let mut default_environment = stored_env.unwrap_or_default();
-        if default_environment.is_empty() {
-            // A single environment needs no explicit default setting.
-            let environments: Vec<String> =
-                sqlx::query_scalar("SELECT name FROM environments ORDER BY name LIMIT 2")
-                    .fetch_all(&self.pool)
-                    .await?;
-            if environments.len() == 1 {
-                default_environment = environments.into_iter().next().unwrap_or_default();
-            }
-        }
-        let last_raw: Option<String> =
-            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'session_last_choices'")
-                .fetch_optional(&self.pool)
-                .await?;
-        let last_choices = match last_raw {
-            Some(raw) => serde_json::from_str(&raw).map_err(internal)?,
-            None => LastSessionChoices::default(),
-        };
-        Ok(HubSettings {
-            default_environment,
-            last_choices,
-        })
+        read_settings(&self.pool).await
     }
 
     pub(crate) async fn update_settings(
@@ -705,6 +679,10 @@ impl ObjectStore {
         self.settings().await
     }
 
+    pub(crate) fn cipher(&self) -> CredentialCipher {
+        self.cipher.clone()
+    }
+
     #[cfg(test)]
     pub(crate) async fn raw_provider_credential(
         &self,
@@ -722,6 +700,56 @@ impl ObjectStore {
             self.cipher.decrypt(&encrypted).map(Some)
         }
     }
+}
+
+pub(crate) async fn read_settings(pool: &SqlitePool) -> Result<HubSettings, AppError> {
+    let stored_env: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'default_environment'")
+            .fetch_optional(pool)
+            .await?;
+    let mut default_environment = stored_env.unwrap_or_default();
+    if default_environment.is_empty() {
+        let environments: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM environments ORDER BY name LIMIT 2")
+                .fetch_all(pool)
+                .await?;
+        if environments.len() == 1 {
+            default_environment = environments.into_iter().next().unwrap_or_default();
+        }
+    }
+    let last_raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'session_last_choices'")
+            .fetch_optional(pool)
+            .await?;
+    let last_choices = match last_raw {
+        Some(raw) => serde_json::from_str(&raw).map_err(internal)?,
+        None => LastSessionChoices::default(),
+    };
+    Ok(HubSettings {
+        default_environment,
+        last_choices,
+    })
+}
+
+pub(crate) async fn list_tag_records(pool: &SqlitePool) -> Result<Vec<Tag>, AppError> {
+    let rows =
+        sqlx::query("SELECT name, environments, node_selector, defaults FROM tags ORDER BY name")
+            .fetch_all(pool)
+            .await?;
+    rows.iter().map(tag_from_row).collect()
+}
+
+pub(crate) async fn list_provider_records(pool: &SqlitePool) -> Result<Vec<Provider>, AppError> {
+    let rows = sqlx::query(
+        "SELECT name, endpoint, default_model, models, credential_hint FROM providers ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(provider_from_row).collect()
+}
+
+pub(crate) async fn hub_settings(pool: &SqlitePool) -> Result<HubSettings, AppError> {
+    read_settings(pool).await
 }
 
 pub async fn list_tags(State(store): State<ObjectStore>) -> Result<Json<Vec<Tag>>, AppError> {

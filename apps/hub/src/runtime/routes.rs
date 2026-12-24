@@ -209,8 +209,22 @@ pub async fn sessions(
 pub async fn create_session(
     State(state): State<RuntimeState>,
     Json(request): Json<SessionCreateRequest>,
-) -> Result<Json<crate::api::IdResponse>, AppError> {
+) -> Result<Json<CreatedSession>, AppError> {
     Ok(Json(state.create_session(request).await?))
+}
+
+pub async fn session_events(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Vec<crate::events::SessionEvent>>, AppError> {
+    Ok(Json(state.session_events(&id).await?))
+}
+
+pub async fn session_options(
+    State(state): State<RuntimeState>,
+    axum::extract::Query(input): axum::extract::Query<crate::preview::SessionInput>,
+) -> Result<Json<SessionOptions>, AppError> {
+    Ok(Json(state.session_options(input).await?))
 }
 
 pub async fn resume_session(

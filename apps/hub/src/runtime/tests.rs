@@ -33,6 +33,8 @@ mod route_tests {
             .route("/api/registry/bins", get(manual_bins))
             .route("/api/sessions", get(sessions).post(create_session))
             .route("/api/sessions/resume", post(resume_session))
+            .route("/api/session-options", get(session_options))
+            .route("/api/sessions/:id/events", get(session_events))
             .route("/api/notifications", get(notifications))
             .route("/api/notifications/read-all", post(read_all))
             .route("/api/audit", get(audit))
@@ -393,15 +395,51 @@ mod route_tests {
             200
         );
         assert_eq!(get_body(&router, "/api/sessions").await.status(), 200);
-        assert_eq!(
-            post_body(
-                &router,
-                "/api/sessions",
-                r#"{"message":"你好","agent":"opencode","node":"devbox"}"#,
-            )
+        let options_response = get_body(&router, "/api/session-options?agent=a").await;
+        let options_status = options_response.status();
+        let options_bytes = axum::body::to_bytes(options_response.into_body(), usize::MAX)
             .await
-            .status(),
-            200
+            .unwrap();
+        assert_eq!(
+            options_status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&options_bytes)
+        );
+        let options: serde_json::Value = serde_json::from_slice(&options_bytes).unwrap();
+        assert_eq!(options["agents"][0], "Amp");
+        assert_eq!(options["preview"]["can_submit"], true);
+        assert_eq!(options["preview"]["node"], "devbox");
+        let rejected = post_body(
+            &router,
+            "/api/sessions",
+            r#"{"message":"你好","agent":"opencode","node":"devbox"}"#,
+        )
+        .await;
+        assert_eq!(rejected.status(), 400);
+        assert_eq!(
+            json::<serde_json::Value>(rejected).await["error"],
+            serde_json::json!("节点 devbox 没有可用的 opencode")
+        );
+        let created = post_body(
+            &router,
+            "/api/sessions",
+            r#"{"message":"你好","agent":"a","node":"devbox"}"#,
+        )
+        .await;
+        assert_eq!(created.status(), 200);
+        let created: serde_json::Value = json(created).await;
+        assert_eq!(created["session"]["node"], "devbox");
+        assert_eq!(created["event"]["kind"], "user");
+        let session_id = created["session"]["id"].as_str().unwrap().to_string();
+        let events: serde_json::Value =
+            json(get_body(&router, &format!("/api/sessions/{session_id}/events")).await).await;
+        assert_eq!(events[0]["body"], "你好");
+        assert_eq!(
+            get_body(&router, "/api/sessions/missing/events")
+                .await
+                .status(),
+            400
         );
         assert_eq!(
             post_body(

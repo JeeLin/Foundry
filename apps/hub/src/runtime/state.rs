@@ -1,8 +1,11 @@
 use crate::api::{AppError, OkResponse};
 use crate::auth::{random_token, unix_seconds};
 use crate::commands::enqueue_command;
+use crate::crypto::CredentialCipher;
 use crate::environments::EnvironmentState;
 use crate::history::{notify, record_audit};
+use crate::objects::{hub_settings, list_provider_records, list_tag_records};
+use crate::preview;
 use crate::status::{
     COMMAND_DELIVERED, COMMAND_DONE, COMMAND_FAILED, COMMAND_PENDING, NODE_OFFLINE, NODE_ONLINE,
     OUTCOME_FAILED, OUTCOME_OK, TASK_DONE, TASK_FAILED,
@@ -10,7 +13,8 @@ use crate::status::{
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
 pub use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
-    JoinRequest, NodeCommand, SessionReportRequest, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
+    JoinRequest, NodeCommand, ProviderSettings, SessionCommand, SessionReportRequest,
+    SkillSettings, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
 };
 use protocol::{NOTICE_PROBE, PROBE_READY};
 use serde::{Deserialize, Serialize};
@@ -118,6 +122,7 @@ pub struct SessionCreateRequest {
     pub title: String,
     #[serde(default, alias = "node_name")]
     pub node: String,
+    #[serde(default)]
     pub agent: String,
     #[serde(default)]
     pub message: String,
@@ -134,10 +139,6 @@ pub struct SessionCreateRequest {
 }
 
 impl SessionCreateRequest {
-    pub fn target_node(&self) -> &str {
-        &self.node
-    }
-
     pub fn display_title(&self) -> String {
         if self.title.trim().is_empty() {
             let trimmed = self.message.trim();
@@ -167,6 +168,28 @@ pub struct NodeProjection {
     pub status: String,
     pub last_seen: u64,
     pub agents: Vec<AgentProbe>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Current running session label; empty when idle.
+    #[serde(default)]
+    pub current: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CreatedSession {
+    pub session: crate::events::ChatSession,
+    pub event: crate::events::SessionEvent,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub agents: Vec<String>,
+    pub providers: Vec<crate::objects::Provider>,
+    pub tags: Vec<crate::objects::Tag>,
+    pub nodes: Vec<NodeProjection>,
+    pub default_environment: String,
+    pub last_choices: crate::objects::LastSessionChoices,
+    pub preview: preview::SessionPlan,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -219,6 +242,7 @@ struct NodeRow {
     environment: String,
     last_seen: i64,
     agents: String,
+    tags: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -251,11 +275,18 @@ fn internal<E: std::fmt::Display>(error: E) -> AppError {
 #[derive(Clone)]
 pub struct RuntimeState {
     pool: SqlitePool,
+    cipher: Option<CredentialCipher>,
 }
 
 impl RuntimeState {
     pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self { pool, cipher: None }
+    }
+
+    /// Credentials are decrypted only for the start-session command payload.
+    pub fn with_cipher(mut self, cipher: CredentialCipher) -> Self {
+        self.cipher = Some(cipher);
+        self
     }
 
     /// Registry reads sign the request target (path plus query) instead of a
@@ -446,6 +477,12 @@ impl RuntimeState {
         fingerprint: &str,
     ) -> Result<HeartbeatResponse, AppError> {
         let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
+        let tags_json = serde_json::to_string(&request.tags).map_err(internal)?;
+        sqlx::query("UPDATE nodes SET tags = ?1 WHERE fingerprint = ?2")
+            .bind(tags_json)
+            .bind(fingerprint)
+            .execute(&mut *tx)
+            .await?;
         let scan_epoch: i64 =
             sqlx::query_scalar("SELECT value FROM runtime_meta WHERE key = 'scan_epoch'")
                 .fetch_one(&mut *tx)
@@ -677,7 +714,7 @@ impl RuntimeState {
 
     pub async fn nodes(&self) -> Result<Vec<NodeProjection>, AppError> {
         let rows = sqlx::query_as::<_, NodeRow>(
-            "SELECT name, fingerprint, environment, last_seen, agents FROM nodes",
+            "SELECT name, fingerprint, environment, last_seen, agents, tags FROM nodes",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -685,6 +722,21 @@ impl RuntimeState {
         let mut projections = Vec::new();
         for row in rows {
             let agents: Vec<AgentProbe> = serde_json::from_str(&row.agents).map_err(internal)?;
+            let tags: Vec<String> = serde_json::from_str(&row.tags).map_err(internal)?;
+            let running: Option<(String, String)> = sqlx::query_as(
+                "SELECT id, title FROM chat_sessions WHERE node = ?1 AND status = ?2 ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(&row.name)
+            .bind(crate::status::TASK_RUNNING)
+            .fetch_optional(&self.pool)
+            .await?;
+            let current = match running {
+                Some((id, title)) => {
+                    let short: String = id.chars().take(4).collect();
+                    format!("#{short} {title}")
+                }
+                None => String::new(),
+            };
             projections.push(NodeProjection {
                 name: row.name,
                 fingerprint: row.fingerprint,
@@ -696,6 +748,8 @@ impl RuntimeState {
                 },
                 last_seen: row.last_seen as u64,
                 agents,
+                tags,
+                current,
             });
         }
         projections.sort_by(|left, right| left.name.cmp(&right.name));
@@ -762,47 +816,243 @@ impl RuntimeState {
         crate::events::list_sessions(&self.pool).await
     }
 
+    /// Everything the chat page needs to render its four selectors and the
+    /// submit preview line.
+    pub async fn session_options(
+        &self,
+        input: preview::SessionInput,
+    ) -> Result<SessionOptions, AppError> {
+        let ctx = self.plan_context().await?;
+        let settings = hub_settings(&self.pool).await?;
+        let nodes = self.nodes().await?;
+        let agents: Vec<String> = nodes
+            .iter()
+            .flat_map(|node| node.agents.iter())
+            .filter(|probe| probe.status == PROBE_READY)
+            .map(|probe| probe.name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let providers = list_provider_records(&self.pool).await?;
+        let tags = list_tag_records(&self.pool).await?;
+        let plan = preview::plan(&input, &ctx);
+        Ok(SessionOptions {
+            agents,
+            providers,
+            tags,
+            nodes,
+            default_environment: settings.default_environment,
+            last_choices: settings.last_choices,
+            preview: plan,
+        })
+    }
+
+    async fn plan_context(&self) -> Result<preview::PlanContext, AppError> {
+        let settings = hub_settings(&self.pool).await?;
+        let environments: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM environments ORDER BY name")
+                .fetch_all(&self.pool)
+                .await?;
+        let nodes = self.nodes().await?;
+        let ctx = preview::PlanContext {
+            environments,
+            default_environment: settings.default_environment,
+            tags: crate::objects::list_tag_records(&self.pool)
+                .await?
+                .into_iter()
+                .map(|tag| preview::TagChoice {
+                    name: tag.name,
+                    environments: tag.environments,
+                    node_selector: tag.node_selector,
+                    defaults: tag.defaults,
+                })
+                .collect(),
+            nodes: nodes
+                .iter()
+                .map(|node| preview::NodeChoice {
+                    name: node.name.clone(),
+                    environment: node.environment.clone(),
+                    online: node.status == NODE_ONLINE,
+                    agents: node
+                        .agents
+                        .iter()
+                        .filter(|probe| probe.status == PROBE_READY)
+                        .map(|probe| probe.id.clone())
+                        .collect(),
+                    tags: node.tags.clone(),
+                })
+                .collect(),
+            providers: crate::objects::list_provider_records(&self.pool)
+                .await?
+                .into_iter()
+                .map(|provider| preview::ProviderChoice {
+                    name: provider.name,
+                    default_model: provider.default_model,
+                    models: provider.models,
+                })
+                .collect(),
+        };
+        Ok(ctx)
+    }
+
     pub async fn create_session(
         &self,
         request: SessionCreateRequest,
-    ) -> Result<crate::api::IdResponse, AppError> {
-        let mut tx = self.pool.begin().await?;
-        Self::require_node(&mut tx, request.target_node()).await?;
+    ) -> Result<CreatedSession, AppError> {
+        let ctx = self.plan_context().await?;
+        let input = preview::SessionInput {
+            agent: request.agent.clone(),
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            tag: request.tag.clone(),
+            node: request.node.clone(),
+            environment: request.environment.clone(),
+        };
+        let resolved = preview::resolve(&input, &ctx).map_err(AppError::InvalidRequest)?;
         let id = crate::auth::random_token();
         let title = request.display_title();
         let now = unix_seconds();
+        let provider = list_provider_records(&self.pool)
+            .await?
+            .into_iter()
+            .find(|provider| provider.name == request.provider.trim());
+        let model = if request.model.trim().is_empty() {
+            provider
+                .as_ref()
+                .map(|provider| provider.default_model.clone())
+                .unwrap_or_default()
+        } else {
+            request.model.trim().to_string()
+        };
+        let payload = self
+            .start_session_payload(&id, &title, &request, &model, provider.as_ref())
+            .await?;
+        let payload_text = payload.to_string();
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &resolved.node).await?;
         sqlx::query(
             "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, tag, node, bypass, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
         )
         .bind(&id)
         .bind(&title)
         .bind(&request.message)
-        .bind(&request.environment)
-        .bind(&request.agent)
-        .bind(&request.provider)
-        .bind(&request.model)
-        .bind(&request.tag)
-        .bind(request.target_node())
+        .bind(&resolved.environment)
+        .bind(request.agent.trim())
+        .bind(request.provider.trim())
+        .bind(&model)
+        .bind(preview::normalize_tag(&request.tag))
+        .bind(&resolved.node)
         .bind(request.bypass)
         .bind(crate::status::TASK_RUNNING)
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        let payload = serde_json::json!({
-            "session_id": id,
-            "title": title,
-            "agent": request.agent,
-        });
+        let event = crate::events::insert_event(&mut tx, &id, "user", &request.message).await?;
         enqueue_command(
             &mut tx,
-            request.target_node(),
+            &resolved.node,
             COMMAND_START_SESSION,
-            &payload.to_string(),
+            &payload_text,
         )
+        .await?;
+        let choices = serde_json::to_string(&crate::objects::LastSessionChoices {
+            agent: request.agent.trim().to_string(),
+            provider: request.provider.trim().to_string(),
+            model,
+            tag: preview::normalize_tag(&request.tag).to_string(),
+            node: request.node.trim().to_string(),
+        })
+        .map_err(internal)?;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('session_last_choices', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(choices)
+        .execute(&mut *tx)
         .await?;
         record_audit(&mut tx, &id, "会话创建", "页面", OUTCOME_OK).await?;
         tx.commit().await?;
-        Ok(crate::api::IdResponse { id })
+        let session = self
+            .sessions()
+            .await?
+            .into_iter()
+            .find(|session| session.id == id)
+            .ok_or_else(|| internal("created session is missing"))?;
+        Ok(CreatedSession { session, event })
+    }
+
+    async fn start_session_payload(
+        &self,
+        id: &str,
+        title: &str,
+        request: &SessionCreateRequest,
+        model: &str,
+        provider: Option<&crate::objects::Provider>,
+    ) -> Result<serde_json::Value, AppError> {
+        let skills: Vec<SkillSettings> =
+            sqlx::query_as::<_, (String, String)>("SELECT name, body FROM skills ORDER BY name")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(internal)?
+                .into_iter()
+                .map(|(name, body)| SkillSettings { name, body })
+                .collect();
+        let fd_provider = match provider {
+            Some(provider) => {
+                let credential = self.provider_credential(&provider.name).await?;
+                Some(ProviderSettings {
+                    name: provider.name.clone(),
+                    endpoint: provider.endpoint.clone(),
+                    default_model: provider.default_model.clone(),
+                    models: provider.models.clone(),
+                    credential,
+                })
+            }
+            None => None,
+        };
+        let command = SessionCommand {
+            session_id: id.to_string(),
+            title: title.to_string(),
+            agent: request.agent.trim().to_string(),
+            fd_message: request.message.clone(),
+            fd_model: model.to_string(),
+            fd_provider,
+            fd_skills: skills,
+            fd_bypass: request.bypass,
+        };
+        serde_json::to_value(command).map_err(internal)
+    }
+
+    async fn provider_credential(&self, name: &str) -> Result<String, AppError> {
+        let encrypted: Option<String> =
+            sqlx::query_scalar("SELECT credential_enc FROM providers WHERE name = ?1")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+        let encrypted = encrypted.unwrap_or_default();
+        if encrypted.is_empty() {
+            return Ok(String::new());
+        }
+        let cipher = self
+            .cipher
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("credential cipher is not configured".to_string()))?;
+        cipher.decrypt(&encrypted)
+    }
+
+    pub async fn session_events(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::events::SessionEvent>, AppError> {
+        if crate::events::get_session(&self.pool, session_id)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::InvalidRequest(format!(
+                "会话 {session_id} 不存在"
+            )));
+        }
+        let mut connection = self.pool.acquire().await?;
+        crate::events::list_events(&mut connection, session_id).await
     }
 
     pub async fn resume_session(
@@ -936,7 +1186,7 @@ mod tests {
         state.create_token("准入环境").await.unwrap()
     }
 
-    async fn joined() -> RuntimeState {
+    pub(super) async fn joined() -> RuntimeState {
         let state = state().await;
         let token = admission(&state).await;
         state
@@ -1119,6 +1369,7 @@ mod tests {
             .await
             .unwrap();
         // Commands for an unknown node would queue forever, so they fail now.
+        ready_opencode(&state).await;
         let create = state
             .create_session(SessionCreateRequest {
                 title: "无处可去".to_string(),
@@ -1129,7 +1380,7 @@ mod tests {
             .await;
         assert_eq!(
             create.err().map(|error| error.to_string()),
-            Some("node not found".to_string())
+            Some("节点 nope 不存在".to_string())
         );
         let resume = state
             .resume_session(SessionResumeRequest {
@@ -1144,10 +1395,11 @@ mod tests {
         );
     }
 
-    fn heartbeat(node: &str) -> HeartbeatRequest {
+    pub(super) fn heartbeat(node: &str) -> HeartbeatRequest {
         HeartbeatRequest {
             node_name: node.to_string(),
             last_scan_epoch: 0,
+            tags: Vec::new(),
         }
     }
 
@@ -1172,6 +1424,35 @@ mod tests {
             .await
             .unwrap();
         state
+    }
+
+    pub(super) async fn ready_opencode(state: &RuntimeState) {
+        state
+            .report_agents(
+                AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![AgentProbe {
+                        id: "opencode".to_string(),
+                        name: "OpenCode".to_string(),
+                        status: PROBE_READY.to_string(),
+                        fd_node: "devbox".to_string(),
+                        fd_reason: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+    }
+
+    pub(super) async fn set_default_environment(state: &RuntimeState, environment: &str) {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('default_environment', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(environment)
+        .execute(&state.pool)
+        .await
+        .unwrap();
     }
 
     async fn queue(state: &RuntimeState, node: &str, kind: &str, payload: &str) {
@@ -1206,6 +1487,8 @@ mod tests {
 
     /// Queues the start and resume commands a session round produces.
     async fn session_round(state: &RuntimeState, title: &str, session_id: &str) {
+        ready_opencode(state).await;
+        set_default_environment(state, "准入环境").await;
         state
             .create_session(SessionCreateRequest {
                 title: title.to_string(),
@@ -1719,6 +2002,7 @@ mod tests {
     #[tokio::test]
     async fn session_events_and_notifications_flow() {
         let state = joined().await;
+        ready_opencode(&state).await;
         assert!(state
             .create_session(SessionCreateRequest {
                 title: "新会话".to_string(),
@@ -1850,5 +2134,151 @@ mod tests {
             .await
             .unwrap();
         assert!(state.notifications().await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod session_start_tests {
+    use super::tests::{joined, ready_opencode};
+    use super::*;
+
+    #[tokio::test]
+    async fn session_options_lists_choices_and_preview() {
+        let state = joined().await;
+        ready_opencode(&state).await;
+        let options = state
+            .session_options(preview::SessionInput {
+                agent: "opencode".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(options.agents, vec!["OpenCode".to_string()]);
+        assert_eq!(options.default_environment, "准入环境");
+        assert_eq!(options.nodes.len(), 1);
+        assert_eq!(options.nodes[0].tags, Vec::<String>::new());
+        assert!(options.preview.can_submit);
+        assert_eq!(options.preview.node, "devbox");
+    }
+
+    #[tokio::test]
+    async fn create_session_rejects_with_readable_reason_and_does_not_queue() {
+        let state = joined().await;
+        let error = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "你好".to_string(),
+                ..Default::default()
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "环境 准入环境 在线节点上没有可用的 opencode"
+        );
+        assert!(state.sessions().await.unwrap().is_empty());
+        let mut connection = state.pool.acquire().await.unwrap();
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_commands")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
+    }
+
+    #[tokio::test]
+    async fn create_session_stores_choice_payload_and_remembers_it() {
+        let state = joined().await;
+        ready_opencode(&state).await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "查一下慢查询".to_string(),
+                provider: "openrouter".to_string(),
+                model: "m2".to_string(),
+                tag: String::new(),
+                bypass: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        // A provider that is not configured is a readable rejection, not a 500.
+        assert_eq!(created.to_string(), "提供商 openrouter 不存在");
+
+        sqlx::query(
+            "INSERT INTO providers (name, endpoint, default_model, models, credential_hint) VALUES ('openrouter', 'https://example.invalid', 'm1', '[\"m1\",\"m2\"]', '')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "查一下慢查询".to_string(),
+                provider: "openrouter".to_string(),
+                model: "m2".to_string(),
+                bypass: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.session.environment, "准入环境");
+        assert_eq!(created.session.node, "devbox");
+        assert_eq!(created.session.model_provider, "openrouter");
+        assert_eq!(created.session.model, "m2");
+        assert!(created.session.bypass);
+        assert_eq!(created.event.kind, "user");
+        assert_eq!(created.event.body, "查一下慢查询");
+
+        let mut connection = state.pool.acquire().await.unwrap();
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload FROM node_commands WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(COMMAND_START_SESSION)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["fd_message"], "查一下慢查询");
+        assert_eq!(payload["fd_model"], "m2");
+        assert_eq!(payload["fd_provider"]["name"], "openrouter");
+        assert_eq!(payload["fd_provider"]["credential"], "");
+        assert_eq!(payload["fd_bypass"], true);
+        assert!(payload.get("fd_skills").is_none());
+        drop(connection);
+
+        let options = state
+            .session_options(preview::SessionInput::default())
+            .await
+            .unwrap();
+        assert_eq!(options.last_choices.agent, "opencode");
+        assert_eq!(options.last_choices.provider, "openrouter");
+        assert_eq!(options.last_choices.model, "m2");
+        assert_eq!(options.last_choices.node, "");
+    }
+
+    #[tokio::test]
+    async fn session_events_are_listed_in_order_and_unknown_session_fails() {
+        let state = joined().await;
+        ready_opencode(&state).await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "第一条".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let events = state.session_events(&created.session.id).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].body, "第一条");
+        assert_eq!(
+            state
+                .session_events("missing")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "会话 missing 不存在"
+        );
     }
 }
