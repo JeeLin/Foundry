@@ -6,6 +6,10 @@ function response(body: unknown, ok = true): Response {
   return new Response(JSON.stringify(body), { status: ok ? 200 : 500, headers: { 'content-type': 'application/json' } })
 }
 
+function calledUrls(): string[] {
+  return vi.mocked(fetch).mock.calls.map(([url]) => String(url))
+}
+
 describe('auth scenes', () => {
   beforeEach(() => vi.restoreAllMocks())
 
@@ -59,7 +63,7 @@ describe('auth scenes', () => {
     expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
 
     // Logging in loads the runtime data the workspace view needs.
-    const loaded = vi.mocked(fetch).mock.calls.map(([url]) => String(url))
+    const loaded = calledUrls()
     expect(loaded).toContain('/api/nodes')
     expect(loaded).toContain('/api/sessions')
   })
@@ -217,14 +221,14 @@ describe('auth scenes', () => {
     await wrapper.get('[data-test="setup-submit"]').trigger('click')
     await flushPromises()
     // The guide rows report what already exists, so setup loads the runtime.
-    const afterSetup = vi.mocked(fetch).mock.calls.map(([url]) => String(url))
+    const afterSetup = calledUrls()
     expect(afterSetup).toContain('/api/nodes')
     expect(afterSetup).toContain('/api/sessions')
     vi.mocked(fetch).mockClear()
     await wrapper.get('[data-test="guide-next"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="view-workspace"]').exists()).toBe(true)
-    const afterGuide = vi.mocked(fetch).mock.calls.map(([url]) => String(url))
+    const afterGuide = calledUrls()
     expect(afterGuide).toContain('/api/nodes')
   })
 

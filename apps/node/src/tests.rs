@@ -418,6 +418,40 @@ impl StubReply {
 
 type StubHandler = dyn Fn(&str, &[u8]) -> StubReply + Send + Sync;
 
+/// Polls until `ready` answers true, so a test shutdown can wait for the
+/// exact hub call its assertions depend on.
+async fn until(mut ready: impl FnMut() -> bool) {
+    loop {
+        if ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A shutdown future that resolves once the stub hub has recorded `min` calls
+/// equal to `needle`.
+fn shutdown_after(
+    calls: &Arc<Mutex<Vec<String>>>,
+    needle: impl Into<String>,
+    min: usize,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let calls = calls.clone();
+    let needle = needle.into();
+    async move {
+        until(|| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| **call == needle)
+                .count()
+                >= min
+        })
+        .await
+    }
+}
+
 /// Minimal HTTP hub: one request per connection, `connection: close`, and
 /// a path-driven reply, so node network code can run without a real hub.
 async fn stub_hub(
@@ -851,21 +885,7 @@ async fn run_joins_scans_reports_and_stops_on_shutdown() {
         resume_bin: Some(agent),
         ..test_config(&hub, base)
     };
-    let shutdown_calls = calls.clone();
-    let shutdown = async move {
-        loop {
-            let scans = shutdown_calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.as_str() == "POST /api/nodes/agents")
-                .count();
-            if scans >= 3 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
+    let shutdown = shutdown_after(&calls, "POST /api/nodes/agents", 3);
     let result = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
         .await
         .unwrap();
@@ -1056,21 +1076,7 @@ async fn a_missing_resume_bin_warns_and_the_node_keeps_running() {
         resume_bin: Some(base.join("does-not-exist")),
         ..test_config(&hub, base)
     };
-    let shutdown_calls = calls.clone();
-    let shutdown = async move {
-        loop {
-            let scanned = shutdown_calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.as_str() == format!("GET {NODE_REGISTRY_PATH}"))
-                .count();
-            if scanned >= 1 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
+    let shutdown = shutdown_after(&calls, format!("GET {NODE_REGISTRY_PATH}"), 1);
     // A session report the Hub refuses must not stop the node: the next
     // heartbeat asks the Hub for a fresh scan anyway, and the run keeps
     // serving commands. The shutdown proves `run` was still alive.
@@ -1121,22 +1127,10 @@ async fn a_lost_command_report_keeps_the_node_running_and_marks_the_exit() {
     .await;
     let mut config = test_config(&hub, base);
     config.heartbeat_interval = Duration::from_millis(10);
-    let shutdown_calls = calls.clone();
     let shutdown = async move {
-        loop {
-            let posted = shutdown_calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.as_str() == format!("POST {NODE_COMMANDS_PATH}"))
-                .count();
-            // Give the loop a few heartbeats after the failed report.
-            if posted >= 1 {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // Give the loop a few heartbeats after the failed report.
+        shutdown_after(&calls, format!("POST {NODE_COMMANDS_PATH}"), 1).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
     };
     let error = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
         .await
@@ -1262,21 +1256,7 @@ async fn a_startup_report_that_the_hub_refuses_is_retried() {
     let mut config = test_config(&hub, base);
     // The backoff starts at one interval, so the retry lands quickly.
     config.heartbeat_interval = Duration::from_millis(10);
-    let shutdown_calls = calls.clone();
-    let shutdown = async move {
-        loop {
-            let scanned = shutdown_calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.as_str() == format!("POST {NODE_SESSIONS_PATH}"))
-                .count();
-            if scanned >= 1 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
+    let shutdown = shutdown_after(&calls, format!("POST {NODE_SESSIONS_PATH}"), 1);
     let outcome = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
         .await
         .expect("the node gave up after one refused startup report");
@@ -1500,23 +1480,12 @@ async fn run_executes_hub_commands() {
     })
     .await;
     let config = test_config(&hub, base.clone());
-    let shutdown_calls = calls.clone();
     let shutdown_heartbeats = heartbeats.clone();
     let shutdown = async move {
-        loop {
-            let posted = shutdown_calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.as_str() == "POST /api/nodes/commands")
-                .count();
-            // The second heartbeat is the empty-command reply, so waiting
-            // for it also proves a quiet heartbeat is harmless.
-            if posted >= 4 && shutdown_heartbeats.load(Ordering::Relaxed) >= 2 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // The second heartbeat is the empty-command reply, so waiting
+        // for it also proves a quiet heartbeat is harmless.
+        shutdown_after(&calls, "POST /api/nodes/commands", 4).await;
+        until(move || shutdown_heartbeats.load(Ordering::Relaxed) >= 2).await;
     };
     let result = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
         .await
@@ -1684,21 +1653,7 @@ async fn run_skips_a_resume_that_the_agent_refuses() {
         resume_bin: Some(agent_with_resume_error()),
         ..test_config(&hub, temp_dir("resume"))
     };
-    let shutdown_calls = calls.clone();
-    let shutdown = async move {
-        loop {
-            let scanned = shutdown_calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.as_str() == format!("GET {NODE_REGISTRY_PATH}"))
-                .count();
-            if scanned >= 1 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
+    let shutdown = shutdown_after(&calls, format!("GET {NODE_REGISTRY_PATH}"), 1);
     // The refused resume is warned about and skipped: the node still joins
     // and serves its heartbeat loop.
     let result = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))

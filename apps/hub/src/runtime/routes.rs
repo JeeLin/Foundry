@@ -66,10 +66,9 @@ async fn joined_node_get(
     state: &RuntimeState,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
-) -> Result<String, AppError> {
+) -> Result<(), AppError> {
     let fingerprint = verified_node(headers, &Method::GET, request_target(uri), b"")?;
-    state.require_joined_node(&fingerprint).await?;
-    Ok(fingerprint)
+    state.require_joined_node(&fingerprint).await
 }
 pub async fn nodes(
     State(state): State<RuntimeState>,
