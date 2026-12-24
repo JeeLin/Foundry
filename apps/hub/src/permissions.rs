@@ -30,12 +30,8 @@ pub struct PermissionView {
     pub auto: bool,
 }
 
-fn internal(error: impl std::fmt::Display) -> AppError {
-    AppError::Internal(error.to_string())
-}
-
 fn parse_options(raw: &str) -> Result<Vec<String>, AppError> {
-    serde_json::from_str(raw).map_err(internal)
+    serde_json::from_str(raw).map_err(crate::api::internal_error)
 }
 
 fn parse_decision(word: &str) -> Result<&'static str, AppError> {
@@ -76,8 +72,8 @@ async fn enqueue_decision(
         decision: decision.to_string(),
         fd_session_id: session_id.to_string(),
     };
-    let payload = serde_json::to_string(&command).map_err(internal)?;
-    enqueue_command(tx, node_name, COMMAND_PERMISSION_DECISION, &payload).await
+    let payload = serde_json::to_string(&command).map_err(crate::api::internal_error)?;
+    enqueue_command(tx, node_name, COMMAND_PERMISSION_DECISION, &payload, None).await
 }
 
 async fn finish_request(
@@ -160,7 +156,7 @@ pub(crate) async fn record_request(
     let Some((session_id, bypass)) = session else {
         return Err(AppError::BadRequest("permission session not found"));
     };
-    let options_json = serde_json::to_string(&request.options).map_err(internal)?;
+    let options_json = serde_json::to_string(&request.options).map_err(crate::api::internal_error)?;
     let now = unix_seconds();
     sqlx::query(
         "INSERT INTO permission_requests (request_id, node_name, session_id, title, tool_name, options, status, decision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, ?8) ON CONFLICT(node_name, request_id) DO UPDATE SET title = excluded.title, tool_name = excluded.tool_name, options = excluded.options",

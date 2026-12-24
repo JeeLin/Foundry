@@ -16,10 +16,6 @@ const SKILL_BODY_REQUIRED: &str = "技能内容不能为空";
 const PREFERENCE_TEXT_REQUIRED: &str = "偏好内容不能为空";
 const RULE_ACTION_REQUIRED: &str = "批准规则的动作不能为空";
 
-fn internal(error: impl std::fmt::Display) -> AppError {
-    AppError::Internal(error.to_string())
-}
-
 fn bad(message: impl Into<String>) -> AppError {
     AppError::InvalidRequest(message.into())
 }
@@ -187,7 +183,7 @@ pub(crate) fn tag_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Tag, AppErro
     let environments: String = row.get(1);
     Ok(Tag {
         name: row.get(0),
-        environments: serde_json::from_str(&environments).map_err(internal)?,
+        environments: serde_json::from_str(&environments).map_err(crate::api::internal_error)?,
         node_selector: row.get(2),
         defaults: row.get(3),
     })
@@ -200,7 +196,7 @@ pub(crate) fn provider_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Provide
         name: row.get(0),
         endpoint: row.get(1),
         default_model: row.get(2),
-        models: serde_json::from_str(&models).map_err(internal)?,
+        models: serde_json::from_str(&models).map_err(crate::api::internal_error)?,
         credential_hint: hint.clone(),
         has_credential: !hint.is_empty(),
     })
@@ -257,7 +253,7 @@ impl ObjectStore {
                 envs.push(trimmed.to_string());
             }
         }
-        let body = serde_json::to_string(&envs).map_err(internal)?;
+        let body = serde_json::to_string(&envs).map_err(crate::api::internal_error)?;
         sqlx::query("INSERT INTO tags (name, environments, node_selector, defaults) VALUES (?1, ?2, ?3, ?4)")
             .bind(&name)
             .bind(body)
@@ -304,7 +300,7 @@ impl ObjectStore {
         updated.environments = envs;
         updated.node_selector = request.node_selector.trim().to_string();
         updated.defaults = request.defaults.trim().to_string();
-        let body = serde_json::to_string(&updated.environments).map_err(internal)?;
+        let body = serde_json::to_string(&updated.environments).map_err(crate::api::internal_error)?;
         sqlx::query(
             "UPDATE tags SET environments = ?2, node_selector = ?3, defaults = ?4 WHERE name = ?1",
         )
@@ -366,7 +362,7 @@ impl ObjectStore {
         }
         let (encrypted, hint) = self.seal_credential(request.credential.as_deref())?;
         let models = validate_models(&request.models);
-        let models_json = serde_json::to_string(&models).map_err(internal)?;
+        let models_json = serde_json::to_string(&models).map_err(crate::api::internal_error)?;
         sqlx::query("INSERT INTO providers (name, endpoint, default_model, models, credential_enc, credential_hint) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
             .bind(&name)
             .bind(endpoint)
@@ -400,7 +396,7 @@ impl ObjectStore {
             return Err(bad("提供商端点不能为空"));
         }
         let models = validate_models(&request.models);
-        let models_json = serde_json::to_string(&models).map_err(internal)?;
+        let models_json = serde_json::to_string(&models).map_err(crate::api::internal_error)?;
         match request.credential.as_deref().map(str::trim) {
             // None or an empty string keeps the stored credential so editing
             // endpoint/models from a masked page never wipes the secret.
@@ -727,7 +723,7 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> Result<HubSettings, AppE
             .fetch_optional(pool)
             .await?;
     let last_choices = match last_raw {
-        Some(raw) => serde_json::from_str(&raw).map_err(internal)?,
+        Some(raw) => serde_json::from_str(&raw).map_err(crate::api::internal_error)?,
         None => LastSessionChoices::default(),
     };
     Ok(HubSettings {

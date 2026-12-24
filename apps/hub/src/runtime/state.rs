@@ -268,10 +268,6 @@ struct AuditRow {
     at: i64,
 }
 
-fn internal<E: std::fmt::Display>(error: E) -> AppError {
-    AppError::Internal(error.to_string())
-}
-
 /// Hub runtime state persisted in SQLite: admission tokens, nodes, the agent
 /// registry, notifications and audit survive a Hub restart.
 #[derive(Clone)]
@@ -499,7 +495,7 @@ impl RuntimeState {
         fingerprint: &str,
     ) -> Result<HeartbeatResponse, AppError> {
         let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
-        let tags_json = serde_json::to_string(&request.tags).map_err(internal)?;
+        let tags_json = serde_json::to_string(&request.tags).map_err(crate::api::internal_error)?;
         sqlx::query("UPDATE nodes SET tags = ?1 WHERE fingerprint = ?2")
             .bind(tags_json)
             .bind(fingerprint)
@@ -517,8 +513,12 @@ impl RuntimeState {
         .await?;
         let commands: Vec<NodeCommand> = rows
             .into_iter()
-            .map(|(id, kind, payload)| NodeCommand { id, kind, payload })
-            .collect();
+            .map(|(id, kind, stored)| {
+                crate::commands::decrypt_payload(&stored, self.cipher.as_ref()).map(|payload| {
+                    NodeCommand { id, kind, payload }
+                })
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
         if let Some(last) = commands.last() {
             sqlx::query(
                 &format!("UPDATE node_commands SET status = '{COMMAND_DELIVERED}', updated_at = ?1 WHERE node_name = ?2 AND status = '{COMMAND_PENDING}' AND id <= ?3"),
@@ -573,6 +573,7 @@ impl RuntimeState {
             .bind(result.id)
             .execute(&mut *tx)
             .await?;
+            let payload = crate::commands::decrypt_payload(&payload, self.cipher.as_ref())?;
             Self::apply_command_result(&mut tx, &kind, &payload, result).await?;
             if kind == COMMAND_START_SESSION && result.ok {
                 Self::link_agent_session(&mut tx, &payload, &result.detail).await?;
@@ -620,7 +621,7 @@ impl RuntimeState {
         payload: &str,
         detail: &str,
     ) -> Result<(), AppError> {
-        let payload_json: serde_json::Value = serde_json::from_str(payload).map_err(internal)?;
+        let payload_json: serde_json::Value = serde_json::from_str(payload).map_err(crate::api::internal_error)?;
         let id = payload_json
             .get("session_id")
             .and_then(serde_json::Value::as_str)
@@ -646,7 +647,7 @@ impl RuntimeState {
         payload: &str,
         result: &CommandResult,
     ) -> Result<(), AppError> {
-        let payload_json: serde_json::Value = serde_json::from_str(payload).map_err(internal)?;
+        let payload_json: serde_json::Value = serde_json::from_str(payload).map_err(crate::api::internal_error)?;
         let text = |field: &str| {
             payload_json
                 .get(field)
@@ -718,8 +719,8 @@ impl RuntimeState {
                 .bind(fingerprint)
                 .fetch_one(&mut *tx)
                 .await?;
-        let previous: Vec<AgentProbe> = serde_json::from_str(&previous).map_err(internal)?;
-        let body = serde_json::to_string(&request.agents).map_err(internal)?;
+        let previous: Vec<AgentProbe> = serde_json::from_str(&previous).map_err(crate::api::internal_error)?;
+        let body = serde_json::to_string(&request.agents).map_err(crate::api::internal_error)?;
         sqlx::query("UPDATE nodes SET agents = ?1 WHERE fingerprint = ?2")
             .bind(body)
             .bind(fingerprint)
@@ -781,7 +782,7 @@ impl RuntimeState {
                 session
             })
             .collect();
-        let body = serde_json::to_string(&sessions).map_err(internal)?;
+        let body = serde_json::to_string(&sessions).map_err(crate::api::internal_error)?;
         sqlx::query("UPDATE nodes SET sessions = ?1 WHERE fingerprint = ?2")
             .bind(body)
             .bind(fingerprint)
@@ -800,8 +801,8 @@ impl RuntimeState {
         let now = unix_seconds() as u64;
         let mut projections = Vec::new();
         for row in rows {
-            let agents: Vec<AgentProbe> = serde_json::from_str(&row.agents).map_err(internal)?;
-            let tags: Vec<String> = serde_json::from_str(&row.tags).map_err(internal)?;
+            let agents: Vec<AgentProbe> = serde_json::from_str(&row.agents).map_err(crate::api::internal_error)?;
+            let tags: Vec<String> = serde_json::from_str(&row.tags).map_err(crate::api::internal_error)?;
             let running: Option<(String, String)> = sqlx::query_as(
                 "SELECT id, title FROM chat_sessions WHERE node = ?1 AND status = ?2 ORDER BY updated_at DESC LIMIT 1",
             )
@@ -842,7 +843,7 @@ impl RuntimeState {
                 .await?;
         let mut entries = Vec::new();
         for body in bodies {
-            entries.push(serde_json::from_str(&body).map_err(internal)?);
+            entries.push(serde_json::from_str(&body).map_err(crate::api::internal_error)?);
         }
         Ok(entries)
     }
@@ -863,7 +864,7 @@ impl RuntimeState {
             .execute(&mut *tx)
             .await?;
         for (position, entry) in entries.iter().enumerate() {
-            let body = serde_json::to_string(entry).map_err(internal)?;
+            let body = serde_json::to_string(entry).map_err(crate::api::internal_error)?;
             sqlx::query("INSERT INTO registry_entries (position, body) VALUES (?1, ?2)")
                 .bind(position as i64)
                 .bind(body)
@@ -1050,6 +1051,7 @@ impl RuntimeState {
             &resolved.node,
             COMMAND_START_SESSION,
             &payload_text,
+            self.cipher.as_ref(),
         )
         .await?;
         let choices = serde_json::to_string(&crate::objects::LastSessionChoices {
@@ -1059,7 +1061,7 @@ impl RuntimeState {
             tag: preview::normalize_tag(&request.tag).to_string(),
             node: request.node.trim().to_string(),
         })
-        .map_err(internal)?;
+        .map_err(crate::api::internal_error)?;
         sqlx::query(
             "INSERT INTO settings (key, value) VALUES ('session_last_choices', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
@@ -1087,7 +1089,7 @@ impl RuntimeState {
             sqlx::query_as::<_, (String, String)>("SELECT name, body FROM skills ORDER BY name")
                 .fetch_all(&self.pool)
                 .await
-                .map_err(internal)?
+                .map_err(crate::api::internal_error)?
                 .into_iter()
                 .map(|(name, body)| SkillSettings { name, body })
                 .collect();
@@ -1114,7 +1116,7 @@ impl RuntimeState {
             fd_skills: skills,
             fd_bypass: bypass,
         };
-        serde_json::to_value(command).map_err(internal)
+        serde_json::to_value(command).map_err(crate::api::internal_error)
     }
 
     async fn provider_credential(&self, name: &str) -> Result<String, AppError> {
@@ -1183,6 +1185,7 @@ impl RuntimeState {
             &request.fd_node,
             COMMAND_RESUME_SESSION,
             &payload.to_string(),
+            self.cipher.as_ref(),
         )
         .await?;
         record_audit(
@@ -1247,7 +1250,7 @@ impl RuntimeState {
         for row in rows {
             let context: Option<HashMap<String, String>> = row
                 .context
-                .map(|body| serde_json::from_str(&body).map_err(internal))
+                .map(|body| serde_json::from_str(&body).map_err(crate::api::internal_error))
                 .transpose()?;
             records.push(NotificationRecord {
                 id: row.id as u64,
@@ -1611,7 +1614,7 @@ mod tests {
 
     async fn queue(state: &RuntimeState, node: &str, kind: &str, payload: &str) {
         let mut connection = state.pool.acquire().await.unwrap();
-        enqueue_command(&mut connection, node, kind, payload)
+        enqueue_command(&mut connection, node, kind, payload, None)
             .await
             .unwrap();
     }
@@ -1668,11 +1671,11 @@ mod tests {
         let state = joined().await;
         let mut connection = state.pool.acquire().await.unwrap();
         // One pending command, then more finished ones than the limit allows.
-        enqueue_command(&mut connection, "devbox", "会话开始", "{}")
+        enqueue_command(&mut connection, "devbox", "会话开始", "{}", None)
             .await
             .unwrap();
         for _ in 0..4 {
-            enqueue_command(&mut connection, "devbox", "会话开始", "{}")
+            enqueue_command(&mut connection, "devbox", "会话开始", "{}", None)
                 .await
                 .unwrap();
         }
@@ -2584,7 +2587,9 @@ mod session_start_tests {
         .fetch_one(&mut *connection)
         .await
         .unwrap();
-        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert!(!payload.contains("sk-secret"), "node_commands must not store plaintext credentials");
+        let delivered = crate::commands::decrypt_payload(&payload, Some(&cipher)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&delivered).unwrap();
         assert_eq!(payload["fd_provider"]["credential"], "sk-secret");
         assert_eq!(payload["fd_skills"][0]["name"], "review");
         drop(connection);
@@ -2605,7 +2610,9 @@ mod session_start_tests {
         .fetch_one(&mut *connection)
         .await
         .unwrap();
-        let resumed: serde_json::Value = serde_json::from_str(&resumed).unwrap();
+        assert!(!resumed.contains("sk-secret"), "node_commands must not store plaintext credentials");
+        let resumed: serde_json::Value =
+            serde_json::from_str(&crate::commands::decrypt_payload(&resumed, Some(&cipher)).unwrap()).unwrap();
         assert_eq!(resumed["fd_provider"]["credential"], "sk-secret");
         assert_eq!(resumed["fd_skills"][0]["name"], "review");
         assert_eq!(resumed["fd_model"], "m1");

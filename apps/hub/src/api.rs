@@ -28,6 +28,12 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
+/// Wraps any non-HTTP failure into the shared internal error type so every
+/// module reports deserialization and encoding failures the same way.
+pub(crate) fn internal_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Internal(error.to_string())
+}
+
 impl From<sqlx::Error> for AppError {
     fn from(value: sqlx::Error) -> Self {
         AppError::Internal(value.to_string())
