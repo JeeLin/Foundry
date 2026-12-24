@@ -65,6 +65,9 @@ describe('shared vocabulary', () => {
     expect(formatSessionClock(Math.floor((now - 3 * day) / 1000), now)).toBe('15:30')
     // A session older than 99 days is far past any real case but must not
     // throw or return an empty label.
-    expect(formatSessionClock(0, now)).toBe('08:00')
+    // The clock is shown in the viewer's local time, so the expectation is local too.
+    const epoch = new Date(0)
+    const epochClock = `${String(epoch.getHours()).padStart(2, '0')}:${String(epoch.getMinutes()).padStart(2, '0')}`
+    expect(formatSessionClock(0, now)).toBe(epochClock)
   })
 })

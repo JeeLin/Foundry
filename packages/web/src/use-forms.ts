@@ -14,7 +14,7 @@ import {
   type RuntimeNode,
 } from './api'
 import { API_FAILED } from './api-failed'
-import { ADMISSION_ONE_TIME, AUTO_AGENT, NODE_ONLINE, resourceFields, type ViewName } from './model'
+import { ADMISSION_ONE_TIME, AUTO_AGENT, NEEDS_ENVIRONMENT, NEEDS_PROJECT, NODE_ONLINE, resourceFields, type ViewName } from './model'
 import type { Pane } from './use-panes'
 
 type CallApi = <T>(call: () => Promise<T>) => Promise<T | typeof API_FAILED>
@@ -152,7 +152,7 @@ export function useForms(deps: FormsDeps) {
     if (activeForm.value === 'task') {
       const projectName = formData.project || deps.runtimeProjects.value[0]?.name || ''
       if (!projectName) {
-        deps.message.value = '请先创建项目'
+        deps.message.value = NEEDS_PROJECT
         return
       }
       const result = await deps.callApi(() => createTaskApi(projectName, name, formData.meta.trim(), formData.acceptance.trim()))
@@ -168,7 +168,7 @@ export function useForms(deps: FormsDeps) {
     if (activeForm.value === 'session') {
       const environmentName = formData.environment || deps.currentEnvironment()?.name
       if (!environmentName) {
-        deps.message.value = '请先创建环境'
+        deps.message.value = NEEDS_ENVIRONMENT
         return
       }
       // The chosen environment decides the node: a session started on a node

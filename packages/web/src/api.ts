@@ -186,7 +186,14 @@ export async function loadRuntimeData(): Promise<{
   const results = await Promise.all(paths.map(async (url) => {
     try {
       const response = await send(url)
-      return await response.json() as unknown
+      const body = await response.json() as unknown
+      // An empty JSON body (Hub answer "null") is a failure of that endpoint,
+      // not data: report which one so the user can tell them apart.
+      if (body === null) {
+        failures.push(`${url}: 响应为空`)
+        return null
+      }
+      return body
     } catch (error) {
       const failure = error as Partial<ApiError>
       failures.push(
@@ -200,9 +207,6 @@ export async function loadRuntimeData(): Promise<{
   const [nodes, sessions, registry, tokens, notifications, audit, environments, projects] = results
   if (failures.length > 0) {
     throw { status: 0, message: `无法读取运行时数据（${failures.join('；')}）` } satisfies ApiError
-  }
-  if (results.some((result) => result === null || result === undefined)) {
-    throw { status: 0, message: '无法读取运行时数据' } satisfies ApiError
   }
   return {
     nodes: runtimeArray<RuntimeNode>(nodes, 'nodes'),

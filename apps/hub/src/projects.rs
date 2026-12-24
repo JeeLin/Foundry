@@ -1,8 +1,9 @@
 use crate::api::{AppError, OkResponse};
+use crate::environments::ENVIRONMENT_NOT_FOUND;
 use crate::history::{notify, record_audit};
 use crate::status::{
-    TASK_DECISION_APPROVE, TASK_DECISION_REJECT, TASK_DONE, TASK_FAILED, TASK_PENDING_ACCEPTANCE,
-    TASK_PENDING_DECISION, TASK_RUNNING, TASK_TODO,
+    OUTCOME_OK, TASK_DECISION_APPROVE, TASK_DECISION_REJECT, TASK_DONE, TASK_FAILED,
+    TASK_PENDING_ACCEPTANCE, TASK_PENDING_DECISION, TASK_RUNNING, TASK_TODO,
 };
 use axum::extract::{Path as AxumPath, State};
 use axum::Json;
@@ -12,6 +13,11 @@ use std::collections::HashMap;
 
 /// The task projection and the row mapper read columns by position, so the
 /// column list lives in exactly one place.
+const PROJECT_NOT_FOUND: &str = "project not found";
+const TASK_NOT_FOUND: &str = "task not found";
+const PROJECT_NAME_REQUIRED: &str = "project name is required";
+const PROJECT_ALREADY_EXISTS: &str = "project already exists";
+
 const TASK_COLUMNS: &str = "id, title, status, meta, why, fd_acceptance, fd_step, fd_review, fd_bugs, fd_report, fd_git_ref, fd_events, project";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -134,11 +140,11 @@ impl ProjectState {
             Ok(task) if task.project == project => Ok(task),
             Ok(_) => match self.exists(project).await? {
                 true => Err(AppError::BadRequest("task does not belong to this project")),
-                false => Err(AppError::BadRequest("project not found")),
+                false => Err(AppError::BadRequest(PROJECT_NOT_FOUND)),
             },
             Err(_) => match self.exists(project).await? {
-                true => Err(AppError::BadRequest("task not found")),
-                false => Err(AppError::BadRequest("project not found")),
+                true => Err(AppError::BadRequest(TASK_NOT_FOUND)),
+                false => Err(AppError::BadRequest(PROJECT_NOT_FOUND)),
             },
         }
     }
@@ -150,7 +156,7 @@ impl ProjectState {
         .bind(task_id)
         .fetch_optional(&self.pool)
         .await?
-        .ok_or(AppError::BadRequest("task not found"))?;
+        .ok_or(AppError::BadRequest(TASK_NOT_FOUND))?;
         Ok(Self::task_from_row(&row))
     }
 
@@ -160,7 +166,7 @@ impl ProjectState {
         request: TaskCreateRequest,
     ) -> Result<ProjectTask, AppError> {
         if !self.exists(project).await? {
-            return Err(AppError::BadRequest("project not found"));
+            return Err(AppError::BadRequest(PROJECT_NOT_FOUND));
         }
         let title = request.title.trim();
         if title.is_empty() {
@@ -266,7 +272,7 @@ impl ProjectState {
             &task.id,
             &format!("task/{decision}"),
             "页面",
-            "成功",
+            OUTCOME_OK,
         )
         .await?;
         tx.commit().await?;
@@ -331,10 +337,10 @@ impl ProjectState {
     pub async fn create(&self, request: ProjectCreateRequest) -> Result<Project, AppError> {
         let name = request.name.trim();
         if name.is_empty() {
-            return Err(AppError::BadRequest("project name is required"));
+            return Err(AppError::BadRequest(PROJECT_NAME_REQUIRED));
         }
         if self.exists(name).await? {
-            return Err(AppError::BadRequest("project already exists"));
+            return Err(AppError::BadRequest(PROJECT_ALREADY_EXISTS));
         }
         let environment = request.environment.trim();
         let environment_exists: Option<i64> =
@@ -343,7 +349,7 @@ impl ProjectState {
                 .fetch_optional(&self.pool)
                 .await?;
         if environment_exists.is_none() {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         sqlx::query("INSERT INTO projects (name, environment, archived) VALUES (?1, ?2, 0)")
             .bind(name)
@@ -364,17 +370,17 @@ impl ProjectState {
     ) -> Result<Project, AppError> {
         let next = request.name.trim();
         if next.is_empty() {
-            return Err(AppError::BadRequest("project name is required"));
+            return Err(AppError::BadRequest(PROJECT_NAME_REQUIRED));
         }
         let current = sqlx::query("SELECT environment, archived FROM projects WHERE name = ?1")
             .bind(name)
             .fetch_optional(&self.pool)
             .await?;
-        let current = current.ok_or(AppError::BadRequest("project not found"))?;
+        let current = current.ok_or(AppError::BadRequest(PROJECT_NOT_FOUND))?;
         let environment: String = current.get(0);
         let archived: i64 = current.get(1);
         if next != name && self.exists(next).await? {
-            return Err(AppError::BadRequest("project already exists"));
+            return Err(AppError::BadRequest(PROJECT_ALREADY_EXISTS));
         }
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE projects SET name = ?1 WHERE name = ?2")
@@ -406,7 +412,7 @@ impl ProjectState {
             .await?
             .rows_affected();
         if removed == 0 {
-            return Err(AppError::BadRequest("project not found"));
+            return Err(AppError::BadRequest(PROJECT_NOT_FOUND));
         }
         sqlx::query("DELETE FROM project_tasks WHERE project = ?1")
             .bind(name)
@@ -426,7 +432,7 @@ impl ProjectState {
                 .bind(name)
                 .fetch_optional(&self.pool)
                 .await?;
-        let environment = environment.ok_or(AppError::BadRequest("project not found"))?;
+        let environment = environment.ok_or(AppError::BadRequest(PROJECT_NOT_FOUND))?;
         sqlx::query("UPDATE projects SET archived = ?1 WHERE name = ?2")
             .bind(i64::from(request.archived))
             .bind(name)
@@ -690,7 +696,7 @@ mod tests {
                 "#42".to_string(),
                 "task/审批".to_string(),
                 "页面".to_string(),
-                "成功".to_string()
+                OUTCOME_OK.to_string()
             )
         );
     }

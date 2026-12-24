@@ -125,13 +125,13 @@ describe('prototype-aligned shell', () => {
     expect(wrapper.text()).toContain('会话 API 会话')
     await wrapper.get('[data-test="new-pane"]').trigger('click')
     expect(wrapper.findAll('[data-test="close-pane"]')).toHaveLength(2)
+    // A new pane starts empty; it does not copy the tab that was active.
+    expect(wrapper.findAll('.ws-panes .pane')[1].findAll('[data-test="pane-tab"]')).toHaveLength(0)
     await wrapper.findAll('[data-test="close-pane"]')[0].trigger('click')
     expect(wrapper.findAll('[data-test="close-pane"]')).toHaveLength(0)
-    await wrapper.get('[data-test="new-pane"]').trigger('click')
-    await wrapper.findAll('[data-test="close-pane"]')[0].trigger('click')
+    await wrapper.get('[data-test="rail-session"]').trigger('click')
     const paneTabs = wrapper.findAll('[data-test="pane-tab"]')
     await paneTabs[0].trigger('click')
-    await paneTabs[paneTabs.length - 1].trigger('click')
     // Resources open their pane from the rail.
     await wrapper.findAll('[data-test="rail-resource"]')[0].trigger('click')
     expect(wrapper.text()).toContain('devbox shell')
@@ -309,8 +309,9 @@ describe('prototype-aligned shell', () => {
   it('opens pane tab context menu and applies tab actions', async () => {
     const wrapper = await app()
     await wrapper.get('[data-test="rail-session"]').trigger('click')
-    await wrapper.get('[data-test="new-pane"]').trigger('click')
-    await wrapper.get('[data-test="new-pane"]').trigger('click')
+    // "Open in new pane" splits the workspace and puts only the chosen session in the new pane.
+    await wrapper.get('[data-test="rail-sessions"]').trigger('click')
+    await wrapper.get('[data-test="session-new-pane"]').trigger('click')
     const paneTabs = wrapper.findAll('.ws-panes .pane')[1].findAll('[data-test="pane-tab"]')
     expect(paneTabs).toHaveLength(1)
     await paneTabs[0].trigger('contextmenu')
@@ -470,7 +471,7 @@ describe('prototype-aligned shell', () => {
     await flushPromises()
     await wrapper.get('[data-test="init-token"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('旧令牌仍需手动撤销')
+    expect(wrapper.text()).toContain('旧令牌已失效')
     await wrapper.get('[data-test="add-environment"]').trigger('click')
     await wrapper.get('[data-test="form-cancel"]').trigger('click')
     expect(wrapper.find('[data-test="form-dialog"]').exists()).toBe(false)

@@ -38,6 +38,12 @@ pub const TASK_PENDING_ACCEPTANCE: &str = "待验收";
 pub const TASK_FAILED: &str = "失败";
 pub const TASK_DONE: &str = "完成";
 
+/// Outcomes recorded in the audit log and used as notification kinds. They are
+/// stored verbatim next to command and task results, so every writer reads the
+/// same words from here.
+pub const OUTCOME_OK: &str = "成功";
+pub const OUTCOME_FAILED: &str = "失败";
+
 /// Task decisions. The chosen word is stored as the notification kind, so the
 /// UI, the Hub and the valid set read it from the same constants.
 pub const TASK_DECISION_APPROVE: &str = "审批";

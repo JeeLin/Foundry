@@ -20,6 +20,9 @@ export const AUTO_AGENT = '自动选择'
 export const ADMISSION_ONE_TIME = '一次性令牌'
 export const ADMISSION_MANUAL = '手动批准'
 export const DEFAULT_RESOURCE_KIND = 'SSH'
+/// Precondition messages shared by the app state and the form handlers.
+export const NEEDS_PROJECT = '请先创建项目'
+export const NEEDS_ENVIRONMENT = '请先创建环境'
 /// How long a half-typed chord such as `g` waits for its second key.
 export const CHORD_MS = 1200
 export const MCP_READ_ONLY = '只读'

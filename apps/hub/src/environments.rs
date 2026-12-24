@@ -17,6 +17,11 @@ const MODE_READ_ONLY: &str = "只读";
 const MODE_WRITABLE: &str = "可写";
 const ENVIRONMENT_NAME_REQUIRED: &str = "environment name is required";
 const RESOURCE_NAME_REQUIRED: &str = "resource name is required";
+/// Not-found texts. The API answers with these exact words, so every branch
+/// that reports a missing row reads them from here instead of a copy.
+pub(crate) const ENVIRONMENT_NOT_FOUND: &str = "environment not found";
+pub(crate) const RESOURCE_NOT_FOUND: &str = "resource not found";
+const ENVIRONMENT_ALREADY_EXISTS: &str = "environment already exists";
 
 /// The columns every `Resource` read returns, in the order `resource_from_row`
 /// expects. Keeping one list means a new field cannot be silently dropped from
@@ -358,7 +363,7 @@ impl EnvironmentState {
         Self::validate_name(&request.name, ENVIRONMENT_NAME_REQUIRED)?;
         Self::validate_admission(&request.admission)?;
         if Self::exists(&self.pool, &request.name).await? {
-            return Err(AppError::BadRequest("environment already exists"));
+            return Err(AppError::BadRequest(ENVIRONMENT_ALREADY_EXISTS));
         }
         sqlx::query(
             &format!("INSERT INTO environments (name, config_version, sync_status, synced_at, next_resource_id, purpose, admission) VALUES (?1, 1, '{SYNC_PENDING}', 0, 1, ?2, ?3)"),
@@ -374,10 +379,10 @@ impl EnvironmentState {
     pub async fn rename(&self, from: &str, to: String) -> Result<Environment, AppError> {
         Self::validate_name(&to, ENVIRONMENT_NAME_REQUIRED)?;
         if !Self::exists(&self.pool, from).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         if to != from && Self::exists(&self.pool, &to).await? {
-            return Err(AppError::BadRequest("environment already exists"));
+            return Err(AppError::BadRequest(ENVIRONMENT_ALREADY_EXISTS));
         }
         let mut transaction = self.pool.begin().await?;
         sqlx::query("UPDATE environments SET name = ?2 WHERE name = ?1")
@@ -429,10 +434,10 @@ impl EnvironmentState {
     pub async fn copy(&self, from: &str, to: String) -> Result<Environment, AppError> {
         Self::validate_name(&to, ENVIRONMENT_NAME_REQUIRED)?;
         if !Self::exists(&self.pool, from).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         if Self::exists(&self.pool, &to).await? {
-            return Err(AppError::BadRequest("environment already exists"));
+            return Err(AppError::BadRequest(ENVIRONMENT_ALREADY_EXISTS));
         }
         let secret_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM config_items WHERE environment = ?1 AND secret = 1",
@@ -480,7 +485,7 @@ impl EnvironmentState {
         Self::validate_mode(&request.mode)?;
         let fd_task_grants = Self::normalize_grants(&request.fd_task_grants)?;
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         let mut transaction = self.pool.begin().await?;
         // Allocate the id inside the write transaction: a separate read lets
@@ -491,7 +496,7 @@ impl EnvironmentState {
         .bind(environment)
         .fetch_optional(&mut *transaction)
         .await?
-        .ok_or(AppError::BadRequest("environment not found"))?;
+        .ok_or(AppError::BadRequest(ENVIRONMENT_NOT_FOUND))?;
         let row = sqlx::query(&format!(
             "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_task_grants, fd_kind, fd_username, fd_credential_ref) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING {RESOURCE_COLUMNS}",
         ))
@@ -528,7 +533,7 @@ impl EnvironmentState {
         .fetch_optional(&mut *transaction)
         .await?;
         let Some(existing) = existing else {
-            return Err(AppError::BadRequest("resource not found"));
+            return Err(AppError::BadRequest(RESOURCE_NOT_FOUND));
         };
         let mut grants: Vec<&str> = Self::grant_list(&existing);
         if !grants.contains(&task_id) {
@@ -564,7 +569,7 @@ impl EnvironmentState {
         .fetch_optional(&self.pool)
         .await?;
         match row {
-            None => Err(AppError::BadRequest("resource not found")),
+            None => Err(AppError::BadRequest(RESOURCE_NOT_FOUND)),
             Some(row) => {
                 let sensitive: i64 = row.get(0);
                 let grants: String = row.get(1);
@@ -603,7 +608,7 @@ impl EnvironmentState {
         .bind(&request.fd_credential_ref)
         .fetch_optional(&mut *transaction)
         .await?
-        .ok_or(AppError::BadRequest("resource not found"))?;
+        .ok_or(AppError::BadRequest(RESOURCE_NOT_FOUND))?;
         Self::mark_pending(&mut transaction, environment).await?;
         transaction.commit().await?;
         Ok(resource_from_row(&row))
@@ -614,7 +619,7 @@ impl EnvironmentState {
     /// dangling environment name.
     pub async fn delete(&self, environment: &str) -> Result<(), AppError> {
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         let used: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM projects WHERE environment = ?1 LIMIT 1")
@@ -655,7 +660,7 @@ impl EnvironmentState {
 
     pub async fn remove_resource(&self, environment: &str, id: u64) -> Result<(), AppError> {
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         let mut transaction = self.pool.begin().await?;
         let removed = sqlx::query("DELETE FROM resources WHERE environment = ?1 AND id = ?2")
@@ -665,7 +670,7 @@ impl EnvironmentState {
             .await?
             .rows_affected();
         if removed == 0 {
-            return Err(AppError::BadRequest("resource not found"));
+            return Err(AppError::BadRequest(RESOURCE_NOT_FOUND));
         }
         Self::mark_pending(&mut transaction, environment).await?;
         transaction.commit().await?;
@@ -742,7 +747,7 @@ impl EnvironmentState {
         config: AgentConfig,
     ) -> Result<Environment, AppError> {
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         self.replace_config(environment, &config).await
     }
@@ -756,7 +761,7 @@ impl EnvironmentState {
             return Err(AppError::BadRequest("source environment not found"));
         }
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         let config = Self::load_config(&self.pool, &source).await?;
         // Same policy as the environment snapshot copy: secret values stay in
@@ -781,7 +786,7 @@ impl EnvironmentState {
     /// never claims a sync that did not happen.
     pub async fn sync(&self, environment: &str) -> Result<Environment, AppError> {
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
         }
         let current = Self::load(&self.pool, environment).await?;
         let nodes = Self::node_names(&self.pool, environment).await?;
@@ -1159,11 +1164,11 @@ mod tests {
                 .remove_resource("主环境", resource.id)
                 .await
                 .unwrap_err(),
-            AppError::BadRequest("resource not found")
+            AppError::BadRequest(RESOURCE_NOT_FOUND)
         ));
         assert!(matches!(
             state.remove_resource("缺失", 1).await.unwrap_err(),
-            AppError::BadRequest("environment not found")
+            AppError::BadRequest(ENVIRONMENT_NOT_FOUND)
         ));
         let main = state
             .list()
@@ -1247,7 +1252,7 @@ mod tests {
         assert!(command.2.contains("\"environment\":\"目标\""));
         assert!(matches!(
             state.sync("缺失").await.unwrap_err(),
-            AppError::BadRequest("environment not found")
+            AppError::BadRequest(ENVIRONMENT_NOT_FOUND)
         ));
         sqlx::query("UPDATE node_commands SET status = '失败' WHERE id = 1")
             .execute(&state.pool)

@@ -757,26 +757,44 @@ async fn execute_command(
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
 ) -> (bool, String) {
-    let outcome = match command.kind.as_str() {
-        COMMAND_CONFIG_SYNC => sync_config(&command.payload, &config.base),
-        COMMAND_START_SESSION => {
-            start_session(&command.payload, config, client, key, sessions).await
-        }
-        COMMAND_RESUME_SESSION => {
-            resume_command(&command.payload, config, client, key, sessions).await
-        }
-        other => Err(format!("unknown command: {other}").into()),
-    };
-    // The boxed error is flattened here, so the prefix keeps the operation the
-    // user asked for visible next to the concrete cause.
-    let context = match command.kind.as_str() {
-        COMMAND_CONFIG_SYNC => "config write failed",
-        COMMAND_START_SESSION | COMMAND_RESUME_SESSION => "session command failed",
-        _ => "command failed",
+    // Each command names the operation it wanted, and its own failure prefix:
+    // the boxed error is flattened below, so the prefix keeps the operation
+    // visible next to the concrete cause.
+    let (context, outcome) = match command.kind.as_str() {
+        COMMAND_CONFIG_SYNC => (
+            "config write failed",
+            sync_config(&command.payload, &config.base),
+        ),
+        COMMAND_START_SESSION => (
+            "session command failed",
+            start_session(&command.payload, config, client, key, sessions).await,
+        ),
+        COMMAND_RESUME_SESSION => (
+            "session command failed",
+            resume_command(&command.payload, config, client, key, sessions).await,
+        ),
+        other => (
+            "command failed",
+            Err(format!("unknown command: {other}").into()),
+        ),
     };
     match outcome {
         Ok(detail) => (true, detail),
         Err(error) => (false, format!("{context}: {error}")),
+    }
+}
+
+/// Ends the heartbeat task on shutdown and turns a lost report into the exit
+/// error the Hub needs to see.
+fn stop_heartbeat(
+    heartbeat: &tokio::task::JoinHandle<()>,
+    report_failed: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    heartbeat.abort();
+    if report_failed {
+        Err(Box::new(ReportFailure::new()))
+    } else {
+        Ok(())
     }
 }
 
@@ -862,8 +880,7 @@ pub async fn run(
     loop {
         tokio::select! {
             () = &mut shutdown => {
-                heartbeat.abort();
-                return if report_failed { Err(Box::new(ReportFailure::new())) } else { Ok(()) };
+                return stop_heartbeat(&heartbeat, report_failed);
             }
             Some(event) = scan_receiver.recv() => match event {
                 HeartbeatEvent::Scan(epoch) => {
@@ -873,8 +890,7 @@ pub async fn run(
                     let live = live_summaries(&sessions);
                     let scan = tokio::select! {
                         () = &mut shutdown => {
-                            heartbeat.abort();
-                            return if report_failed { Err(Box::new(ReportFailure::new())) } else { Ok(()) };
+                            return stop_heartbeat(&heartbeat, report_failed);
                         }
                         outcome = scan_and_report(&client, &config.hub, &config.name, &key, &base, &live) => outcome,
                     };

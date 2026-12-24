@@ -5,7 +5,7 @@ use crate::environments::EnvironmentState;
 use crate::history::{notify, record_audit};
 use crate::status::{
     COMMAND_DELIVERED, COMMAND_DONE, COMMAND_FAILED, COMMAND_PENDING, NODE_OFFLINE, NODE_ONLINE,
-    SYNC_DONE, SYNC_FAILED, TASK_DONE, TASK_FAILED,
+    OUTCOME_FAILED, OUTCOME_OK, SYNC_DONE, SYNC_FAILED, TASK_DONE, TASK_FAILED,
 };
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
 pub use protocol::{
@@ -256,18 +256,31 @@ impl RuntimeState {
     /// A token admits into exactly one environment, so the environment must
     /// exist first: a token for a typo'd name would be unusable and the user
     /// would only find out when a node fails to join.
+    ///
+    /// Minting a new token revokes the environment's older ones in the same
+    /// transaction: only the token shown to the user right now may admit.
     pub async fn create_token(&self, environment: &str) -> Result<AdmissionToken, AppError> {
         if !EnvironmentState::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest("environment not found"));
+            return Err(AppError::BadRequest(
+                crate::environments::ENVIRONMENT_NOT_FOUND,
+            ));
         }
         let token = random_token();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE admission_tokens SET revoked = 1 WHERE environment = ?1 AND revoked = 0",
+        )
+        .bind(environment)
+        .execute(&mut *tx)
+        .await?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO admission_tokens (token, environment, revoked, used) VALUES (?1, ?2, 0, 0) RETURNING id",
         )
         .bind(&token)
         .bind(environment)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(AdmissionToken {
             id: id as u64,
             token,
@@ -385,7 +398,7 @@ impl RuntimeState {
                 None,
             )
             .await?;
-            record_audit(&mut tx, &request.node_name, "节点接入", "node", "成功").await?;
+            record_audit(&mut tx, &request.node_name, "节点接入", "node", OUTCOME_OK).await?;
         }
         tx.commit().await?;
         Ok(OkResponse { ok: true })
@@ -471,7 +484,11 @@ impl RuntimeState {
                 &request.node_name,
                 &kind,
                 "节点",
-                if result.ok { "成功" } else { "失败" },
+                if result.ok {
+                    OUTCOME_OK
+                } else {
+                    OUTCOME_FAILED
+                },
             )
             .await?;
         }
@@ -538,7 +555,7 @@ impl RuntimeState {
                 .await?;
                 notify(
                     connection,
-                    "失败",
+                    OUTCOME_FAILED,
                     &format!("环境 {environment} 配置同步失败"),
                     &result.detail,
                     "",
@@ -773,7 +790,7 @@ impl RuntimeState {
             &payload.to_string(),
         )
         .await?;
-        record_audit(&mut tx, &request.title, "会话创建", "页面", "成功").await?;
+        record_audit(&mut tx, &request.title, "会话创建", "页面", OUTCOME_OK).await?;
         tx.commit().await?;
         Ok(OkResponse { ok: true })
     }
@@ -800,7 +817,7 @@ impl RuntimeState {
             &request.session_id,
             "session/resume",
             "页面",
-            "成功",
+            OUTCOME_OK,
         )
         .await?;
         tx.commit().await?;
@@ -1541,6 +1558,41 @@ mod tests {
             refusal(state.join(join("unbound"), "fp-unbound").await),
             Err("token is not bound to an environment".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn minting_a_new_token_revokes_the_older_tokens_of_the_environment() {
+        let state = joined().await;
+        sqlx::query("INSERT INTO environments (name) VALUES ('环境甲'), ('环境乙')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let old = state.create_token("环境甲").await.unwrap().token;
+        let other = state.create_token("环境乙").await.unwrap().token;
+        let fresh = state.create_token("环境甲").await.unwrap().token;
+        let join = |token: &str, node_name: &str| JoinRequest {
+            token: token.to_string(),
+            node_name: node_name.to_string(),
+        };
+        // Only the newest token still admits; the old one is refused rather
+        // than left capable of admitting a node.
+        assert!(state
+            .join(join(&fresh, "fresh-node"), "fp-fresh")
+            .await
+            .is_ok());
+        assert_eq!(
+            state
+                .join(join(&old, "old-node"), "fp-old")
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            Some("token unavailable".to_string())
+        );
+        // Revoking stops at the environment boundary.
+        assert!(state
+            .join(join(&other, "other-node"), "fp-other")
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

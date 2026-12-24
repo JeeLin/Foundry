@@ -57,6 +57,8 @@ import {
   formatTimestamp,
   validatePassword,
   firstGrant,
+  NEEDS_ENVIRONMENT,
+  NEEDS_PROJECT,
   type ViewName,
 } from './model'
 import { appContextKey } from './app-key'
@@ -291,7 +293,7 @@ export function useAppState() {
     // fall back to the first project.
     const projectName = tasks.value.find((task) => task.id === taskId)?.project || runtimeProjects.value[0]?.name || ''
     if (!projectName) {
-      message.value = '请先创建项目'
+      message.value = NEEDS_PROJECT
       return
     }
     if (await callApi(() => decideTaskApi(projectName, taskId, decision, title)) === API_FAILED) return
@@ -498,7 +500,7 @@ export function useAppState() {
     // to be first in the list.
     const projectName = task.project || runtimeProjects.value[0]?.name || ''
     if (!projectName) {
-      message.value = '请先创建项目'
+      message.value = NEEDS_PROJECT
       return
     }
     const result = await callApi(() => taskActionApi(projectName, task.id, kind, values))
@@ -562,7 +564,7 @@ export function useAppState() {
   /// Returns the current environment, or reports that one must be created first.
   function requireEnvironment(): Environment | null {
     const environment = currentEnvironment()
-    if (!environment) message.value = '请先创建环境'
+    if (!environment) message.value = NEEDS_ENVIRONMENT
     return environment ?? null
   }
 
@@ -771,7 +773,7 @@ export function useAppState() {
     if (result === API_FAILED) return
     freshToken.value = result.token
     await loadRuntime()
-    message.value = '已生成新令牌，旧令牌仍需手动撤销'
+    message.value = '已生成新令牌，旧令牌已失效'
   }
 
   async function revokeToken(id: number): Promise<void> {

@@ -46,7 +46,6 @@ export function usePanes(deps: PanesDeps) {
   const activePaneId = ref(paneSeq)
 
   const activePane = computed(() => panes.value.find((pane) => pane.id === activePaneId.value) ?? panes.value[0])
-  const activeTab = computed(() => activePane.value.tabs[activePane.value.active])
 
   /// A tab that only exists in this page (opened from a form) still needs a
   /// stable, unique id.
@@ -188,8 +187,10 @@ export function usePanes(deps: PanesDeps) {
     }
   }
 
+  /// Splits the workspace with an empty new pane: the user then picks a tab
+  /// for it, rather than getting a copy of the tab that happened to be active.
   function addPane(): void {
-    openInNewPane(activeTab.value)
+    openInNewPane(undefined)
   }
 
   /// Opens a tab in its own pane on the right; the prototype's "new connection
