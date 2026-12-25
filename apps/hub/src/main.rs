@@ -5,6 +5,7 @@ mod crypto;
 mod db;
 mod environments;
 mod events;
+mod git_platforms;
 mod history;
 mod objects;
 mod permissions;
@@ -210,6 +211,20 @@ fn build_app(
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))
         .with_state(runtime.clone());
+    let git_platform_store =
+        git_platforms::GitPlatformStore::new(runtime.pool().clone(), objects.cipher());
+    let git_platform_router = Router::new()
+        .route(
+            "/api/git-platforms",
+            get(git_platforms::list_git_platforms_handler)
+                .post(git_platforms::create_git_platform_handler),
+        )
+        .route(
+            "/api/git-platforms/:id",
+            axum::routing::put(git_platforms::update_git_platform_handler)
+                .delete(git_platforms::delete_git_platform_handler),
+        )
+        .with_state(git_platform_store);
     let object_router = Router::new()
         .route(
             "/api/providers",
@@ -273,6 +288,7 @@ fn build_app(
         .with_state(environments);
     let web_router = Router::new()
         .merge(runtime_router)
+        .merge(git_platform_router)
         .merge(object_router)
         .merge(environment_router)
         .layer(from_fn_with_state(state.clone(), AppState::require_login));

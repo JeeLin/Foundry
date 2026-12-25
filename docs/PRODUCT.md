@@ -115,7 +115,7 @@ Foundry 是个人自托管的 agent 调度台：节点随时接入，用户打�
 
 ## 6. Git 平台、模型提供商、技能、用户偏好
 
-- **Git 平台**（全局）：`id`、`name`（唯一）、`kind`（`github` / `gitlab`）、`base_url`（支持自建实例）、`credential_enc` / `credential_hint`、`clone_protocol`（`https` / `ssh`）。
+- **Git 平台**（全局）：`id`、`name`（唯一）、`kind`（`github` / `gitlab`）、`base_url`（支持自建实例）、`credential_enc` / `credential_hint`、`clone_protocol`（`https` / `ssh`）。`base_url` 填实例根地址（GitHub 自建填 `https://github.example.com`，API 自动拼 `/api/v3`；`github.com` 用 `https://api.github.com`；GitLab 自动拼 `/api/v4`）。
   - Hub 用 Token 调平台 API 建 / 查 / 合 PR·MR（后续用于 issue 同步）。
   - node `git fetch` / `git push` 的 HTTPS Token 通过已加密命令 payload 下发，以临时 `http.extraHeader` 使用，不写 `.git/config` 或 remote URL、不进 agent 环境变量、不落日志/审计明文；`ssh` 用节点本机已有 SSH key / ssh-agent。
 - **模型提供商目录**（全局）：名称、端点、默认模型、模型列表、凭据引用名；凭据在 Hub 加密保存，会话开始时随提供商下发给 node 注入 agent；不预先同步到节点，后续可扩展 Hub 中转。
