@@ -260,7 +260,6 @@ async fn heartbeat_loop_retries_after_hub_errors() {
         scan,
         scan_done(),
         Duration::from_millis(10),
-        Default::default(),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while calls.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
@@ -922,7 +921,6 @@ async fn a_failed_registry_scan_keeps_the_heartbeat_running() {
         scan,
         done.clone(),
         Duration::from_millis(10),
-        Default::default(),
     ));
     let event = tokio::time::timeout(Duration::from_secs(5), scan_receiver.recv())
         .await
@@ -1357,7 +1355,6 @@ async fn heartbeat_loop_reports_in_without_waiting_a_period() {
         scan,
         scan_done(),
         Duration::from_secs(30),
-        Default::default(),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while calls.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
@@ -1568,15 +1565,17 @@ done
         kind: "启动会话".to_string(),
         payload: serde_json::json!({ "title": "t", "agent": "bad" }).to_string(),
     };
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &start,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(!ok);
     assert!(
         detail.contains("session command failed: session/new failed: cannot create"),
@@ -1587,15 +1586,17 @@ done
         kind: "恢复会话".to_string(),
         payload: serde_json::json!({ "session_id": "s1", "agent": "bad" }).to_string(),
     };
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &resume,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(!ok);
     assert!(
         detail.contains("session command failed: session/resume failed: cannot resume"),
@@ -1606,15 +1607,17 @@ done
         kind: "启动会话".to_string(),
         payload: serde_json::json!({ "agent": "missing" }).to_string(),
     };
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &missing,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(!ok);
     assert!(detail.contains("agent missing not found"));
     let bad_payload = NodeCommand {
@@ -1622,15 +1625,17 @@ done
         kind: "启动会话".to_string(),
         payload: "not-json".to_string(),
     };
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &bad_payload,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(!ok);
     assert!(!detail.is_empty());
     // A reply without a session id is not a started session.
@@ -1639,15 +1644,17 @@ done
         kind: "启动会话".to_string(),
         payload: serde_json::json!({ "title": "t", "agent": "empty" }).to_string(),
     };
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &empty,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(!ok);
     assert!(detail.contains("session/new did not return a sessionId"));
     assert!(sessions.is_empty());
@@ -1910,7 +1917,6 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         scan,
         scan_done(),
         Duration::from_millis(10),
-        Default::default(),
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(calls.lock().unwrap().len() >= 2);
@@ -1940,7 +1946,6 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         scan,
         scan_done(),
         Duration::from_millis(10),
-        Default::default(),
     )
     .await;
 
@@ -1964,7 +1969,6 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         events,
         scan_done(),
         Duration::from_millis(10),
-        Default::default(),
     )
     .await;
 }
@@ -1988,7 +1992,7 @@ async fn stub_hub_survives_a_client_that_disconnects_mid_request() {
 }
 
 #[tokio::test]
-async fn start_session_sends_the_prompt_and_reports_streamed_events() {
+async fn events_are_reported_only_after_the_session_start_succeeded() {
     let (hub, calls) = stub_hub(|path, _body| match path {
         NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
         NODE_REGISTRY_PATH => StubReply::ok(
@@ -2016,18 +2020,25 @@ async fn start_session_sends_the_prompt_and_reports_streamed_events() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(
+    let sink = RecordingSink::new();
+    let outcome = execute_command(
         &start,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &sink,
     )
     .await;
-    assert!(ok, "{detail}");
-    assert!(detail.contains("new-s1"), "{detail}");
-    assert!(calls
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("new-s1"), "{}", outcome.detail);
+    assert_eq!(outcome.fd_agent_session_id.as_deref(), Some("new-s1"));
+    let reported = sink.events();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].0, "new-s1");
+    assert!(!reported[0].1.is_empty());
+    assert!(!calls
         .lock()
         .unwrap()
         .iter()
@@ -2036,7 +2047,7 @@ async fn start_session_sends_the_prompt_and_reports_streamed_events() {
 }
 
 #[tokio::test]
-async fn resume_prompt_error_reports_the_stream_then_fails_the_command() {
+async fn resume_prompt_error_fails_the_command_without_reporting_events() {
     let (hub, calls) = stub_hub(|path, _body| match path {
         NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
         NODE_REGISTRY_PATH => StubReply::ok(
@@ -2064,22 +2075,28 @@ async fn resume_prompt_error_reports_the_stream_then_fails_the_command() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(
+    let sink = RecordingSink::new();
+    let outcome = execute_command(
         &resume,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &sink,
     )
     .await;
-    assert!(!ok);
+    assert!(!outcome.ok);
     assert!(
-        detail.contains("session/prompt failed: prompt broke"),
-        "{detail}"
+        outcome
+            .detail
+            .contains("session/prompt failed: prompt broke"),
+        "{}",
+        outcome.detail
     );
     assert!(sessions.is_empty());
-    assert!(calls
+    assert!(sink.events().is_empty());
+    assert!(!calls
         .lock()
         .unwrap()
         .iter()
@@ -2116,15 +2133,17 @@ async fn start_prompt_error_reports_the_stream_then_fails_the_command() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &start,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(!ok);
     assert!(
         detail.contains("session/prompt failed: prompt broke"),
@@ -2174,15 +2193,17 @@ done
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &start,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(!ok);
     assert!(detail.contains("session/prompt failed"), "{detail}");
     assert!(sessions.is_empty());
@@ -2218,18 +2239,24 @@ async fn resume_with_a_message_sends_the_prompt_and_reports_events() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(
+    let sink = RecordingSink::new();
+    let outcome = execute_command(
         &resume,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &sink,
     )
     .await;
-    assert!(ok, "{detail}");
-    assert!(detail.contains("已恢复"), "{detail}");
-    assert!(calls
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("已恢复"), "{}", outcome.detail);
+    assert_eq!(outcome.fd_agent_session_id.as_deref(), Some("s1"));
+    let reported = sink.events();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].0, "s1");
+    assert!(!calls
         .lock()
         .unwrap()
         .iter()
@@ -2265,15 +2292,17 @@ async fn resume_prompt_without_updates_reports_no_events() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &resume,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(ok, "{detail}");
     assert!(!calls
         .lock()
@@ -2367,7 +2396,7 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
             };
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(150));
-                lock_decisions(&d).insert("ps1:7".to_string(), value.to_string());
+                lock(&d).insert("ps1:7".to_string(), value.to_string());
             });
         }
         let mut sessions = Vec::new();
@@ -2377,8 +2406,17 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
             payload: serde_json::json!({ "title": "t", "agent": "agent", "fd_message": "go" })
                 .to_string(),
         };
-        let (ok, detail) =
-            execute_command(&start, &config, &client, &key, &mut sessions, &decisions).await;
+        let outcome = execute_command(
+            &start,
+            &config,
+            &client,
+            &key,
+            &mut sessions,
+            &decisions,
+            &NoopSink,
+        )
+        .await;
+        let (ok, detail) = (outcome.ok, outcome.detail);
         assert!(ok, "{mode}: {detail}");
         let reply = std::fs::read_to_string(format!("{}.out", script.to_string_lossy()))
             .unwrap_or_default();
@@ -2399,7 +2437,7 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
         _ => StubReply::ok("{}"),
     }).await;
     let decisions: DecisionTable = Default::default();
-    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let hb = tokio::spawn(run_heartbeat_loop(
         reqwest::Client::new(),
         hub,
@@ -2412,22 +2450,23 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
         tx,
         ScanAck::default(),
         Duration::from_millis(10),
-        decisions.clone(),
     ));
-    for _ in 0..50 {
-        if lock_decisions(&decisions).contains_key("k1") {
-            break;
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Some(HeartbeatEvent::Command(command))) => seen.push(command.kind),
+            _ => break,
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     hb.abort();
-    assert_eq!(
-        lock_decisions(&decisions).get("k1").map(String::as_str),
-        Some("deny")
+    assert_eq!(seen, vec![COMMAND_PERMISSION_DECISION, COMMAND_PERMISSION_DECISION]);
+    assert!(
+        !lock(&decisions).contains_key("k1"),
+        "heartbeat must not pre-apply permission decisions"
     );
 
     let cfg = test_config("http://127.0.0.1:1", temp_dir("pd-cmd"));
-    let (ok3, detail3) = execute_command(
+    let outcome3 = execute_command(
         &NodeCommand {
             id: 10,
             kind: COMMAND_PERMISSION_DECISION.to_string(),
@@ -2438,10 +2477,11 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
         &KeyPair::from_bytes([1u8; 32]),
         &mut Vec::new(),
         &decisions,
+        &NoopSink,
     )
     .await;
-    assert!(ok3, "{detail3}");
-    let (ok4, _) = execute_command(
+    assert!(outcome3.ok, "{}", outcome3.detail);
+    let outcome4 = execute_command(
         &NodeCommand {
             id: 11,
             kind: COMMAND_PERMISSION_DECISION.to_string(),
@@ -2452,9 +2492,10 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
         &KeyPair::from_bytes([1u8; 32]),
         &mut Vec::new(),
         &decisions,
+        &NoopSink,
     )
     .await;
-    assert!(!ok4);
+    assert!(!outcome4.ok);
     std::fs::remove_dir_all(&cfg.base).ok();
 }
 
@@ -2551,13 +2592,10 @@ fn lock_decisions_recovers_poisoned_mutex() {
     })
     .join();
     {
-        let mut guard = lock_decisions(&table);
+        let mut guard = lock(&table);
         guard.insert("r1".to_string(), "allow".to_string());
     }
-    assert_eq!(
-        lock_decisions(&table).get("r1").map(String::as_str),
-        Some("allow")
-    );
+    assert_eq!(lock(&table).get("r1").map(String::as_str), Some("allow"));
 }
 
 #[test]
@@ -2642,15 +2680,17 @@ done
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let (ok, detail) = execute_command(
+    let outcome = execute_command(
         &start,
         &config,
         &client,
         &key,
         &mut sessions,
         &Default::default(),
+        &NoopSink,
     )
     .await;
+    let (ok, detail) = (outcome.ok, outcome.detail);
     assert!(ok, "{detail}");
     assert!(
         !detail.contains("sk-secret"),

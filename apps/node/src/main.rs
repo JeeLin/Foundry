@@ -334,29 +334,21 @@ pub struct ScanAck(Arc<Mutex<Option<ScanOutcome>>>);
 /// Locks the shared slot, recovering a poisoned lock. Only plain assignments
 /// happen while the lock is held, so a poisoned lock still holds a complete
 /// value and recovering it cannot hide a failed scan.
-fn lock_decisions(
-    table: &DecisionTable,
-) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, String>> {
-    table
+fn lock<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn lock_scan_slot(
-    slot: &Mutex<Option<ScanOutcome>>,
-) -> std::sync::MutexGuard<'_, Option<ScanOutcome>> {
-    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl ScanAck {
     /// Stores a new result, replacing any result the heartbeat has not read
     /// yet: only the latest scan matters.
     pub fn record(&self, outcome: ScanOutcome) {
-        *lock_scan_slot(&self.0) = Some(outcome);
+        *lock(&self.0) = Some(outcome);
     }
 
     fn take(&self) -> Option<ScanOutcome> {
-        lock_scan_slot(&self.0).take()
+        lock(&self.0).take()
     }
 }
 
@@ -450,7 +442,6 @@ pub async fn run_heartbeat_loop(
     events: tokio::sync::mpsc::Sender<HeartbeatEvent>,
     scan_done: ScanAck,
     interval_duration: Duration,
-    decisions: DecisionTable,
 ) {
     // The epoch a scan was dispatched for but not answered yet. While it is
     // set no second scan is queued, and a failed scan clears it so the next
@@ -503,13 +494,6 @@ pub async fn run_heartbeat_loop(
             }
         }
         for command in response.commands {
-            if command.kind == COMMAND_PERMISSION_DECISION {
-                if let Ok(payload) =
-                    serde_json::from_str::<protocol::PermissionDecisionCommand>(&command.payload)
-                {
-                    lock_decisions(&decisions).insert(payload.request_id, payload.decision);
-                }
-            }
             if events.send(HeartbeatEvent::Command(command)).await.is_err() {
                 return;
             }
@@ -836,6 +820,48 @@ async fn report_events(
     Ok(())
 }
 
+/// Where a session command sends its projected events. In the running node
+/// events travel to the Hub over HTTP; tests use an in-memory sink to assert
+/// the exact ordering of events and command results.
+type ReportFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + Send + 'a>,
+>;
+
+trait EventSink: Send + Sync {
+    fn report(&self, session_id: &str, events: &[SessionEventInput]) -> ReportFuture<'_>;
+}
+
+struct HubEventSink<'a> {
+    client: &'a reqwest::Client,
+    hub: &'a str,
+    node: &'a str,
+    key: &'a KeyPair,
+}
+
+impl EventSink for HubEventSink<'_> {
+    fn report(&self, session_id: &str, events: &[SessionEventInput]) -> ReportFuture<'_> {
+        let session_id = session_id.to_string();
+        let events = events.to_vec();
+        Box::pin(async move {
+            report_events(
+                self.client,
+                self.hub,
+                self.node,
+                self.key,
+                &session_id,
+                &events,
+            )
+            .await
+        })
+    }
+}
+
+struct CommandOutcome {
+    ok: bool,
+    detail: String,
+    fd_agent_session_id: Option<String>,
+}
+
 async fn start_session(
     payload: &str,
     config: &Config,
@@ -843,11 +869,12 @@ async fn start_session(
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
     decisions: &DecisionTable,
-) -> Result<String, Box<dyn std::error::Error>> {
+    sink: &dyn EventSink,
+) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
     let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
     let response = session_reply(
         SESSION_NEW,
-        process.session_new(&config.base.to_string_lossy())?,
+        process.session_new(&config.base.to_string_lossy(), &request.fd_mcp_servers)?,
     )?;
     // A reply without a session id means the agent did not start anything;
     // reporting success would hand the user a session that does not exist.
@@ -864,26 +891,22 @@ async fn start_session(
             &request.fd_message,
             (client, &config.hub, &config.name, key, decisions),
         );
-        if !events.is_empty() {
-            report_events(
-                client,
-                &config.hub,
-                &config.name,
-                key,
-                agent_session,
-                &events,
-            )
-            .await?;
-        }
         if let Err(reason) = outcome {
             return Err(reason.into());
+        }
+        if !events.is_empty() {
+            sink.report(agent_session, &events).await?;
         }
     }
     sessions.push(LiveSession {
         summary: session_summary(agent_session, &request.title, config, Some(&agent)),
         process,
     });
-    Ok(format!("会话 {} 已启动：{agent_session}", request.title))
+    Ok(CommandOutcome {
+        ok: true,
+        detail: format!("会话 {} 已启动：{agent_session}", request.title),
+        fd_agent_session_id: Some(agent_session.to_string()),
+    })
 }
 
 async fn resume_command(
@@ -893,41 +916,41 @@ async fn resume_command(
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
     decisions: &DecisionTable,
-) -> Result<String, Box<dyn std::error::Error>> {
+    sink: &dyn EventSink,
+) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
     let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
-    session_reply(SESSION_RESUME, process.session_resume(&request.session_id)?)?;
+    let agent_session = if request.fd_agent_session_id.is_empty() {
+        request.session_id.clone()
+    } else {
+        request.fd_agent_session_id.clone()
+    };
+    session_reply(
+        SESSION_RESUME,
+        process.session_resume(&agent_session, &config.base.to_string_lossy())?,
+    )?;
     if !request.fd_message.is_empty() {
         let (outcome, events) = prompt_session(
             &mut process,
-            &request.session_id,
+            &agent_session,
             &request.fd_message,
             (client, &config.hub, &config.name, key, decisions),
         );
-        if !events.is_empty() {
-            report_events(
-                client,
-                &config.hub,
-                &config.name,
-                key,
-                &request.session_id,
-                &events,
-            )
-            .await?;
-        }
         if let Err(reason) = outcome {
             return Err(reason.into());
         }
+        if !events.is_empty() {
+            sink.report(&agent_session, &events).await?;
+        }
     }
     sessions.push(LiveSession {
-        summary: session_summary(
-            &request.session_id,
-            &request.session_id,
-            config,
-            Some(&agent),
-        ),
+        summary: session_summary(&agent_session, &request.title, config, Some(&agent)),
         process,
     });
-    Ok(format!("会话 {} 已恢复", request.session_id))
+    Ok(CommandOutcome {
+        ok: true,
+        detail: format!("会话 {} 已恢复", agent_session),
+        fd_agent_session_id: Some(agent_session),
+    })
 }
 
 fn apply_permission_decision(
@@ -935,7 +958,7 @@ fn apply_permission_decision(
     decisions: &DecisionTable,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let parsed: protocol::PermissionDecisionCommand = serde_json::from_str(payload)?;
-    lock_decisions(decisions).insert(parsed.request_id.clone(), parsed.decision.clone());
+    lock(decisions).insert(parsed.request_id.clone(), parsed.decision.clone());
     Ok(format!("权限决策 {} 已记录", parsed.decision))
 }
 
@@ -982,7 +1005,7 @@ fn ask_permission(
     let kinds = option_kinds(params);
     let started = std::time::Instant::now();
     loop {
-        if let Some(decision) = lock_decisions(decisions).get(&request.request_id).cloned() {
+        if let Some(decision) = lock(decisions).get(&request.request_id).cloned() {
             return Ok(if decision == protocol::DECISION_DENY {
                 deny_pick(&request.options, &kinds)
             } else {
@@ -1018,22 +1041,7 @@ fn option_id(opt: &serde_json::Value) -> Option<String> {
 }
 
 fn permission_options(params: &serde_json::Value) -> Vec<String> {
-    params
-        .get("options")
-        .and_then(serde_json::Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|opt| {
-                    let id = option_id(opt)?;
-                    if id.is_empty() {
-                        None
-                    } else {
-                        Some(id)
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    option_kinds(params).into_iter().map(|(id, _)| id).collect()
 }
 
 fn option_kinds(params: &serde_json::Value) -> Vec<(String, String)> {
@@ -1102,22 +1110,45 @@ async fn execute_command(
     key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
     decisions: &DecisionTable,
-) -> (bool, String) {
+    sink: &dyn EventSink,
+) -> CommandOutcome {
     // Each command names the operation it wanted, and its own failure prefix:
     // the boxed error is flattened below, so the prefix keeps the operation
     // visible next to the concrete cause.
     let (context, outcome) = match command.kind.as_str() {
         COMMAND_START_SESSION => (
             "session command failed",
-            start_session(&command.payload, config, client, key, sessions, decisions).await,
+            start_session(
+                &command.payload,
+                config,
+                client,
+                key,
+                sessions,
+                decisions,
+                sink,
+            )
+            .await,
         ),
         COMMAND_RESUME_SESSION => (
             "session command failed",
-            resume_command(&command.payload, config, client, key, sessions, decisions).await,
+            resume_command(
+                &command.payload,
+                config,
+                client,
+                key,
+                sessions,
+                decisions,
+                sink,
+            )
+            .await,
         ),
         COMMAND_PERMISSION_DECISION => (
             "permission decision failed",
-            apply_permission_decision(&command.payload, decisions),
+            apply_permission_decision(&command.payload, decisions).map(|detail| CommandOutcome {
+                ok: true,
+                detail,
+                fd_agent_session_id: None,
+            }),
         ),
         other => (
             "command failed",
@@ -1125,8 +1156,12 @@ async fn execute_command(
         ),
     };
     match outcome {
-        Ok(detail) => (true, detail),
-        Err(error) => (false, format!("{context}: {error}")),
+        Ok(outcome) => outcome,
+        Err(error) => CommandOutcome {
+            ok: false,
+            detail: format!("{context}: {error}"),
+            fd_agent_session_id: None,
+        },
     }
 }
 
@@ -1186,7 +1221,10 @@ pub async fn run(
     let mut sessions: Vec<LiveSession> = Vec::new();
     if let (Some(session_id), Some(bin)) = (&config.resume_session, &config.resume_bin) {
         let resumed = acp_client::AcpProcess::start(bin).and_then(|mut process| {
-            session_reply(SESSION_RESUME, process.session_resume(session_id)?)?;
+            session_reply(
+                SESSION_RESUME,
+                process.session_resume(session_id, &config.base.to_string_lossy())?,
+            )?;
             Ok(process)
         });
         match resumed {
@@ -1223,7 +1261,6 @@ pub async fn run(
         scan_sender,
         scan_done.clone(),
         config.heartbeat_interval,
-        decisions.clone(),
     ));
     let mut report_failed = false;
     loop {
@@ -1264,11 +1301,22 @@ pub async fn run(
                         command.kind.as_str(),
                         COMMAND_START_SESSION | COMMAND_RESUME_SESSION
                     );
-                    let (ok, detail) =
-                        execute_command(&command, &config, &client, &key, &mut sessions, &decisions).await;
+                    let sink = HubEventSink {
+                        client: &client,
+                        hub: &config.hub,
+                        node: &config.name,
+                        key: &key,
+                    };
+                    let outcome =
+                        execute_command(&command, &config, &client, &key, &mut sessions, &decisions, &sink).await;
                     let result = CommandResultRequest {
                         node_name: config.name.clone(),
-                        results: vec![CommandResult { id: command.id, ok, detail }],
+                        results: vec![CommandResult {
+                            id: command.id,
+                            ok: outcome.ok,
+                            detail: outcome.detail,
+                            fd_agent_session_id: outcome.fd_agent_session_id,
+                        }],
                     };
                     if let Err(error) = post_signed(
                         &client,
@@ -1284,7 +1332,7 @@ pub async fn run(
                         tracing::warn!(%error, "command report failed; continuing");
                         report_failed = true;
                     }
-                    if ok && session_command {
+                    if outcome.ok && session_command {
                         // The Hub's session list is a projection of these
                         // reports; without this the started session stays
                         // invisible until the next scan.
@@ -1319,3 +1367,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod test_support;
 #[cfg(test)]
 mod tests;
+
+/// Runs a session command and captures the events it would report, so tests
+/// can assert the event order against the command result without a real Hub.
+#[cfg(test)]
+pub(crate) struct RecordingSink {
+    events: std::sync::Mutex<Vec<(String, Vec<SessionEventInput>)>>,
+}
+
+#[cfg(test)]
+impl RecordingSink {
+    pub(crate) fn new() -> Self {
+        Self {
+            events: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn events(&self) -> Vec<(String, Vec<SessionEventInput>)> {
+        self.events
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl EventSink for RecordingSink {
+    fn report(&self, session_id: &str, events: &[SessionEventInput]) -> ReportFuture<'_> {
+        let session_id = session_id.to_string();
+        let events = events.to_vec();
+        Box::pin(async move {
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push((session_id, events));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct NoopSink;
+
+#[cfg(test)]
+impl EventSink for NoopSink {
+    fn report(&self, _session_id: &str, _events: &[SessionEventInput]) -> ReportFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
