@@ -7,7 +7,7 @@ use identity::KeyPair;
 use protocol::{
     NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
     COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
-    NODE_PERMISSION_PATH, SESSION_NEW, SESSION_RESUME,
+    NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -188,12 +188,12 @@ pub(crate) fn session_summary(
 /// Sends one prompt and collects the projected events the agent produced. An
 /// agent-level prompt error becomes an error event and a failed command so the
 /// Hub shows it; the events collected before the error are still returned.
-struct PromptContext {
-    client: reqwest::Client,
-    hub: String,
-    node: String,
-    key: KeyPair,
-    decisions: DecisionTable,
+pub(crate) struct PromptContext {
+    pub(crate) client: reqwest::Client,
+    pub(crate) hub: String,
+    pub(crate) node: String,
+    pub(crate) key: KeyPair,
+    pub(crate) decisions: DecisionTable,
 }
 
 fn prompt_session(
@@ -204,7 +204,7 @@ fn prompt_session(
     ctx: &PromptContext,
 ) -> (Result<(), String>, Vec<SessionEventInput>) {
     let mut events = Vec::new();
-    let outcome = process.session_prompt(
+    let outcome = process.session_prompt_with_plan(
         session_id,
         message,
         &mut |event| {
@@ -235,6 +235,13 @@ fn prompt_session(
                 Some(serde_json::json!({ "outcome": { "outcome": "cancelled" } }))
             }
         },
+        &mut |update| {
+            if let Some(entries) = acp::parse_plan_entries(update) {
+                if let Err(error) = report_plan(ctx, session_id, hub_session_id, entries) {
+                    tracing::warn!(%error, "plan report failed; continuing turn");
+                }
+            }
+        },
     );
     let result = match outcome {
         Ok(response) => match response.error {
@@ -253,6 +260,34 @@ fn prompt_session(
         Err(error) => Err(format!("session/prompt failed: {error}")),
     };
     (result, events)
+}
+
+/// Reports the agent's full plan snapshot to the Hub while the prompt turn is
+/// still running. The prompt loop runs on the blocking pool, so waiting on the
+/// HTTP call here is safe.
+pub(crate) fn report_plan(
+    ctx: &PromptContext,
+    session_id: &str,
+    hub_session_id: &str,
+    entries: Vec<acp::PlanEntry>,
+) -> Result<(), String> {
+    let report = protocol::PlanReportRequest {
+        node_name: ctx.node.clone(),
+        session_id: session_id.to_string(),
+        fd_chat_session_id: hub_session_id.to_string(),
+        entries: entries
+            .into_iter()
+            .map(|entry| protocol::PlanReportEntry {
+                content: entry.content,
+                status: entry.status,
+                priority: entry.priority,
+            })
+            .collect(),
+    };
+    let url = format!("{}{NODE_PLAN_PATH}", ctx.hub);
+    let outcome = tokio::runtime::Handle::current()
+        .block_on(async { post_signed(&ctx.client, &url, &report, &ctx.key).await });
+    outcome.map(|_| ()).map_err(|error| error.to_string())
 }
 
 pub(crate) async fn report_events(

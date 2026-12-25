@@ -15,8 +15,8 @@ use crate::preview;
 use crate::status::{NODE_ONLINE, OUTCOME_OK, TASK_DONE, TASK_RUNNING};
 use acp::SessionSummary;
 use protocol::{
-    McpServerSettings, ProviderSettings, SessionCommand, SkillSettings, COMMAND_RESUME_SESSION,
-    COMMAND_START_SESSION, PROBE_READY,
+    McpServerSettings, PlanReportEntry, PlanReportRequest, ProviderSettings, SessionCommand,
+    SkillSettings, COMMAND_RESUME_SESSION, COMMAND_START_SESSION, PROBE_READY,
 };
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -440,6 +440,176 @@ impl RuntimeState {
         crate::events::fetch_session(&self.pool, session_id).await?;
         let mut connection = self.pool.acquire().await?;
         crate::events::list_events(&mut connection, session_id).await
+    }
+
+    pub async fn session_steps(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::events::SessionStep>, AppError> {
+        crate::events::fetch_session(&self.pool, session_id).await?;
+        crate::events::list_session_steps(&self.pool, session_id).await
+    }
+
+    pub async fn report_plan(
+        &self,
+        request: PlanReportRequest,
+        fingerprint: &str,
+    ) -> Result<OkResponse, AppError> {
+        let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
+        let explicit = request.fd_chat_session_id.trim();
+        let mut session = None;
+        if !explicit.is_empty() {
+            session = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM chat_sessions WHERE id = ?1 AND node = ?2",
+            )
+            .bind(explicit)
+            .bind(&request.node_name)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
+        if session.is_none() {
+            session = crate::events::find_session_by_agent_id(&mut tx, &request.session_id).await?;
+        }
+        let Some(session_id) = session else {
+            return Err(AppError::InvalidRequest(
+                "agent session is not linked to a chat session".to_string(),
+            ));
+        };
+        let entries: Vec<PlanReportEntry> = request
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                !entry.content.trim().is_empty()
+                    && matches!(
+                        entry.status.as_str(),
+                        "pending" | "in_progress" | "completed"
+                    )
+            })
+            .collect();
+        let rows = sqlx::query(
+            "SELECT seq, status, started_at, finished_at, attempt, fd_detail FROM session_steps WHERE session_id = ?1",
+        )
+        .bind(&session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut old: HashMap<i64, (String, Option<i64>, Option<i64>, i64, serde_json::Value)> =
+            HashMap::new();
+        for row in rows {
+            let detail: String = row.get(5);
+            let detail: serde_json::Value = serde_json::from_str(&detail)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            old.insert(
+                row.get(0),
+                (row.get(1), row.get(2), row.get(3), row.get(4), detail),
+            );
+        }
+        let now = unix_seconds();
+        let mut snapshot = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let seq = index as i64 + 1;
+            let prior = old.get(&seq);
+            let mut history = prior
+                .and_then(|item| item.4.get("history"))
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let (started_at, finished_at, attempt) = match entry.status.as_str() {
+                "pending" => match prior {
+                    Some(item) => (item.1, item.2, item.3),
+                    None => (None, None, 0),
+                },
+                "in_progress" => match prior {
+                    None => (Some(now), None, 1),
+                    Some(item) if item.0 == "in_progress" => (item.1, item.2, item.3),
+                    Some(item) => {
+                        if item.0 == "completed" {
+                            history.push(serde_json::json!({
+                                "started_at": item.1,
+                                "finished_at": item.2,
+                            }));
+                        }
+                        (Some(now), None, item.3 + 1)
+                    }
+                },
+                _ => match prior {
+                    None => (Some(now), Some(now), 1),
+                    Some(item) if item.0 == "completed" => (item.1, item.2, item.3),
+                    Some(item) => (Some(item.1.unwrap_or(now)), Some(now), item.3.max(1)),
+                },
+            };
+            let detail = serde_json::json!({ "history": history });
+            let detail_text =
+                serde_json::to_string(&detail).map_err(crate::api::internal_error)?;
+            sqlx::query(
+                "INSERT INTO session_steps (session_id, seq, title, status, started_at, finished_at, attempt, fd_detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(session_id, seq) DO UPDATE SET title = excluded.title, status = excluded.status, started_at = excluded.started_at, finished_at = excluded.finished_at, attempt = excluded.attempt, fd_detail = excluded.fd_detail",
+            )
+            .bind(&session_id)
+            .bind(seq)
+            .bind(entry.content.trim())
+            .bind(&entry.status)
+            .bind(started_at)
+            .bind(finished_at)
+            .bind(attempt)
+            .bind(&detail_text)
+            .execute(&mut *tx)
+            .await?;
+            snapshot.push(serde_json::json!({
+                "seq": seq,
+                "title": entry.content.trim(),
+                "status": entry.status,
+                "attempt": attempt,
+                "started_at": started_at,
+                "finished_at": finished_at,
+            }));
+        }
+        sqlx::query("DELETE FROM session_steps WHERE session_id = ?1 AND seq > ?2")
+            .bind(&session_id)
+            .bind(entries.len() as i64)
+            .execute(&mut *tx)
+            .await?;
+        let total = entries.len() as i64;
+        let done = entries
+            .iter()
+            .filter(|entry| entry.status == "completed")
+            .count() as i64;
+        let current = entries
+            .iter()
+            .find(|entry| entry.status == "in_progress")
+            .or_else(|| entries.iter().find(|entry| entry.status == "pending"))
+            .map(|entry| entry.content.trim().to_string())
+            .unwrap_or_default();
+        sqlx::query(
+            "UPDATE chat_sessions SET fd_flow = 'steps', fd_step_current = ?2, fd_step_done = ?3, fd_step_total = ?4, updated_at = ?5 WHERE id = ?1",
+        )
+        .bind(&session_id)
+        .bind(&current)
+        .bind(done)
+        .bind(total)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let body = format!("{done}/{total} 步完成 · 当前：{current}");
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM session_events WHERE session_id = ?1 AND tool_name = 'fd.step' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if latest.as_deref() != Some(body.as_str()) {
+            let detail =
+                serde_json::to_string(&snapshot).map_err(crate::api::internal_error)?;
+            crate::events::insert_event_full(
+                &mut tx,
+                &session_id,
+                "tool",
+                &body,
+                "fd.step",
+                &detail,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(OkResponse { ok: true })
     }
 
     pub async fn resume_session(

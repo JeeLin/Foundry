@@ -24,6 +24,7 @@ mod route_tests {
             .route("/api/nodes/agents", post(report_agents))
             .route("/api/nodes/sessions", post(report_sessions))
             .route("/api/nodes/events", post(report_events))
+            .route(protocol::NODE_PLAN_PATH, post(report_plan))
             .route(protocol::NODE_PERMISSION_PATH, post(report_permission))
             .route("/api/nodes/registry", get(node_registry))
             .route("/api/nodes/registry/bins", get(node_manual_bins))
@@ -39,6 +40,8 @@ mod route_tests {
             .route("/api/sessions/resume", post(resume_session))
             .route("/api/session-options", get(session_options))
             .route("/api/sessions/:id/events", get(session_events))
+            .route("/api/sessions/:id/steps", get(session_steps))
+            .route("/api/sessions/:id/complete", post(complete_session))
             .route("/api/sessions/:id/permission", get(session_permission))
             .route(
                 "/api/sessions/:id/permission/decision",
@@ -642,6 +645,166 @@ mod route_tests {
         assert_eq!(unknown.status(), 400);
         let signed = signed_post(&router, "/api/nodes/events", &body, &key()).await;
         assert_eq!(signed.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn plan_reports_project_steps_and_keep_attempt_history() {
+        let (runtime, router) = app().await;
+        let key = key();
+        join_node(&router, &runtime, &key).await;
+        sqlx::query("INSERT INTO chat_sessions (id, title, node, agent_session_id, status, created_at, updated_at) VALUES ('c1', 't', 'devbox', 'agent-1', '在跑', 1, 1)")
+            .execute(runtime.pool())
+            .await
+            .unwrap();
+        let post_plan = |body: serde_json::Value| {
+            let body = body.to_string();
+            let router = router.clone();
+            let key = key.clone();
+            async move {
+                signed_post(&router, protocol::NODE_PLAN_PATH, &body, &key)
+                    .await
+                    .status()
+            }
+        };
+        assert_eq!(
+            post_plan(serde_json::json!({
+                "node_name": "devbox",
+                "session_id": "agent-1",
+                "fd_chat_session_id": "c1",
+                "entries": [
+                    {"content": "分析", "status": "in_progress", "priority": "high"},
+                    {"content": "实现", "status": "pending"}
+                ]
+            }))
+            .await,
+            200
+        );
+        let steps: Vec<crate::events::SessionStep> =
+            json(get_body(&router, "/api/sessions/c1/steps").await).await;
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].status, "in_progress");
+        assert_eq!(steps[0].attempt, 1);
+        assert!(steps[0].started_at.is_some());
+        assert_eq!(steps[1].status, "pending");
+        assert_eq!(steps[1].attempt, 0);
+        assert!(steps[1].started_at.is_none());
+        let session = crate::events::fetch_session(runtime.pool(), "c1")
+            .await
+            .unwrap();
+        assert_eq!(session.fd_flow, "steps");
+        assert_eq!(session.fd_step_current, "分析");
+        assert_eq!(session.fd_step_done, 0);
+        assert_eq!(session.fd_step_total, 2);
+
+        // progress then reopen: history keeps the first completed range
+        assert_eq!(
+            post_plan(serde_json::json!({
+                "node_name": "devbox",
+                "session_id": "agent-1",
+                "fd_chat_session_id": "c1",
+                "entries": [
+                    {"content": "分析", "status": "completed"},
+                    {"content": "实现", "status": "in_progress"}
+                ]
+            }))
+            .await,
+            200
+        );
+        let steps: Vec<crate::events::SessionStep> =
+            json(get_body(&router, "/api/sessions/c1/steps").await).await;
+        assert_eq!(steps[0].status, "completed");
+        assert!(steps[0].finished_at.is_some());
+        assert_eq!(steps[1].attempt, 1);
+        assert_eq!(
+            post_plan(serde_json::json!({
+                "node_name": "devbox",
+                "session_id": "agent-1",
+                "fd_chat_session_id": "c1",
+                "entries": [
+                    {"content": "分析", "status": "in_progress"},
+                    {"content": "实现", "status": "pending"}
+                ]
+            }))
+            .await,
+            200
+        );
+        let steps: Vec<crate::events::SessionStep> =
+            json(get_body(&router, "/api/sessions/c1/steps").await).await;
+        assert_eq!(steps[0].attempt, 2);
+        assert!(steps[0].finished_at.is_none());
+        assert_eq!(
+            steps[0]
+                .fd_detail
+                .get("history")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        // shrinking the plan removes trailing rows and direct completion fills started_at
+        assert_eq!(
+            post_plan(serde_json::json!({
+                "node_name": "devbox",
+                "session_id": "agent-1",
+                "fd_chat_session_id": "c1",
+                "entries": [{"content": "收尾", "status": "completed"}]
+            }))
+            .await,
+            200
+        );
+        let steps: Vec<crate::events::SessionStep> =
+            json(get_body(&router, "/api/sessions/c1/steps").await).await;
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].started_at.is_some());
+        assert!(steps[0].finished_at.is_some());
+        let session = crate::events::fetch_session(runtime.pool(), "c1")
+            .await
+            .unwrap();
+        assert_eq!(session.fd_step_done, 1);
+        assert_eq!(session.fd_step_total, 1);
+
+        // event stream keeps one deduped fd.step event per distinct summary
+        let events = runtime.session_events("c1").await.unwrap();
+        let step_events: Vec<_> = events.iter().filter(|e| e.tool_name == "fd.step").collect();
+        assert!(!step_events.is_empty());
+        assert!(step_events.last().unwrap().body.contains("1/1 步完成"));
+        assert_eq!(
+            post_plan(serde_json::json!({
+                "node_name": "devbox",
+                "session_id": "agent-1",
+                "fd_chat_session_id": "c1",
+                "entries": [{"content": "收尾", "status": "completed"}]
+            }))
+            .await,
+            200
+        );
+        let after = runtime.session_events("c1").await.unwrap();
+        assert_eq!(after.len(), events.len());
+
+        // unknown session and wrong signature are rejected
+        assert_eq!(
+            post_plan(serde_json::json!({
+                "node_name": "devbox",
+                "session_id": "missing",
+                "fd_chat_session_id": "missing",
+                "entries": []
+            }))
+            .await,
+            400
+        );
+        let forged = signed_post(
+            &router,
+            protocol::NODE_PLAN_PATH,
+            &serde_json::json!({
+                "node_name": "devbox",
+                "session_id": "agent-1",
+                "fd_chat_session_id": "c1",
+                "entries": []
+            })
+            .to_string(),
+            &other_key(),
+        )
+        .await;
+        assert_ne!(forged.status(), 200);
     }
 
     #[tokio::test]

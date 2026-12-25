@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { clickTest, installHub, makeStore, mountApp, resetDom, resourceFixture, sessionFixture } from './helpers'
-import type { SessionEvent } from '../src/api'
+import type { SessionEvent, SessionStep } from '../src/api'
 import '../src/styles.css'
 
 function ev(id: number, kind: string, body: string, extra: Partial<SessionEvent> = {}): SessionEvent {
   return { id, session_id: 's1', kind, body, tool_name: '', tool_detail: '', diff: '', created_at: 1_700_000_000 + id * 10, ...extra }
+}
+
+function step(seq: number, title: string, status: string, extra: Partial<SessionStep> = {}): SessionStep {
+  return { session_id: 's1', seq, title, status, started_at: 1_700_000_000, finished_at: status === 'completed' ? 1_700_000_010 : null, attempt: 1, fd_detail: {}, ...extra }
 }
 
 describe('conversation detail', () => {
@@ -48,6 +52,9 @@ describe('conversation detail', () => {
   it('renders meta, events, collapsible steps, tool cards and diff lines', async () => {
     const store = makeStore({
       sessions: [sessionFixture({ status: '在跑' })],
+      steps: {
+        s1: [step(1, '分析', 'completed'), step(2, '实现', 'in_progress', { attempt: 2 })],
+      },
       events: {
         s1: [
           ev(1, 'user', '查一下慢查询'),
@@ -72,6 +79,9 @@ describe('conversation detail', () => {
 
     // steps: 1/2 done; toggle closed and open
     expect(wrapper.get('[data-test="steps"]').text()).toContain('1 / 2 步')
+    expect(wrapper.get('[data-test="steps"]').text()).toContain('completed')
+    expect(wrapper.get('[data-test="steps"]').text()).toContain('in_progress')
+    expect(wrapper.get('[data-test="steps"]').text()).toContain('×2')
     expect(wrapper.get('[data-test="steps"]').classes()).not.toContain('closed')
     await clickTest(wrapper, '[data-test="steps-toggle"]')
     expect(wrapper.get('[data-test="steps"]').classes()).toContain('closed')
@@ -103,12 +113,14 @@ describe('conversation detail', () => {
     const second = await mountApp()
     await clickTest(second, '[data-test="rail-session-s1"]')
     expect(second.get('[data-test="events-empty"]').text()).toContain('还没有事件')
+    expect(second.find('[data-test="steps"]').exists()).toBe(false)
     second.unmount()
   })
 
   it('handles permission actions, dock tabs and follow-up prompts', async () => {
     const store = makeStore({
       sessions: [sessionFixture({ status: '等你决定', project_id: '' })],
+      steps: { s1: [step(1, '等待批准', 'in_progress')] },
       events: { s1: [ev(1, 'tool', '', { tool_name: '', tool_detail: 'in_progress' })] },
       permissions: {
         s1: { request_id: 'req-1', session_id: 's1', title: '运行 cargo test', tool_name: 'bash', options: ['allow_once', 'reject_once'], status: '待批准', decision: '', auto: false },
@@ -121,7 +133,8 @@ describe('conversation detail', () => {
     expect(wrapper.get('[data-test="perm-card"]').exists()).toBe(true)
     expect(wrapper.get('[data-test="perm-card"] .pm').text()).toBe('运行 cargo test')
     expect(wrapper.get('.meta').text()).toContain('· devbox') // no tag suffix
-    expect(wrapper.findAll('[data-test="step-item"]')[0].text()).toContain('进行中')
+    expect(wrapper.findAll('[data-test="step-item"]')[0].text()).toContain('in_progress')
+    expect(wrapper.findAll('[data-test="step-item"]')[0].text()).toContain('等待批准')
 
     await clickTest(wrapper, '[data-test="perm-approve"]')
     expect(wrapper.get('[data-test="perm-card"]').classes()).toContain('bypassed')
@@ -457,6 +470,10 @@ describe('multi-pane workspace', () => {
   it('toggles steps, tool cards and bypass independently per pane', async () => {
     const store = makeStore({
       sessions: [sessionFixture({ id: 's1' }), sessionFixture({ id: 's2' })],
+      steps: {
+        s1: [step(1, 'one', 'completed'), step(2, 'two', 'in_progress')],
+        s2: [step(1, 'other', 'completed', { session_id: 's2' }), step(2, 'other2', 'in_progress', { session_id: 's2' })],
+      },
       events: {
         s1: [
           ev(1, 'tool', 'one', { tool_name: 'sql.query', tool_detail: 'completed' }),

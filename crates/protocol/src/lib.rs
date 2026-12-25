@@ -97,6 +97,7 @@ pub const NODE_AGENTS_PATH: &str = "/api/nodes/agents";
 pub const NODE_SESSIONS_PATH: &str = "/api/nodes/sessions";
 pub const NODE_COMMANDS_PATH: &str = "/api/nodes/commands";
 pub const NODE_EVENTS_PATH: &str = "/api/nodes/events";
+pub const NODE_PLAN_PATH: &str = "/api/nodes/plan";
 pub const NODE_PERMISSION_PATH: &str = "/api/node/permission-request";
 pub const NODE_REGISTRY_PATH: &str = "/api/nodes/registry";
 pub const NODE_REGISTRY_BINS_PATH: &str = "/api/nodes/registry/bins";
@@ -248,6 +249,27 @@ pub struct SessionEventReport {
     pub session_id: String,
     #[serde(default)]
     pub events: Vec<SessionEventInput>,
+}
+
+/// One plan entry reported by a node. Field names stay identical to ACP.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PlanReportEntry {
+    pub content: String,
+    pub status: String,
+    #[serde(default)]
+    pub priority: String,
+}
+
+/// Node -> Hub signed report of the agent's current plan for one session.
+/// The entries list is a full snapshot, not a delta.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PlanReportRequest {
+    pub node_name: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub fd_chat_session_id: String,
+    #[serde(default)]
+    pub entries: Vec<PlanReportEntry>,
 }
 
 #[cfg(test)]

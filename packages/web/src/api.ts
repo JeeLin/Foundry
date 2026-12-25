@@ -86,6 +86,16 @@ export type SessionEvent = {
   diff: string
   created_at: number
 }
+export type SessionStep = {
+  session_id: string
+  seq: number
+  title: string
+  status: string
+  started_at: number | null
+  finished_at: number | null
+  attempt: number
+  fd_detail: { history?: Array<{ started_at: number | null; finished_at: number | null }>; note?: string } & Record<string, unknown>
+}
 type CreatedSession = { session: ChatSession; event: SessionEvent }
 type SessionInput = { agent: string; provider: string; model: string; project: string; node: string; environment: string }
 type SessionPlan = {
@@ -279,6 +289,10 @@ export function createSession(body: SessionCreateRequest): Promise<CreatedSessio
 
 export function sessionEvents(id: string): Promise<SessionEvent[]> {
   return request<SessionEvent[]>(`${apiPaths.sessions}/${segment(id)}/events`)
+}
+
+export function sessionSteps(id: string): Promise<SessionStep[]> {
+  return request<SessionStep[]>(`${apiPaths.sessions}/${segment(id)}/steps`)
 }
 
 export function resumeSession(sessionId: string, node: string, agent: string, message = ''): Promise<unknown> {

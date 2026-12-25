@@ -5,6 +5,8 @@ import { injectApp } from '../app-context'
 const {
   stepsFor,
   stepsDoneFor,
+  stepClass,
+  formatClock,
   toolLines,
   diffLines,
   panes,
@@ -90,7 +92,7 @@ watch(() => panes.value.map((pane) => {
                   <span class="dot" :class="stepsDoneFor(tabSessionId(pane)) === stepsFor(tabSessionId(pane)).length ? 'dot-on' : 'dot-run'"></span><b>步骤清单</b><span class="mono steps-count">{{ stepsDoneFor(tabSessionId(pane)) }} / {{ stepsFor(tabSessionId(pane)).length }} 步</span><span class="sp"></span><span class="hint">agent 自行维护 · 点开</span>
                 </div>
                 <div class="steps-list">
-                  <div v-for="step in stepsFor(tabSessionId(pane))" :key="step.id" class="step" data-test="step-item"><span class="st" :class="step.cls">{{ step.state }}</span><span class="t">{{ step.title }}</span><span class="tm">{{ step.time }}</span></div>
+                  <div v-for="step in stepsFor(tabSessionId(pane))" :key="step.seq" class="step" data-test="step-item"><span class="st" :class="stepClass(step.status)">{{ step.status }}<template v-if="step.attempt > 1"> ×{{ step.attempt }}</template></span><span class="t">{{ step.title }}</span><span class="tm">{{ step.started_at ? formatClock(step.started_at) : '—' }} – {{ step.finished_at ? formatClock(step.finished_at) : '—' }}</span></div>
                 </div>
               </div>
               <div :ref="(el) => setStreamEl(pane.id, el)" class="events" data-test="events">

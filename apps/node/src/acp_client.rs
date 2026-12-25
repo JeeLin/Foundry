@@ -302,7 +302,7 @@ impl AcpProcess {
         timeout: Duration,
         on_event: &mut dyn FnMut(AcpEvent),
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-        self.request_streaming_with(request, timeout, on_event, &mut |_, _| None)
+        self.request_streaming_with(request, timeout, on_event, &mut |_, _| None, &mut |_| {})
     }
 
     /// Answers an agent-initiated `session/request_permission` call when
@@ -343,6 +343,7 @@ impl AcpProcess {
         timeout: Duration,
         on_event: &mut dyn FnMut(AcpEvent),
         on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
+        on_plan: &mut dyn FnMut(&serde_json::Value),
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let stdin = self.stdin.as_mut().ok_or("agent stdin is unavailable")?;
         let payload = serde_json::to_string(request)?;
@@ -388,8 +389,13 @@ impl AcpProcess {
                     .get("params")
                     .and_then(|params| params.get("update"))
                     .or_else(|| value.get("params"));
-                if let Some(event) = update.and_then(acp::project_update) {
-                    on_event(event);
+                if let Some(update) = update {
+                    if acp::parse_plan_entries(update).is_some() {
+                        on_plan(update);
+                    }
+                    if let Some(event) = acp::project_update(update) {
+                        on_event(event);
+                    }
                 }
             }
             // Notifications and responses to other ids are not ours; keep
@@ -406,13 +412,39 @@ impl AcpProcess {
         on_event: &mut dyn FnMut(AcpEvent),
         on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
     ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
+        self.session_prompt_with_plan(
+            session_id,
+            prompt,
+            on_event,
+            on_request,
+            &mut |_| {},
+        )
+    }
+
+    /// Sends `session/prompt` and also forwards every raw ACP `plan` update to
+    /// `on_plan` so the caller can report the step snapshot while the turn
+    /// is still running.
+    pub fn session_prompt_with_plan(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+        on_event: &mut dyn FnMut(AcpEvent),
+        on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
+        on_plan: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
         let params = serde_json::json!({
             "sessionId": session_id,
             "prompt": [{ "type": "text", "text": prompt }],
         });
         let request = RpcRequest::new(SESSION_PROMPT, Some(params));
-        let value = self.request_streaming_with(&request, PROMPT_TIMEOUT, on_event, on_request)?;
+        let value = self.request_streaming_with(
+            &request,
+            PROMPT_TIMEOUT,
+            on_event,
+            on_request,
+            on_plan,
+        )?;
         Ok(serde_json::from_value(value)?)
     }
 }
@@ -1288,4 +1320,45 @@ done
         drop(process);
         std::fs::remove_file(path).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn prompt_forwards_plan_updates_and_keeps_plain_events() {
+        let body = r##"#!/bin/sh
+while read line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"plan","entries":[{"content":"分析","status":"in_progress","priority":"high"}]}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"##;
+        let path = script(body);
+        let mut process = AcpProcess::start(&path).unwrap();
+        let mut plans = Vec::new();
+        let mut events = Vec::new();
+        let response = process
+            .session_prompt_with_plan(
+                "s",
+                "x",
+                &mut |event| events.push(event),
+                &mut |_, _| None,
+                &mut |update| plans.push(update.clone()),
+            )
+            .unwrap();
+        assert!(response.error.is_none());
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0]["entries"][0]["content"], "分析");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].body, "ok");
+        drop(process);
+        std::fs::remove_file(path).unwrap();
+    }
+
 }

@@ -11,6 +11,7 @@
 ## 步骤来源与状态投影
 
 - 步骤状态来自 ACP 原生 `session/update` 的 `plan` 通知，经 node → Hub 签名上报写入 `session_steps`；字段名与 `pending` / `in_progress` / `completed` 枚举照抄 ACP，自加字段带 `fd_` 前缀。
+- `fd_detail.history` 保存步骤每次重新进入 `in_progress` 前的起止时间，`attempt` 随重启递增；重复上报同状态保持幂等。
 - 不支持 `plan` 的 agent 不显示步骤区，Foundry 不编造步骤或进度百分比；步骤进度只按已完成步数显示（如 `3 / 6`），时间轴只用真实起止时间。
 - 会话可见状态统一为五态：`在跑` / `等你决定` / `待验收` / `已完成` / `失败`；收件箱收纳 `等你决定` + `待验收` + `失败`。
 

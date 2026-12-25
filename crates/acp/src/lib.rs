@@ -236,6 +236,57 @@ pub struct AcpEvent {
     pub tool_detail: String,
 }
 
+/// One entry of an ACP `plan` update. Field names and the `status` enum are
+/// copied verbatim from ACP; Foundry does not rename them.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PlanEntry {
+    pub content: String,
+    #[serde(default)]
+    pub priority: String,
+    pub status: String,
+}
+
+/// Parses a `session/update` payload into plan entries. Returns `None` when
+/// the update is not a `plan` notification or carries no `entries` array.
+/// Empty contents and unknown statuses are dropped so a malformed entry never
+/// breaks the turn or invents a step.
+pub fn parse_plan_entries(update: &serde_json::Value) -> Option<Vec<PlanEntry>> {
+    if update.get("sessionUpdate").and_then(serde_json::Value::as_str) != Some("plan") {
+        return None;
+    }
+    let entries = update.get("entries").and_then(serde_json::Value::as_array)?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let content = entry
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if content.is_empty() {
+            continue;
+        }
+        let status = entry
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !matches!(status, "pending" | "in_progress" | "completed") {
+            tracing::debug!(status, content, "ignoring plan entry with unknown status");
+            continue;
+        }
+        let priority = entry
+            .get("priority")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        out.push(PlanEntry {
+            content: content.to_string(),
+            priority,
+            status: status.to_string(),
+        });
+    }
+    Some(out)
+}
+
 fn text_of(update: &serde_json::Value) -> String {
     update
         .get("content")
@@ -402,5 +453,38 @@ mod tests {
         let event = project_update(&unnamed).unwrap();
         assert_eq!(event.tool_name, "read");
         assert!(project_update(&serde_json::json!({"sessionUpdate":"unknown"})).is_none());
+    }
+
+    #[test]
+    fn parse_plan_entries_reads_acp_plan_updates() {
+        let update = serde_json::json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                {"content": "分析", "priority": "high", "status": "completed", "_meta": {"x": 1}},
+                {"content": "实现", "status": "in_progress"},
+                {"content": " ", "status": "pending"},
+                {"content": "坏状态", "status": "blocked"}
+            ]
+        });
+        let entries = parse_plan_entries(&update).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].content, "分析");
+        assert_eq!(entries[0].priority, "high");
+        assert_eq!(entries[0].status, "completed");
+        assert_eq!(entries[1].priority, "");
+        assert_eq!(entries[1].status, "in_progress");
+    }
+
+    #[test]
+    fn parse_plan_entries_ignores_non_plan_and_missing_entries() {
+        assert!(parse_plan_entries(&serde_json::json!({"sessionUpdate": "agent_message_chunk"})).is_none());
+        assert!(parse_plan_entries(&serde_json::json!({"sessionUpdate": "plan"})).is_none());
+        assert!(parse_plan_entries(&serde_json::json!({"sessionUpdate": "plan", "entries": "x"})).is_none());
+    }
+
+    #[test]
+    fn project_update_does_not_turn_plan_into_a_plain_tool_event() {
+        let update = serde_json::json!({"sessionUpdate": "plan", "entries": []});
+        assert!(project_update(&update).is_none());
     }
 }

@@ -3254,3 +3254,80 @@ done
     assert!(sessions.is_empty());
     std::fs::remove_dir_all(config.base).unwrap();
 }
+
+
+#[tokio::test]
+async fn report_plan_posts_the_snapshot_and_survives_an_unreachable_hub() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_handler = seen.clone();
+    let (hub, _calls) = stub_hub(move |path, body| {
+        if path == protocol::NODE_PLAN_PATH {
+            seen_handler
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(body).to_string());
+        }
+        StubReply::ok("{\"ok\":true}")
+    })
+    .await;
+    let ctx = session::PromptContext {
+        client: reqwest::Client::new(),
+        hub: hub.clone(),
+        node: "devbox".to_string(),
+        key: KeyPair::from_bytes([1u8; 32]),
+        decisions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    };
+    let entries = vec![acp::PlanEntry {
+        content: "分析".to_string(),
+        priority: "high".to_string(),
+        status: "completed".to_string(),
+    }];
+    let ctx_for_task = session::PromptContext {
+        client: ctx.client.clone(),
+        hub: ctx.hub.clone(),
+        node: ctx.node.clone(),
+        key: KeyPair::from_bytes([1u8; 32]),
+        decisions: ctx.decisions.clone(),
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        session::report_plan(&ctx_for_task, "agent-1", "c1", entries)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok(), "{:?}", result.err());
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(sent["node_name"], "devbox");
+    assert_eq!(sent["session_id"], "agent-1");
+    assert_eq!(sent["fd_chat_session_id"], "c1");
+    assert_eq!(sent["entries"][0]["content"], "分析");
+    assert_eq!(sent["entries"][0]["status"], "completed");
+
+    // A dead Hub yields an error the prompt loop can log without aborting.
+    let failing = session::PromptContext {
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap(),
+        hub: "http://127.0.0.1:1".to_string(),
+        node: "devbox".to_string(),
+        key: KeyPair::from_bytes([1u8; 32]),
+        decisions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    };
+    let failed = tokio::task::spawn_blocking(move || {
+        session::report_plan(
+            &failing,
+            "agent-1",
+            "c1",
+            vec![acp::PlanEntry {
+                content: "x".to_string(),
+                priority: String::new(),
+                status: "pending".to_string(),
+            }],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(failed.is_err());
+}

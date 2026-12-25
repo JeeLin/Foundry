@@ -17,6 +17,7 @@ import type {
   RuntimeRegistry,
   SessionEvent,
   SessionOptions,
+  SessionStep,
   Skill,
   Project,
 } from '../src/api'
@@ -41,6 +42,7 @@ export type HubStore = {
   registry: RuntimeRegistry[]
   tokens: AdmissionToken[]
   events: Record<string, SessionEvent[]>
+  steps: Record<string, SessionStep[]>
   settings: HubSettings
   optionsOverride?: Partial<SessionOptions>
   permissions?: Record<string, PermissionRequestView>
@@ -105,6 +107,7 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     registry: [{ id: 'opencode', name: 'opencode', version: '1.0', authMethods: [] }],
     tokens: [],
     events: {},
+    steps: {},
     settings: { default_environment: 'work', last_choices: { agent: '', provider: '', model: '', project: '', node: '' } },
     ...overrides,
   }
@@ -265,6 +268,9 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       s.bypass = Boolean(body.enabled)
       store.events[parts[2]] = [...(store.events[parts[2]] ?? []), { id: 100, session_id: parts[2], kind: 'warn', body: s.bypass ? '已开启 bypass：权限自动放行' : '已关闭 bypass：恢复需要批准', tool_name: '', tool_detail: '', diff: '', created_at: 1700000002 }]
       return json({ ok: true })
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'steps' && method === 'GET') {
+      return json(store.steps[parts[2]] ?? [])
     }
     if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'events') {
       return json(store.events[parts[2]] ?? [])

@@ -22,6 +22,7 @@ import {
   type RuntimeNode,
   type RuntimeRegistry,
   type SessionEvent,
+  type SessionStep,
   type SessionOptions,
   type Skill,
   type Project,
@@ -59,6 +60,7 @@ import {
   saveProvider,
   saveSkill,
   sessionEvents,
+  sessionSteps,
   updateSettings,
 } from './api'
 import {
@@ -620,6 +622,8 @@ export function useAppState() {
     const state = viewFor(session.id)
     const rows = await callApi(() => sessionEvents(session.id))
     if (rows !== API_FAILED) state.events = rows
+    const steps = await callApi(() => sessionSteps(session.id))
+    if (steps !== API_FAILED) stepsMap.value = { ...stepsMap.value, [session.id]: steps }
     const list = await callApi(() => listSessions())
     if (list !== API_FAILED) {
       sessions.value = list
@@ -775,23 +779,20 @@ export function useAppState() {
     return sessionId ? viewFor(sessionId).events : []
   }
 
-  function stepsFor(sessionId: string): { id: number; title: string; state: string; cls: string; time: string }[] {
-    const tools = eventsFor(sessionId).filter((e) => e.kind === 'tool')
-    return tools.map((event, index) => {
-      const done = index < tools.length - 1 || event.tool_detail === 'completed' || event.tool_detail === 'done'
-      const end = done ? (index < tools.length - 1 ? formatClock(tools[index + 1].created_at) : formatClock(event.created_at)) : ''
-      return {
-        id: event.id,
-        title: event.tool_name || event.body || '工具调用',
-        state: done ? '完成' : '进行中',
-        cls: done ? 'done' : 'run',
-        time: `${formatClock(event.created_at)}${end ? ` – ${end}` : ''}`,
-      }
-    })
+  const stepsMap = ref<Record<string, SessionStep[]>>({})
+
+  function stepsFor(sessionId: string): SessionStep[] {
+    return sessionId ? stepsMap.value[sessionId] ?? [] : []
   }
 
   function stepsDoneFor(sessionId: string): number {
-    return stepsFor(sessionId).filter((s) => s.state === '完成').length
+    return stepsFor(sessionId).filter((step) => step.status === 'completed').length
+  }
+
+  function stepClass(status: string): string {
+    if (status === 'completed') return 'done'
+    if (status === 'in_progress') return 'run'
+    return ''
   }
 
   function sessionMetaFor(session: ChatSession | null): string {
@@ -1128,6 +1129,7 @@ export function useAppState() {
     decidePermissionFor,
     eventsFor,
     stepsFor,
+    stepClass,
     stepsDoneFor,
     sessionMetaFor,
     permVisibleFor,

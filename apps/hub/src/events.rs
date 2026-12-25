@@ -46,6 +46,20 @@ pub(crate) async fn list_sessions(pool: &SqlitePool) -> Result<Vec<ChatSession>,
     Ok(rows.into_iter().map(session_from_row).collect())
 }
 
+/// One projected ACP plan step stored in `session_steps`. `status` keeps the
+/// ACP enum verbatim (`pending` / `in_progress` / `completed`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionStep {
+    pub session_id: String,
+    pub seq: i64,
+    pub title: String,
+    pub status: String,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub attempt: i64,
+    pub fd_detail: serde_json::Value,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionEvent {
     pub id: u64,
@@ -163,6 +177,33 @@ pub(crate) async fn find_session_by_agent_id(
             .fetch_optional(connection)
             .await?;
     Ok(row)
+}
+
+pub(crate) async fn list_session_steps(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<Vec<SessionStep>, AppError> {
+    let rows = sqlx::query(
+        "SELECT session_id, seq, title, status, started_at, finished_at, attempt, fd_detail FROM session_steps WHERE session_id = ?1 ORDER BY seq",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    let mut steps = Vec::new();
+    for row in rows {
+        let detail: String = row.get(7);
+        steps.push(SessionStep {
+            session_id: row.get(0),
+            seq: row.get(1),
+            title: row.get(2),
+            status: row.get(3),
+            started_at: row.get(4),
+            finished_at: row.get(5),
+            attempt: row.get(6),
+            fd_detail: serde_json::from_str(&detail).map_err(crate::api::internal_error)?,
+        });
+    }
+    Ok(steps)
 }
 
 pub(crate) async fn list_events(

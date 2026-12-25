@@ -127,6 +127,16 @@ pub async fn report_events(
     Ok(Json(state.report_events(request, &fingerprint).await?))
 }
 
+pub async fn report_plan(
+    State(state): State<RuntimeState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Result<Json<OkResponse>, AppError> {
+    let (fingerprint, request) = verified_body(&headers, &uri, &body)?;
+    Ok(Json(state.report_plan(request, &fingerprint).await?))
+}
+
 pub async fn report_sessions(
     State(state): State<RuntimeState>,
     headers: HeaderMap,
@@ -244,6 +254,13 @@ pub async fn session_events(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<Vec<crate::events::SessionEvent>>, AppError> {
     Ok(Json(state.session_events(&id).await?))
+}
+
+pub async fn session_steps(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Vec<crate::events::SessionStep>>, AppError> {
+    Ok(Json(state.session_steps(&id).await?))
 }
 
 pub async fn session_options(
