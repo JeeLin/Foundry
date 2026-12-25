@@ -32,12 +32,12 @@ function addBinNow() {
 
 <template>
   <div class="view-inner" data-test="view-nodes">
-    <div class="page-head"><h1>节点</h1><span class="sub">接入只绑一个环境；节点自己报能跑的 agent 和标签</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="registry-refresh" @click="refreshRegistryAction">刷新 Registry</button><button type="button" class="btn btn-sm" data-test="nodes-scan" @click="scanRegistry">重新扫描</button><button type="button" class="btn btn-sm" @click="show('environments')">环境页</button></div>
+    <div class="page-head"><h1>节点</h1><span class="sub">接入只绑一个环境；节点自己报能跑的 agent 和机器标签</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="registry-refresh" @click="refreshRegistryAction">刷新 Registry</button><button type="button" class="btn btn-sm" data-test="nodes-scan" @click="scanRegistry">重新扫描</button><button type="button" class="btn btn-sm" @click="show('environments')">环境页</button></div>
     <div class="pad">
       <div class="panel">
         <div class="panel-head"><h2>已接入</h2></div>
         <table class="tbl">
-          <thead><tr><th>节点</th><th>环境</th><th>状态</th><th>能跑</th><th>标签</th><th>当前执行</th></tr></thead><tbody>
+          <thead><tr><th>节点</th><th>环境</th><th>状态</th><th>能跑</th><th>机器标签</th><th>当前执行</th></tr></thead><tbody>
             <tr v-for="node in runtimeNodes" :key="node.name" data-test="node-row"><td>{{ node.name }}</td><td>{{ node.environment }}</td><td>{{ node.status }}</td><td><span data-test="node-ready-agents">{{ readyAgents(node).join(' · ') || '—' }}</span><span v-if="unavailableSummary(node)" class="hint" data-test="node-unavailable-summary">（{{ unavailableSummary(node) }}）</span></td><td>{{ node.tags.join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td></tr>
             <tr v-if="!runtimeNodes.length"><td colspan="6">暂无接入节点；在环境页生成准入令牌后启动 fdnode</td></tr>
           </tbody>

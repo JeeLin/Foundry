@@ -18,10 +18,13 @@ import SkillsView from './views/SkillsView.vue'
 import SettingsView from './views/SettingsView.vue'
 import AuditView from './views/AuditView.vue'
 import SessionsView from './views/SessionsView.vue'
+import ProjectsView from './views/ProjectsView.vue'
+import ProjectView from './views/ProjectView.vue'
+import GitPlatformsView from './views/GitPlatformsView.vue'
 
 export default defineComponent({
   name: 'App',
-  components: { AuthScenes, RailNav, CommandOverlay, AppDialogs, RailMenuToast, ChatView, ConversationView, InboxView, EnvironmentsView, ResourcesView, WorkbenchView, NodesView, ProvidersView, SkillsView, SettingsView, AuditView, SessionsView },
+  components: { AuthScenes, RailNav, CommandOverlay, AppDialogs, RailMenuToast, ChatView, ConversationView, InboxView, ProjectsView, ProjectView, GitPlatformsView, EnvironmentsView, ResourcesView, WorkbenchView, NodesView, ProvidersView, SkillsView, SettingsView, AuditView, SessionsView },
   setup: useAppState,
 })
 </script>
@@ -39,13 +42,17 @@ export default defineComponent({
             <button v-for="item in objectNav" :key="item.scene" type="button" class="topbar-item" :class="{ 'is-active': view === item.scene }" :data-scene="item.scene" :data-test="`rail-${item.scene}`" @click="show(item.scene)"><span class="ico">{{ item.ico }}</span>{{ item.label }}</button>
           </nav>
           <span class="sp"></span>
-          <button type="button" class="rail-search topbar-search" data-test="open-command-rail" @click="openCommand()"><span class="ico">⌕</span><span>搜索会话 / 标签 / 节点</span><kbd>⌘K</kbd></button>
+          <button type="button" class="topbar-item topbar-inbox-mobile" data-test="topbar-inbox" @click="show('inbox')">收件箱<span v-if="inboxCount" class="badge">{{ inboxCount }}</span></button>
+          <button type="button" class="rail-search topbar-search" data-test="open-command-rail" @click="openCommand()"><span class="ico">⌕</span><span class="topbar-search-text">搜索会话 / 项目 / 节点</span><kbd>⌘K</kbd></button>
           <button type="button" class="topbar-item" :class="{ 'is-active': view === 'audit' }" data-scene="audit" data-test="rail-audit" @click="show('audit')">审计日志</button>
           <button type="button" class="topbar-item" :class="{ 'is-active': view === 'settings' }" data-scene="settings" data-test="rail-settings" @click="show('settings')">设置</button>
         </header>
         <ChatView v-if="view === 'chat'" />
         <ConversationView v-else-if="view === 'conversation'" />
         <InboxView v-else-if="view === 'inbox'" />
+        <ProjectsView v-else-if="view === 'projects'" />
+        <ProjectView v-else-if="view === 'project'" />
+        <GitPlatformsView v-else-if="view === 'git-platforms'" />
         <EnvironmentsView v-else-if="view === 'environments'" />
         <ResourcesView v-else-if="view === 'resources'" />
         <WorkbenchView v-else-if="view === 'workbench'" />

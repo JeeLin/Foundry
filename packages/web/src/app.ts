@@ -45,6 +45,17 @@ import {
   listProviders,
   listSkills,
   listProjects,
+  listGitPlatforms,
+  createProject,
+  updateProject,
+  archiveProject,
+  restoreProject,
+  createGitPlatform,
+  updateGitPlatform,
+  deleteGitPlatform,
+  type GitPlatform,
+  type GitPlatformInput,
+  type ProjectInput,
   loadRuntimeData,
   logout as apiLogout,
   postAuth,
@@ -92,9 +103,10 @@ export function useAppState() {
   const objectNav: { scene: ViewName; label: string; ico: string }[] = [
     { scene: 'environments', label: '环境', ico: 'E' },
     { scene: 'nodes', label: '节点', ico: 'N' },
+    { scene: 'resources', label: '资源 / MCP', ico: 'R' },
     { scene: 'providers', label: '模型提供商', ico: 'M' },
     { scene: 'skills', label: '技能', ico: 'S' },
-    { scene: 'resources', label: '资源 / MCP', ico: 'R' },
+    { scene: 'git-platforms', label: 'Git 平台', ico: 'G' },
   ]
   const commandOpen = ref(false)
   const commandText = ref('')
@@ -122,6 +134,13 @@ export function useAppState() {
   const sessionOptions = ref<SessionOptions | null>(null)
 
   const projects = ref<Project[]>([])
+  const gitPlatforms = ref<GitPlatform[]>([])
+  const activeProjectId = ref('')
+  const projectFormOpen = ref(false)
+  const editingProjectId = ref('')
+  const archiveProjectTarget = ref<Project | null>(null)
+  const showArchivedProjects = ref(false)
+  const railSessionProjectFilter = ref('all')
   const providers = ref<Provider[]>([])
   const skills = ref<Skill[]>([])
   const preferences = ref<Preference[]>([])
@@ -232,18 +251,20 @@ export function useAppState() {
   }
 
   async function loadObjects(): Promise<void> {
-    const [projectRows, providerRows, skillRows, prefRows, ruleRows] = await Promise.all([
+    const [projectRows, providerRows, skillRows, prefRows, ruleRows, platformRows] = await Promise.all([
       listProjects(),
       listProviders(),
       listSkills(),
       listPreferences(),
       listApprovalRules(),
+      listGitPlatforms(),
     ])
     projects.value = projectRows
     providers.value = providerRows
     skills.value = skillRows
     preferences.value = prefRows
     approvalRules.value = ruleRows
+    gitPlatforms.value = platformRows
   }
 
   async function refreshObjectOptions(): Promise<void> {
@@ -352,6 +373,7 @@ export function useAppState() {
     commandOpen.value = false
     openSel.value = null
     if (value === 'inbox') void refreshSessions()
+    if (value === 'projects' || value === 'project') void refreshSessions()
     if (value === 'sessions') void refreshImportableSessions()
     if (value === 'chat') void callApi(() => refreshOptions())
   }
@@ -855,10 +877,11 @@ export function useAppState() {
   const inboxFailed = computed(() => sessions.value.filter((s) => s.status === SESSION_FAILED && matchesProjectFilter(s, inboxProjectFilter.value)))
   const inboxCount = computed(() => inboxPending.value.length + inboxReview.value.length + inboxFailed.value.length)
   const filteredSessions = computed(() => sessions.value.filter((s) => matchesProjectFilter(s, sessionsProjectFilter.value)))
+  const railSessions = computed(() => sessions.value.filter((s) => matchesProjectFilter(s, railSessionProjectFilter.value)))
 
 
   const commandItems = computed(() => {
-    const pageCommands = (Object.keys(pageRoutes) as ViewName[]).filter((name) => name !== 'conversation' && name !== 'workbench').map((name) => ({ key: `page-${name}`, label: `页面：${pageRoutes[name]}`, run: () => show(name) }))
+    const pageCommands = (Object.keys(pageRoutes) as ViewName[]).filter((name) => name !== 'conversation' && name !== 'workbench' && name !== 'project').map((name) => ({ key: `page-${name}`, label: `页面：${pageRoutes[name]}`, run: () => show(name) }))
     const sessionCommands = sessions.value.map((s) => ({ key: `session-${s.id}`, label: `会话：${s.title}`, run: () => void openSession(s) }))
     const keyword = commandText.value.trim().toLowerCase()
     const all = [...pageCommands, ...sessionCommands]
@@ -935,7 +958,7 @@ export function useAppState() {
   async function markAllRead(): Promise<void> {
     if (await callApi(() => readAllNotifications()) !== API_FAILED) {
       runtimeNotifications.value = runtimeNotifications.value.map((n) => ({ ...n, read: true }))
-      toast('全部通知已标为已读')
+      toast('全部通知已标为已读（会话状态不变）')
     }
   }
 
@@ -945,6 +968,74 @@ export function useAppState() {
       settings.value = updated
       toast(`默认环境：${name || '未设置'}`)
     }
+  }
+
+  function openProject(id: string): void {
+    activeProjectId.value = id
+    show('project')
+  }
+
+  function openProjectForm(id = ''): void {
+    editingProjectId.value = id
+    projectFormOpen.value = true
+    show('projects')
+  }
+
+  function closeProjectForm(): void {
+    projectFormOpen.value = false
+    editingProjectId.value = ''
+  }
+
+  async function saveProjectAction(id: string, input: ProjectInput): Promise<string | null> {
+    try {
+      await (id ? updateProject(id, input) : createProject(input))
+    } catch (error) {
+      if (isUnauthorized(error)) {
+        renewOpen.value = true
+        return '登录已过期，请续期'
+      }
+      return errorMessage(error, '请稍后重试')
+    }
+    await callApi(refreshObjectOptions)
+    await callApi(refreshSessions)
+    toast(id ? '项目已保存' : '项目已创建')
+    return null
+  }
+
+  function askArchiveProject(project: Project): void {
+    archiveProjectTarget.value = project
+  }
+
+  async function confirmArchiveProject(): Promise<void> {
+    const target = archiveProjectTarget.value
+    if (!target) return
+    if (await callApi(() => archiveProject(target.id, true)) === API_FAILED) return
+    archiveProjectTarget.value = null
+    if (editingProjectId.value === target.id) closeProjectForm()
+    if (activeProjectId.value === target.id) activeProjectId.value = ''
+    await callApi(refreshObjectOptions)
+    await callApi(refreshSessions)
+    toast('项目已归档')
+  }
+
+  async function restoreProjectAction(id: string): Promise<void> {
+    if (await callApi(() => restoreProject(id)) === API_FAILED) return
+    await callApi(refreshObjectOptions)
+    await callApi(refreshSessions)
+    toast('项目已恢复')
+  }
+
+  async function saveGitPlatformAction(input: GitPlatformInput, id = ''): Promise<boolean> {
+    if (await callApi(() => (id ? updateGitPlatform(id, input) : createGitPlatform(input))) === API_FAILED) return false
+    await callApi(refreshObjectOptions)
+    toast(id ? 'Git 平台已保存' : 'Git 平台已创建')
+    return true
+  }
+
+  async function deleteGitPlatformAction(id: string): Promise<void> {
+    if (await callApi(() => deleteGitPlatform(id)) === API_FAILED) return
+    await callApi(refreshObjectOptions)
+    toast('Git 平台已删除')
   }
 
   async function saveProviderAction(form: { name: string; endpoint: string; default_model: string; models: string[]; credential?: string }, previous?: string): Promise<boolean> {
@@ -1098,6 +1189,23 @@ export function useAppState() {
     settings,
     sessionOptions,
     projects,
+    gitPlatforms,
+    activeProjectId,
+    projectFormOpen,
+    editingProjectId,
+    archiveProjectTarget,
+    showArchivedProjects,
+    railSessionProjectFilter,
+    railSessions,
+    openProject,
+    openProjectForm,
+    closeProjectForm,
+    saveProjectAction,
+    askArchiveProject,
+    confirmArchiveProject,
+    restoreProjectAction,
+    saveGitPlatformAction,
+    deleteGitPlatformAction,
     providers,
     skills,
     preferences,

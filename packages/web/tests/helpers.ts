@@ -20,6 +20,7 @@ import type {
   SessionStep,
   Skill,
   Project,
+  GitPlatform,
 } from '../src/api'
 
 export function json(body: unknown, status = 200): Response {
@@ -33,6 +34,7 @@ export type HubStore = {
   sessions: ChatSession[]
   importable: ImportableSession[]
   projects: Project[]
+  gitPlatforms: GitPlatform[]
   providers: Provider[]
   skills: Skill[]
   preferences: Preference[]
@@ -98,6 +100,10 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     sessions: [],
     importable: [],
     projects: [{ id: 'p1', name: 'Foundry', environments: ['work'], git_platform_id: '', git_repo: '', base_branch: 'main', defaults: { agent: '', provider: '', model: '', skills: '技能 3 项' }, merge_strategy: 'pr_manual', archived: false }],
+    gitPlatforms: [
+      { id: 'g1', name: 'GitHub', kind: 'github', base_url: 'https://api.github.com', clone_protocol: 'https', credential_hint: 'ghp_…a91f' },
+      { id: 'g2', name: '自建 GitLab', kind: 'gitlab', base_url: 'https://gitlab.example.com', clone_protocol: 'ssh', credential_hint: 'glpat-…7c20' },
+    ],
     providers: [{ name: 'Anthropic', endpoint: 'https://api.anthropic.com', default_model: 'claude-sonnet-4.5', models: ['claude-sonnet-4.5', 'claude-opus-4'], credential_hint: 'sk-…', has_credential: true }],
     skills: [{ name: 'rust-review', body: '审 Rust' }],
     preferences: [{ id: 1, tag: 'bun', text: '用 bun 不用 npm' }],
@@ -206,7 +212,10 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         ...store.optionsOverride,
       })
     }
-    if (path === '/api/sessions' && method === 'GET') return json(store.sessions)
+    if (path === '/api/sessions' && method === 'GET') {
+      const archived = new Set(store.projects.filter((project) => project.archived).map((project) => project.id))
+      return json(store.sessions.filter((session) => !session.project_id || !archived.has(session.project_id)))
+    }
     if (path === '/api/sessions/importable' && method === 'GET') return json(store.importable)
     if (path === '/api/sessions/import' && method === 'POST') {
       const item = store.importable.find((row) => row.id === body.session_id && row.node === body.node)
@@ -280,6 +289,14 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       return json({ session: created, event })
     }
     if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'sync-branch' && method === 'POST') {
+      const found = store.sessions.find((row) => row.id === parts[2])
+      return found ? json(found) : json({ error: '会话不存在' }, 400)
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'merge' && method === 'POST') {
+      const found = store.sessions.find((row) => row.id === parts[2])
+      return found ? json(found) : json({ error: '会话不存在' }, 400)
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'cleanup-worktree' && method === 'POST') {
       const found = store.sessions.find((row) => row.id === parts[2])
       return found ? json(found) : json({ error: '会话不存在' }, 400)
     }
@@ -389,6 +406,38 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       if (!found) return json({ error: '会话不存在' }, 400)
       found.status = '已完成'
       return json(found)
+    }
+
+    if (path === '/api/git-platforms' && method === 'GET') return json(store.gitPlatforms)
+    if (path === '/api/git-platforms' && method === 'POST') {
+      const row: GitPlatform = {
+        id: `g${store.gitPlatforms.length + 1}`,
+        name: String(body.name ?? ''),
+        kind: String(body.kind ?? 'github'),
+        base_url: String(body.base_url ?? ''),
+        clone_protocol: String(body.clone_protocol ?? 'https'),
+        credential_hint: body.credential ? 'tok-…masked' : '',
+      }
+      store.gitPlatforms = [...store.gitPlatforms, row]
+      return json(row)
+    }
+    if (parts[1] === 'git-platforms' && parts.length === 3 && method === 'PUT') {
+      const prev = store.gitPlatforms.find((row) => row.id === parts[2])
+      if (!prev) return json({ error: 'Git 平台不存在' }, 400)
+      const updated: GitPlatform = {
+        ...prev,
+        name: String(body.name ?? prev.name),
+        kind: String(body.kind ?? prev.kind),
+        base_url: String(body.base_url ?? prev.base_url),
+        clone_protocol: String(body.clone_protocol ?? prev.clone_protocol),
+        credential_hint: body.credential ? 'tok-…masked' : prev.credential_hint,
+      }
+      store.gitPlatforms = store.gitPlatforms.map((row) => (row.id === prev.id ? updated : row))
+      return json(updated)
+    }
+    if (parts[1] === 'git-platforms' && parts.length === 3 && method === 'DELETE') {
+      store.gitPlatforms = store.gitPlatforms.filter((row) => row.id !== parts[2])
+      return json({ ok: true })
     }
 
     if (path === '/api/providers' && method === 'GET') return json(store.providers)

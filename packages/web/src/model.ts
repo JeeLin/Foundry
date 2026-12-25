@@ -19,6 +19,9 @@ export type ViewName =
   | 'chat'
   | 'conversation'
   | 'inbox'
+  | 'projects'
+  | 'project'
+  | 'git-platforms'
   | 'environments'
   | 'resources'
   | 'workbench'
@@ -33,6 +36,9 @@ export const pageRoutes: Record<ViewName, string> = {
   chat: '新对话',
   conversation: '会话详情',
   inbox: '收件箱',
+  projects: '项目',
+  project: '项目看板',
+  'git-platforms': 'Git 平台',
   environments: '环境',
   resources: '资源 / MCP',
   workbench: '资源工作台',
@@ -73,6 +79,8 @@ export function routeForCommand(command: string): ViewName | null {
   const map: Record<string, ViewName> = {
     'g c': 'chat',
     'g i': 'inbox',
+    'g p': 'projects',
+    'g t': 'git-platforms',
     'g e': 'environments',
     'g n': 'nodes',
   }

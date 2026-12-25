@@ -16,7 +16,7 @@ const { commandOpen, commandText, commandItems, shortcutsOpen } = injectApp()
   </div>
   <div v-if="shortcutsOpen" class="cmd-scrim" data-test="shortcuts-scrim">
     <section class="cmd-dialog" role="dialog" aria-label="快捷键">
-      <p class="cmd-item">g c 新对话 · g i 收件箱 · g e 环境 · g n 节点 · g t 标签</p>
+      <p class="cmd-item">g c 新对话 · g i 收件箱 · g p 项目 · g e 环境 · g n 节点 · g t Git 平台</p>
     </section>
   </div>
 </template>

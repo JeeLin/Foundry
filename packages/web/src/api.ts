@@ -127,6 +127,8 @@ export type Project = {
   running_count?: number
   pending_count?: number
 }
+export type GitPlatform = { id: string; name: string; kind: string; base_url: string; clone_protocol: string; credential_hint: string }
+export type GitPlatformInput = { name: string; kind: string; base_url: string; credential?: string; clone_protocol: string }
 export type ProjectInput = {
   name: string
   environments: string[]
@@ -386,6 +388,22 @@ export function cleanupWorktree(id: string, confirmForce: boolean): Promise<Chat
 
 export function completeSession(id: string): Promise<ChatSession> {
   return jsonBody('POST', `/api/sessions/${segment(id)}/complete`, {}) as Promise<ChatSession>
+}
+
+export function listGitPlatforms(): Promise<GitPlatform[]> {
+  return request<GitPlatform[]>('/api/git-platforms')
+}
+
+export function createGitPlatform(input: GitPlatformInput): Promise<GitPlatform> {
+  return jsonBody('POST', '/api/git-platforms', input)
+}
+
+export function updateGitPlatform(id: string, input: GitPlatformInput): Promise<GitPlatform> {
+  return jsonBody('PUT', `/api/git-platforms/${segment(id)}`, input)
+}
+
+export function deleteGitPlatform(id: string): Promise<unknown> {
+  return jsonBody('DELETE', `/api/git-platforms/${segment(id)}`)
 }
 
 export function listProviders(): Promise<Provider[]> {

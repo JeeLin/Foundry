@@ -120,7 +120,7 @@ describe('conversation detail', () => {
   it('handles permission actions, dock tabs and follow-up prompts', async () => {
     const store = makeStore({
       sessions: [sessionFixture({ status: '等你决定', project_id: '' })],
-      steps: { s1: [step(1, '等待批准', 'in_progress')] },
+      steps: { s1: [step(1, '等待批准', 'in_progress'), step(2, '待处理', 'pending')] },
       events: { s1: [ev(1, 'tool', '', { tool_name: '', tool_detail: 'in_progress' })] },
       permissions: {
         s1: { request_id: 'req-1', session_id: 's1', title: '运行 cargo test', tool_name: 'bash', options: ['allow_once', 'reject_once'], status: '待批准', decision: '', auto: false },

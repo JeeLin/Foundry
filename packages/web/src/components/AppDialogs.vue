@@ -3,7 +3,7 @@ import AppDialog from './AppDialog.vue'
 import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 
-const { renewOpen, renewPassword, passwordVisible, renewSession } = injectApp()
+const { renewOpen, renewPassword, passwordVisible, renewSession, archiveProjectTarget, confirmArchiveProject } = injectApp()
 </script>
 
 <template>
@@ -12,6 +12,13 @@ const { renewOpen, renewPassword, passwordVisible, renewSession } = injectApp()
     <template #actions>
       <button type="button" class="btn" data-test="renew-cancel" @click="renewOpen = false">取消</button>
       <button type="button" class="btn btn-primary" data-test="renew-submit" @click="renewSession">续期</button>
+    </template>
+  </AppDialog>
+  <AppDialog :open="!!archiveProjectTarget" title="归档项目" kind="warning" test="project-archive-confirm" @close="archiveProjectTarget = null">
+    <p class="dialog-note" data-test="project-archive-note">{{ archiveProjectTarget && archiveProjectTarget.running_count ? `该项目有 ${archiveProjectTarget.running_count} 个会话正在执行，归档不会中断执行。确认归档？` : '归档后项目及其会话会从列表、左栏与收件箱隐藏，可随时恢复。确认归档？' }}</p>
+    <template #actions>
+      <button type="button" class="btn" data-test="project-archive-cancel" @click="archiveProjectTarget = null">取消</button>
+      <button type="button" class="btn btn-primary" data-test="project-archive-submit" @click="confirmArchiveProject">确认归档</button>
     </template>
   </AppDialog>
 </template>

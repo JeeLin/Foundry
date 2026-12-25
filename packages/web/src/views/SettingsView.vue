@@ -21,7 +21,7 @@ async function addPref() {
     <div class="pad">
       <div class="panel">
         <h2>默认环境</h2>
-        <p class="desc">不贴标签的新会话落在这里。只有一个环境时无需设置。</p>
+        <p class="desc">没有项目的新会话落在这里。只有一个环境时无需设置。</p>
         <select class="inline-input" data-test="default-env-select" :value="settings.default_environment" @change="setDefaultEnvironment(($event.target as HTMLSelectElement).value)">
           <option value="">未设置</option>
           <option v-for="env in environments" :key="env.name" :value="env.name">{{ env.name }}</option>

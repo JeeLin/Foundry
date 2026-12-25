@@ -165,7 +165,7 @@ describe('chat landing and rail', () => {
     wrapper.unmount()
   })
 
-  it('places search at the topbar right and new chat/inbox at the rail bottom', async () => {
+  it('places search at the topbar right and new chat/inbox at the rail top', async () => {
     installHub({ store: makeStore() })
     const wrapper = await mountApp()
 
@@ -173,9 +173,9 @@ describe('chat landing and rail', () => {
     expect(topbar.find('[data-test="open-command-rail"]').exists()).toBe(true)
     const rail = wrapper.get('aside.rail')
     expect(rail.find('[data-test="open-command-rail"]').exists()).toBe(false)
-    const foot = rail.get('.rail-foot')
-    expect(foot.find('[data-test="rail-new-chat"]').exists()).toBe(true)
-    expect(foot.find('[data-test="rail-inbox"]').exists()).toBe(true)
+    const nav = rail.get('.rail-nav')
+    expect(nav.find('[data-test="rail-new-chat"]').exists()).toBe(true)
+    expect(nav.find('[data-test="rail-inbox"]').exists()).toBe(true)
 
     await clickTest(wrapper, '[data-test="open-command-rail"]')
     expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(true)
