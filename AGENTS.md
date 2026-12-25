@@ -4,7 +4,7 @@
 
 ## 当前状态（先认清，别按旧仓库续写）
 
-- 产品名 **Foundry**：个人自托管项目平台；agent 只是执行细节。
+- 产品名 **Foundry**：个人自托管的 agent 调度台；主轴是**对话**，节点、资源 / MCP 与批准规则属于环境，项目不再是产品概念。
 - 已按新定位实现 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`）；旧定位的项目 / 看板 / 任务抽屉 / 工作区多 pane / 环境配置同步已下线。
 - 设计产物：`docs/design-prototype-v2/`（v2 可点击原型、E2E 参考、截图、`shot.sh`）、`docs/CONFIRMATIONS.md`、`docs/PRODUCT.md`、`docs/DEVELOPMENT.md`、`README.md`、`AGENTS.md`。
 - 旧 `develop`、`agent/*` 分支与远端分支只作参考；旧文档、约束编号、目录结构、代码一律不继承。

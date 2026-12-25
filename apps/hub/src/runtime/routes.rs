@@ -45,7 +45,8 @@ fn verified_node(
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, AppError> {
-    serde_json::from_slice(body).map_err(|_| AppError::BadRequest("invalid request body"))
+    serde_json::from_slice(body)
+        .map_err(|_| AppError::InvalidRequest("invalid request body".to_string()))
 }
 
 /// Verifies the node signature over the raw body and parses it. Every POST
@@ -205,14 +206,23 @@ pub async fn add_manual_bin(
     Ok(Json(state.add_manual_bin(request.bin).await?))
 }
 
-pub async fn manual_bins(State(state): State<RuntimeState>) -> Result<Json<Vec<String>>, AppError> {
-    Ok(Json(state.manual_bins().await?))
-}
-
 pub async fn sessions(
     State(state): State<RuntimeState>,
 ) -> Result<Json<Vec<crate::events::ChatSession>>, AppError> {
     Ok(Json(state.sessions().await?))
+}
+
+pub async fn importable_sessions(
+    State(state): State<RuntimeState>,
+) -> Result<Json<Vec<ImportableSession>>, AppError> {
+    Ok(Json(state.importable_sessions().await?))
+}
+
+pub async fn import_session(
+    State(state): State<RuntimeState>,
+    Json(request): Json<ImportSessionRequest>,
+) -> Result<Json<crate::events::ChatSession>, AppError> {
+    Ok(Json(state.import_session(request).await?))
 }
 
 pub async fn create_session(
@@ -317,7 +327,7 @@ pub async fn grant_session_resource(
 ) -> Result<Json<crate::environments::Resource>, AppError> {
     let session = crate::events::get_session(state.pool(), &session_id)
         .await?
-        .ok_or_else(|| AppError::InvalidRequest(format!("会话 {session_id} 不存在")))?;
+        .ok_or_else(|| AppError::InvalidRequest("会话不存在".to_string()))?;
     let environments = crate::environments::EnvironmentState::from_pool(state.pool().clone());
     Ok(Json(
         environments

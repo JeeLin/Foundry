@@ -181,12 +181,16 @@ fn build_app(
         .route("/api/registry/refresh", post(runtime::refresh_registry))
         .route("/api/registry/scan", post(runtime::request_scan))
         .route("/api/registry/bin", post(runtime::add_manual_bin))
-        .route("/api/registry/bins", get(runtime::manual_bins))
         .route(
             "/api/sessions",
             get(runtime::sessions).post(runtime::create_session),
         )
         .route("/api/sessions/resume", post(runtime::resume_session))
+        .route(
+            "/api/sessions/importable",
+            get(runtime::importable_sessions),
+        )
+        .route("/api/sessions/import", post(runtime::import_session))
         .route("/api/session-options", get(runtime::session_options))
         .route("/api/sessions/:id/events", get(runtime::session_events))
         .route(
@@ -205,7 +209,6 @@ fn build_app(
         .route("/api/notifications", get(runtime::notifications))
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))
-        .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(runtime.clone());
     let object_router = Router::new()
         .route(
@@ -252,7 +255,6 @@ fn build_app(
             "/api/settings",
             get(objects::get_settings).put(objects::update_settings),
         )
-        .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(objects);
     let environment_router = Router::new()
         .route(
@@ -276,14 +278,16 @@ fn build_app(
             "/api/environments/:name/resources/:id/access",
             get(environments::resource_access),
         )
-        .layer(from_fn_with_state(state.clone(), AppState::require_login))
         .with_state(environments);
-    Router::new()
-        .merge(auth_router)
-        .merge(node_router)
+    let web_router = Router::new()
         .merge(runtime_router)
         .merge(object_router)
         .merge(environment_router)
+        .layer(from_fn_with_state(state.clone(), AppState::require_login));
+    Router::new()
+        .merge(auth_router)
+        .merge(node_router)
+        .merge(web_router)
         .route("/health", get(health))
         .route("/", get(static_asset))
         .fallback(static_asset)
@@ -322,6 +326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "hub listening");
+    let runtime = runtime.with_cipher(objects.cipher());
     axum::serve(listener, build_app(state, runtime, environments, objects)).await?;
     Ok(())
 }
@@ -773,7 +778,7 @@ mod tests {
         );
         let app = build_app(
             state,
-            RuntimeState::from_pool(pool.clone()),
+            RuntimeState::from_pool(pool.clone()).with_cipher(objects.cipher()),
             environments::EnvironmentState::from_pool(pool),
             objects,
         );
@@ -940,11 +945,11 @@ mod tests {
         let command_id = heartbeat["commands"][0]["id"].as_i64().unwrap();
         let results = serde_json::json!({
             "node_name": "devbox",
-            "results": [{ "id": command_id, "ok": true, "detail": "started" }],
+            "results": [{ "id": command_id, "ok": true, "detail": "started", "fd_agent_session_id": "agent-s1" }],
         })
         .to_string();
         let (status, body) = signed_post(&app, "/api/nodes/commands", &key, &results).await;
-        assert_eq!(status, 200);
+        assert_eq!(status, 200, "{body}");
         assert_eq!(body["ok"], true);
     }
 
@@ -1255,7 +1260,7 @@ mod object_route_tests {
         );
         let app = build_app(
             state,
-            RuntimeState::from_pool(pool.clone()),
+            RuntimeState::from_pool(pool.clone()).with_cipher(objects.cipher()),
             environments::EnvironmentState::from_pool(pool),
             objects,
         );

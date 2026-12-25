@@ -51,6 +51,14 @@ const {
               <div class="note">标签名全局唯一；贴多个用逗号分隔取交集</div>
             </div>
           </div>
+          <div v-if="sessionOptions && sessionOptions.environments.length > 1" class="sel" :class="{ open: openSel === 'environment' }" data-sel="environment">
+            <button type="button" data-test="sel-environment-btn" @click.stop="toggleSel('environment')"><span class="k">落点</span><b>{{ sel.environment || '自动' }}</b>▾</button>
+            <div class="menu" data-options="environment">
+              <button type="button" :class="{ on: !sel.environment }" data-test="opt-environment-auto" @click.stop="pick('environment', '')">自动（按标签）</button>
+              <button v-for="env in sessionOptions?.environments" :key="env" type="button" :class="{ on: sel.environment === env }" :data-test="`opt-environment-${env}`" @click.stop="pick('environment', env)">{{ env }}</button>
+              <div class="note">标签对应多个环境时，在这里选择会话落点</div>
+            </div>
+          </div>
           <div class="sel" :class="{ open: openSel === 'node' }" data-sel="node">
             <button type="button" data-test="sel-node-btn" @click.stop="toggleSel('node')"><span class="k">节点</span><b>{{ sel.node || '自动' }}</b>▾</button>
             <div class="menu" data-options="node">

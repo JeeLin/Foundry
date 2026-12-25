@@ -13,6 +13,7 @@ path = "src/main.rs"
 acp.workspace = true
 hex.workspace = true
 identity.workspace = true
+libc.workspace = true
 logging.workspace = true
 protocol.workspace = true
 reqwest.workspace = true
@@ -28,5 +29,3 @@ tracing.workspace = true
 [lints.cargo]
 unused_dependencies = "allow"
 
-[dev-dependencies]
-libc.workspace = true

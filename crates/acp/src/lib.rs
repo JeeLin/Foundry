@@ -18,6 +18,15 @@ pub struct RegistryEntry {
     pub distribution: String,
     #[serde(rename = "authMethods")]
     pub auth_methods: Vec<String>,
+    /// Executable name projected from the current platform's registry
+    /// `binary` entry. Empty when the registry only offers an installer
+    /// command (npx/uvx) that we deliberately never run.
+    #[serde(default)]
+    pub fd_bin: String,
+    /// Arguments the registry associates with `fd_bin` (for example
+    /// `opencode` needs `acp`).
+    #[serde(default)]
+    pub fd_args: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -37,11 +46,17 @@ struct RawRegistryEntry {
     distribution: serde_json::Value,
     #[serde(default, rename = "authMethods")]
     auth_methods: Option<serde_json::Value>,
+    #[serde(default)]
+    fd_bin: String,
+    #[serde(default)]
+    fd_args: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for RegistryEntry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawRegistryEntry::deserialize(deserializer)?;
+        let (distribution, binary, args) =
+            project_distribution(&raw.distribution).map_err(serde::de::Error::custom)?;
         Ok(RegistryEntry {
             id: raw.id,
             name: raw.name,
@@ -50,9 +65,18 @@ impl<'de> Deserialize<'de> for RegistryEntry {
             repository: raw.repository,
             license: raw.license,
             icon: raw.icon,
-            distribution: project_distribution(&raw.distribution)
-                .map_err(serde::de::Error::custom)?,
+            distribution,
             auth_methods: project_auth_methods(raw.auth_methods.as_ref()),
+            fd_bin: if raw.fd_bin.is_empty() {
+                binary
+            } else {
+                raw.fd_bin
+            },
+            fd_args: if raw.fd_args.is_empty() {
+                args
+            } else {
+                raw.fd_args
+            },
         })
     }
 }
@@ -63,24 +87,82 @@ impl<'de> Deserialize<'de> for RegistryEntry {
 /// and package it describes, preferring `binary`, then `npx`, then `uvx`:
 /// `binary`, `npx @scope/package`, `uvx package`. Nothing here installs or
 /// upgrades anything; the string is metadata for display and discovery.
-pub fn project_distribution(value: &serde_json::Value) -> Result<String, String> {
+pub fn project_distribution(
+    value: &serde_json::Value,
+) -> Result<(String, String, Vec<String>), String> {
     match value {
-        serde_json::Value::String(text) => Ok(text.clone()),
+        serde_json::Value::String(text) => Ok((text.clone(), String::new(), Vec::new())),
         serde_json::Value::Object(map) => {
             for kind in ["binary", "npx", "uvx"] {
                 if let Some(inner) = map.get(kind) {
                     let package = inner.get("package").and_then(serde_json::Value::as_str);
-                    return Ok(match (kind, package) {
+                    let distribution = match (kind, package) {
                         ("binary", _) => "binary".to_string(),
                         (_, Some(package)) => format!("{kind} {package}"),
                         (_, None) => kind.to_string(),
-                    });
+                    };
+                    let (binary, args) = if kind == "binary" {
+                        project_binary_launch(inner)
+                    } else {
+                        (String::new(), Vec::new())
+                    };
+                    return Ok((distribution, binary, args));
                 }
             }
             Err("distribution 对象里没有 binary / npx / uvx".to_string())
         }
         _ => Err("distribution 必须是字符串或 binary / npx / uvx 对象".to_string()),
     }
+}
+
+fn project_binary_launch(inner: &serde_json::Value) -> (String, Vec<String>) {
+    let Some(platforms) = inner.as_object() else {
+        return (String::new(), Vec::new());
+    };
+    let preferred = current_platform_keys();
+    let selected = preferred
+        .iter()
+        .find_map(|key| platforms.get(key))
+        .or_else(|| platforms.values().next());
+    let Some(selected) = selected else {
+        return (String::new(), Vec::new());
+    };
+    let binary = selected
+        .get("cmd")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|cmd| std::path::Path::new(cmd).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let args = selected
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (binary, args)
+}
+
+fn current_platform_keys() -> Vec<String> {
+    platform_keys(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn platform_keys(raw_os: &str, arch: &str) -> Vec<String> {
+    let os = match raw_os {
+        "macos" => "darwin",
+        "windows" => "windows",
+        other => other,
+    };
+    vec![
+        format!("{os}-{arch}"),
+        format!("{os}-{arch}-musl"),
+        format!("{os}-{}", if arch == "aarch64" { "arm64" } else { "x64" }),
+    ]
 }
 
 fn project_auth_methods(value: Option<&serde_json::Value>) -> Vec<String> {
@@ -185,9 +267,7 @@ pub fn project_update(update: &serde_json::Value) -> Option<AcpEvent> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
     {
-        "agent_message_chunk" | "agent_thought_chunk" => {
-            Some(line("agent", text_of(update), String::new(), String::new()))
-        }
+        "agent_message_chunk" => Some(line("agent", text_of(update), String::new(), String::new())),
         "tool_call" | "tool_call_update" => {
             let title = text_field("title");
             let name = if title.is_empty() {
@@ -216,6 +296,19 @@ mod tests {
         let entry: RegistryEntry = serde_json::from_str(json).unwrap();
         assert_eq!(entry.id, "amp");
         assert!(entry.auth_methods.is_empty());
+        assert!(entry.fd_bin.is_empty());
+        assert!(entry.fd_args.is_empty());
+    }
+
+    #[test]
+    fn registry_entry_keeps_explicit_fd_overrides() {
+        let json = r#"{
+            "id":"custom","name":"Custom","version":"0.1.0","distribution":"binary",
+            "fd_bin":"/opt/custom/acp","fd_args":["--stdio"],"authMethods":[]
+        }"#;
+        let entry: RegistryEntry = serde_json::from_str(json).unwrap();
+        assert_eq!(entry.fd_bin, "/opt/custom/acp");
+        assert_eq!(entry.fd_args, vec!["--stdio"]);
     }
 
     #[test]
@@ -223,7 +316,7 @@ mod tests {
         let body = r#"{
             "version":"1.0.0",
             "agents":[
-                {"id":"amp-acp","name":"Amp","version":"0.13.0","distribution":{"binary":{"linux-x86_64":{"archive":"u","cmd":"./amp"}}}},
+                {"id":"amp-acp","name":"Amp","version":"0.13.0","distribution":{"binary":{"linux-x86_64":{"archive":"u","cmd":"./amp","args":["acp"]}}}},
                 {"id":"auggie","name":"Auggie","version":"1.3.1","repository":"","license":"MIT","icon":"I","distribution":{"npx":{"package":"@augmentcode/auggie@1.3.1","args":["--acp"]}},"authMethods":["browser",{"id":"token","name":"Token"},7]},
                 {"id":"fast","name":"Fast","distribution":{"uvx":{"package":"fast-agent-acp==0.10.66"}}}
             ]
@@ -232,7 +325,10 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].distribution, "binary");
         assert_eq!(entries[0].version, "0.13.0");
+        assert_eq!(entries[0].fd_bin, "amp");
+        assert_eq!(entries[0].fd_args, vec!["acp"]);
         assert_eq!(entries[1].distribution, "npx @augmentcode/auggie@1.3.1");
+        assert!(entries[1].fd_bin.is_empty());
         assert_eq!(entries[1].auth_methods, vec!["browser", "token"]);
         assert_eq!(entries[2].distribution, "uvx fast-agent-acp==0.10.66");
         assert!(entries[2].auth_methods.is_empty());
@@ -240,8 +336,31 @@ mod tests {
         let entry: RegistryEntry = serde_json::from_value(named).unwrap();
         assert_eq!(entry.auth_methods, vec!["OAuth"]);
         assert_eq!(
-            project_distribution(&serde_json::json!({"npx":{}})).unwrap(),
+            project_distribution(&serde_json::json!({"npx":{}}))
+                .unwrap()
+                .0,
             "npx"
+        );
+        let non_object_binary = serde_json::json!({"binary": "not-an-object"});
+        assert_eq!(
+            project_binary_launch(&non_object_binary),
+            (String::new(), Vec::new())
+        );
+        assert_eq!(
+            project_binary_launch(&serde_json::json!("not-an-object")),
+            (String::new(), Vec::new())
+        );
+        assert_eq!(
+            platform_keys("macos", "aarch64"),
+            vec!["darwin-aarch64", "darwin-aarch64-musl", "darwin-arm64"]
+        );
+        assert_eq!(
+            platform_keys("windows", "x86_64"),
+            vec!["windows-x86_64", "windows-x86_64-musl", "windows-x64"]
+        );
+        assert_eq!(
+            platform_keys("linux", "x86_64"),
+            vec!["linux-x86_64", "linux-x86_64-musl", "linux-x64"]
         );
         assert!(project_distribution(&serde_json::json!({"other":{}})).is_err());
         assert!(project_distribution(&serde_json::json!(7)).is_err());
@@ -275,9 +394,10 @@ mod tests {
         assert_eq!(event.kind, "tool");
         assert_eq!(event.tool_name, "读取文件");
         assert_eq!(event.tool_detail, "in_progress");
+        // Internal reasoning is not part of the visible reply stream.
         let thought =
             serde_json::json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"想"}});
-        assert_eq!(project_update(&thought).unwrap().body, "想");
+        assert!(project_update(&thought).is_none());
         let unnamed = serde_json::json!({"sessionUpdate":"tool_call_update","kind":"read"});
         let event = project_update(&unnamed).unwrap();
         assert_eq!(event.tool_name, "read");

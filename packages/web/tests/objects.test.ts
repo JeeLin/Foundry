@@ -183,6 +183,10 @@ describe('object pages and inbox', () => {
     expect(wrapper.findAll('[data-test="node-row"]').length).toBe(2)
     expect(wrapper.get('[data-test="view-nodes"]').text()).toContain('devbox')
     expect(wrapper.get('[data-test="view-nodes"]').text()).toContain('opencode')
+    expect(wrapper.get('[data-test="node-ready-agents"]').text()).toContain('opencode')
+    expect(wrapper.get('[data-test="node-ready-agents"]').text()).not.toContain('missing-agent')
+    expect(wrapper.findAll('[data-test="node-unavailable-summary"]')[0].text()).toContain('1 个 agent 没找到可执行文件')
+    expect(wrapper.findAll('[data-test="node-unavailable-summary"]')[1].text()).toContain('1 个 agent 起不来')
     expect(wrapper.get('[data-test="view-nodes"]').text()).toContain('fdnode --hub')
     expect(wrapper.findAll('[data-test="node-row"]').at(0)?.text()).toContain('work')
 
@@ -221,6 +225,14 @@ describe('object pages and inbox', () => {
     await clickTest(empty, '[data-test="rail-nodes"]')
     expect(empty.get('[data-test="view-nodes"]').text()).toContain('暂无接入节点')
     empty.unmount()
+
+    const unknown = makeStore()
+    unknown.nodes = [{ ...unknown.nodes[0], agents: [{ id: 'odd', name: 'odd', status: '待探测' }] }]
+    installHub({ store: unknown })
+    const extra = await mountApp()
+    await clickTest(extra, '[data-test="rail-nodes"]')
+    expect(extra.get('[data-test="node-unavailable-summary"]').text()).toContain('1 个 agent 待探测')
+    extra.unmount()
   })
 
   it('manages environments tabs, creation, deletion and resources CRUD', async () => {
@@ -326,6 +338,13 @@ describe('object pages and inbox', () => {
     await clickTest(empty, '[data-test="resource-session-1"]')
     expect(empty.get('[data-test="toast"]').text()).toContain('这个环境还没有会话')
     empty.unmount()
+
+    // clicking a rail resource without any session opens the workbench instead
+    installHub({ store: makeStore() })
+    const direct = await mountApp()
+    await clickTest(direct, '[data-test="rail-resource-1"]')
+    expect(direct.find('[data-test="view-workbench"]').exists()).toBe(true)
+    direct.unmount()
   })
 
   it('renders audit view rows', async () => {
@@ -360,5 +379,26 @@ describe('object pages and inbox', () => {
     await clickTest(empty, '[data-test="sessions-new"]')
     expect(empty.find('[data-test="view-chat"]').exists()).toBe(true)
     empty.unmount()
+  })
+
+  it('imports a session discovered by a node from the sessions view', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture({ id: 'existing' })],
+      importable: [
+        { id: 'agent-old', title: '节点旧会话', node: 'devbox', agent: 'opencode', environment: 'work', updated_at: 1_700_000_000 },
+      ],
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    await clickTest(wrapper, '[data-test="command-page-sessions"]')
+    await flushPromises()
+    expect(wrapper.get('[data-test="importable-panel"]').text()).toContain('节点旧会话')
+    await clickTest(wrapper, '[data-test="import-session-agent-old"]')
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+    expect(store.sessions.some((row) => row.agent_session_id === 'agent-old')).toBe(true)
+    expect(store.importable).toHaveLength(0)
+    wrapper.unmount()
   })
 })

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { clickTest, installHub, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
+import { clickTest, installHub, makeStore, mountApp, resetDom, resourceFixture, sessionFixture } from './helpers'
 import type { SessionEvent } from '../src/api'
+import '../src/styles.css'
 
 function ev(id: number, kind: string, body: string, extra: Partial<SessionEvent> = {}): SessionEvent {
   return { id, session_id: 's1', kind, body, tool_name: '', tool_detail: '', diff: '', created_at: 1_700_000_000 + id * 10, ...extra }
@@ -12,6 +13,36 @@ describe('conversation detail', () => {
   afterEach(() => {
     resetDom()
     vi.unstubAllGlobals()
+  })
+
+  it('grants a sensitive resource to the active session from the dock', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture({ status: '在跑' })],
+      environments: [
+        {
+          name: 'work',
+          purpose: '日常环境',
+          admission: '一次性令牌',
+          resources: [resourceFixture(1, 'staging-mysql', { fd_sensitive: true, fd_session_grants: '' })],
+          next_resource_id: 2,
+          nodes: ['devbox'],
+          agents: ['opencode'],
+        },
+      ],
+    })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="rail-resource-1"]')
+    expect(wrapper.get('[data-test="dock-grant-chip"]').text()).toContain('未授权')
+    await clickTest(wrapper, '[data-test="dock-grant"]')
+    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/sessions/s1/resources/1/grant')).toBe(true)
+    expect(wrapper.get('[data-test="dock-grant-chip"]').text()).toContain('已授权本会话')
+    expect(wrapper.find('[data-test="dock-grant"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已授权本会话')
+    await clickTest(wrapper, '[data-test="dock-tab-term"]')
+    expect(wrapper.get('[data-test="dock-tab-term"]').text()).toContain('ssh: devbox')
+    wrapper.unmount()
   })
 
   it('renders meta, events, collapsible steps, tool cards and diff lines', async () => {
@@ -108,12 +139,16 @@ describe('conversation detail', () => {
     await clickTest(wrapper, '[data-test="dock-tab-term"]')
     expect(wrapper.get('.term').text()).toContain('devbox')
     await clickTest(wrapper, '[data-test="dock-tab-sql"]')
-    expect(wrapper.get('.sql-editor').text()).toContain('SELECT 1')
+    expect(wrapper.get('.sql-editor').text()).toContain('SELECT id, user_id, created_at FROM orders')
+    expect(wrapper.get('[data-test="dock-tab-sql"]').text()).toContain('staging-mysql')
+    expect(wrapper.get('[data-test="dock-grant-chip"]').text()).toContain('未授权')
+    await clickTest(wrapper, '[data-test="dock-grant"]')
+    expect(wrapper.get('[data-test="dock-grant-chip"]').text()).toContain('已授权本会话')
+    expect(wrapper.find('[data-test="dock-grant"]').exists()).toBe(false)
     await clickTest(wrapper, '[data-test="dock-close"]')
     expect(wrapper.find('[data-test="dock"]').exists()).toBe(false)
 
-    await clickTest(wrapper, '[data-test="open-dock"]')
-    expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="view-conversation"] [data-test="open-dock"]').exists()).toBe(false)
 
     // follow-up via button and Enter
     await wrapper.get('[data-test="draft-input"]').setValue('继续看看')
@@ -198,6 +233,263 @@ describe('permission hub integration failures', () => {
     expect(wrapper.get('[data-test="perm-card"]').text()).toContain('写文件')
     await clickTest(wrapper, '[data-test="perm-session"]')
     expect(wrapper.get('[data-test="perm-card"]').text()).toContain('本会话都允许此类')
+    wrapper.unmount()
+  })
+
+  it('polls active conversation for new events and permission requests', async () => {
+    vi.useFakeTimers()
+    const store = makeStore({
+      sessions: [sessionFixture({ status: '在跑' })],
+      events: { s1: [ev(1, 'user', '开始')] },
+    })
+    let pollCount = 0
+    installHub({
+      store,
+      intercept: (url) => {
+        if (url.pathname === '/api/sessions/s1/events' && pollCount > 0) {
+          pollCount += 1
+          return undefined
+        }
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="events"]').text()).toContain('开始')
+    await clickTest(wrapper, '[data-test="rail-tags"]')
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    store.events.s1 = [ev(1, 'user', '开始'), ev(2, 'agent', '新回复')]
+    pollCount = 1
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(wrapper.get('[data-test="events"]').text()).toContain('新回复')
+    await clickTest(wrapper, '[data-test="rail-new-chat"]')
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="rail-inbox"]')
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    wrapper.unmount()
+  })
+})
+
+
+describe('multi-pane workspace', () => {
+  afterEach(() => {
+    resetDom()
+    vi.unstubAllGlobals()
+  })
+
+  function twoSessionStore() {
+    const store = makeStore({
+      sessions: [
+        sessionFixture({ id: 's1', title: '会话一', status: '在跑' }),
+        sessionFixture({ id: 's2', title: '会话二', status: '等你决定', environment: 'work', agent: 'opencode', agent_session_id: 'agent-s2' }),
+      ],
+      events: {
+        s1: [ev(1, 'user', '第一会话消息')],
+        s2: [
+          { ...ev(1, 'user', '第二会话消息'), session_id: 's2' },
+          { ...ev(2, 'agent', '第二会话回复'), session_id: 's2' },
+        ],
+      },
+      permissions: {
+        s2: { request_id: 'req-s2', session_id: 's2', title: '写第二会话文件', tool_name: 'edit', options: [], status: '待批准', decision: '', auto: false },
+      },
+    })
+    return store
+  }
+
+  it('shows two sessions side by side in separate panes with isolated event streams', async () => {
+    installHub({ store: twoSessionStore() })
+    const wrapper = await mountApp()
+
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.findAll('[data-test="pane"]').length).toBe(1)
+    expect(wrapper.get('[data-test="events"]').text()).toContain('第一会话消息')
+
+    await clickTest(wrapper, '[data-test="new-pane"]')
+    expect(wrapper.findAll('[data-test="pane"]').length).toBe(2)
+    expect(wrapper.get('.ws-panes').classes()).toContain('multi')
+    await wrapper.findAll('[data-test="pane"]')[0].trigger('click')
+    await wrapper.findAll('[data-test="pane"]')[1].trigger('click')
+
+    await clickTest(wrapper, '[data-test="rail-session-s2"]')
+    const panes = wrapper.findAll('[data-test="pane"]')
+    expect(panes[0].get('[data-test="events"]').text()).toContain('第一会话消息')
+    expect(panes[1].get('[data-test="events"]').text()).toContain('第二会话消息')
+    expect(panes[1].get('[data-test="events"]').text()).toContain('第二会话回复')
+    expect(panes[0].get('[data-test="events"]').text()).not.toContain('第二会话消息')
+    expect(panes[0].find('[data-test="perm-card"]').exists()).toBe(false)
+    expect(panes[1].get('[data-test="perm-card"]').text()).toContain('写第二会话文件')
+
+    // closing the second pane keeps the first pane and its session
+    await wrapper.findAll('[data-test="close-pane"]')[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="pane"]').length).toBe(1)
+    expect(wrapper.get('.ws-panes').classes()).toContain('single')
+    expect(wrapper.get('[data-test="events"]').text()).toContain('第一会话消息')
+    wrapper.unmount()
+  })
+
+  it('opens resource tabs next to session tabs in the same pane and scopes grants per session', async () => {
+    const store = twoSessionStore()
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="rail-resource-1"]')
+    expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-test="pane-tab-session"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="pane-tab-resource"]').length).toBe(1)
+
+    // switch to session tab then back to resource tab
+    await clickTest(wrapper, '[data-test="pane-tab-session"]')
+    expect(wrapper.find('[data-test="events"]').exists()).toBe(true)
+    // closing the session tab leaves the resource tab open and keeps the dock visible
+    await clickTest(wrapper, '[data-test="pane-tab-close"]')
+    expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="pane-tab-resource"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="pane-tab-close"]')
+    expect(wrapper.find('[data-test="pane-empty"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="pane-empty"] button')
+    expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="workspace-new-chat"]')
+    expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="rail-resource-1"]')
+    expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
+
+    // switch to session tab then back to resource tab
+    await clickTest(wrapper, '[data-test="pane-tab-session"]')
+    expect(wrapper.find('[data-test="events"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="pane-tab-resource"]')
+    expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
+
+    // switching sql/term reuses the resource tab
+    await clickTest(wrapper, '[data-test="dock-tab-term"]')
+    expect(wrapper.get('.term').text()).toContain('devbox')
+    await clickTest(wrapper, '[data-test="dock-tab-sql"]')
+    expect(wrapper.get('.sql-editor').text()).toContain('SELECT id')
+
+    // close the resource tab, session tab stays
+    await clickTest(wrapper, '[data-test="pane-tab-close"]')
+    expect(wrapper.find('[data-test="dock"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="events"]').exists()).toBe(true)
+
+    // close the last tab empties the pane
+    await clickTest(wrapper, '[data-test="pane-tab-close"]')
+    expect(wrapper.find('[data-test="pane-empty"]').exists()).toBe(true)
+
+    // opening a resource from the rail with no active session still opens in the session of that env
+    await clickTest(wrapper, '[data-test="rail-resource-1"]')
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('aligns user events right and other events left, and renders readable probe summary', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture({ id: 's1' })],
+      events: { s1: [ev(1, 'user', '我的输入'), ev(2, 'agent', 'agent 回复'), ev(3, 'warn', '警告')] },
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    const items = wrapper.findAll('[data-test="event-item"]')
+    expect(items[0].classes()).toContain('user')
+    expect(items[1].classes()).toContain('agent')
+    expect(getComputedStyle(items[0].element).textAlign).toBe('right')
+    expect(getComputedStyle(items[1].element).textAlign).toBe('left')
+    expect(getComputedStyle(items[0].element).flexDirection).toBe('row-reverse')
+
+    await clickTest(wrapper, '[data-test="rail-nodes"]')
+    expect(wrapper.findAll('[data-test="node-unavailable-summary"]')[0].text()).toContain('1 个 agent 没找到可执行文件')
+    expect(wrapper.findAll('[data-test="node-unavailable-summary"]')[1].text()).toContain('1 个 agent 起不来')
+    wrapper.unmount()
+  })
+
+  it('shows a readable toast when opening sql from a permission card has no MCP resource', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture({ id: 's1', environment: 'lab' })],
+      permissions: {
+        s1: { request_id: 'req-lab', session_id: 's1', title: '写 lab 文件', tool_name: 'edit', options: [], status: '待批准', decision: '', auto: false },
+      },
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="perm-open-res"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('这个环境还没有可用的 MCP 资源')
+    wrapper.unmount()
+  })
+
+  it('keeps separate drafts per pane and sends follow-ups to the pane session', async () => {
+    const { calls } = installHub({ store: twoSessionStore() })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="new-pane"]')
+    await clickTest(wrapper, '[data-test="rail-session-s2"]')
+
+    const inputs = wrapper.findAll('[data-test="draft-input"]')
+    await inputs[0].setValue('草稿一')
+    await inputs[1].setValue('草稿二')
+    expect((inputs[0].element as HTMLTextAreaElement).value).toBe('草稿一')
+    expect((inputs[1].element as HTMLTextAreaElement).value).toBe('草稿二')
+
+    await wrapper.findAll('[data-test="send-draft"]')[1].trigger('click')
+    await flushPromises()
+    const resume = calls.find((c) => c.method === 'POST' && c.url === '/api/sessions/resume')
+    expect(resume?.body.fd_message).toBe('草稿二')
+    expect(resume?.body.session_id).toBe('agent-s2')
+
+    // keyboard Enter on pane 0 sends pane 0 draft
+    await inputs[0].trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(calls.filter((c) => c.url === '/api/sessions/resume').length).toBe(2)
+    wrapper.unmount()
+  })
+
+  it('toggles steps, tool cards and bypass independently per pane', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture({ id: 's1' }), sessionFixture({ id: 's2' })],
+      events: {
+        s1: [
+          ev(1, 'tool', 'one', { tool_name: 'sql.query', tool_detail: 'completed' }),
+          ev(2, 'tool', 'two', { tool_name: 'sql.write', tool_detail: 'in_progress' }),
+        ],
+        s2: [
+          { ...ev(1, 'tool', 'other', { tool_name: 'bash', tool_detail: 'completed' }), session_id: 's2' },
+          { ...ev(2, 'tool', 'other2', { tool_name: 'edit', tool_detail: 'in_progress' }), session_id: 's2' },
+        ],
+      },
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="new-pane"]')
+    await clickTest(wrapper, '[data-test="rail-session-s2"]')
+
+    const panes = wrapper.findAll('[data-test="pane"]')
+    await panes[0].get('[data-test="steps-toggle"]').trigger('click')
+    await flushPromises()
+    expect(panes[0].get('[data-test="steps"]').classes()).toContain('closed')
+    expect(panes[1].get('[data-test="steps"]').classes()).not.toContain('closed')
+
+    const tool0 = panes[0].findAll('[data-test="toolcard"]')[0]
+    await tool0.get('.th').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="pane"]')[0].findAll('[data-test="toolcard"]')[0].classes()).toContain('open')
+    expect(wrapper.findAll('[data-test="pane"]')[1].findAll('[data-test="toolcard"]')[0].classes()).not.toContain('open')
+
+    await wrapper.findAll('[data-test="pane"]')[1].get('[data-test="bypass-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="pane"]')[1].get('[data-test="perm-chip"]').text()).toBe('权限：自动放行')
+    expect(wrapper.findAll('[data-test="pane"]')[0].get('[data-test="perm-chip"]').text()).toBe('权限：需要批准')
     wrapper.unmount()
   })
 })

@@ -1,15 +1,18 @@
 mod acp_client;
+mod session;
+
+#[cfg(test)]
+use protocol::{SessionCommand, COMMAND_PERMISSION_DECISION, NODE_PERMISSION_PATH};
+use session::*;
 
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
 use identity::KeyPair;
 use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
-    JoinRequest, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
-    SessionReportRequest, COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION,
-    COMMAND_START_SESSION, NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH,
-    NODE_HEARTBEAT_PATH, NODE_JOIN_PATH, NODE_KEY_HEADER, NODE_PERMISSION_PATH,
-    NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH, NODE_SIGNATURE_HEADER,
-    SESSION_NEW, SESSION_RESUME,
+    JoinRequest, NodeCommand, SessionReportRequest, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
+    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
+    NODE_KEY_HEADER, NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
+    NODE_SIGNATURE_HEADER, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,6 +45,7 @@ pub struct Config {
     pub token: String,
     pub name: String,
     pub base: PathBuf,
+    pub work_dir: PathBuf,
     pub resume_session: Option<String>,
     pub resume_bin: Option<PathBuf>,
     pub heartbeat_interval: Duration,
@@ -59,16 +63,26 @@ impl Config {
             return Err("FDJOIN_TOKEN is required".into());
         }
         let name = std::env::var("FDNODE_NAME").unwrap_or_else(|_| "fdnode".to_string());
-        // Agents receive this directory as their cwd, and they reject a
-        // relative path, so resolve it once here.
+        // `base` stores the node's key, log and skills; `work_dir` is what
+        // agents receive as their cwd. ACP agents reject relative cwd, so
+        // resolve both once here.
         let base = std::path::absolute(PathBuf::from(
             std::env::var("FDNODE_DATA_DIR").unwrap_or_else(|_| "data/node".to_string()),
         ))?;
+        let work_dir = std::path::absolute(PathBuf::from(
+            std::env::var("FDNODE_WORK_DIR").unwrap_or_else(|_| ".".to_string()),
+        ))?;
+        if !work_dir.is_dir() {
+            return Err(
+                format!("FDNODE_WORK_DIR {} is not a directory", work_dir.display()).into(),
+            );
+        }
         Ok(Self {
             hub,
             token,
             name,
             base,
+            work_dir,
             resume_session: std::env::var("FDRESUME_SESSION").ok(),
             resume_bin: std::env::var("FDRESUME_BIN").ok().map(PathBuf::from),
             heartbeat_interval: heartbeat_interval(),
@@ -258,6 +272,12 @@ pub fn merge_registry(
             icon: String::new(),
             distribution: bin.clone(),
             auth_methods: Vec::new(),
+            fd_bin: std::path::Path::new(&bin)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(id)
+                .to_string(),
+            fd_args: Vec::new(),
         });
     }
     entries
@@ -288,16 +308,39 @@ impl Registry {
     }
 }
 
-pub fn bin_for_entry<'a>(entry: &'a RegistryEntry, manual_bins: &'a [String]) -> Option<&'a str> {
+pub fn bin_for_entry(entry: &RegistryEntry, manual_bins: &[String]) -> Option<PathBuf> {
     if Path::new(&entry.distribution).is_file() {
-        return Some(entry.distribution.as_str());
+        return Some(PathBuf::from(&entry.distribution));
     }
-    manual_bins
-        .iter()
-        .find(|bin| {
-            Path::new(bin).file_name().and_then(|name| name.to_str()) == Some(entry.id.as_str())
-        })
-        .map(|bin| bin.as_str())
+    let manual = manual_bins.iter().find(|bin| {
+        let name = Path::new(bin).file_name().and_then(|name| name.to_str());
+        name == Some(entry.id.as_str())
+            || (!entry.fd_bin.is_empty() && name == Some(entry.fd_bin.as_str()))
+    });
+    if let Some(bin) = manual {
+        return Some(PathBuf::from(bin));
+    }
+    if !entry.fd_bin.is_empty() {
+        return find_in_path(&entry.fd_bin);
+    }
+    if entry.distribution.is_empty() || entry.distribution == "binary" {
+        return find_in_path(&entry.id);
+    }
+    if !entry.distribution.contains('/') && !entry.distribution.contains('\\') {
+        return find_in_path(&entry.distribution);
+    }
+    None
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    find_in_path_var(name, &path)
+}
+
+fn find_in_path_var(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 pub fn heartbeat_interval() -> Duration {
@@ -314,7 +357,7 @@ pub enum HeartbeatEvent {
 /// Decisions already applied on this node for the current run: lets an
 /// in-flight prompt answer a permission request without waiting for a
 /// heartbeat round trip.
-type DecisionTable = Arc<Mutex<std::collections::HashMap<String, String>>>;
+pub(crate) type DecisionTable = Arc<Mutex<std::collections::HashMap<String, String>>>;
 
 /// Result of one registry scan, handed back so the heartbeat knows whether
 /// the epoch may be acknowledged or has to be retried.
@@ -334,7 +377,7 @@ pub struct ScanAck(Arc<Mutex<Option<ScanOutcome>>>);
 /// Locks the shared slot, recovering a poisoned lock. Only plain assignments
 /// happen while the lock is held, so a poisoned lock still holds a complete
 /// value and recovering it cannot hide a failed scan.
-fn lock<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+pub(crate) fn lock<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -522,7 +565,8 @@ pub async fn scan_and_report(
         errors: Vec::new(),
     };
     for entry in &registry.entries {
-        let bin = bin_for_entry(entry, &registry.manual_bins).map(PathBuf::from);
+        let bin = bin_for_entry(entry, &registry.manual_bins);
+        let args = entry.fd_args.clone();
         let id = entry.id.clone();
         let entry = entry.clone();
         let node = node.to_string();
@@ -530,7 +574,7 @@ pub async fn scan_and_report(
         // run on the runtime thread that also drives heartbeats.
         let cwd = cwd.to_string();
         let scan = tokio::task::spawn_blocking(move || {
-            acp_client::scan_entry(bin.as_deref(), &entry, &node, &cwd)
+            acp_client::scan_entry(bin.as_deref(), &args, &entry, &node, &cwd)
         })
         .await?;
         report.probes.push(scan.probe);
@@ -584,120 +628,9 @@ fn log_scan_errors(report: &ScanReport) {
     }
 }
 
-/// Resolve the binary to run plus the agent label to report for it. An empty
-/// label means "pick one", and the picked agent is returned so the session row
-/// carries the real agent instead of the blank the web sent.
-async fn agent_bin(
-    client: &reqwest::Client,
-    hub: &str,
-    agent: &str,
-    key: &KeyPair,
-) -> Result<(PathBuf, String), Box<dyn std::error::Error>> {
-    let registry = Registry::fetch(client, hub, key).await?;
-    // An empty agent means "pick one": the web sends no label for its auto
-    // option, so matching display text here would be a second source of truth.
-    let entry = if agent.is_empty() {
-        registry
-            .entries
-            .iter()
-            .find(|entry| bin_for_entry(entry, &registry.manual_bins).is_some())
-    } else {
-        registry
-            .entries
-            .iter()
-            .find(|entry| entry.id == agent || entry.name == agent)
-    };
-    let entry = entry.ok_or_else(|| format!("agent {agent} not found"))?;
-    let bin = bin_for_entry(entry, &registry.manual_bins)
-        .ok_or_else(|| format!("agent {} has no binary", entry.id))?;
-    Ok((PathBuf::from(bin), entry.id.clone()))
-}
-
-/// Parse a session command payload, resolve the agent binary and start it.
-async fn start_agent(
-    payload: &str,
-    config: &Config,
-    client: &reqwest::Client,
-    key: &KeyPair,
-) -> Result<(SessionCommand, String, acp_client::AcpProcess), Box<dyn std::error::Error>> {
-    let request: SessionCommand = serde_json::from_str(payload)?;
-    let (bin, agent) = agent_bin(client, &config.hub, &request.agent, key).await?;
-    let env = session_env(&request, &config.base)?;
-    Ok((
-        request,
-        agent,
-        acp_client::AcpProcess::start_with_env(&bin, &env)?,
-    ))
-}
-
-/// Builds the environment for the agent process started for one session:
-/// the provider credential and model travel only in memory, and skills are
-/// written out as files each session start instead of being pre-synced.
-fn session_env(
-    request: &SessionCommand,
-    base: &Path,
-) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
-    let mut env = Vec::new();
-    if !request.fd_model.is_empty() {
-        env.push(("FD_MODEL".to_string(), request.fd_model.clone()));
-    }
-    if let Some(provider) = &request.fd_provider {
-        env.push(("FD_PROVIDER_NAME".to_string(), provider.name.clone()));
-        env.push((
-            "FD_PROVIDER_ENDPOINT".to_string(),
-            provider.endpoint.clone(),
-        ));
-        env.push(("FD_PROVIDER_MODEL".to_string(), {
-            if request.fd_model.is_empty() {
-                provider.default_model.clone()
-            } else {
-                request.fd_model.clone()
-            }
-        }));
-        if !provider.credential.is_empty() {
-            env.push((
-                "FD_PROVIDER_CREDENTIAL".to_string(),
-                provider.credential.clone(),
-            ));
-        }
-    }
-    if !request.fd_skills.is_empty() {
-        let dir = base.join("skills");
-        std::fs::create_dir_all(&dir)?;
-        for skill in &request.fd_skills {
-            std::fs::write(dir.join(skill_file_name(&skill.name)), &skill.body)?;
-        }
-        env.push((
-            "FD_SKILLS_DIR".to_string(),
-            dir.to_string_lossy().into_owned(),
-        ));
-    }
-    Ok(env)
-}
-
-/// Keeps a skill name safe as a single file name so a name delivered by the
-/// Hub can never write outside the skills directory.
-fn skill_file_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "skill".to_string()
-    } else {
-        format!("{cleaned}.md")
-    }
-}
-
 /// Turn an agent-level RPC error into a failed command. The process is then
 /// dropped by the caller, so a failed handshake never leaves a zombie agent.
-fn session_reply(
+pub(crate) fn session_reply(
     method: &str,
     response: acp_client::RpcResponse,
 ) -> Result<acp_client::RpcResponse, Box<dyn std::error::Error>> {
@@ -705,464 +638,6 @@ fn session_reply(
         return Err(format!("{method} failed: {}", error.message).into());
     }
     Ok(response)
-}
-
-/// A started agent process plus the session row the Hub should see for it.
-struct LiveSession {
-    summary: SessionSummary,
-    process: acp_client::AcpProcess,
-}
-
-fn live_summaries(sessions: &[LiveSession]) -> Vec<SessionSummary> {
-    sessions
-        .iter()
-        .map(|session| session.summary.clone())
-        .collect()
-}
-
-/// A session report replaces the Hub's whole list, so live sessions must ride
-/// along with every scan result or the Hub would drop them.
-///
-/// A live row and a scanned row for the same session both belong to this
-/// node, and the live row is the newer look, so it replaces the scanned row
-/// instead of showing the same session twice.
-fn merged_sessions(scanned: &[SessionSummary], live: &[SessionSummary]) -> Vec<SessionSummary> {
-    let mut merged: Vec<SessionSummary> = scanned
-        .iter()
-        .filter(|row| !live.iter().any(|session| session.id == row.id))
-        .cloned()
-        .collect();
-    merged.extend(live.iter().cloned());
-    merged
-}
-
-/// The scan sees `updatedAt` from the agent; `live` rows are written when the
-/// session was started, so the node stamps them itself.
-fn session_summary(id: &str, title: &str, config: &Config, agent: Option<&str>) -> SessionSummary {
-    SessionSummary {
-        id: id.to_string(),
-        title: title.to_string(),
-        cwd: config.base.to_string_lossy().into_owned(),
-        fd_node: Some(config.name.clone()),
-        fd_agent: agent.map(str::to_string),
-        fd_updated_at: Some(acp_client::now_unix_seconds()),
-    }
-}
-
-/// Sends one prompt and collects the projected events the agent produced. An
-/// agent-level prompt error becomes an error event and a failed command so the
-/// Hub shows it; the events collected before the error are still returned.
-fn prompt_session(
-    process: &mut acp_client::AcpProcess,
-    session_id: &str,
-    message: &str,
-    hub_ctx: (&reqwest::Client, &str, &str, &KeyPair, &DecisionTable),
-) -> (Result<(), String>, Vec<SessionEventInput>) {
-    let mut events = Vec::new();
-    let outcome = process.session_prompt(
-        session_id,
-        message,
-        &mut |event| {
-            events.push(SessionEventInput {
-                kind: event.kind,
-                body: event.body,
-                tool_name: event.tool_name,
-                tool_detail: event.tool_detail,
-            });
-        },
-        &mut |rpc_id, params| {
-            let (client, hub, node, key, decisions) = hub_ctx;
-            match ask_permission(
-                client, hub, node, key, decisions, session_id, rpc_id, params,
-            ) {
-                Ok(option_id) => Some(serde_json::json!({
-                    "outcome": { "outcome": "selected", "optionId": option_id }
-                })),
-                Err(error) => {
-                    tracing::warn!(%error, "permission request failed; denying");
-                    Some(serde_json::json!({ "outcome": { "outcome": "cancelled" } }))
-                }
-            }
-        },
-    );
-    let result = match outcome {
-        Ok(response) => match response.error {
-            Some(error) => {
-                events.push(SessionEventInput {
-                    kind: "error".to_string(),
-                    body: error.message.clone(),
-                    tool_name: String::new(),
-                    tool_detail: String::new(),
-                });
-                Err(format!("session/prompt failed: {}", error.message))
-            }
-            None => Ok(()),
-        },
-        Err(error) => Err(format!("session/prompt failed: {error}")),
-    };
-    (result, events)
-}
-
-async fn report_events(
-    client: &reqwest::Client,
-    hub: &str,
-    node: &str,
-    key: &KeyPair,
-    session_id: &str,
-    events: &[SessionEventInput],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let report = SessionEventReport {
-        node_name: node.to_string(),
-        session_id: session_id.to_string(),
-        events: events.to_vec(),
-    };
-    post_signed(client, &format!("{hub}{NODE_EVENTS_PATH}"), &report, key).await?;
-    Ok(())
-}
-
-/// Where a session command sends its projected events. In the running node
-/// events travel to the Hub over HTTP; tests use an in-memory sink to assert
-/// the exact ordering of events and command results.
-type ReportFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<(), Box<dyn std::error::Error>>> + Send + 'a>,
->;
-
-trait EventSink: Send + Sync {
-    fn report(&self, session_id: &str, events: &[SessionEventInput]) -> ReportFuture<'_>;
-}
-
-struct HubEventSink<'a> {
-    client: &'a reqwest::Client,
-    hub: &'a str,
-    node: &'a str,
-    key: &'a KeyPair,
-}
-
-impl EventSink for HubEventSink<'_> {
-    fn report(&self, session_id: &str, events: &[SessionEventInput]) -> ReportFuture<'_> {
-        let session_id = session_id.to_string();
-        let events = events.to_vec();
-        Box::pin(async move {
-            report_events(
-                self.client,
-                self.hub,
-                self.node,
-                self.key,
-                &session_id,
-                &events,
-            )
-            .await
-        })
-    }
-}
-
-struct CommandOutcome {
-    ok: bool,
-    detail: String,
-    fd_agent_session_id: Option<String>,
-}
-
-async fn start_session(
-    payload: &str,
-    config: &Config,
-    client: &reqwest::Client,
-    key: &KeyPair,
-    sessions: &mut Vec<LiveSession>,
-    decisions: &DecisionTable,
-    sink: &dyn EventSink,
-) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
-    let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
-    let response = session_reply(
-        SESSION_NEW,
-        process.session_new(&config.base.to_string_lossy(), &request.fd_mcp_servers)?,
-    )?;
-    // A reply without a session id means the agent did not start anything;
-    // reporting success would hand the user a session that does not exist.
-    let agent_session = response
-        .result
-        .as_ref()
-        .and_then(|result| result.get("sessionId"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or("session/new did not return a sessionId")?;
-    if !request.fd_message.is_empty() {
-        let (outcome, events) = prompt_session(
-            &mut process,
-            agent_session,
-            &request.fd_message,
-            (client, &config.hub, &config.name, key, decisions),
-        );
-        if let Err(reason) = outcome {
-            return Err(reason.into());
-        }
-        if !events.is_empty() {
-            sink.report(agent_session, &events).await?;
-        }
-    }
-    sessions.push(LiveSession {
-        summary: session_summary(agent_session, &request.title, config, Some(&agent)),
-        process,
-    });
-    Ok(CommandOutcome {
-        ok: true,
-        detail: format!("会话 {} 已启动：{agent_session}", request.title),
-        fd_agent_session_id: Some(agent_session.to_string()),
-    })
-}
-
-async fn resume_command(
-    payload: &str,
-    config: &Config,
-    client: &reqwest::Client,
-    key: &KeyPair,
-    sessions: &mut Vec<LiveSession>,
-    decisions: &DecisionTable,
-    sink: &dyn EventSink,
-) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
-    let (request, agent, mut process) = start_agent(payload, config, client, key).await?;
-    let agent_session = if request.fd_agent_session_id.is_empty() {
-        request.session_id.clone()
-    } else {
-        request.fd_agent_session_id.clone()
-    };
-    session_reply(
-        SESSION_RESUME,
-        process.session_resume(&agent_session, &config.base.to_string_lossy())?,
-    )?;
-    if !request.fd_message.is_empty() {
-        let (outcome, events) = prompt_session(
-            &mut process,
-            &agent_session,
-            &request.fd_message,
-            (client, &config.hub, &config.name, key, decisions),
-        );
-        if let Err(reason) = outcome {
-            return Err(reason.into());
-        }
-        if !events.is_empty() {
-            sink.report(&agent_session, &events).await?;
-        }
-    }
-    sessions.push(LiveSession {
-        summary: session_summary(&agent_session, &request.title, config, Some(&agent)),
-        process,
-    });
-    Ok(CommandOutcome {
-        ok: true,
-        detail: format!("会话 {} 已恢复", agent_session),
-        fd_agent_session_id: Some(agent_session),
-    })
-}
-
-fn apply_permission_decision(
-    payload: &str,
-    decisions: &DecisionTable,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let parsed: protocol::PermissionDecisionCommand = serde_json::from_str(payload)?;
-    lock(decisions).insert(parsed.request_id.clone(), parsed.decision.clone());
-    Ok(format!("权限决策 {} 已记录", parsed.decision))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ask_permission(
-    client: &reqwest::Client,
-    hub: &str,
-    node: &str,
-    key: &KeyPair,
-    decisions: &DecisionTable,
-    session_id: &str,
-    rpc_id: u64,
-    params: &serde_json::Value,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let request = protocol::PermissionRequest {
-        request_id: format!("{session_id}:{rpc_id}"),
-        title: permission_title(params),
-        options: permission_options(params),
-        fd_tool: params
-            .get("toolCall")
-            .and_then(|tc| tc.get("kind"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        fd_session_id: session_id.to_string(),
-    };
-    if request.options.is_empty() {
-        return Err("permission request has no options".into());
-    }
-    let report = protocol::PermissionReport {
-        node_name: node.to_string(),
-        request: request.clone(),
-    };
-    let url = format!("{hub}{NODE_PERMISSION_PATH}");
-    let client = client.clone();
-    let key = key.clone();
-    // This runs on a tokio worker thread inside block_in_place; using
-    // block_in_place + block_on bridges the blocking ACP loop to async HTTP.
-    let bridge = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current()
-            .block_on(async { post_signed(&client, &url, &report, &key).await })
-    });
-    bridge?;
-    let kinds = option_kinds(params);
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(decision) = lock(decisions).get(&request.request_id).cloned() {
-            return Ok(if decision == protocol::DECISION_DENY {
-                deny_pick(&request.options, &kinds)
-            } else {
-                allow_option(&request.options, &kinds)
-            });
-        }
-        if started.elapsed() >= permission_wait_timeout() {
-            return Ok(deny_pick(&request.options, &kinds));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-fn permission_title(params: &serde_json::Value) -> String {
-    if let Some(title) = params.get("title").and_then(serde_json::Value::as_str) {
-        return title.to_string();
-    }
-    let fallback = params
-        .get("toolCall")
-        .and_then(|tc| tc.get("title"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("权限确认");
-    fallback.to_string()
-}
-
-fn option_id(opt: &serde_json::Value) -> Option<String> {
-    if let Some(id) = opt.get("optionId").and_then(serde_json::Value::as_str) {
-        return Some(id.to_string());
-    }
-    opt.get("id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-}
-
-fn permission_options(params: &serde_json::Value) -> Vec<String> {
-    option_kinds(params).into_iter().map(|(id, _)| id).collect()
-}
-
-fn option_kinds(params: &serde_json::Value) -> Vec<(String, String)> {
-    params
-        .get("options")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|opt| {
-            let id = option_id(opt)?;
-            if id.is_empty() {
-                return None;
-            }
-            let kind = opt
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            Some((id, kind))
-        })
-        .collect()
-}
-
-fn permission_wait_timeout() -> Duration {
-    std::env::var("FDNODE_PERMISSION_TIMEOUT_MS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::from_secs(120))
-}
-
-fn deny_option(options: &[String]) -> String {
-    options
-        .iter()
-        .find(|id| id.contains("reject") || id.contains("deny"))
-        .or_else(|| options.last())
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn allow_option(options: &[String], kinds: &[(String, String)]) -> String {
-    if let Some((id, _)) = kinds.iter().find(|(_, kind)| kind == "allow_once") {
-        return id.clone();
-    }
-    options
-        .iter()
-        .find(|id| id.contains("allow"))
-        .cloned()
-        .or_else(|| options.first().cloned())
-        .unwrap_or_default()
-}
-
-fn deny_pick(options: &[String], kinds: &[(String, String)]) -> String {
-    if let Some((id, _)) = kinds.iter().find(|(_, kind)| kind.starts_with("reject")) {
-        return id.clone();
-    }
-    deny_option(options)
-}
-
-/// Execute one Hub command on this node. A failure is reported back rather
-/// than aborting the node: the Hub shows what went wrong to the user.
-async fn execute_command(
-    command: &NodeCommand,
-    config: &Config,
-    client: &reqwest::Client,
-    key: &KeyPair,
-    sessions: &mut Vec<LiveSession>,
-    decisions: &DecisionTable,
-    sink: &dyn EventSink,
-) -> CommandOutcome {
-    // Each command names the operation it wanted, and its own failure prefix:
-    // the boxed error is flattened below, so the prefix keeps the operation
-    // visible next to the concrete cause.
-    let (context, outcome) = match command.kind.as_str() {
-        COMMAND_START_SESSION => (
-            "session command failed",
-            start_session(
-                &command.payload,
-                config,
-                client,
-                key,
-                sessions,
-                decisions,
-                sink,
-            )
-            .await,
-        ),
-        COMMAND_RESUME_SESSION => (
-            "session command failed",
-            resume_command(
-                &command.payload,
-                config,
-                client,
-                key,
-                sessions,
-                decisions,
-                sink,
-            )
-            .await,
-        ),
-        COMMAND_PERMISSION_DECISION => (
-            "permission decision failed",
-            apply_permission_decision(&command.payload, decisions).map(|detail| CommandOutcome {
-                ok: true,
-                detail,
-                fd_agent_session_id: None,
-            }),
-        ),
-        other => (
-            "command failed",
-            Err(format!("unknown command: {other}").into()),
-        ),
-    };
-    match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => CommandOutcome {
-            ok: false,
-            detail: format!("{context}: {error}"),
-            fd_agent_session_id: None,
-        },
-    }
 }
 
 /// Ends the heartbeat task on shutdown and turns a lost report into the exit
@@ -1198,12 +673,6 @@ impl std::fmt::Display for ReportFailure {
 
 impl std::error::Error for ReportFailure {}
 
-/// Agent processes can exit on their own and the Hub only tracks sessions, so
-/// exited ones are dropped here: Drop reaps the child and frees its queues.
-fn reap_sessions(sessions: &mut Vec<LiveSession>) {
-    sessions.retain_mut(|session| !session.process.has_exited());
-}
-
 pub async fn run(
     config: Config,
     shutdown: impl std::future::Future<Output = ()>,
@@ -1223,14 +692,21 @@ pub async fn run(
         let resumed = acp_client::AcpProcess::start(bin).and_then(|mut process| {
             session_reply(
                 SESSION_RESUME,
-                process.session_resume(session_id, &config.base.to_string_lossy())?,
+                process.session_resume(session_id, &config.work_dir.to_string_lossy())?,
             )?;
             Ok(process)
         });
         match resumed {
             Ok(process) => sessions.push(LiveSession {
-                summary: session_summary(session_id, session_id, &config, None),
+                summary: session_summary(
+                    session_id,
+                    session_id,
+                    &config.work_dir.to_string_lossy(),
+                    &config,
+                    None,
+                ),
                 process,
+                chat_id: String::new(),
             }),
             Err(error) => tracing::warn!(%error, "resume failed; continuing without it"),
         }
@@ -1301,24 +777,19 @@ pub async fn run(
                         command.kind.as_str(),
                         COMMAND_START_SESSION | COMMAND_RESUME_SESSION
                     );
-                    let sink = HubEventSink {
-                        client: &client,
-                        hub: &config.hub,
-                        node: &config.name,
-                        key: &key,
-                    };
                     let outcome =
-                        execute_command(&command, &config, &client, &key, &mut sessions, &decisions, &sink).await;
+                        execute_command(&command, &config, &client, &key, &mut sessions, &decisions).await;
                     let result = CommandResultRequest {
                         node_name: config.name.clone(),
                         results: vec![CommandResult {
                             id: command.id,
                             ok: outcome.ok,
-                            detail: outcome.detail,
-                            fd_agent_session_id: outcome.fd_agent_session_id,
+                            detail: outcome.detail.clone(),
+                            fd_agent_session_id: outcome.fd_agent_session_id.clone(),
+                            fd_work_dir: outcome.fd_work_dir.clone(),
                         }],
                     };
-                    if let Err(error) = post_signed(
+                    let result_posted = match post_signed(
                         &client,
                         &format!("{}{NODE_COMMANDS_PATH}", config.hub),
                         &result,
@@ -1326,11 +797,37 @@ pub async fn run(
                     )
                     .await
                     {
-                        // The Hub only tracks the commands it saw a result for,
-                        // so a lost result must be visible in the exit status
-                        // instead of leaving the command stuck as delivered.
-                        tracing::warn!(%error, "command report failed; continuing");
-                        report_failed = true;
+                        Ok(()) => true,
+                        Err(error) => {
+                            // The Hub only tracks the commands it saw a result
+                            // for, so a lost result must be visible in the exit
+                            // status instead of leaving the command delivered.
+                            tracing::warn!(%error, "command report failed; continuing");
+                            report_failed = true;
+                            false
+                        }
+                    };
+                    if result_posted
+                        && outcome.ok
+                        && session_command
+                        && !outcome.events.is_empty()
+                    {
+                        // The Hub links the agent session id from the
+                        // command result above, so events must follow it.
+                        let agent_session = outcome.fd_agent_session_id.as_deref().unwrap_or_default();
+                        if let Err(error) = report_events(
+                            &client,
+                            &config.hub,
+                            &config.name,
+                            &key,
+                            agent_session,
+                            &outcome.events,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "event report failed; continuing");
+                            report_failed = true;
+                        }
                     }
                     if outcome.ok && session_command {
                         // The Hub's session list is a projection of these
@@ -1367,50 +864,3 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod test_support;
 #[cfg(test)]
 mod tests;
-
-/// Runs a session command and captures the events it would report, so tests
-/// can assert the event order against the command result without a real Hub.
-#[cfg(test)]
-pub(crate) struct RecordingSink {
-    events: std::sync::Mutex<Vec<(String, Vec<SessionEventInput>)>>,
-}
-
-#[cfg(test)]
-impl RecordingSink {
-    pub(crate) fn new() -> Self {
-        Self {
-            events: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    pub(crate) fn events(&self) -> Vec<(String, Vec<SessionEventInput>)> {
-        self.events
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-impl EventSink for RecordingSink {
-    fn report(&self, session_id: &str, events: &[SessionEventInput]) -> ReportFuture<'_> {
-        let session_id = session_id.to_string();
-        let events = events.to_vec();
-        Box::pin(async move {
-            if let Ok(mut guard) = self.events.lock() {
-                guard.push((session_id, events));
-            }
-            Ok(())
-        })
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct NoopSink;
-
-#[cfg(test)]
-impl EventSink for NoopSink {
-    fn report(&self, _session_id: &str, _events: &[SessionEventInput]) -> ReportFuture<'_> {
-        Box::pin(async { Ok(()) })
-    }
-}

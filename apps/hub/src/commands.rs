@@ -47,9 +47,8 @@ pub fn decrypt_payload(
     cipher: Option<&CredentialCipher>,
 ) -> Result<String, AppError> {
     if stored.starts_with("v1:") {
-        let cipher = cipher.ok_or_else(|| {
-            AppError::Internal("credential cipher is not configured".to_string())
-        })?;
+        let cipher = cipher
+            .ok_or_else(|| AppError::Internal("credential cipher is not configured".to_string()))?;
         cipher.decrypt(stored)
     } else {
         Ok(stored.to_string())

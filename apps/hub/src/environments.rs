@@ -21,7 +21,7 @@ const ENVIRONMENT_ALREADY_EXISTS: &str = "environment already exists";
 /// The columns every `Resource` read returns, in the order `resource_from_row`
 /// expects. Keeping one list means a new field cannot be silently dropped from
 /// only some of the queries.
-const RESOURCE_COLUMNS: &str =
+pub(crate) const RESOURCE_COLUMNS: &str =
     "id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_ref";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -213,7 +213,7 @@ impl EnvironmentState {
     /// creating so a resource error cannot read as an environment error.
     fn validate_name(name: &str, required: &'static str) -> Result<(), AppError> {
         if name.trim().is_empty() {
-            return Err(AppError::BadRequest(required));
+            return Err(AppError::InvalidRequest(required.to_string()));
         }
         Ok(())
     }
@@ -222,8 +222,8 @@ impl EnvironmentState {
         if admission == ADMISSION_ONE_TIME_TOKEN || admission == ADMISSION_MANUAL_APPROVAL {
             return Ok(());
         }
-        Err(AppError::BadRequest(
-            "admission must be a one-time token or manual approval",
+        Err(AppError::InvalidRequest(
+            "admission must be a one-time token or manual approval".to_string(),
         ))
     }
 
@@ -231,13 +231,15 @@ impl EnvironmentState {
         if mode == MODE_READ_ONLY || mode == MODE_WRITABLE {
             return Ok(());
         }
-        Err(AppError::BadRequest("mode must be read-only or writable"))
+        Err(AppError::InvalidRequest(
+            "mode must be read-only or writable".to_string(),
+        ))
     }
 
     /// Parse a stored or submitted grant list: comma-separated session ids with
     /// surrounding whitespace dropped and empty items ignored. Every place that
     /// reads grants goes through this so the semantics stay identical.
-    fn grant_list(raw: &str) -> Vec<&str> {
+    pub(crate) fn grant_list(raw: &str) -> Vec<&str> {
         raw.split(',')
             .map(str::trim)
             .filter(|item| !item.is_empty())
@@ -254,7 +256,7 @@ impl EnvironmentState {
             || session_id.contains(',')
             || session_id.contains(char::is_control)
         {
-            return Err(AppError::BadRequest("invalid session id"));
+            return Err(AppError::InvalidRequest("invalid session id".to_string()));
         }
         Ok(session_id)
     }
@@ -266,7 +268,9 @@ impl EnvironmentState {
         for item in Self::grant_list(raw) {
             let item = Self::valid_session_id(item)?;
             if grants.contains(&item) {
-                return Err(AppError::BadRequest("duplicate session id in grants"));
+                return Err(AppError::InvalidRequest(
+                    "duplicate session id in grants".to_string(),
+                ));
             }
             grants.push(item);
         }
@@ -290,7 +294,9 @@ impl EnvironmentState {
         Self::validate_name(&request.name, ENVIRONMENT_NAME_REQUIRED)?;
         Self::validate_admission(&request.admission)?;
         if Self::exists(&self.pool, &request.name).await? {
-            return Err(AppError::BadRequest(ENVIRONMENT_ALREADY_EXISTS));
+            return Err(AppError::InvalidRequest(
+                ENVIRONMENT_ALREADY_EXISTS.to_string(),
+            ));
         }
         sqlx::query(
             "INSERT INTO environments (name, next_resource_id, purpose, admission) VALUES (?1, 1, ?2, ?3)",
@@ -306,10 +312,12 @@ impl EnvironmentState {
     pub async fn rename(&self, from: &str, to: String) -> Result<Environment, AppError> {
         Self::validate_name(&to, ENVIRONMENT_NAME_REQUIRED)?;
         if !Self::exists(&self.pool, from).await? {
-            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
+            return Err(AppError::InvalidRequest(ENVIRONMENT_NOT_FOUND.to_string()));
         }
         if to != from && Self::exists(&self.pool, &to).await? {
-            return Err(AppError::BadRequest(ENVIRONMENT_ALREADY_EXISTS));
+            return Err(AppError::InvalidRequest(
+                ENVIRONMENT_ALREADY_EXISTS.to_string(),
+            ));
         }
         let mut transaction = self.pool.begin().await?;
         sqlx::query("UPDATE environments SET name = ?2 WHERE name = ?1")
@@ -346,11 +354,13 @@ impl EnvironmentState {
             .bind(&to)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("UPDATE settings SET value = ?2 WHERE key = 'default_environment' AND value = ?1")
-            .bind(from)
-            .bind(&to)
-            .execute(&mut *transaction)
-            .await?;
+        sqlx::query(
+            "UPDATE settings SET value = ?2 WHERE key = 'default_environment' AND value = ?1",
+        )
+        .bind(from)
+        .bind(&to)
+        .execute(&mut *transaction)
+        .await?;
         let rows: Vec<(i64, String)> = sqlx::query_as("SELECT rowid, environments FROM tags")
             .fetch_all(&mut *transaction)
             .await?;
@@ -387,7 +397,7 @@ impl EnvironmentState {
         Self::validate_mode(&request.mode)?;
         let fd_session_grants = Self::normalize_grants(&request.fd_session_grants)?;
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
+            return Err(AppError::InvalidRequest(ENVIRONMENT_NOT_FOUND.to_string()));
         }
         let mut transaction = self.pool.begin().await?;
         // Allocate the id inside the write transaction: a separate read lets
@@ -398,7 +408,7 @@ impl EnvironmentState {
         .bind(environment)
         .fetch_optional(&mut *transaction)
         .await?
-        .ok_or(AppError::BadRequest(ENVIRONMENT_NOT_FOUND))?;
+        .ok_or(AppError::InvalidRequest(ENVIRONMENT_NOT_FOUND.to_string()))?;
         let row = sqlx::query(&format!(
             "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_ref) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING {RESOURCE_COLUMNS}",
         ))
@@ -460,7 +470,7 @@ impl EnvironmentState {
         .fetch_optional(&mut *transaction)
         .await?;
         let Some(existing) = existing else {
-            return Err(AppError::BadRequest(RESOURCE_NOT_FOUND));
+            return Err(AppError::InvalidRequest(RESOURCE_NOT_FOUND.to_string()));
         };
         let mut grants: Vec<&str> = Self::grant_list(&existing);
         if !grants.contains(&session_id) {
@@ -496,7 +506,7 @@ impl EnvironmentState {
         .fetch_optional(&self.pool)
         .await?;
         match row {
-            None => Err(AppError::BadRequest(RESOURCE_NOT_FOUND)),
+            None => Err(AppError::InvalidRequest(RESOURCE_NOT_FOUND.to_string())),
             Some(row) => {
                 let sensitive: i64 = row.get(0);
                 let grants: String = row.get(1);
@@ -536,7 +546,7 @@ impl EnvironmentState {
         .bind(&request.fd_credential_ref)
         .fetch_optional(&mut *transaction)
         .await?
-        .ok_or(AppError::BadRequest(RESOURCE_NOT_FOUND))?;
+        .ok_or(AppError::InvalidRequest(RESOURCE_NOT_FOUND.to_string()))?;
         transaction.commit().await?;
         Ok(resource_from_row(&row))
     }
@@ -544,7 +554,7 @@ impl EnvironmentState {
     /// Deletes an environment together with its resources, nodes and tokens.
     pub async fn delete(&self, environment: &str) -> Result<(), AppError> {
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
+            return Err(AppError::InvalidRequest(ENVIRONMENT_NOT_FOUND.to_string()));
         }
         let mut transaction = self.pool.begin().await?;
         sqlx::query("DELETE FROM approval_rules WHERE environment = ?1")
@@ -592,10 +602,12 @@ impl EnvironmentState {
             .bind(environment)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("UPDATE settings SET value = '' WHERE key = 'default_environment' AND value = ?1")
-            .bind(environment)
-            .execute(&mut *transaction)
-            .await?;
+        sqlx::query(
+            "UPDATE settings SET value = '' WHERE key = 'default_environment' AND value = ?1",
+        )
+        .bind(environment)
+        .execute(&mut *transaction)
+        .await?;
         let rows: Vec<(i64, String)> = sqlx::query_as("SELECT rowid, environments FROM tags")
             .fetch_all(&mut *transaction)
             .await?;
@@ -624,7 +636,7 @@ impl EnvironmentState {
 
     pub async fn remove_resource(&self, environment: &str, id: u64) -> Result<(), AppError> {
         if !Self::exists(&self.pool, environment).await? {
-            return Err(AppError::BadRequest(ENVIRONMENT_NOT_FOUND));
+            return Err(AppError::InvalidRequest(ENVIRONMENT_NOT_FOUND.to_string()));
         }
         let mut transaction = self.pool.begin().await?;
         let removed = sqlx::query("DELETE FROM resources WHERE environment = ?1 AND id = ?2")
@@ -634,7 +646,7 @@ impl EnvironmentState {
             .await?
             .rows_affected();
         if removed == 0 {
-            return Err(AppError::BadRequest(RESOURCE_NOT_FOUND));
+            return Err(AppError::InvalidRequest(RESOURCE_NOT_FOUND.to_string()));
         }
         transaction.commit().await?;
         Ok(())
@@ -1032,10 +1044,11 @@ mod tests {
             .unwrap();
 
         state.rename("work", "main".to_string()).await.unwrap();
-        let env: String = sqlx::query_scalar("SELECT environment FROM chat_sessions WHERE id = 's1'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+        let env: String =
+            sqlx::query_scalar("SELECT environment FROM chat_sessions WHERE id = 's1'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         assert_eq!(env, "main");
         let default: String =
             sqlx::query_scalar("SELECT value FROM settings WHERE key = 'default_environment'")
@@ -1087,6 +1100,30 @@ mod tests {
         assert_eq!(tag_envs, "[\"lab\"]");
         let settings = crate::objects::read_settings(&state.pool).await.unwrap();
         assert_eq!(settings.default_environment, "lab");
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_corrupt_tag_environments_and_skips_tags_without_the_environment() {
+        let state = state().await;
+        state.create(create_request("work")).await.unwrap();
+        state.create(create_request("lab")).await.unwrap();
+        sqlx::query("INSERT INTO tags (name, environments) VALUES ('#keep', '[\"lab\"]')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state.delete("work").await.unwrap();
+        let kept: String = sqlx::query_scalar("SELECT environments FROM tags WHERE name = '#keep'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, "[\"lab\"]");
+
+        sqlx::query("INSERT INTO tags (name, environments) VALUES ('#broken', 'not-json')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state.delete("lab").await.unwrap_err().to_string();
+        assert!(error.contains("invalid tag environments"), "{error}");
     }
 
     #[tokio::test]

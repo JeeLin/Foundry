@@ -31,8 +31,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .brand .mark, .auth-brand .mark { width: 22px; height: 22px; border-radius: 6px; background: var(--accent); display: grid; place-items: center; color: var(--accent-on); font: 700 12px var(--mono) }
 .rail-search { display: flex; align-items: center; gap: 8px; width: 100%; border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-sm); padding: 7px 10px; color: var(--muted); font-size: 13px }
 .rail-search kbd { margin-left: auto }
-.rail-search-pop { padding: 2px }
-.rail-search-pop input { width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; color: var(--text); padding: 5px 8px }
+.topbar-search { width: auto; margin-left: 6px; padding: 4px 9px; font-size: 11.5px; background: var(--surface); flex: 0 0 auto }
 .rail-nav { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; min-height: 0; flex: 1; overflow-y: auto; overflow-x: hidden }
 .nav-item { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: var(--radius-sm); color: var(--muted); font-size: 13.5px; flex: 0 0 auto }
 .nav-item:hover { background: var(--raised); color: var(--text) }
@@ -47,6 +46,14 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .sess-item.on { background: var(--accent-soft); color: var(--text) }
 .sess-item .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .rail-empty { padding: 4px 9px }
+.rail-res-env { font: 10px var(--mono); color: var(--faint); padding: 6px 9px 2px }
+.rail-res-item .ico-mini { width: 16px; text-align: center; font: 10px var(--mono); color: var(--faint) }
+.topbar { display: flex; align-items: center; gap: 4px; padding: 6px 14px; border-bottom: 1px solid var(--border-soft); background: var(--bg-sunken); flex: 0 0 auto; flex-wrap: wrap }
+.topbar .sp { flex: 1 }
+.topbar-item { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); font-size: 11.5px; white-space: nowrap }
+.topbar-item:hover { color: var(--text); background: var(--raised) }
+.topbar-item.is-active { color: var(--text); border-color: var(--accent); background: var(--accent-soft) }
+.topbar-item .ico { font: 10px var(--mono); color: var(--faint) }
 .rail-foot { flex: 0 0 auto; margin-top: auto; border-top: 1px solid var(--border-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 2px }
 
 /* shared */
@@ -125,6 +132,18 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .preview .bad { color: var(--danger) }
 .composer-foot { display: flex; align-items: center; gap: 8px; margin-top: 10px }
 
+/* workspace panes */
+.ws-panes { flex: 1; min-height: 0; display: grid; gap: 10px; padding: 12px 18px; }
+.ws-panes.single { grid-template-columns: 1fr }
+.ws-panes.multi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.pane-tabs { display: flex; align-items: center; gap: 4px; padding: 6px 7px; overflow: auto; border-bottom: 1px solid var(--border-soft); flex: 0 0 auto; }
+.pane-tabs > button { padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--muted); font-size: 11px; white-space: nowrap; }
+.pane-tabs > button.active { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.pane-tabs .sp { flex: 1 }
+.pane-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--faint); font-size: 11px; text-align: center; }
+.pane-empty p { margin: 0 }
+
 /* conversation */
 .conv-body { flex: 1; min-height: 0; display: flex }
 .conv-main { flex: 1; min-width: 0; display: flex; flex-direction: column }
@@ -146,10 +165,11 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .step .st.done { color: var(--success) } .step .st.run { color: var(--accent-press) }
 .step .t { flex: 1 } .step .tm { font: 10px var(--mono); color: var(--faint) }
 .events { flex: 1; min-height: 0; overflow: auto; padding: 14px 16px }
-.ev { display: flex; gap: 10px; margin-bottom: 11px }
+.ev { display: flex; gap: 10px; margin-bottom: 11px; justify-content: flex-start; text-align: left }
 .ev .who { width: 44px; flex: 0 0 44px; color: var(--faint); font: 10px var(--mono); padding-top: 2px }
 .ev .body { white-space: pre-wrap; color: var(--body); font-size: 12px; min-width: 0; flex: 1 }
-.ev.user .who { color: var(--accent-hover) } .ev.user .body { color: var(--text) }
+.ev.user { flex-direction: row-reverse; text-align: right }
+.ev.user .who { color: var(--accent-hover); text-align: right } .ev.user .body { color: var(--text); flex: 0 1 auto; max-width: 82%; background: var(--accent-soft); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 10px }
 .ev.agent .who { color: var(--success) } .ev.tool .who, .ev.warn .who { color: var(--warning) } .ev.error .who { color: var(--danger) }
 .ev .sub { font: 10px var(--mono); color: var(--faint); margin-top: 3px }
 .toolcard { margin-top: 5px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden }
@@ -189,6 +209,13 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .guide-list { display: flex; flex-direction: column; gap: 8px; margin: 14px 0 }
 .guide-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: 6px; background: var(--raised) }
 .guide-row.current { border-color: var(--accent) }
+.guide-progress { display: flex; align-items: center; gap: 8px; font: 11px var(--mono); color: var(--muted); margin-bottom: 10px }
+.guide-page { border: 1px solid var(--border-soft); border-radius: 6px; background: var(--raised); padding: 14px 16px }
+.guide-page .t { font-size: 13px; font-weight: 600; color: var(--text) }
+.guide-page .m { font-size: 11.5px; color: var(--muted); margin-top: 6px }
+.guide-actions { margin-top: 12px }
+.guide-pager { display: flex; align-items: center; gap: 8px; margin-top: 12px }
+.guide-pager .sp { flex: 1 }
 .field-with-toggle { display: flex; align-items: center; gap: 6px }
 .field-with-toggle input { flex: 1; min-width: 0 }
 .eye { display: grid; place-items: center; width: 28px; height: 28px; color: var(--muted) }
@@ -209,7 +236,14 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .toast.err { border-color: var(--danger); color: var(--danger) }
 
 @media (max-width: 900px) {
-  .rail { position: fixed; inset: 0 auto 0 0; z-index: 40; transform: translateX(-100%) }
-  .dock { width: 280px; flex-basis: 280px }
+  .rail { position: fixed; inset: 0 auto 0 0; z-index: 40; width: min(86vw, 320px); flex-basis: min(86vw, 320px); transform: translateX(-100%); transition: transform .15s ease }
+  .rail-open .rail { transform: translateX(0) }
+  .rail-toggle { display: grid }
+  .rail-mask { position: fixed; inset: 0; z-index: 35; background: rgba(0, 0, 0, .55) }
+  .dock { position: fixed; inset: 0; z-index: 45; width: auto; flex-basis: auto }
+  .ws-panes { padding: 12px; }
+  .ws-panes.single, .ws-panes.multi { grid-template-columns: 1fr; }
   .grid2 { grid-template-columns: 1fr }
 }
+.rail-toggle { display: none; position: absolute; left: 10px; top: 10px; z-index: 30; width: 32px; height: 32px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); place-items: center; font-size: 15px }
+.main { position: relative }

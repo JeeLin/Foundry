@@ -7,7 +7,7 @@ mod route_tests {
     use axum::routing::{get, post};
     use axum::Router;
     use identity::KeyPair;
-    use protocol::{NODE_KEY_HEADER, NODE_SIGNATURE_HEADER};
+    use protocol::{AgentReportRequest, NODE_KEY_HEADER, NODE_SIGNATURE_HEADER};
     use tower::ServiceExt;
 
     async fn app() -> (RuntimeState, Router) {
@@ -33,8 +33,9 @@ mod route_tests {
             .route("/api/registry/refresh", post(refresh_registry))
             .route("/api/registry/scan", post(request_scan))
             .route("/api/registry/bin", post(add_manual_bin))
-            .route("/api/registry/bins", get(manual_bins))
             .route("/api/sessions", get(sessions).post(create_session))
+            .route("/api/sessions/importable", get(importable_sessions))
+            .route("/api/sessions/import", post(import_session))
             .route("/api/sessions/resume", post(resume_session))
             .route("/api/session-options", get(session_options))
             .route("/api/sessions/:id/events", get(session_events))
@@ -473,7 +474,7 @@ mod route_tests {
             String::from_utf8_lossy(&options_bytes)
         );
         let options: serde_json::Value = serde_json::from_slice(&options_bytes).unwrap();
-        assert_eq!(options["agents"][0], "Amp");
+        assert_eq!(options["agents"][0], "a");
         assert_eq!(options["preview"]["can_submit"], true);
         assert_eq!(options["preview"]["node"], "devbox");
         let rejected = post_body(
@@ -551,9 +552,10 @@ mod route_tests {
             post_body(&router, "/api/registry/bin", r#"{"bin":"missing"}"#)
                 .await
                 .status(),
-            400
+            200
         );
-        assert_eq!(get_body(&router, "/api/registry/bins").await.status(), 200);
+        let bins = runtime.manual_bins().await.unwrap();
+        assert_eq!(bins, vec!["missing".to_string()]);
         assert_eq!(get_body(&router, "/api/notifications").await.status(), 200);
         assert_eq!(
             post_body(&router, "/api/notifications/read-all", "")
@@ -569,6 +571,62 @@ mod route_tests {
         let (_runtime, router) = app().await;
         let response = post_body(&router, "/api/nodes/tokens/revoke", r#"{"id":999}"#).await;
         assert_eq!(response.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn discovered_sessions_are_listed_and_imported_once() {
+        let (runtime, router) = app().await;
+        let key = key();
+        join_node(&router, &runtime, &key).await;
+        let report = serde_json::json!({
+            "node_name": "devbox",
+            "sessions": [{
+                "id": "agent-old",
+                "title": "节点旧会话",
+                "cwd": "",
+                "fd_agent": "opencode",
+                "fd_updated_at": 1700000000
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            signed_post(&router, "/api/nodes/sessions", &report, &key)
+                .await
+                .status(),
+            200
+        );
+        let listed: Vec<ImportableSession> =
+            json(get_body(&router, "/api/sessions/importable").await).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "agent-old");
+        assert_eq!(listed[0].node, "devbox");
+        assert_eq!(listed[0].agent, "opencode");
+        assert_eq!(listed[0].environment, "主环境");
+        assert_eq!(listed[0].updated_at, 1_700_000_000);
+
+        let import_body = r#"{"session_id":"agent-old","node":"devbox"}"#;
+        let imported: crate::events::ChatSession =
+            json(post_body(&router, "/api/sessions/import", import_body).await).await;
+        assert_eq!(imported.title, "节点旧会话");
+        assert_eq!(imported.agent_session_id, "agent-old");
+        assert_eq!(imported.status, crate::status::TASK_DONE);
+        assert_eq!(imported.environment, "主环境");
+        assert_eq!(imported.node, "devbox");
+
+        let after: Vec<ImportableSession> =
+            json(get_body(&router, "/api/sessions/importable").await).await;
+        assert!(after.is_empty());
+        let again: crate::events::ChatSession =
+            json(post_body(&router, "/api/sessions/import", import_body).await).await;
+        assert_eq!(again.id, imported.id);
+
+        let missing = post_body(
+            &router,
+            "/api/sessions/import",
+            r#"{"session_id":"missing","node":"devbox"}"#,
+        )
+        .await;
+        assert_eq!(missing.status(), 400);
     }
 
     #[tokio::test]

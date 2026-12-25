@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { clickTest, installHub, json, makeStore, mountApp, resetDom } from './helpers'
+import { clickTest, installHub, json, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
 
 describe('auth scenes, renewal and errors', () => {
   beforeEach(() => vi.restoreAllMocks())
@@ -73,6 +73,8 @@ describe('auth scenes, renewal and errors', () => {
     installHub({ store: storeA })
     const w2 = await mountApp()
     await wrapperSetup(w2)
+    await clickTest(w2, '[data-test="guide-next"]')
+    expect(w2.get('[data-test="guide-progress"]').text()).toContain('第 2 / 6 步')
     await clickTest(w2, '[data-test="guide-node"]')
     expect(w2.find('[data-test="view-nodes"]').exists()).toBe(true)
     w2.unmount()
@@ -81,6 +83,9 @@ describe('auth scenes, renewal and errors', () => {
     installHub({ store: storeB })
     const w3 = await mountApp()
     await wrapperSetup(w3)
+    await clickTest(w3, '[data-test="guide-next"]')
+    await clickTest(w3, '[data-test="guide-next"]')
+    expect(w3.get('[data-test="guide-progress"]').text()).toContain('第 3 / 6 步')
     await clickTest(w3, '[data-test="guide-provider"]')
     expect(w3.find('[data-test="view-providers"]').exists()).toBe(true)
     w3.unmount()
@@ -89,9 +94,55 @@ describe('auth scenes, renewal and errors', () => {
     installHub({ store: storeC })
     const w4 = await mountApp()
     await wrapperSetup(w4)
-    await clickTest(w4, '[data-test="guide-later"]')
-    expect(w4.find('[data-test="view-chat"]').exists()).toBe(true)
+    expect(w4.find('[data-test="guide-prev"]').attributes('disabled')).toBeDefined()
+    expect(w4.find('[data-test="guide-done-chip"]').exists()).toBe(true)
+    await clickTest(w4, '[data-test="guide-next"]')
+    expect(w4.get('[data-test="guide-progress"]').text()).toContain('第 2 / 6 步')
+    await clickTest(w4, '[data-test="guide-prev"]')
+    expect(w4.get('[data-test="guide-progress"]').text()).toContain('第 1 / 6 步')
+    await clickTest(w4, '[data-test="guide-next"]')
+    await clickTest(w4, '[data-test="guide-next"]')
+    await clickTest(w4, '[data-test="guide-next"]')
+    await clickTest(w4, '[data-test="guide-next"]')
+    await clickTest(w4, '[data-test="guide-next"]')
+    expect(w4.get('[data-test="guide-progress"]').text()).toContain('第 6 / 6 步')
+    expect(w4.find('[data-test="guide-next"]').attributes('disabled')).toBeDefined()
+    await clickTest(w4, '[data-test="guide-resource"]')
+    expect(w4.find('[data-test="view-resources"]').exists()).toBe(true)
     w4.unmount()
+
+    const storeSkill = makeStore(); storeSkill.auth = { needs_setup: true, authenticated: false }
+    installHub({ store: storeSkill })
+    const w6 = await mountApp()
+    await wrapperSetup(w6)
+    await clickTest(w6, '[data-test="guide-next"]')
+    await clickTest(w6, '[data-test="guide-next"]')
+    await clickTest(w6, '[data-test="guide-next"]')
+    expect(w6.get('[data-test="guide-progress"]').text()).toContain('第 4 / 6 步')
+    await clickTest(w6, '[data-test="guide-skill"]')
+    expect(w6.find('[data-test="view-skills"]').exists()).toBe(true)
+    w6.unmount()
+
+    const storeTag = makeStore(); storeTag.auth = { needs_setup: true, authenticated: false }
+    installHub({ store: storeTag })
+    const w7 = await mountApp()
+    await wrapperSetup(w7)
+    await clickTest(w7, '[data-test="guide-next"]')
+    await clickTest(w7, '[data-test="guide-next"]')
+    await clickTest(w7, '[data-test="guide-next"]')
+    await clickTest(w7, '[data-test="guide-next"]')
+    expect(w7.get('[data-test="guide-progress"]').text()).toContain('第 5 / 6 步')
+    await clickTest(w7, '[data-test="guide-tag"]')
+    expect(w7.find('[data-test="view-tags"]').exists()).toBe(true)
+    w7.unmount()
+
+    const storeD = makeStore(); storeD.auth = { needs_setup: true, authenticated: false }
+    installHub({ store: storeD })
+    const w5 = await mountApp()
+    await wrapperSetup(w5)
+    await clickTest(w5, '[data-test="guide-later"]')
+    expect(w5.find('[data-test="view-chat"]').exists()).toBe(true)
+    w5.unmount()
   })
 
   it('opens renewal dialog on 401 during startup and retries with new password', async () => {
@@ -176,7 +227,9 @@ describe('auth scenes, renewal and errors', () => {
   })
 
   it('auto-dismisses toast after timeout', async () => {
-    installHub()
+    const store = makeStore()
+    store.sessions = [sessionFixture({ id: 'pending-1', status: '等你决定' })]
+    installHub({ store })
     const wrapper = await mountApp()
     vi.useFakeTimers()
     await wrapper.get('[data-test="open-command-rail"]').trigger('click')
@@ -185,6 +238,7 @@ describe('auth scenes, renewal and errors', () => {
     await wrapper.get('[data-test="inbox-read-all"]').trigger('click')
     await vi.advanceTimersByTimeAsync(0)
     expect(wrapper.find('[data-test="toast"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="inbox-pending"]').exists()).toBe(false)
     await vi.advanceTimersByTimeAsync(4100)
     expect(wrapper.find('[data-test="toast"]').exists()).toBe(false)
     wrapper.unmount()

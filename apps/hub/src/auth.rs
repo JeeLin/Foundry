@@ -211,12 +211,14 @@ impl AppState {
         request: PasswordRequest,
     ) -> Result<(HeaderMap, Json<OkResponse>), AppError> {
         if request.password.len() < 8 {
-            return Err(AppError::BadRequest(
-                "password must be at least 8 characters",
+            return Err(AppError::InvalidRequest(
+                "password must be at least 8 characters".to_string(),
             ));
         }
         if request.password != request.confirm {
-            return Err(AppError::BadRequest("passwords do not match"));
+            return Err(AppError::InvalidRequest(
+                "passwords do not match".to_string(),
+            ));
         }
         let hash = hash_password_async(request.password.clone()).await?;
         // Conditional insert: two concurrent setups cannot both pass a
@@ -228,7 +230,9 @@ impl AppState {
         .execute(&self.pool)
         .await?;
         if inserted.rows_affected() == 0 {
-            return Err(AppError::BadRequest("password is already set"));
+            return Err(AppError::InvalidRequest(
+                "password is already set".to_string(),
+            ));
         }
         Ok((self.issue_session().await?, Json(OkResponse { ok: true })))
     }
@@ -256,11 +260,11 @@ impl AppState {
         let stored = self
             .password_hash()
             .await?
-            .ok_or(AppError::BadRequest("password is not set"))?;
+            .ok_or(AppError::InvalidRequest("password is not set".to_string()))?;
         match verify_password_async(stored, request.password.clone()).await? {
             PasswordCheck::Valid => {}
             PasswordCheck::Invalid => {
-                return Err(AppError::BadRequest("invalid password"));
+                return Err(AppError::InvalidRequest("invalid password".to_string()));
             }
         }
         Ok((self.issue_session().await?, Json(OkResponse { ok: true })))
@@ -453,6 +457,7 @@ mod tests {
             "pbkdf2-sha256$1000$zz$bb",
             "pbkdf2-sha256$1000$aa$zz",
             "pbkdf2-sha256$0$aa$bb",
+            "bcrypt$1000$aa$bb",
         ] {
             sqlx::query("DELETE FROM settings WHERE key = 'password_hash'")
                 .execute(&app.pool)

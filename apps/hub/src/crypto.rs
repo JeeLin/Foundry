@@ -25,7 +25,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(value: &str) -> Result<Vec<u8>, AppError> {
-    hex::decode(value).map_err(|_| crate::api::internal_error("credential payload is not valid hex"))
+    hex::decode(value)
+        .map_err(|_| crate::api::internal_error("credential payload is not valid hex"))
 }
 
 fn restrict_key_permissions(path: &Path) -> Result<(), AppError> {
@@ -40,18 +41,21 @@ fn restrict_key_permissions(path: &Path) -> Result<(), AppError> {
 
 fn load_or_create_key(key_path: &Path) -> Result<Vec<u8>, AppError> {
     if key_path.exists() {
-        let raw = std::fs::read(key_path)
-            .map_err(|error| crate::api::internal_error(&format!("cannot read master key: {error}")))?;
+        let raw = std::fs::read(key_path).map_err(|error| {
+            crate::api::internal_error(format!("cannot read master key: {error}"))
+        })?;
         restrict_key_permissions(key_path)?;
         let key = if raw.len() == KEY_LEN {
             raw
         } else {
-            let text =
-                String::from_utf8(raw).map_err(|_| crate::api::internal_error("master key is not valid hex"))?;
+            let text = String::from_utf8(raw)
+                .map_err(|_| crate::api::internal_error("master key is not valid hex"))?;
             hex_decode(text.trim())?
         };
         if key.len() != KEY_LEN {
-            return Err(crate::api::internal_error("master key has the wrong length"));
+            return Err(crate::api::internal_error(
+                "master key has the wrong length",
+            ));
         }
         return Ok(key);
     }
@@ -64,8 +68,9 @@ fn load_or_create_key(key_path: &Path) -> Result<Vec<u8>, AppError> {
 
 fn write_new_key(path: &Path, contents: &[u8]) -> Result<(), AppError> {
     if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| crate::api::internal_error(&format!("cannot create data directory: {error}")))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            crate::api::internal_error(format!("cannot create data directory: {error}"))
+        })?;
     }
     // Create with 0600 from the start so the secret never exists with default
     // umask permissions; also overwrite an existing key file only atomically.
@@ -78,14 +83,18 @@ fn write_new_key(path: &Path, contents: &[u8]) -> Result<(), AppError> {
             .truncate(true)
             .mode(0o600)
             .open(path)
-            .map_err(|error| crate::api::internal_error(&format!("cannot create master key file: {error}")))?;
-        std::io::Write::write_all(&mut file, contents)
-            .map_err(|error| crate::api::internal_error(&format!("cannot write master key: {error}")))?;
+            .map_err(|error| {
+                crate::api::internal_error(format!("cannot create master key file: {error}"))
+            })?;
+        std::io::Write::write_all(&mut file, contents).map_err(|error| {
+            crate::api::internal_error(format!("cannot write master key: {error}"))
+        })?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, contents)
-            .map_err(|error| crate::api::internal_error(&format!("cannot write master key: {error}")))?;
+        std::fs::write(path, contents).map_err(|error| {
+            crate::api::internal_error(format!("cannot write master key: {error}"))
+        })?;
     }
     restrict_key_permissions(path)
 }
@@ -136,11 +145,15 @@ impl CredentialCipher {
             || nonce_hex.is_empty()
             || body_hex.is_empty()
         {
-            return Err(crate::api::internal_error("credential payload has an invalid format"));
+            return Err(crate::api::internal_error(
+                "credential payload has an invalid format",
+            ));
         }
         let nonce_bytes = hex_decode(nonce_hex)?;
         if nonce_bytes.len() != NONCE_LEN {
-            return Err(crate::api::internal_error("credential nonce has an invalid length"));
+            return Err(crate::api::internal_error(
+                "credential nonce has an invalid length",
+            ));
         }
         let mut buffer = hex_decode(body_hex)?;
         let mut nonce_array = [0u8; NONCE_LEN];

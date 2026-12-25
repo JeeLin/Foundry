@@ -1,19 +1,26 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 
-const { scene, password, confirm, message, passwordVisible, submitLogin, submitSetup, guideOpen, guideDone, environments, runtimeNodes, providers } = injectApp()
+const { scene, password, confirm, message, passwordVisible, submitLogin, submitSetup, guideOpen, guideDone, environments, runtimeNodes, providers, skills, tags } = injectApp()
 
-const guideRows = computed(() => {
-  const rows = [
-    { index: 0, title: '创建第一个环境', detail: '环境是节点与资源的作用域', action: '去创建', test: 'guide-environment', done: environments.value.length > 0 },
-    { index: 1, title: '接入节点', detail: '在节点页生成一次性准入令牌，fdnode 主动外联', action: '看令牌', test: 'guide-node', done: runtimeNodes.value.length > 0 },
-    { index: 2, title: '配置模型提供商', detail: '凭据加密保存在 Hub，会话开始时下发给落点节点', action: '去配置', test: 'guide-provider', done: providers.value.length > 0 },
-  ]
-  const firstOpen = rows.findIndex((row) => !row.done)
-  return rows.map((row, index) => ({ ...row, current: index === firstOpen }))
-})
+const guideStep = ref(0)
+const guideSteps = computed(() => [
+  { index: 0, title: '创建第一个环境', detail: '环境是节点与资源的作用域；节点接入时绑定一个环境', action: '去创建', test: 'guide-environment', done: environments.value.length > 0 },
+  { index: 1, title: '接入节点', detail: '在节点页生成一次性准入令牌，fdnode 主动外联接入', action: '看令牌', test: 'guide-node', done: runtimeNodes.value.length > 0 },
+  { index: 2, title: '配置模型提供商', detail: '凭据加密保存在 Hub，会话开始时下发给落点节点', action: '去配置', test: 'guide-provider', done: providers.value.length > 0 },
+  { index: 3, title: '配置技能', detail: '技能随会话下发给 Agent，用来补充规则与做法', action: '去配置', test: 'guide-skill', done: skills.value.length > 0 },
+  { index: 4, title: '创建标签', detail: '标签决定会话落到哪个环境、哪些节点，并可带默认做法', action: '去创建', test: 'guide-tag', done: tags.value.length > 0 },
+  { index: 5, title: '登记资源 / MCP', detail: '给环境登记 SQL / SSH / MCP 资源，会话中可停靠打开并按需授权', action: '去登记', test: 'guide-resource', done: environments.value.some((env) => env.resources.length > 0) },
+])
+const currentStep = computed(() => guideSteps.value[guideStep.value] ?? guideSteps.value[0])
+function nextGuideStep(): void {
+  if (guideStep.value < guideSteps.value.length - 1) guideStep.value += 1
+}
+function prevGuideStep(): void {
+  if (guideStep.value > 0) guideStep.value -= 1
+}
 </script>
 
 <template>
@@ -46,12 +53,19 @@ const guideRows = computed(() => {
   <section v-else class="auth-screen on" data-scene="setup-done">
     <div class="auth-card">
       <div class="auth-brand"><span class="mark">F</span>FOUNDRY</div>
-      <h1>三步接入，开始第一段对话</h1>
-      <div class="guide-list">
-        <div v-for="row in guideRows" :key="row.index" class="guide-row" :class="{ current: row.current }" :data-test="`guide-row-${row.index}`">
-          <div><div class="t">{{ row.title }}</div><div class="m">{{ row.detail }}</div></div><span class="sp"></span>
-          <button type="button" class="btn btn-sm" :data-test="row.test" @click="guideOpen(row.index)">{{ row.done ? '已完成 · 再看看' : row.action }}</button>
+      <h1>配置指南</h1>
+      <div class="guide-progress" data-test="guide-progress">第 {{ guideStep + 1 }} / {{ guideSteps.length }} 步<span v-if="currentStep.done" class="chip" data-test="guide-done-chip">已完成</span></div>
+      <div class="guide-page" data-test="guide-page">
+        <div class="t">{{ currentStep.title }}</div>
+        <div class="m">{{ currentStep.detail }}</div>
+        <div class="guide-actions">
+          <button type="button" class="btn btn-primary btn-sm" :data-test="currentStep.test" @click="guideOpen(currentStep.index)">{{ currentStep.done ? '已完成 · 再看看' : currentStep.action }}</button>
         </div>
+      </div>
+      <div class="guide-pager">
+        <button type="button" class="btn btn-sm" data-test="guide-prev" :disabled="guideStep === 0" @click="prevGuideStep">上一步</button>
+        <span class="sp"></span>
+        <button type="button" class="btn btn-sm" data-test="guide-next" :disabled="guideStep === guideSteps.length - 1" @click="nextGuideStep">下一步</button>
       </div>
       <div class="auth-actions"><button type="button" class="btn btn-primary" data-test="guide-later" @click="guideDone">进入 Foundry</button></div>
     </div>

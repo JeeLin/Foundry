@@ -30,9 +30,20 @@ export default defineComponent({
 <template>
   <div class="app-root" :class="{ 'has-dock': view === 'conversation' && dockOpen }">
     <AuthScenes v-if="scene !== 'app'" />
-    <main v-else class="app-shell" data-scene="app">
+    <main v-else class="app-shell" data-scene="app" :class="{ 'rail-open': railOpen }">
+      <button type="button" class="rail-toggle" data-test="rail-toggle" title="打开导航" @click="railOpen = !railOpen">☰</button>
+      <div v-if="railOpen" class="rail-mask" data-test="rail-mask" @click="railOpen = false"></div>
       <RailNav />
       <section class="main">
+        <header class="topbar" data-test="topbar">
+          <nav class="topbar-nav" aria-label="对象">
+            <button v-for="item in objectNav" :key="item.scene" type="button" class="topbar-item" :class="{ 'is-active': view === item.scene }" :data-scene="item.scene" :data-test="`rail-${item.scene}`" @click="show(item.scene)"><span class="ico">{{ item.ico }}</span>{{ item.label }}</button>
+          </nav>
+          <span class="sp"></span>
+          <button type="button" class="rail-search topbar-search" data-test="open-command-rail" @click="openCommand()"><span class="ico">⌕</span><span>搜索会话 / 标签 / 节点</span><kbd>⌘K</kbd></button>
+          <button type="button" class="topbar-item" :class="{ 'is-active': view === 'audit' }" data-scene="audit" data-test="rail-audit" @click="show('audit')">审计日志</button>
+          <button type="button" class="topbar-item" :class="{ 'is-active': view === 'settings' }" data-scene="settings" data-test="rail-settings" @click="show('settings')">设置</button>
+        </header>
         <ChatView v-if="view === 'chat'" />
         <ConversationView v-else-if="view === 'conversation'" />
         <InboxView v-else-if="view === 'inbox'" />

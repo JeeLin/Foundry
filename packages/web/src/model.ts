@@ -7,6 +7,8 @@ export const NODE_ONLINE = '在线'
 export const NODE_OFFLINE = '离线'
 export const NODE_AUTO = '自动'
 export const PROBE_READY = '能用'
+export const PROBE_NOT_FOUND = '没找到'
+export const PROBE_FAILED = '起不来'
 export const CHORD_MS = 1200
 
 export const MCP_READ_ONLY = '只读'

@@ -1,0 +1,696 @@
+use crate::{
+    acp_client, bin_for_entry, lock, post_signed, session_reply, Config, DecisionTable, Registry,
+    NODE_EVENTS_PATH,
+};
+use acp::SessionSummary;
+use identity::KeyPair;
+use protocol::{
+    NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
+    COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
+    NODE_PERMISSION_PATH, SESSION_NEW, SESSION_RESUME,
+};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Resolve the binary to run plus the agent label to report for it. An empty
+/// label means "pick one", and the picked agent is returned so the session row
+/// carries the real agent instead of the blank the web sent.
+pub(crate) async fn agent_bin(
+    client: &reqwest::Client,
+    hub: &str,
+    agent: &str,
+    key: &KeyPair,
+) -> Result<(PathBuf, Vec<String>, String), Box<dyn std::error::Error>> {
+    let registry = Registry::fetch(client, hub, key).await?;
+    // An empty agent means "pick one": the web sends no label for its auto
+    // option, so matching display text here would be a second source of truth.
+    let entry = if agent.is_empty() {
+        registry
+            .entries
+            .iter()
+            .find(|entry| bin_for_entry(entry, &registry.manual_bins).is_some())
+    } else {
+        registry
+            .entries
+            .iter()
+            .find(|entry| entry.id == agent || entry.name == agent)
+    };
+    let entry = entry.ok_or_else(|| format!("agent {agent} not found"))?;
+    let bin = bin_for_entry(entry, &registry.manual_bins)
+        .ok_or_else(|| format!("agent {} has no binary", entry.id))?;
+    Ok((bin, entry.fd_args.clone(), entry.id.clone()))
+}
+
+/// Builds the environment for the agent process started for one session:
+/// the provider credential and model travel only in memory, and skills are
+/// written out as files each session start instead of being pre-synced.
+pub(crate) fn session_env(
+    request: &SessionCommand,
+    base: &Path,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let mut env = Vec::new();
+    if !request.fd_model.is_empty() {
+        env.push(("FD_MODEL".to_string(), request.fd_model.clone()));
+    }
+    if let Some(provider) = &request.fd_provider {
+        env.push(("FD_PROVIDER_NAME".to_string(), provider.name.clone()));
+        env.push((
+            "FD_PROVIDER_ENDPOINT".to_string(),
+            provider.endpoint.clone(),
+        ));
+        env.push(("FD_PROVIDER_MODEL".to_string(), {
+            if request.fd_model.is_empty() {
+                provider.default_model.clone()
+            } else {
+                request.fd_model.clone()
+            }
+        }));
+        if !provider.credential.is_empty() {
+            env.push((
+                "FD_PROVIDER_CREDENTIAL".to_string(),
+                provider.credential.clone(),
+            ));
+        }
+    }
+    if !request.fd_skills.is_empty() {
+        let dir = base.join("skills");
+        std::fs::create_dir_all(&dir)?;
+        for skill in &request.fd_skills {
+            std::fs::write(dir.join(skill_file_name(&skill.name)), &skill.body)?;
+        }
+        env.push((
+            "FD_SKILLS_DIR".to_string(),
+            dir.to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(env)
+}
+
+/// Keeps a skill name safe as a single file name so a name delivered by the
+/// Hub can never write outside the skills directory.
+pub(crate) fn skill_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "skill".to_string()
+    } else {
+        format!("{cleaned}.md")
+    }
+}
+
+/// A started agent process plus the session row the Hub should see for it.
+pub(crate) fn session_work_dir(
+    request: &SessionCommand,
+    config: &Config,
+) -> Result<PathBuf, String> {
+    let dir = if request.fd_work_dir.trim().is_empty() {
+        let short: String = request.session_id.chars().take(12).collect();
+        config.work_dir.join(short)
+    } else {
+        let requested = PathBuf::from(request.fd_work_dir.trim());
+        if requested.is_absolute() {
+            requested
+        } else {
+            config.work_dir.join(requested)
+        }
+    };
+    if dir.exists() {
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+        return Err(format!("工作目录 {} 不是目录", dir.display()));
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("无法创建工作目录 {}: {error}", dir.display()))?;
+    Ok(dir)
+}
+
+pub(crate) struct LiveSession {
+    pub(crate) summary: SessionSummary,
+    pub(crate) process: acp_client::AcpProcess,
+    /// Hub chat session id whose turns run on this process, if started from a command.
+    pub(crate) chat_id: String,
+}
+
+pub(crate) fn live_summaries(sessions: &[LiveSession]) -> Vec<SessionSummary> {
+    sessions
+        .iter()
+        .map(|session| session.summary.clone())
+        .collect()
+}
+
+/// A session report replaces the Hub's whole list, so live sessions must ride
+/// along with every scan result or the Hub would drop them.
+///
+/// A live row and a scanned row for the same session both belong to this
+/// node, and the live row is the newer look, so it replaces the scanned row
+/// instead of showing the same session twice.
+pub(crate) fn merged_sessions(
+    scanned: &[SessionSummary],
+    live: &[SessionSummary],
+) -> Vec<SessionSummary> {
+    let mut merged: Vec<SessionSummary> = scanned
+        .iter()
+        .filter(|row| !live.iter().any(|session| session.id == row.id))
+        .cloned()
+        .collect();
+    merged.extend(live.iter().cloned());
+    merged
+}
+
+/// The scan sees `updatedAt` from the agent; `live` rows are written when the
+/// session was started, so the node stamps them itself.
+pub(crate) fn session_summary(
+    id: &str,
+    title: &str,
+    cwd: &str,
+    config: &Config,
+    agent: Option<&str>,
+) -> SessionSummary {
+    SessionSummary {
+        id: id.to_string(),
+        title: title.to_string(),
+        cwd: cwd.to_string(),
+        fd_node: Some(config.name.clone()),
+        fd_agent: agent.map(str::to_string),
+        fd_updated_at: Some(acp_client::now_unix_seconds()),
+    }
+}
+
+/// Sends one prompt and collects the projected events the agent produced. An
+/// agent-level prompt error becomes an error event and a failed command so the
+/// Hub shows it; the events collected before the error are still returned.
+struct PromptContext {
+    client: reqwest::Client,
+    hub: String,
+    node: String,
+    key: KeyPair,
+    decisions: DecisionTable,
+}
+
+fn prompt_session(
+    process: &mut acp_client::AcpProcess,
+    session_id: &str,
+    message: &str,
+    hub_session_id: &str,
+    ctx: &PromptContext,
+) -> (Result<(), String>, Vec<SessionEventInput>) {
+    let mut events = Vec::new();
+    let outcome = process.session_prompt(
+        session_id,
+        message,
+        &mut |event| {
+            if event.kind == "agent" {
+                if let Some(last) = events
+                    .last_mut()
+                    .filter(|item: &&mut SessionEventInput| item.kind == "agent")
+                {
+                    last.body.push_str(&event.body);
+                    return;
+                }
+            }
+            events.push(SessionEventInput {
+                kind: event.kind,
+                body: event.body,
+                tool_name: event.tool_name,
+                tool_detail: event.tool_detail,
+                fd_chat_session_id: hub_session_id.to_string(),
+            });
+        },
+        &mut |rpc_id, params| match ask_permission(ctx, session_id, hub_session_id, rpc_id, params)
+        {
+            Ok(option_id) => Some(serde_json::json!({
+                "outcome": { "outcome": "selected", "optionId": option_id }
+            })),
+            Err(error) => {
+                tracing::warn!(%error, "permission request failed; denying");
+                Some(serde_json::json!({ "outcome": { "outcome": "cancelled" } }))
+            }
+        },
+    );
+    let result = match outcome {
+        Ok(response) => match response.error {
+            Some(error) => {
+                events.push(SessionEventInput {
+                    kind: "error".to_string(),
+                    body: error.message.clone(),
+                    tool_name: String::new(),
+                    tool_detail: String::new(),
+                    fd_chat_session_id: hub_session_id.to_string(),
+                });
+                Err(format!("session/prompt failed: {}", error.message))
+            }
+            None => Ok(()),
+        },
+        Err(error) => Err(format!("session/prompt failed: {error}")),
+    };
+    (result, events)
+}
+
+pub(crate) async fn report_events(
+    client: &reqwest::Client,
+    hub: &str,
+    node: &str,
+    key: &KeyPair,
+    session_id: &str,
+    events: &[SessionEventInput],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = SessionEventReport {
+        node_name: node.to_string(),
+        session_id: session_id.to_string(),
+        events: events.to_vec(),
+    };
+    post_signed(client, &format!("{hub}{NODE_EVENTS_PATH}"), &report, key).await?;
+    Ok(())
+}
+
+pub(crate) struct CommandOutcome {
+    pub(crate) ok: bool,
+    pub(crate) detail: String,
+    pub(crate) fd_agent_session_id: Option<String>,
+    pub(crate) fd_work_dir: Option<String>,
+    pub(crate) events: Vec<SessionEventInput>,
+}
+
+pub(crate) async fn execute_session_command(
+    payload: &str,
+    resuming: bool,
+    config: &Config,
+    client: &reqwest::Client,
+    key: &KeyPair,
+    sessions: &mut Vec<LiveSession>,
+    decisions: &DecisionTable,
+) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
+    let request: SessionCommand = serde_json::from_str(payload)?;
+    let hub_session_id = request.session_id.clone();
+    let agent_session_hint = if resuming {
+        if request.fd_agent_session_id.is_empty() {
+            request.session_id.clone()
+        } else {
+            request.fd_agent_session_id.clone()
+        }
+    } else {
+        String::new()
+    };
+
+    // A follow-up for a session that already has a live agent process must
+    // reuse that process instead of spawning another `session/resume`
+    // connection. Otherwise every turn leaves one more agent process behind.
+    let live_index = if resuming {
+        let by_chat = sessions
+            .iter()
+            .position(|item| item.chat_id == hub_session_id);
+        match by_chat {
+            Some(index) => Some(index),
+            None if !agent_session_hint.is_empty() => sessions
+                .iter()
+                .position(|item| item.summary.id == agent_session_hint),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(index) = live_index {
+        let mut live = sessions.remove(index);
+        if live.process.has_exited() {
+            return Err("agent process for this session has exited".into());
+        }
+        let ctx = prompt_context(client, config, key, decisions);
+        let message = request.fd_message.clone();
+        let live_cwd = live.summary.cwd.clone();
+        let result = run_prompt_blocking(
+            live.process,
+            message,
+            hub_session_id.clone(),
+            ctx,
+            move |_process| Ok((agent_session_hint, live_cwd)),
+        )
+        .await;
+        match result {
+            Ok((process, _, _, events)) => {
+                live.process = process;
+                let agent_session = live.summary.id.clone();
+                let work_dir = live.summary.cwd.clone();
+                live.chat_id = hub_session_id.clone();
+                live.summary.fd_updated_at = Some(acp_client::now_unix_seconds());
+                sessions.push(live);
+                return Ok(CommandOutcome {
+                    ok: true,
+                    detail: format!("会话 {} 已恢复（复用进程）", agent_session),
+                    fd_agent_session_id: Some(agent_session),
+                    fd_work_dir: Some(work_dir),
+                    events,
+                });
+            }
+            Err(reason) => {
+                return Ok(CommandOutcome {
+                    ok: false,
+                    detail: format!("session command failed: {reason}"),
+                    fd_agent_session_id: None,
+                    fd_work_dir: None,
+                    events: Vec::new(),
+                });
+            }
+        }
+    }
+
+    let cwd_path = session_work_dir(&request, config)?;
+    let (bin, args, agent) = agent_bin(client, &config.hub, &request.agent, key).await?;
+    let env = session_env(&request, &config.base)?;
+    let process = acp_client::AcpProcess::start_with_env(&bin, &args, &env, &cwd_path)?;
+    let mcp_servers = request.fd_mcp_servers.clone();
+    let message = request.fd_message.clone();
+    let ctx = prompt_context(client, config, key, decisions);
+    let setup_cwd = cwd_path.to_string_lossy().to_string();
+    let hint = agent_session_hint.clone();
+    let result = run_prompt_blocking(
+        process,
+        message,
+        hub_session_id.clone(),
+        ctx,
+        move |process| {
+            let response = if resuming && !hint.is_empty() {
+                session_reply(
+                    SESSION_RESUME,
+                    process
+                        .session_resume(&hint, &setup_cwd)
+                        .map_err(|error| error.to_string())?,
+                )
+            } else {
+                session_reply(
+                    SESSION_NEW,
+                    process
+                        .session_new(&setup_cwd, &mcp_servers)
+                        .map_err(|error| error.to_string())?,
+                )
+            }
+            .map_err(|error| error.to_string())?;
+            let agent_session = if resuming && !hint.is_empty() {
+                hint
+            } else {
+                response
+                    .result
+                    .as_ref()
+                    .and_then(|result| result.get("sessionId"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "session/new did not return a sessionId".to_string())?
+                    .to_string()
+            };
+            Ok((agent_session, setup_cwd))
+        },
+    )
+    .await;
+
+    match result {
+        Ok((process, agent_session, cwd, events)) => {
+            let summary =
+                session_summary(&agent_session, &request.title, &cwd, config, Some(&agent));
+            sessions.push(LiveSession {
+                summary: summary.clone(),
+                process,
+                chat_id: hub_session_id.clone(),
+            });
+            let verb = if resuming { "已恢复" } else { "已启动" };
+            Ok(CommandOutcome {
+                ok: true,
+                detail: if resuming {
+                    format!("会话 {} {verb}", agent_session)
+                } else {
+                    format!("会话 {} {verb}：{agent_session}", request.title)
+                },
+                fd_work_dir: Some(summary.cwd.clone()),
+                fd_agent_session_id: Some(agent_session),
+                events,
+            })
+        }
+        Err(reason) => Ok(CommandOutcome {
+            ok: false,
+            detail: format!("session command failed: {reason}"),
+            fd_agent_session_id: None,
+            fd_work_dir: None,
+            events: Vec::new(),
+        }),
+    }
+}
+
+fn prompt_context(
+    client: &reqwest::Client,
+    config: &Config,
+    key: &KeyPair,
+    decisions: &DecisionTable,
+) -> PromptContext {
+    PromptContext {
+        client: client.clone(),
+        hub: config.hub.clone(),
+        node: config.name.clone(),
+        key: key.clone(),
+        decisions: decisions.clone(),
+    }
+}
+
+async fn run_prompt_blocking<Setup>(
+    mut process: acp_client::AcpProcess,
+    message: String,
+    hub_session_id: String,
+    ctx: PromptContext,
+    setup: Setup,
+) -> Result<
+    (
+        acp_client::AcpProcess,
+        String,
+        String,
+        Vec<SessionEventInput>,
+    ),
+    String,
+>
+where
+    Setup: FnOnce(&mut acp_client::AcpProcess) -> Result<(String, String), String> + Send + 'static,
+{
+    let blocking = tokio::task::spawn_blocking(move || {
+        let (agent_session, cwd) = setup(&mut process)?;
+        let mut events = Vec::new();
+        if !message.is_empty() {
+            let (outcome, mut prompt_events) = prompt_session(
+                &mut process,
+                &agent_session,
+                &message,
+                &hub_session_id,
+                &ctx,
+            );
+            outcome?;
+            events.append(&mut prompt_events);
+        }
+        Ok((process, agent_session, cwd, events))
+    })
+    .await;
+    blocking.map_err(|error| format!("session task failed: {error}"))?
+}
+
+pub(crate) fn apply_permission_decision(
+    payload: &str,
+    decisions: &DecisionTable,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let parsed: protocol::PermissionDecisionCommand = serde_json::from_str(payload)?;
+    lock(decisions).insert(parsed.request_id.clone(), parsed.decision.clone());
+    Ok(format!("权限决策 {} 已记录", parsed.decision))
+}
+
+fn ask_permission(
+    ctx: &PromptContext,
+    session_id: &str,
+    hub_session_id: &str,
+    rpc_id: u64,
+    params: &serde_json::Value,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let request = protocol::PermissionRequest {
+        request_id: format!("{session_id}:{rpc_id}"),
+        title: permission_title(params),
+        options: permission_options(params),
+        fd_tool: params
+            .get("toolCall")
+            .and_then(|tc| tc.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        fd_session_id: hub_session_id.to_string(),
+    };
+    if request.options.is_empty() {
+        return Err("permission request has no options".into());
+    }
+    let report = protocol::PermissionReport {
+        node_name: ctx.node.clone(),
+        request: request.clone(),
+    };
+    let url = format!("{}{NODE_PERMISSION_PATH}", ctx.hub);
+    // prompt_session runs on the blocking pool, so this thread can wait for
+    // the HTTP call without occupying a tokio worker.
+    let bridge = tokio::runtime::Handle::current()
+        .block_on(async { post_signed(&ctx.client, &url, &report, &ctx.key).await });
+    bridge?;
+    let kinds = option_kinds(params);
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(decision) = lock(&ctx.decisions).get(&request.request_id).cloned() {
+            return Ok(if decision == protocol::DECISION_DENY {
+                deny_pick(&request.options, &kinds)
+            } else {
+                allow_option(&request.options, &kinds)
+            });
+        }
+        if started.elapsed() >= permission_wait_timeout() {
+            return Ok(deny_pick(&request.options, &kinds));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub(crate) fn permission_title(params: &serde_json::Value) -> String {
+    if let Some(title) = params.get("title").and_then(serde_json::Value::as_str) {
+        return title.to_string();
+    }
+    let fallback = params
+        .get("toolCall")
+        .and_then(|tc| tc.get("title"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("权限确认");
+    fallback.to_string()
+}
+
+pub(crate) fn option_id(opt: &serde_json::Value) -> Option<String> {
+    if let Some(id) = opt.get("optionId").and_then(serde_json::Value::as_str) {
+        return Some(id.to_string());
+    }
+    opt.get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+pub(crate) fn permission_options(params: &serde_json::Value) -> Vec<String> {
+    option_kinds(params).into_iter().map(|(id, _)| id).collect()
+}
+
+pub(crate) fn option_kinds(params: &serde_json::Value) -> Vec<(String, String)> {
+    params
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|opt| {
+            let id = option_id(opt)?;
+            if id.is_empty() {
+                return None;
+            }
+            let kind = opt
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some((id, kind))
+        })
+        .collect()
+}
+
+pub(crate) fn permission_wait_timeout() -> Duration {
+    std::env::var("FDNODE_PERMISSION_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(120))
+}
+
+pub(crate) fn deny_option(options: &[String]) -> String {
+    options
+        .iter()
+        .find(|id| id.contains("reject") || id.contains("deny"))
+        .or_else(|| options.last())
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn allow_option(options: &[String], kinds: &[(String, String)]) -> String {
+    if let Some((id, _)) = kinds.iter().find(|(_, kind)| kind == "allow_once") {
+        return id.clone();
+    }
+    options
+        .iter()
+        .find(|id| id.contains("allow"))
+        .cloned()
+        .or_else(|| options.first().cloned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn deny_pick(options: &[String], kinds: &[(String, String)]) -> String {
+    if let Some((id, _)) = kinds.iter().find(|(_, kind)| kind.starts_with("reject")) {
+        return id.clone();
+    }
+    deny_option(options)
+}
+
+/// Execute one Hub command on this node. A failure is reported back rather
+/// than aborting the node: the Hub shows what went wrong to the user.
+pub(crate) async fn execute_command(
+    command: &NodeCommand,
+    config: &Config,
+    client: &reqwest::Client,
+    key: &KeyPair,
+    sessions: &mut Vec<LiveSession>,
+    decisions: &DecisionTable,
+) -> CommandOutcome {
+    // Each command names the operation it wanted, and its own failure prefix:
+    // the boxed error is flattened below, so the prefix keeps the operation
+    // visible next to the concrete cause.
+    let (context, outcome) = match command.kind.as_str() {
+        COMMAND_START_SESSION | COMMAND_RESUME_SESSION => (
+            "session command failed",
+            execute_session_command(
+                &command.payload,
+                command.kind == COMMAND_RESUME_SESSION,
+                config,
+                client,
+                key,
+                sessions,
+                decisions,
+            )
+            .await,
+        ),
+        COMMAND_PERMISSION_DECISION => (
+            "permission decision failed",
+            apply_permission_decision(&command.payload, decisions).map(|detail| CommandOutcome {
+                ok: true,
+                detail,
+                fd_agent_session_id: None,
+                fd_work_dir: None,
+                events: Vec::new(),
+            }),
+        ),
+        other => (
+            "command failed",
+            Err(format!("unknown command: {other}").into()),
+        ),
+    };
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => CommandOutcome {
+            ok: false,
+            detail: format!("{context}: {error}"),
+            fd_agent_session_id: None,
+            fd_work_dir: None,
+            events: Vec::new(),
+        },
+    }
+}
+
+/// Agent processes can exit on their own and the Hub only tracks sessions, so
+/// exited ones are dropped here: Drop reaps the child and frees its queues.
+pub(crate) fn reap_sessions(sessions: &mut Vec<LiveSession>) {
+    sessions.retain_mut(|session| !session.process.has_exited());
+}

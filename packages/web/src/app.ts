@@ -38,6 +38,8 @@ import {
   addResource,
   grantSessionResource,
   getSessionOptions,
+  importSession,
+  listImportableSessions,
   listApprovalRules,
   listPreferences,
   listProviders,
@@ -47,6 +49,7 @@ import {
   logout as apiLogout,
   postAuth,
   type AuthPath,
+  type ImportableSession,
   readAllNotifications,
   refreshRegistry,
   removeResource,
@@ -86,6 +89,14 @@ const TOAST_MS = 4000
 export function useAppState() {
   const scene = ref<SceneName>('auth')
   const view = ref<ViewName>('chat')
+  const objectNav: { scene: ViewName; label: string; ico: string }[] = [
+    { scene: 'tags', label: '标签', ico: '#' },
+    { scene: 'environments', label: '环境', ico: 'E' },
+    { scene: 'nodes', label: '节点', ico: 'N' },
+    { scene: 'providers', label: '模型提供商', ico: 'M' },
+    { scene: 'skills', label: '技能', ico: 'S' },
+    { scene: 'resources', label: '资源 / MCP', ico: 'R' },
+  ]
   const commandOpen = ref(false)
   const commandText = ref('')
   const shortcutsOpen = ref(false)
@@ -102,6 +113,7 @@ export function useAppState() {
 
   const runtimeNodes = ref<RuntimeNode[]>([])
   const sessions = ref<ChatSession[]>([])
+  const importableSessions = ref<ImportableSession[]>([])
   const runtimeRegistry = ref<RuntimeRegistry[]>([])
   const runtimeNotifications = ref<Notification[]>([])
   const runtimeAudit = ref<AuditRecord[]>([])
@@ -123,18 +135,53 @@ export function useAppState() {
   const sending = ref(false)
 
   const activeSession = ref<ChatSession | null>(null)
-  const events = ref<SessionEvent[]>([])
-  const stepsClosed = ref(false)
-  const draft = ref('')
+  type SessionViewState = {
+    events: SessionEvent[]
+    permRequest: PermissionRequestView | null
+    permNote: string
+    draft: string
+    stepsClosed: boolean
+    toolOpen: Record<number, boolean>
+    loaded: boolean
+  }
+  const sessionViews = reactive<Record<string, SessionViewState>>({})
+  function viewFor(sessionId: string): SessionViewState {
+    if (!sessionViews[sessionId]) {
+      sessionViews[sessionId] = {
+        events: [],
+        permRequest: null,
+        permNote: '',
+        draft: '',
+        stepsClosed: false,
+        toolOpen: {},
+        loaded: false,
+      }
+    }
+    return sessionViews[sessionId]
+  }
   const dockOpen = ref(false)
   const railOpen = ref(false)
-  const dockTab = ref<'sql' | 'term'>('sql')
-  const toolOpen = reactive<Record<number, boolean>>({})
-  const permNote = ref('')
-  const permRequest = ref<PermissionRequestView | null>(null)
+  const toolOpen = reactive<Record<string, boolean>>({})
   const environmentTab = ref('')
   const workbenchResource = ref<{ environment: string; resource: Resource } | null>(null)
-  const dockResource = ref<Resource | null>(null)
+
+  type WorkspaceTab =
+    | { key: string; kind: 'session'; sessionId: string; title: string }
+    | { key: string; kind: 'resource'; tabKind: 'sql' | 'term'; resource: Resource | null; sessionId: string; title: string }
+  type WorkspacePane = { id: number; tabs: WorkspaceTab[]; active: number }
+  const panes = ref<WorkspacePane[]>([{ id: 1, tabs: [], active: 0 }])
+  const activePaneId = ref(1)
+  let paneSeq = 1
+  const activePane = computed(() => panes.value.find((pane) => pane.id === activePaneId.value) ?? panes.value[0])
+  const activeTab = (pane: WorkspacePane): WorkspaceTab | undefined => pane.tabs[pane.active]
+  const sessionTab = (pane: WorkspacePane) => {
+    const tab = activeTab(pane)
+    return tab?.kind === 'session' ? tab : null
+  }
+  const resourceTab = (pane: WorkspacePane) => {
+    const tab = activeTab(pane)
+    return tab?.kind === 'resource' ? tab : null
+  }
 
   function toast(text: string, kind: ToastKind = 'info'): void {
     message.value = text
@@ -305,8 +352,8 @@ export function useAppState() {
     railOpen.value = false
     commandOpen.value = false
     openSel.value = null
-    if (value !== 'conversation') dockOpen.value = false
     if (value === 'inbox') void refreshSessions()
+    if (value === 'sessions') void refreshImportableSessions()
     if (value === 'chat') void callApi(() => refreshOptions())
   }
 
@@ -370,13 +417,16 @@ export function useAppState() {
     sending.value = false
     if (created === API_FAILED) return
     sessions.value = [created.session, ...sessions.value.filter((s) => s.id !== created.session.id)]
+    openSessionTab(created.session)
     activeSession.value = created.session
-    events.value = [created.event]
-    permNote.value = ''
-    permRequest.value = null
+    const state = viewFor(created.session.id)
+    state.events = [created.event]
+    state.permNote = ''
+    state.permRequest = null
     prompt.value = ''
     composeError.value = ''
     show('conversation')
+    startPolling()
     toast(`已创建会话 · 落到 ${created.session.environment} · ${created.session.node}`)
   }
 
@@ -385,30 +435,123 @@ export function useAppState() {
     if (result !== API_FAILED) sessions.value = result
   }
 
-  async function openSession(session: ChatSession): Promise<void> {
-    activeSession.value = session
-    permNote.value = ''
-    permRequest.value = null
-    events.value = []
-    show('conversation')
-    const rows = await callApi(() => sessionEvents(session.id))
-    if (rows !== API_FAILED) events.value = rows
-    await refreshSessionState(session)
-    startPolling(session)
+  async function refreshImportableSessions(): Promise<void> {
+    const result = await callApi(() => listImportableSessions())
+    if (result !== API_FAILED) importableSessions.value = result
   }
 
+  async function importDiscoveredSession(item: ImportableSession): Promise<void> {
+    const imported = await callApi(() => importSession(item.id, item.node))
+    if (imported === API_FAILED) return
+    sessions.value = [imported, ...sessions.value.filter((s) => s.id !== imported.id)]
+    importableSessions.value = importableSessions.value.filter((s) => !(s.id === item.id && s.node === item.node))
+    toast(`已导入会话 · ${imported.environment}`)
+    await openSession(imported)
+  }
+
+  function sessionForPane(pane: WorkspacePane): ChatSession | null {
+    const tab = sessionTab(pane)
+    return tab ? sessionById(tab.sessionId) : null
+  }
+
+  function tabSessionId(pane: WorkspacePane): string {
+    return activeTab(pane)?.sessionId ?? ''
+  }
+
+  function tabSession(pane: WorkspacePane): ChatSession | null {
+    const id = tabSessionId(pane)
+    return id ? sessionById(id) : null
+  }
+
+  function tabResourceGranted(pane: WorkspacePane): boolean {
+    const tab = resourceTab(pane)
+    const session = tabSession(pane)
+    if (!tab?.resource || !session) return false
+    return tab.resource.fd_session_grants.split(',').map((item) => item.trim()).includes(session.id)
+  }
+
+  function ensureSessionLoaded(session: ChatSession): void {
+    const state = viewFor(session.id)
+    if (state.loaded) return
+    void refreshSessionState(session)
+  }
+
+  async function openPaneResource(paneId: number, tab: 'sql' | 'term' = 'sql'): Promise<void> {
+    const pane = panes.value.find((item) => item.id === paneId)
+    const session = pane ? tabSession(pane) : null
+    if (!pane || !session) return
+    activePaneId.value = paneId
+    activeSession.value = session
+    const current = resourceTab(pane)
+    const resource = current?.tabKind === tab ? current.resource : sessionResourceFor(session, tab)
+    if (tab === 'sql' && !resource) {
+      toast('这个环境还没有可用的 MCP 资源', 'error')
+      return
+    }
+    if (current) {
+      const fallback = tab === 'term' ? session.node : session.environment
+      current.key = resource ? `resource-${resource.id}` : `resource-${tab}-${session.id}`
+      current.tabKind = tab
+      current.resource = resource
+      current.title = `${tab === 'term' ? 'ssh' : 'sql'}: ${resource?.name || fallback}`
+      dockOpen.value = true
+      return
+    }
+    openResourceTab(tab, resource, session)
+  }
+
+  function sessionById(id: string): ChatSession | null {
+    return sessions.value.find((row) => row.id === id) ?? (activeSession.value?.id === id ? activeSession.value : null)
+  }
+
+  function openSessionIds(): string[] {
+    const ids = new Set<string>()
+    for (const pane of panes.value) {
+      for (const tab of pane.tabs) {
+        if (tab.kind === 'session') ids.add(tab.sessionId)
+      }
+    }
+    return [...ids]
+  }
+
+  function syncActiveSession(paneId: number): void {
+    const pane = panes.value.find((item) => item.id === paneId)
+    const tab = pane ? activeTab(pane) : undefined
+    if (tab?.kind === 'session') {
+      const session = sessionById(tab.sessionId)
+      if (session) activeSession.value = session
+    }
+  }
+
+  async function loadSessionData(session: ChatSession): Promise<void> {
+    await refreshSessionState(session)
+  }
+
+  async function openSession(session: ChatSession): Promise<void> {
+    openSessionTab(session)
+    activeSession.value = session
+    viewFor(session.id)
+    show('conversation')
+    await loadSessionData(session)
+    startPolling()
+  }
 
   async function sendFollowUp(): Promise<void> {
     const session = activeSession.value
-    const text = draft.value.trim()
-    if (!session || !text) return
+    const state = session ? viewFor(session.id) : null
+    const text = state?.draft.trim() ?? ''
+    if (!session || !state || !text) return
     const target = session.agent_session_id || session.id
     const result = await callApi(() => resumeSession(target, session.node, session.agent, text))
     if (result === API_FAILED) return
-    draft.value = ''
+    state.draft = ''
     toast('已下发继续消息')
-    const rows = await callApi(() => sessionEvents(session.id))
-    if (rows !== API_FAILED) events.value = rows
+    await refreshSessionState(session)
+  }
+
+  async function sendFollowUpFor(paneId: number): Promise<void> {
+    focusPane(paneId)
+    await sendFollowUp()
   }
 
   function onPromptKey(event: KeyboardEvent): void {
@@ -418,25 +561,37 @@ export function useAppState() {
     }
   }
 
-  function onDraftKey(event: KeyboardEvent): void {
+  function onDraftKeyFor(paneId: number, event: KeyboardEvent): void {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
-      void sendFollowUp()
+      void sendFollowUpFor(paneId)
     }
+  }
+
+  function onDraftInput(paneId: number, event: Event): void {
+    const pane = panes.value.find((item) => item.id === paneId)
+    const session = pane ? sessionForPane(pane) : null
+    if (session) viewFor(session.id).draft = (event.target as HTMLTextAreaElement).value
+  }
+
+  async function toggleBypassFor(paneId: number): Promise<void> {
+    focusPane(paneId)
+    await toggleBypass()
   }
 
   async function toggleBypass(): Promise<void> {
     const session = activeSession.value
     if (!session) return
+    const state = viewFor(session.id)
     const next = !session.bypass
     const result = await callApi(() => setSessionBypass(session.id, next))
     if (result === API_FAILED) return
     session.bypass = next
     if (session.bypass) {
-      permRequest.value = null
-      permNote.value = '已开启 bypass：Hub 自动回复允许，审计照写。'
+      state.permRequest = null
+      state.permNote = '已开启 bypass：Hub 自动回复允许，审计照写。'
     } else {
-      permNote.value = ''
+      state.permNote = ''
     }
     toast(session.bypass ? '已开启 bypass：Hub 将自动回复允许，并记审计' : '已关闭 bypass：恢复需要批准')
     await refreshSessionState(session)
@@ -445,22 +600,29 @@ export function useAppState() {
   async function decidePermission(action: 'once' | 'session' | 'reject'): Promise<void> {
     const session = activeSession.value
     if (!session) return
+    const state = viewFor(session.id)
     const wire = { once: 'approve_once', session: 'allow_session', reject: 'deny' } as const
-    const result = await callApi(() => decidePermissionRequest(session.id, wire[action], permRequest.value?.request_id ?? ''))
+    const result = await callApi(() => decidePermissionRequest(session.id, wire[action], state.permRequest?.request_id ?? ''))
     if (result === API_FAILED) return
-    permRequest.value = null
-    permNote.value = {
+    state.permRequest = null
+    state.permNote = {
       once: '已批准这次：记入审计。',
       session: '本会话都允许此类：记入审计。',
       reject: '已拒绝：记入审计。',
     }[action]
-    toast(permNote.value)
+    toast(state.permNote)
     await refreshSessionState(session)
   }
 
+  async function decidePermissionFor(paneId: number, action: 'once' | 'session' | 'reject'): Promise<void> {
+    focusPane(paneId)
+    await decidePermission(action)
+  }
+
   async function refreshSessionState(session: ChatSession): Promise<void> {
+    const state = viewFor(session.id)
     const rows = await callApi(() => sessionEvents(session.id))
-    if (rows !== API_FAILED) events.value = rows
+    if (rows !== API_FAILED) state.events = rows
     const list = await callApi(() => listSessions())
     if (list !== API_FAILED) {
       sessions.value = list
@@ -468,7 +630,8 @@ export function useAppState() {
       if (fresh) session.status = fresh.status
     }
     const current = await callApi(() => getPermission(session.id))
-    permRequest.value = current === API_FAILED ? null : current
+    state.permRequest = current === API_FAILED ? null : current
+    state.loaded = true
   }
 
   function stopPolling(): void {
@@ -476,41 +639,134 @@ export function useAppState() {
     activePoll = undefined
   }
 
-  function startPolling(session: ChatSession): void {
+  function startPolling(): void {
     stopPolling()
     activePoll = setInterval(() => {
-      if (view.value !== 'conversation' || activeSession.value?.id !== session.id) return stopPolling()
-      void refreshSessionState(session)
+      if (view.value !== 'conversation') return stopPolling()
+      const ids = openSessionIds()
+      if (!ids.length) return stopPolling()
+      for (const id of ids) {
+        const session = sessionById(id)
+        if (session) void refreshSessionState(session)
+      }
     }, 1500)
   }
 
-  function sessionResource(tab: 'sql' | 'term'): Resource | null {
-    const session = activeSession.value
-    if (!session) return null
+  function sessionResourceFor(session: ChatSession, tab: 'sql' | 'term'): Resource | null {
     const env = environments.value.find((item) => item.name === session.environment)
     return env?.resources.find((item) => (tab === 'term' ? item.fd_kind === 'SSH' : item.mcp)) ?? null
   }
 
-  function dockResourceGranted(): boolean {
-    const session = activeSession.value
-    const resource = dockResource.value
-    if (!session || !resource) return false
-    return resource.fd_session_grants.split(',').map((item) => item.trim()).includes(session.id)
+  function focusPane(id: number): void {
+    activePaneId.value = id
+    syncActiveSession(id)
   }
 
-  function openDock(tab: 'sql' | 'term' = 'sql'): void {
-    dockTab.value = tab
+  function addPane(): void {
+    paneSeq += 1
+    panes.value.push({ id: paneSeq, tabs: [], active: 0 })
+    activePaneId.value = paneSeq
+    activeSession.value = null
+    dockOpen.value = false
+  }
+
+  function closePane(id: number): void {
+    panes.value = panes.value.filter((pane) => pane.id !== id)
+    if (activePaneId.value === id) activePaneId.value = panes.value[0]?.id ?? 1
+    syncActiveSession(activePaneId.value)
+  }
+
+  function findTab(key: string): { pane: WorkspacePane; index: number } | null {
+    for (const pane of panes.value) {
+      const index = pane.tabs.findIndex((tab) => tab.key === key)
+      if (index >= 0) return { pane, index }
+    }
+    return null
+  }
+
+  function openSessionTab(session: ChatSession): void {
+    const key = `session-${session.id}`
+    const existing = findTab(key)
+    if (existing) {
+      activePaneId.value = existing.pane.id
+      existing.pane.active = existing.index
+      dockOpen.value = false
+      return
+    }
+    const pane = activePane.value
+    pane.tabs.push({ key, kind: 'session', sessionId: session.id, title: session.title })
+    pane.active = pane.tabs.length - 1
+    dockOpen.value = false
+    ensureSessionLoaded(session)
+  }
+
+  function selectTab(paneId: number, index: number): void {
+    const pane = panes.value.find((item) => item.id === paneId)
+    const tab = pane?.tabs[index]
+    if (!pane || !tab) return
+    activePaneId.value = paneId
+    pane.active = index
+    if (tab.kind === 'session') {
+      dockOpen.value = false
+      const session = sessionById(tab.sessionId)
+      if (session) {
+        activeSession.value = session
+        ensureSessionLoaded(session)
+      }
+      return
+    }
     dockOpen.value = true
-    dockResource.value = sessionResource(tab)
+    const session = sessionById(tab.sessionId)
+    if (session) activeSession.value = session
   }
 
-  async function grantDockResource(): Promise<void> {
-    const session = activeSession.value
-    const resource = dockResource.value
-    if (!session || !resource) return
-    const updated = await callApi(() => grantSessionResource(session.id, resource.id))
+  function closeActiveTab(paneId: number): void {
+    const pane = panes.value.find((item) => item.id === paneId)
+    if (!pane) return
+    pane.tabs.splice(pane.active, 1)
+    if (pane.active >= pane.tabs.length) pane.active = Math.max(0, pane.tabs.length - 1)
+    const next = activeTab(pane)
+    dockOpen.value = false
+    if (next?.kind === 'resource') {
+      dockOpen.value = true
+    } else if (next?.kind === 'session') {
+      const session = sessionById(next.sessionId)
+      if (session) activeSession.value = session
+    } else if (activePaneId.value === paneId) {
+      activeSession.value = null
+    }
+  }
+
+  function openResourceTab(tabKind: 'sql' | 'term', resource: Resource | null, session = activeSession.value): void {
+    if (!session) return
+    const fallback = tabKind === 'term' ? session.node : session.environment
+    const title = `${tabKind === 'term' ? 'ssh' : 'sql'}: ${resource?.name || fallback}`
+    const key = resource ? `resource-${resource.id}` : `resource-${tabKind}-${session.id}`
+    const existing = findTab(key)
+    if (existing) {
+      activePaneId.value = existing.pane.id
+      existing.pane.active = existing.index
+      dockOpen.value = true
+      return
+    }
+    const pane = activePane.value
+    pane.tabs.push({ key, kind: 'resource', tabKind, resource, sessionId: session.id, title })
+    pane.active = pane.tabs.length - 1
+    dockOpen.value = true
+  }
+
+  async function grantDockResourceFor(paneId: number): Promise<void> {
+    const pane = panes.value.find((item) => item.id === paneId)
+    const tab = pane ? resourceTab(pane) : null
+    const session = pane ? tabSession(pane) : null
+    if (!pane || !tab?.resource || !session) return
+    const updated = await callApi(() => grantSessionResource(session.id, tab.resource!.id))
     if (updated === API_FAILED) return
-    dockResource.value = updated
+    for (const row of panes.value) {
+      for (const item of row.tabs) {
+        if (item.kind === 'resource' && item.resource?.id === updated.id && item.sessionId === session.id) item.resource = updated
+      }
+    }
     environments.value = environments.value.map((env) => ({
       ...env,
       resources: env.resources.map((item) => (item.id === updated.id && env.name === session.environment ? updated : item)),
@@ -518,8 +774,12 @@ export function useAppState() {
     toast(`资源 ${updated.name} 已授权本会话`)
   }
 
-  const steps = computed(() => {
-    const tools = events.value.filter((e) => e.kind === 'tool')
+  function eventsFor(sessionId: string): SessionEvent[] {
+    return sessionId ? viewFor(sessionId).events : []
+  }
+
+  function stepsFor(sessionId: string): { id: number; title: string; state: string; cls: string; time: string }[] {
+    const tools = eventsFor(sessionId).filter((e) => e.kind === 'tool')
     return tools.map((event, index) => {
       const done = index < tools.length - 1 || event.tool_detail === 'completed' || event.tool_detail === 'done'
       const end = done ? (index < tools.length - 1 ? formatClock(tools[index + 1].created_at) : formatClock(event.created_at)) : ''
@@ -531,8 +791,45 @@ export function useAppState() {
         time: `${formatClock(event.created_at)}${end ? ` – ${end}` : ''}`,
       }
     })
-  })
-  const stepsDone = computed(() => steps.value.filter((s) => s.state === '完成').length)
+  }
+
+  function stepsDoneFor(sessionId: string): number {
+    return stepsFor(sessionId).filter((s) => s.state === '完成').length
+  }
+
+  function sessionMetaFor(session: ChatSession | null): string {
+    if (!session) return ''
+    return `${session.id} · ${session.environment} · ${session.agent} · ${session.model_provider} ${session.model} · ${session.node}${session.tag ? ` · 标签 #${session.tag}` : ''}`
+  }
+
+  function permVisibleFor(sessionId: string): boolean {
+    if (!sessionId) return false
+    const state = viewFor(sessionId)
+    return state.permRequest !== null || state.permNote !== ''
+  }
+
+  function permNoteFor(sessionId: string): string {
+    return sessionId ? viewFor(sessionId).permNote : ''
+  }
+
+  function permRequestFor(sessionId: string): PermissionRequestView | null {
+    return sessionId ? viewFor(sessionId).permRequest : null
+  }
+
+  function toggleStepsFor(sessionId: string): void {
+    if (!sessionId) return
+    const state = viewFor(sessionId)
+    state.stepsClosed = !state.stepsClosed
+  }
+
+  function toggleToolFor(sessionId: string, eventId: number): void {
+    const key = `${sessionId}:${eventId}`
+    toolOpen[key] = !toolOpen[key]
+  }
+
+  function toolOpenFor(sessionId: string, eventId: number): boolean {
+    return toolOpen[`${sessionId}:${eventId}`] ?? false
+  }
 
   function toolLines(event: SessionEvent): string {
     return [event.tool_detail, event.body].filter((part) => part).join('\n') || '（无详细输出）'
@@ -543,14 +840,6 @@ export function useAppState() {
       ? event.diff.split('\n').map((line) => ({ text: line, cls: line.startsWith('-') ? 'del' : 'add' }))
       : []
   }
-
-  const sessionMeta = computed(() => {
-    const s = activeSession.value
-    if (!s) return ''
-    return `${s.id} · ${s.environment} · ${s.agent} · ${s.model_provider} ${s.model} · ${s.node}${s.tag ? ` · 标签 #${s.tag}` : ''}`
-  })
-
-  const permVisible = computed(() => permRequest.value !== null || permNote.value !== '')
 
   const inboxPending = computed(() => sessions.value.filter((s) => s.status === SESSION_PENDING_DECISION))
   const inboxFailed = computed(() => sessions.value.filter((s) => s.status === SESSION_FAILED))
@@ -727,12 +1016,25 @@ export function useAppState() {
     }
     if (!activeSession.value || activeSession.value.id !== session.id) await openSession(session)
     else show('conversation')
-    const tab = resource.fd_kind === 'SSH' ? 'term' : 'sql'
-    openDock(tab)
-    dockResource.value = resource
+    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, session)
     const granted = resource.fd_session_grants.split(',').map((item) => item.trim()).includes(session.id)
     if (granted && resource.mcp) toast(`资源 ${resource.name} 已授权本会话`)
     else toast(`资源 ${resource.name} 仅你可见；agent 不可用`, 'error')
+  }
+
+  async function openResourceFromRail(environment: string, resource: Resource): Promise<void> {
+    const current = activeSession.value
+    const target = current && current.environment === environment ? current : sessions.value.find((session) => session.environment === environment)
+    if (target) {
+      if (!activeSession.value || activeSession.value.id !== target.id) await openSession(target)
+      else show('conversation')
+      openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, target)
+      const granted = resource.fd_session_grants.split(',').map((item) => item.trim()).includes(target.id)
+      if (granted && resource.mcp) toast(`资源 ${resource.name} 已授权本会话`)
+      else toast(`资源 ${resource.name} 仅你可见；agent 不可用`, 'error')
+      return
+    }
+    openWorkbench(environment, resource)
   }
 
   async function removeResourceAction(envName: string, id: number): Promise<void> {
@@ -744,9 +1046,8 @@ export function useAppState() {
 
   function guideOpen(index: number): void {
     scene.value = 'app'
-    if (index === 0) show('environments')
-    else if (index === 1) show('nodes')
-    else show('providers')
+    const pages: ViewName[] = ['environments', 'nodes', 'providers', 'skills', 'tags', 'resources']
+    show(pages[index] ?? 'chat')
   }
 
   function guideDone(): void {
@@ -793,6 +1094,7 @@ export function useAppState() {
     toastVisible,
     runtimeNodes,
     sessions,
+    importableSessions,
     runtimeRegistry,
     runtimeAudit,
     environments,
@@ -810,26 +1112,42 @@ export function useAppState() {
     prompt,
     composeError,
     activeSession,
-    events,
-    stepsClosed,
-    draft,
     dockOpen,
-    dockTab,
-    dockResource,
-    dockResourceGranted,
-    grantDockResource,
+    panes,
+    sessionTab,
+    resourceTab,
+    focusPane,
+    addPane,
+    closePane,
+    selectTab,
+    closeActiveTab,
+    sessionForPane,
+    openPaneResource,
+    tabSessionId,
+    tabSession,
+    tabResourceGranted,
+    grantDockResourceFor,
+    onDraftInput,
+    onDraftKeyFor,
+    sendFollowUpFor,
+    toggleBypassFor,
+    decidePermissionFor,
+    eventsFor,
+    stepsFor,
+    stepsDoneFor,
+    sessionMetaFor,
+    permVisibleFor,
+    sessionViews,
+    toggleStepsFor,
+    toggleToolFor,
+    toolOpenFor,
+    permNoteFor,
+    permRequestFor,
     railOpen,
-    toolOpen,
-    permNote,
-    permRequest,
-    permVisible,
     preview,
     canSend,
     nodePreviewText,
     modelPreviewText,
-    steps,
-    stepsDone,
-    sessionMeta,
     inboxPending,
     inboxFailed,
     inboxDone,
@@ -848,12 +1166,9 @@ export function useAppState() {
     submitPrompt,
     openSession,
     refreshSessions,
-    sendFollowUp,
+    refreshImportableSessions,
+    importDiscoveredSession,
     onPromptKey,
-    onDraftKey,
-    toggleBypass,
-    decidePermission,
-    openDock,
     toolLines,
     diffLines,
     selectEnvironmentTab,
@@ -864,6 +1179,8 @@ export function useAppState() {
     workbenchResource,
     openWorkbench,
     openResourceInSession,
+    openResourceFromRail,
+    objectNav,
     scanRegistry,
     refreshRegistryAction,
     addBin,

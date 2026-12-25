@@ -93,6 +93,7 @@ fn tag_names(raw: &str) -> Vec<&str> {
 
 /// Intersects the environment sets of every tag; a single tag is the common
 /// case, several tags narrow the landing environment to their intersection.
+#[derive(Clone)]
 struct TagRange {
     names: Vec<String>,
     environments: Vec<String>,
@@ -100,8 +101,11 @@ struct TagRange {
     defaults: String,
 }
 
-fn tag_range(input: &SessionInput, ctx: &PlanContext) -> Result<TagRange, String> {
+fn tag_range(input: &SessionInput, ctx: &PlanContext) -> Result<Option<TagRange>, String> {
     let names = tag_names(&input.tag);
+    if names.is_empty() {
+        return Ok(None);
+    }
     let mut found = Vec::new();
     for name in &names {
         let tag = ctx
@@ -133,12 +137,12 @@ fn tag_range(input: &SessionInput, ctx: &PlanContext) -> Result<TagRange, String
         .map(|(_, tag)| tag.node_selector.clone())
         .collect::<Vec<_>>()
         .join(" + ");
-    Ok(TagRange {
+    Ok(Some(TagRange {
         names: names.iter().map(|name| name.to_string()).collect(),
         environments,
         selector,
         defaults: first.map(|tag| tag.defaults.clone()).unwrap_or_default(),
-    })
+    }))
 }
 
 fn selector_matches(node: &NodeChoice, selector: &str) -> bool {
@@ -151,6 +155,7 @@ fn selector_matches(node: &NodeChoice, selector: &str) -> bool {
 fn resolve_environment(
     input: &SessionInput,
     ctx: &PlanContext,
+    range: Option<TagRange>,
 ) -> Result<(String, Option<TagRange>), String> {
     if tag_names(&input.tag).is_empty() {
         let chosen = input.environment.trim();
@@ -170,7 +175,7 @@ fn resolve_environment(
         }
         return Ok((environment, None));
     }
-    let range = tag_range(input, ctx)?;
+    let range = range.ok_or_else(|| "标签解析失败".to_string())?;
     let tag_names_text = range.names.join(" + ");
     let chosen = input.environment.trim();
     if !chosen.is_empty() {
@@ -186,10 +191,18 @@ fn resolve_environment(
         let only = range.environments.first().cloned().unwrap_or_default();
         return Ok((only, Some(range)));
     }
-    Err(format!(
-        "标签 {tag_names_text} 对应多个环境（{}），请选择落点环境",
-        range.environments.join(" / ")
-    ))
+    // Auto landing is allowed when a tag spans environments: prefer the
+    // configured default when the tag includes it, otherwise the first match.
+    let picked = if range
+        .environments
+        .iter()
+        .any(|env| env == &ctx.default_environment)
+    {
+        ctx.default_environment.clone()
+    } else {
+        range.environments.first().cloned().unwrap_or_default()
+    };
+    Ok((picked, Some(range)))
 }
 
 fn validate_provider_model(input: &SessionInput, ctx: &PlanContext) -> Result<(), String> {
@@ -261,12 +274,20 @@ fn no_node_reason(
 /// Resolves a start-session request; the error string is the readable reason
 /// shown to the user and returned as a 4xx message.
 pub fn resolve(input: &SessionInput, ctx: &PlanContext) -> Result<ResolvedPlan, String> {
+    resolve_with_range(input, ctx, tag_range(input, ctx))
+}
+
+fn resolve_with_range(
+    input: &SessionInput,
+    ctx: &PlanContext,
+    range: Result<Option<TagRange>, String>,
+) -> Result<ResolvedPlan, String> {
     let agent = input.agent.trim();
     if agent.is_empty() {
         return Err("请选择 Agent".to_string());
     }
     validate_provider_model(input, ctx)?;
-    let (environment, tag) = resolve_environment(input, ctx)?;
+    let (environment, tag) = resolve_environment(input, ctx, range?)?;
     let selector = tag.as_ref().map(|tag| tag.selector.as_str()).unwrap_or("");
     let defaults = tag
         .as_ref()
@@ -339,37 +360,41 @@ fn candidate_names(environment: &str, selector: &str, ctx: &PlanContext) -> Vec<
 /// Preview projection: never fails, so the page can show why submit is
 /// unavailable before sending.
 pub fn plan(input: &SessionInput, ctx: &PlanContext) -> SessionPlan {
-    let range = tag_range(input, ctx).ok();
+    let range_result = tag_range(input, ctx);
+    let range = range_result.as_ref().ok().and_then(Clone::clone);
     let selector = range
         .as_ref()
-        .map(|range| range.selector.as_str())
-        .unwrap_or("");
+        .map(|range| range.selector.clone())
+        .unwrap_or_default();
     let defaults = range
         .as_ref()
         .map(|range| range.defaults.clone())
         .unwrap_or_default();
-    match resolve(input, ctx) {
+    let fallback_environment = if range_result.is_err() {
+        ctx.default_environment.clone()
+    } else {
+        match resolve_environment(input, ctx, range) {
+            Ok((environment, _)) => environment,
+            Err(_) => ctx.default_environment.clone(),
+        }
+    };
+    match resolve_with_range(input, ctx, range_result) {
         Ok(resolved) => SessionPlan {
-            candidates: candidate_names(&resolved.environment, selector, ctx),
+            candidates: candidate_names(&resolved.environment, &selector, ctx),
             environment: resolved.environment,
             node: resolved.node,
             defaults: resolved.defaults,
             can_submit: true,
             reason: String::new(),
         },
-        Err(reason) => {
-            let environment = resolve_environment(input, ctx)
-                .map(|(env, _)| env)
-                .unwrap_or_else(|_| ctx.default_environment.clone());
-            SessionPlan {
-                candidates: candidate_names(&environment, selector, ctx),
-                environment,
-                node: String::new(),
-                defaults,
-                can_submit: false,
-                reason,
-            }
-        }
+        Err(reason) => SessionPlan {
+            candidates: candidate_names(&fallback_environment, &selector, ctx),
+            environment: fallback_environment,
+            node: String::new(),
+            defaults,
+            can_submit: false,
+            reason,
+        },
     }
 }
 
@@ -461,12 +486,13 @@ mod tests {
     }
 
     #[test]
-    fn tag_with_multiple_environments_requires_choice() {
-        let err = resolve(&input("opencode", "foundry", "", ""), &context()).unwrap_err();
-        assert_eq!(
-            err,
-            "标签 foundry 对应多个环境（work / lab），请选择落点环境"
-        );
+    fn tag_with_multiple_environments_auto_lands_on_default() {
+        let auto = resolve(&input("opencode", "foundry", "", ""), &context()).unwrap();
+        assert_eq!(auto.environment, "work");
+        let mut ctx = context();
+        ctx.default_environment = "elsewhere".to_string();
+        let fallback = resolve(&input("opencode", "foundry", "", ""), &ctx).unwrap();
+        assert_eq!(fallback.environment, "work");
         let resolved = resolve(&input("opencode", "foundry", "", "lab"), &context()).unwrap();
         assert_eq!(resolved.environment, "lab");
         assert_eq!(resolved.node, "lab1");
@@ -640,9 +666,17 @@ mod tests {
         );
         assert_eq!(blocked.environment, "work");
 
+        let rejected_environment = plan(&input("opencode", "gpu", "", "lab"), &ctx);
+        assert!(!rejected_environment.can_submit);
+        assert_eq!(
+            rejected_environment.reason,
+            "环境 lab 不在标签 gpu 的范围（work）内"
+        );
+        assert_eq!(rejected_environment.environment, "work");
+
         let multiple = plan(&input("opencode", "foundry", "", ""), &ctx);
-        assert!(!multiple.can_submit);
-        // No environment chosen yet, so candidates show the default environment.
+        assert!(multiple.can_submit);
+        assert_eq!(multiple.environment, "work");
         assert_eq!(multiple.candidates, vec!["box", "devbox"]);
     }
 }

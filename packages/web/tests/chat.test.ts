@@ -168,6 +168,23 @@ describe('chat landing and rail', () => {
     wrapper.unmount()
   })
 
+  it('places search at the topbar right and new chat/inbox at the rail bottom', async () => {
+    installHub({ store: makeStore() })
+    const wrapper = await mountApp()
+
+    const topbar = wrapper.get('[data-test="topbar"]')
+    expect(topbar.find('[data-test="open-command-rail"]').exists()).toBe(true)
+    const rail = wrapper.get('aside.rail')
+    expect(rail.find('[data-test="open-command-rail"]').exists()).toBe(false)
+    const foot = rail.get('.rail-foot')
+    expect(foot.find('[data-test="rail-new-chat"]').exists()).toBe(true)
+    expect(foot.find('[data-test="rail-inbox"]').exists()).toBe(true)
+
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('supports command palette, chord shortcuts and Escape closing overlays', async () => {
     installHub({ store: makeStore({ sessions: [sessionFixture()] }) })
     const wrapper = await mountApp()
@@ -226,6 +243,58 @@ describe('chat landing and rail', () => {
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
     input.remove()
     expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('chat landing environment and mobile rail drawer', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    vi.restoreAllMocks()
+  })
+  afterEach(() => {
+    resetDom()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('lets the user pick a landing environment when tags span many environments', async () => {
+    const { store, calls } = installHub()
+    store.environments.push({ name: 'lab', purpose: '', admission: '一次性令牌', resources: [], next_resource_id: 1, nodes: [], agents: [] })
+    store.optionsOverride = { preview: { environment: 'lab', node: 'devbox', candidates: ['devbox'], defaults: '', can_submit: true, reason: '' } }
+    const wrapper = await mountApp()
+
+    expect(wrapper.get('[data-test="sel-environment-btn"]').text()).toContain('自动')
+    await clickTest(wrapper, '[data-test="sel-environment-btn"]')
+    await clickTest(wrapper, '[data-test="opt-environment-lab"]')
+    expect(wrapper.get('[data-test="sel-environment-btn"]').text()).toContain('lab')
+    await wrapper.get('[data-test="prompt-input"]').setValue('选择落点')
+    await clickTest(wrapper, '[data-test="send-prompt"]')
+    await flushPromises()
+    const createCall = calls.find((c) => c.method === 'POST' && c.url === '/api/sessions')
+    expect(createCall?.body.environment).toBe('lab')
+    expect(store.sessions[0].environment).toBe('lab')
+
+    await clickTest(wrapper, '[data-test="rail-new-chat"]')
+    await clickTest(wrapper, '[data-test="sel-environment-btn"]')
+    await clickTest(wrapper, '[data-test="opt-environment-auto"]')
+    expect(wrapper.get('[data-test="sel-environment-btn"]').text()).toContain('自动')
+    wrapper.unmount()
+  })
+
+  it('opens and closes the mobile rail drawer via button, nav item and mask', async () => {
+    installHub()
+    const wrapper = await mountApp()
+    expect(wrapper.find('[data-test="rail-mask"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="rail-toggle"]')
+    expect(wrapper.find('[data-test="rail-mask"]').exists()).toBe(true)
+    expect(wrapper.get('.app-shell').classes()).toContain('rail-open')
+    await clickTest(wrapper, '[data-test="rail-mask"]')
+    expect(wrapper.find('[data-test="rail-mask"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="rail-toggle"]')
+    await clickTest(wrapper, '[data-test="rail-tags"]')
+    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="rail-mask"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

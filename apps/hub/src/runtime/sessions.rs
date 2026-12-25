@@ -1,0 +1,604 @@
+//! Session lifecycle: options, creation, import, resume, events, permissions
+//! and notifications. Split out of `state.rs` so each module owns one area.
+
+use super::state::{
+    AuditRecord, AuditRow, CreatedSession, ImportSessionRequest, ImportableSession, NodeProjection,
+    NotificationRecord, NotificationRow, RuntimeState, SessionCreateRequest, SessionOptions,
+    SessionResumeRequest,
+};
+use crate::api::{AppError, OkResponse};
+use crate::auth::{random_token, unix_seconds};
+use crate::commands::enqueue_command;
+use crate::history::record_audit;
+use crate::objects::{list_provider_records, list_tag_records, read_settings};
+use crate::preview;
+use crate::status::{COMMAND_PENDING, NODE_ONLINE, OUTCOME_OK, TASK_DONE};
+use acp::SessionSummary;
+use protocol::{
+    McpServerSettings, ProviderSettings, SessionCommand, SkillSettings, COMMAND_RESUME_SESSION,
+    COMMAND_START_SESSION, PROBE_READY,
+};
+use sqlx::Row;
+use std::collections::{HashMap, HashSet};
+
+struct PlanBundle {
+    ctx: preview::PlanContext,
+    settings: crate::objects::HubSettings,
+    runtime_nodes: Vec<NodeProjection>,
+    tags: Vec<crate::objects::Tag>,
+    providers: Vec<crate::objects::Provider>,
+}
+
+impl RuntimeState {
+    pub async fn sessions(&self) -> Result<Vec<crate::events::ChatSession>, AppError> {
+        crate::events::list_sessions(&self.pool).await
+    }
+
+    /// Sessions reported by nodes through `session/list` that have not been
+    /// imported into the Hub yet. Only metadata is projected; the agent's
+    /// private database is never read.
+    pub async fn importable_sessions(&self) -> Result<Vec<ImportableSession>, AppError> {
+        let rows = sqlx::query("SELECT name, environment, sessions FROM nodes ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        let imported: Vec<String> = sqlx::query_scalar(
+            "SELECT agent_session_id FROM chat_sessions WHERE agent_session_id <> ''",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let imported: HashSet<String> = imported.into_iter().collect();
+        let mut out = Vec::new();
+        for row in rows {
+            let node: String = row.get(0);
+            let environment: String = row.get(1);
+            let raw: String = row.get(2);
+            let sessions: Vec<SessionSummary> =
+                serde_json::from_str(&raw).map_err(crate::api::internal_error)?;
+            for session in sessions {
+                if session.id.is_empty() || imported.contains(&session.id) {
+                    continue;
+                }
+                let title = if session.title.trim().is_empty() {
+                    session.id.clone()
+                } else {
+                    session.title
+                };
+                out.push(ImportableSession {
+                    id: session.id,
+                    title,
+                    node: node.clone(),
+                    agent: session.fd_agent.unwrap_or_default(),
+                    environment: environment.clone(),
+                    updated_at: session.fd_updated_at.unwrap_or_default().max(0) as u64,
+                });
+            }
+        }
+        out.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(out)
+    }
+
+    /// Imports one session the node discovered through `session/list`. The
+    /// Hub only records the ACP session id and metadata; the first follow-up
+    /// uses `session/resume`, so history is never replayed.
+    pub async fn import_session(
+        &self,
+        request: ImportSessionRequest,
+    ) -> Result<crate::events::ChatSession, AppError> {
+        let node = request.node.trim();
+        let row = sqlx::query("SELECT environment, sessions FROM nodes WHERE name = ?1")
+            .bind(node)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| AppError::InvalidRequest(format!("节点 {node} 不存在")))?;
+        let environment: String = row.get(0);
+        let raw: String = row.get(1);
+        let sessions: Vec<SessionSummary> =
+            serde_json::from_str(&raw).map_err(crate::api::internal_error)?;
+        let summary = sessions
+            .into_iter()
+            .find(|session| session.id == request.session_id)
+            .ok_or_else(|| AppError::InvalidRequest("节点没有找到这个会话".to_string()))?;
+        let mut connection = self.pool.acquire().await?;
+        if let Some(existing) =
+            crate::events::find_session_by_agent_id(&mut connection, &summary.id).await?
+        {
+            drop(connection);
+            return crate::events::fetch_session(&self.pool, &existing).await;
+        }
+        drop(connection);
+        let id = random_token();
+        let title = if summary.title.trim().is_empty() {
+            summary.id.clone()
+        } else {
+            summary.title
+        };
+        let now = unix_seconds();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at) VALUES (?1, ?2, '', ?3, ?4, '', '', '', ?5, ?6, 0, ?7, ?8, ?8)",
+        )
+        .bind(&id)
+        .bind(&title)
+        .bind(&environment)
+        .bind(summary.fd_agent.unwrap_or_default())
+        .bind(node)
+        .bind(&summary.id)
+        .bind(TASK_DONE)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        record_audit(&mut tx, &id, "会话导入", "页面", OUTCOME_OK).await?;
+        tx.commit().await?;
+        crate::events::fetch_session(&self.pool, &id).await
+    }
+
+    /// Everything the chat page needs to render its four selectors and the
+    /// submit preview line.
+    pub async fn session_options(
+        &self,
+        input: preview::SessionInput,
+    ) -> Result<SessionOptions, AppError> {
+        let bundle = self.plan_bundle().await?;
+        let ctx = bundle.ctx;
+        let agents: Vec<String> = ctx
+            .nodes
+            .iter()
+            .flat_map(|node| node.agents.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let plan = preview::plan(&input, &ctx);
+        Ok(SessionOptions {
+            agents,
+            environments: ctx.environments.clone(),
+            providers: bundle.providers,
+            tags: bundle.tags,
+            nodes: bundle.runtime_nodes,
+            default_environment: bundle.settings.default_environment,
+            last_choices: bundle.settings.last_choices,
+            preview: plan,
+        })
+    }
+
+    pub(super) async fn plan_context(&self) -> Result<preview::PlanContext, AppError> {
+        Ok(self.plan_bundle().await?.ctx)
+    }
+
+    async fn plan_bundle(&self) -> Result<PlanBundle, AppError> {
+        let settings = read_settings(&self.pool).await?;
+        let environments: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM environments ORDER BY name")
+                .fetch_all(&self.pool)
+                .await?;
+        let runtime_nodes = self.nodes().await?;
+        let tags = list_tag_records(&self.pool).await?;
+        let providers = list_provider_records(&self.pool).await?;
+        let ctx = preview::PlanContext {
+            environments: environments.clone(),
+            default_environment: settings.default_environment.clone(),
+            tags: tags
+                .iter()
+                .map(|tag| preview::TagChoice {
+                    name: tag.name.clone(),
+                    environments: tag.environments.clone(),
+                    node_selector: tag.node_selector.clone(),
+                    defaults: tag.defaults.clone(),
+                })
+                .collect(),
+            nodes: runtime_nodes
+                .iter()
+                .map(|node| preview::NodeChoice {
+                    name: node.name.clone(),
+                    environment: node.environment.clone(),
+                    online: node.status == NODE_ONLINE,
+                    agents: node
+                        .agents
+                        .iter()
+                        .filter(|probe| probe.status == PROBE_READY)
+                        .map(|probe| probe.id.clone())
+                        .collect(),
+                    tags: node.tags.clone(),
+                })
+                .collect(),
+            providers: providers
+                .iter()
+                .map(|provider| preview::ProviderChoice {
+                    name: provider.name.clone(),
+                    default_model: provider.default_model.clone(),
+                    models: provider.models.clone(),
+                })
+                .collect(),
+        };
+        Ok(PlanBundle {
+            ctx,
+            settings,
+            runtime_nodes,
+            tags,
+            providers,
+        })
+    }
+
+    pub async fn create_session(
+        &self,
+        request: SessionCreateRequest,
+    ) -> Result<CreatedSession, AppError> {
+        let ctx = self.plan_context().await?;
+        let input = preview::SessionInput {
+            agent: request.agent.clone(),
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            tag: request.tag.clone(),
+            node: request.node.clone(),
+            environment: request.environment.clone(),
+        };
+        let resolved = preview::resolve(&input, &ctx).map_err(AppError::InvalidRequest)?;
+        let id = crate::auth::random_token();
+        let title = request.display_title();
+        let now = unix_seconds();
+        let provider = list_provider_records(&self.pool)
+            .await?
+            .into_iter()
+            .find(|provider| provider.name == request.provider.trim());
+        let model = if request.model.trim().is_empty() {
+            provider
+                .as_ref()
+                .map(|provider| provider.default_model.clone())
+                .unwrap_or_default()
+        } else {
+            request.model.trim().to_string()
+        };
+        let payload = self
+            .start_session_payload(
+                &id,
+                &title,
+                &request.agent,
+                &request.message,
+                &resolved.environment,
+                &model,
+                provider.as_ref(),
+                request.bypass,
+                &request.work_dir,
+                "",
+            )
+            .await?;
+        let payload_text = payload.to_string();
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &resolved.node).await?;
+        sqlx::query(
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, tag, node, bypass, status, created_at, updated_at, work_dir) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
+        )
+        .bind(&id)
+        .bind(&title)
+        .bind(&request.message)
+        .bind(&resolved.environment)
+        .bind(request.agent.trim())
+        .bind(request.provider.trim())
+        .bind(&model)
+        .bind(preview::normalize_tag(&request.tag))
+        .bind(&resolved.node)
+        .bind(request.bypass)
+        .bind(COMMAND_PENDING)
+        .bind(now)
+        .bind(request.work_dir.trim())
+        .execute(&mut *tx)
+        .await?;
+        let event = crate::events::insert_event(&mut tx, &id, "user", &request.message).await?;
+        enqueue_command(
+            &mut tx,
+            &resolved.node,
+            COMMAND_START_SESSION,
+            &payload_text,
+            self.cipher.as_ref(),
+        )
+        .await?;
+        let choices = serde_json::to_string(&crate::objects::LastSessionChoices {
+            agent: request.agent.trim().to_string(),
+            provider: request.provider.trim().to_string(),
+            model,
+            tag: preview::normalize_tag(&request.tag).to_string(),
+            node: request.node.trim().to_string(),
+        })
+        .map_err(crate::api::internal_error)?;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('session_last_choices', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(choices)
+        .execute(&mut *tx)
+        .await?;
+        record_audit(&mut tx, &id, "会话创建", "页面", OUTCOME_OK).await?;
+        tx.commit().await?;
+        let session = crate::events::fetch_session(&self.pool, &id).await?;
+        Ok(CreatedSession { session, event })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_session_payload(
+        &self,
+        id: &str,
+        title: &str,
+        agent: &str,
+        message: &str,
+        environment: &str,
+        model: &str,
+        provider: Option<&crate::objects::Provider>,
+        bypass: bool,
+        work_dir: &str,
+        agent_session_id: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let skills: Vec<SkillSettings> =
+            sqlx::query_as::<_, (String, String)>("SELECT name, body FROM skills ORDER BY name")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(crate::api::internal_error)?
+                .into_iter()
+                .map(|(name, body)| SkillSettings { name, body })
+                .collect();
+        let rows = sqlx::query(&format!(
+            "SELECT {} FROM resources WHERE environment = ?1 AND mcp = 1 ORDER BY id",
+            crate::environments::RESOURCE_COLUMNS,
+        ))
+        .bind(environment)
+        .fetch_all(&self.pool)
+        .await?;
+        let fd_mcp_servers = rows
+            .into_iter()
+            .filter(|row| {
+                let sensitive = row.get::<i64, _>(5) == 1;
+                let grants = row.get::<String, _>(6);
+                !sensitive
+                    || crate::environments::EnvironmentState::grant_list(&grants).contains(&id)
+            })
+            .map(|row| McpServerSettings {
+                name: row.get(1),
+                command: row.get(2),
+                args: Vec::new(),
+            })
+            .collect();
+        let fd_provider = match provider {
+            Some(provider) => {
+                let credential = self.provider_credential(&provider.name).await?;
+                Some(ProviderSettings {
+                    name: provider.name.clone(),
+                    endpoint: provider.endpoint.clone(),
+                    default_model: provider.default_model.clone(),
+                    models: provider.models.clone(),
+                    credential,
+                })
+            }
+            None => None,
+        };
+        let command = SessionCommand {
+            session_id: id.to_string(),
+            title: title.to_string(),
+            agent: agent.trim().to_string(),
+            fd_message: message.to_string(),
+            fd_model: model.to_string(),
+            fd_provider,
+            fd_skills: skills,
+            fd_mcp_servers,
+            fd_agent_session_id: agent_session_id.to_string(),
+            fd_work_dir: work_dir.to_string(),
+            fd_bypass: bypass,
+        };
+        serde_json::to_value(command).map_err(crate::api::internal_error)
+    }
+
+    async fn provider_credential(&self, name: &str) -> Result<String, AppError> {
+        let encrypted: Option<String> =
+            sqlx::query_scalar("SELECT credential_enc FROM providers WHERE name = ?1")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+        let encrypted = encrypted.unwrap_or_default();
+        if encrypted.is_empty() {
+            return Ok(String::new());
+        }
+        let failure = AppError::Internal("credential cipher is not configured".to_string());
+        let cipher = self.cipher.as_ref().ok_or(failure)?;
+        cipher.decrypt(&encrypted)
+    }
+
+    pub async fn session_events(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::events::SessionEvent>, AppError> {
+        crate::events::fetch_session(&self.pool, session_id).await?;
+        let mut connection = self.pool.acquire().await?;
+        crate::events::list_events(&mut connection, session_id).await
+    }
+
+    pub async fn resume_session(
+        &self,
+        request: SessionResumeRequest,
+    ) -> Result<OkResponse, AppError> {
+        let session = find_session_for_resume(&self.pool, &request.session_id).await?;
+        let (hub_id, node, payload) = match session {
+            Some(session) => {
+                let node = if request.fd_node.trim().is_empty() {
+                    session.node.clone()
+                } else {
+                    request.fd_node.trim().to_string()
+                };
+                let provider = list_provider_records(&self.pool)
+                    .await?
+                    .into_iter()
+                    .find(|provider| provider.name == session.model_provider);
+                let agent = if request.fd_agent.trim().is_empty() {
+                    session.agent.clone()
+                } else {
+                    request.fd_agent.trim().to_string()
+                };
+                let payload = self
+                    .start_session_payload(
+                        &session.id,
+                        &session.title,
+                        &agent,
+                        &request.fd_message,
+                        &session.environment,
+                        &session.model,
+                        provider.as_ref(),
+                        session.bypass,
+                        &session.work_dir,
+                        &session.agent_session_id,
+                    )
+                    .await?;
+                (session.id, node, payload)
+            }
+            None => (
+                request.session_id.clone(),
+                request.fd_node.clone(),
+                serde_json::json!({
+                    "session_id": request.session_id,
+                    "title": request.fd_message.trim(),
+                    "agent": request.fd_agent,
+                    "fd_message": request.fd_message,
+                }),
+            ),
+        };
+        let node = node.clone();
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &node).await?;
+        sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(COMMAND_PENDING)
+            .bind(unix_seconds())
+            .bind(&hub_id)
+            .execute(&mut *tx)
+            .await?;
+        if !request.fd_message.trim().is_empty() {
+            crate::events::insert_event(&mut tx, &hub_id, "user", &request.fd_message).await?;
+        }
+        enqueue_command(
+            &mut tx,
+            &node,
+            COMMAND_RESUME_SESSION,
+            &payload.to_string(),
+            self.cipher.as_ref(),
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            &request.session_id,
+            "session/resume",
+            "页面",
+            OUTCOME_OK,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(OkResponse { ok: true })
+    }
+
+    pub async fn report_permission(
+        &self,
+        report: protocol::PermissionReport,
+        fingerprint: &str,
+    ) -> Result<crate::permissions::PermissionView, AppError> {
+        let tx = self.verified_tx(fingerprint, &report.node_name).await?;
+        tx.commit().await?;
+        crate::permissions::record_request(&self.pool, &report.node_name, &report.request).await
+    }
+
+    pub async fn session_permission(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::permissions::PermissionView>, AppError> {
+        crate::events::fetch_session(&self.pool, session_id).await?;
+        crate::permissions::current(&self.pool, session_id).await
+    }
+
+    pub async fn decide_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<crate::permissions::PermissionView, AppError> {
+        crate::permissions::decide(&self.pool, session_id, request_id, decision).await
+    }
+
+    pub async fn set_session_bypass(
+        &self,
+        session_id: &str,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        crate::permissions::set_bypass(&self.pool, session_id, enabled).await
+    }
+
+    pub async fn notifications(&self) -> Result<Vec<NotificationRecord>, AppError> {
+        let rows = sqlx::query_as::<_, NotificationRow>(
+            "SELECT id, kind, title, meta, read, task_id, context FROM notifications ORDER BY id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut records = Vec::new();
+        for row in rows {
+            let context: Option<HashMap<String, String>> = row
+                .context
+                .map(|body| serde_json::from_str(&body).map_err(crate::api::internal_error))
+                .transpose()?;
+            records.push(NotificationRecord {
+                id: row.id as u64,
+                kind: row.kind,
+                title: row.title,
+                meta: row.meta,
+                read: row.read,
+                task_id: row.task_id,
+                context,
+            });
+        }
+        Ok(records)
+    }
+
+    pub async fn read_all(&self) -> Result<OkResponse, AppError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE notifications SET read = 1 WHERE read = 0")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE status = ?3")
+            .bind(TASK_DONE)
+            .bind(unix_seconds())
+            .bind(crate::permissions::SESSION_PENDING_DECISION)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(OkResponse { ok: true })
+    }
+
+    pub async fn audit(&self) -> Result<Vec<AuditRecord>, AppError> {
+        let rows = sqlx::query_as::<_, AuditRow>(
+            "SELECT id, object, action, source, result, at FROM audit ORDER BY id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| AuditRecord {
+                id: row.id as u64,
+                object: row.object,
+                action: row.action,
+                source: row.source,
+                result: row.result,
+                at: row.at as u64,
+            })
+            .collect())
+    }
+}
+
+/// Resumes a conversation by its Hub id or the agent session id recorded on
+/// it; a resume without a row still forwards the request verbatim.
+async fn find_session_for_resume(
+    pool: &sqlx::SqlitePool,
+    id: &str,
+) -> Result<Option<crate::events::ChatSession>, AppError> {
+    let row = sqlx::query(&format!(
+        "SELECT {} FROM chat_sessions WHERE id = ?1 OR agent_session_id = ?1 LIMIT 1",
+        crate::events::SESSION_COLUMNS
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(crate::events::session_from_row))
+}

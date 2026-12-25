@@ -13,7 +13,7 @@ describe('remaining UI coverage branches', () => {
     delete (navigator as unknown as Record<string, unknown>).clipboard
   })
 
-  it('covers brand, rail search input, tag/node pickers and send button click', async () => {
+  it('covers brand, command search, tag/node pickers and send button click', async () => {
     installHub()
     const wrapper = await mountApp()
 
@@ -29,8 +29,8 @@ describe('remaining UI coverage branches', () => {
     expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
 
     await clickTest(wrapper, '[data-test="open-command-rail"]')
-    await wrapper.get('[data-test="rail-search-input"]').setValue('标签')
-    expect(wrapper.get('[data-test="rail-search-input"]').element).toHaveProperty('value', '标签')
+    await wrapper.get('[data-test="command-input"]').setValue('标签')
+    expect(wrapper.get('[data-test="command-input"]').element).toHaveProperty('value', '标签')
     // close command dialog via Escape
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await flushPromises()
@@ -90,7 +90,7 @@ describe('remaining UI coverage branches', () => {
     wrapper.unmount()
   })
 
-  it('covers preference edit save, settings dialog save and renewal copy failure path', async () => {
+  it('covers preference edit save through real DOM', async () => {
     installHub()
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-settings"]')
@@ -98,15 +98,35 @@ describe('remaining UI coverage branches', () => {
     await wrapper.get('[data-test="pref-save-1"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="pref-save-1"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('偏好已保存')
     wrapper.unmount()
   })
 
-  it('covers 401 from non-Error rejection path and plain string reason in loadRuntimeData', async () => {
-    const { errorMessage, isUnauthorized } = await import('../src/errors')
-    expect(errorMessage(null, '默认')).toBe('默认')
-    expect(errorMessage({ status: 500, message: '' }, '默认')).toBe('默认')
-    expect(errorMessage({ status: 400, message: '直接原因' }, '默认')).toBe('直接原因')
-    expect(isUnauthorized({ status: 401 })).toBe(true)
+  it('covers unauthorized runtime reload and readable error banner via real DOM', async () => {
+    let rejectWith: unknown = { status: 401, message: '' }
+    installHub({
+      intercept: (url, method) => {
+        if (method === 'GET' && (url.pathname === '/api/tags' || url.pathname === '/api/providers' || url.pathname === '/api/skills' || url.pathname === '/api/preferences' || url.pathname === '/api/approval-rules')) {
+          return Promise.reject(rejectWith)
+        }
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    expect(wrapper.find('[data-test="renew-dialog"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('登录已过期')
+    wrapper.unmount()
+
+    rejectWith = { status: 400, message: '直接原因' }
+    installHub({
+      intercept: (url, method) => {
+        if (method === 'GET' && url.pathname === '/api/tags') return Promise.reject(rejectWith)
+        return undefined
+      },
+    })
+    const other = await mountApp()
+    expect(other.get('[data-test="toast"]').text()).toContain('直接原因')
+    other.unmount()
   })
 })
 

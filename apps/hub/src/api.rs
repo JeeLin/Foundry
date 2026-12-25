@@ -8,7 +8,6 @@ use serde::Serialize;
 
 #[derive(Debug)]
 pub enum AppError {
-    BadRequest(&'static str),
     InvalidRequest(String),
     Unauthorized(&'static str),
     Internal(String),
@@ -17,10 +16,8 @@ pub enum AppError {
 impl std::fmt::Display for AppError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AppError::BadRequest(message) | AppError::Unauthorized(message) => {
-                formatter.write_str(message)
-            }
             AppError::InvalidRequest(message) => formatter.write_str(message),
+            AppError::Unauthorized(message) => formatter.write_str(message),
             AppError::Internal(message) => formatter.write_str(message),
         }
     }
@@ -49,7 +46,7 @@ impl From<sqlx::migrate::MigrateError> for AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = match &self {
-            AppError::BadRequest(_) | AppError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -77,7 +74,7 @@ mod tests {
 
     #[tokio::test]
     async fn app_error_converts_to_response() {
-        let bad = AppError::BadRequest("bad").into_response();
+        let bad = AppError::InvalidRequest("bad".to_string()).into_response();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             bad.headers()

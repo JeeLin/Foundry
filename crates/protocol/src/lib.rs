@@ -119,8 +119,25 @@ pub struct SessionCommand {
     pub fd_provider: Option<ProviderSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fd_skills: Vec<SkillSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fd_mcp_servers: Vec<McpServerSettings>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_agent_session_id: String,
+    /// Working directory on the node. Empty means `<FDNODE_WORK_DIR>/<session short id>`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_work_dir: String,
     #[serde(default)]
     pub fd_bypass: bool,
+}
+
+/// One MCP server passed to the ACP agent through `session/new`. The Hub
+/// projects environment resources here; credentials never travel in it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct McpServerSettings {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 /// Provider chosen for a session. The credential is handed to the node only
@@ -182,6 +199,13 @@ pub struct CommandResult {
     pub ok: bool,
     #[serde(default)]
     pub detail: String,
+    /// The agent's own session id for `启动会话` / `恢复会话`, so the Hub can
+    /// link streamed events before receiving any event report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_agent_session_id: Option<String>,
+    /// Resolved working directory on the node, reported back to the Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_work_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -212,6 +236,10 @@ pub struct SessionEventInput {
     pub tool_name: String,
     #[serde(default)]
     pub tool_detail: String,
+    /// Hub chat session id for the turn that produced this event, used when
+    /// a session has been re-linked to a newer ACP session id after resume.
+    #[serde(default)]
+    pub fd_chat_session_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

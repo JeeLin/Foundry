@@ -14,16 +14,23 @@ pub struct ChatSession {
     pub tag: String,
     pub node: String,
     pub agent_session_id: String,
+    /// Absolute working directory of this session on its node; empty until the node resolves it.
+    pub work_dir: String,
     pub bypass: bool,
     pub status: String,
     pub created_at: u64,
     pub updated_at: u64,
 }
 
+pub(crate) const SESSION_COLUMNS: &str =
+    "id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at, work_dir";
+
+pub(crate) const SESSION_NOT_FOUND: &str = "会话不存在";
+
 pub(crate) async fn list_sessions(pool: &SqlitePool) -> Result<Vec<ChatSession>, AppError> {
-    let rows = sqlx::query(
-        "SELECT id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at FROM chat_sessions ORDER BY updated_at DESC, created_at DESC, id",
-    )
+    let rows = sqlx::query(&format!(
+        "SELECT {SESSION_COLUMNS} FROM chat_sessions ORDER BY updated_at DESC, created_at DESC, id"
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(session_from_row).collect())
@@ -45,26 +52,19 @@ pub(crate) async fn get_session(
     pool: &SqlitePool,
     id: &str,
 ) -> Result<Option<ChatSession>, AppError> {
-    let rows = sqlx::query(
-        "SELECT id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at FROM chat_sessions WHERE id = ?1",
-    )
+    let row = sqlx::query(&format!(
+        "SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE id = ?1"
+    ))
     .bind(id)
-    .fetch_all(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(rows.into_iter().map(session_from_row).next())
+    Ok(row.map(session_from_row))
 }
 
 pub(crate) async fn fetch_session(pool: &SqlitePool, id: &str) -> Result<ChatSession, AppError> {
-    let rows = sqlx::query(
-        "SELECT id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at FROM chat_sessions WHERE id = ?1",
-    )
-    .bind(id)
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter()
-        .map(session_from_row)
-        .next()
-        .ok_or(AppError::BadRequest("会话不存在"))
+    get_session(pool, id)
+        .await?
+        .ok_or_else(|| AppError::InvalidRequest(SESSION_NOT_FOUND.to_string()))
 }
 
 pub(crate) fn session_from_row(row: sqlx::sqlite::SqliteRow) -> ChatSession {
@@ -83,6 +83,7 @@ pub(crate) fn session_from_row(row: sqlx::sqlite::SqliteRow) -> ChatSession {
         status: row.get(11),
         created_at: row.get::<i64, _>(12) as u64,
         updated_at: row.get::<i64, _>(13) as u64,
+        work_dir: row.get(14),
     }
 }
 

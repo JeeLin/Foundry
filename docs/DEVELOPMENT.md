@@ -11,7 +11,7 @@
 - Rust 与前端行覆盖率门槛均为 100%。
 - Rust 门禁必须走 `mise exec -- <command>` 或 `mise run <task>`。
 - 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-v2/index.html`，操作路径真相源是 `docs/design-prototype-v2/README.md`；旧原型 `docs/design-prototype-final/` 已删除，只作历史。
-- 2026-12-24：产品重新定位已确认（`docs/PRODUCT.md`、`docs/CONFIRMATIONS.md` §31）。v0.1.9 尚未创建里程碑文档；其旧条目（基于旧定位的会话对话通道与 Registry 在线拉取）已由下方按新定位重写的 v0.1.9 取代，缺陷池 2 个 bug 保留到新条目的步骤1 搬入 `## Bugs` 表。
+- 2026-12-24：产品重新定位已确认（`docs/PRODUCT.md`、`docs/CONFIRMATIONS.md` §31）。v0.1.9 里程碑文档已创建（`.mdflow/milestones/v0.1.9-chat-first-repositioning.md`）；其旧条目（基于旧定位的会话对话通道与 Registry 在线拉取）已由下方按新定位重写的 v0.1.9 取代，缺陷池 2 个 bug 保留到新条目的步骤1 搬入 `## Bugs` 表。
 - 2026-12-24 用户裁定：**SQLite schema 不要求兼容旧库**（尚未发布版本）。schema 可直接按新定位重建；现有 `legacy_upgrade_*` 迁移代码可删除或简化，不为旧列保留兼容路径。
 - 2026-12-24 用户裁定：**代码也不兼容旧逻辑**。旧定位的模块、API、前端视图、测试直接删除，不保留弃用层 / 双轨 / 兼容开关；新实现按新定位重写。
 

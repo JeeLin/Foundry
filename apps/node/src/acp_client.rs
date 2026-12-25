@@ -1,7 +1,7 @@
 use acp::{AcpEvent, AgentProbe, RegistryEntry, SessionSummary};
 use protocol::{
-    DEFAULT_INITIALIZE_TIMEOUT_MS, INITIALIZE, PROBE_FAILED, PROBE_NOT_FOUND, PROBE_READY,
-    PROTOCOL_VERSION, SESSION_LIST, SESSION_NEW, SESSION_PROMPT, SESSION_RESUME,
+    McpServerSettings, DEFAULT_INITIALIZE_TIMEOUT_MS, INITIALIZE, PROBE_FAILED, PROBE_NOT_FOUND,
+    PROBE_READY, PROTOCOL_VERSION, SESSION_LIST, SESSION_NEW, SESSION_PROMPT, SESSION_RESUME,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -108,7 +108,12 @@ pub struct AcpProcess {
 
 impl AcpProcess {
     pub fn start(bin: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with_env(bin, &[])
+        Self::start_with_env(
+            bin,
+            &[],
+            &[],
+            bin.parent().unwrap_or_else(|| Path::new(".")),
+        )
     }
 
     /// Starts the agent with extra environment variables. Session-start
@@ -116,7 +121,9 @@ impl AcpProcess {
     /// reach the agent without ever being persisted on the node.
     pub fn start_with_env(
         bin: &Path,
+        args: &[String],
         env: &[(String, String)],
+        cwd: &Path,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // ETXTBSY (os error 26) can race with a concurrent fork that inherited
         // the write handle of a freshly written executable; retry briefly.
@@ -124,6 +131,8 @@ impl AcpProcess {
         let mut child = loop {
             let mut command = Command::new(bin);
             command
+                .args(args)
+                .current_dir(cwd)
                 .envs(
                     env.iter()
                         .map(|(key, value)| (key.as_str(), value.as_str())),
@@ -238,18 +247,30 @@ impl AcpProcess {
         Ok(parsed)
     }
 
-    pub fn session_new(&mut self, cwd: &str) -> Result<RpcResponse, Box<dyn std::error::Error>> {
+    pub fn session_new(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerSettings],
+    ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
-        let params = serde_json::json!({ "cwd": cwd, "mcpServers": [] });
+        let params = serde_json::json!({
+            "cwd": cwd,
+            "mcpServers": mcp_servers.iter().map(|server| serde_json::json!({
+                "name": server.name,
+                "command": server.command,
+                "args": server.args,
+            })).collect::<Vec<_>>(),
+        });
         self.call(SESSION_NEW, Some(params))
     }
 
     pub fn session_resume(
         &mut self,
         session_id: &str,
+        cwd: &str,
     ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
-        let params = serde_json::json!({ "sessionId": session_id });
+        let params = serde_json::json!({ "sessionId": session_id, "cwd": cwd });
         self.call(SESSION_RESUME, Some(params))
     }
 
@@ -359,11 +380,16 @@ impl AcpProcess {
             if self.handle_agent_request(&value, on_request)? {
                 continue;
             }
-            if id.is_none() {
-                if let Some(params) = value.get("params") {
-                    if let Some(event) = acp::project_update(params) {
-                        on_event(event);
-                    }
+            if id.is_none()
+                && value.get("method").and_then(serde_json::Value::as_str) == Some("session/update")
+            {
+                // ACP wraps the update inside params.update alongside sessionId.
+                let update = value
+                    .get("params")
+                    .and_then(|params| params.get("update"))
+                    .or_else(|| value.get("params"));
+                if let Some(event) = update.and_then(acp::project_update) {
+                    on_event(event);
                 }
             }
             // Notifications and responses to other ids are not ours; keep
@@ -391,8 +417,64 @@ impl AcpProcess {
     }
 }
 
+/// PIDs whose `ppid` chain (under `proc_root`) leads to `root_pid`.
+/// Linux agents like `opencode acp` spawn helper servers that call `setsid`,
+/// so killing only the direct child would orphan the grandchild forever.
+fn descendant_pids(proc_root: &Path, root_pid: u32) -> Vec<u32> {
+    let mut pairs = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == root_pid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // The comm field is parenthesised and may contain spaces or `)`;
+        // fields after the last `)` start with `state ppid`.
+        let Some(rest) = stat.rsplit_once(')').map(|(_, tail)| tail.trim()) else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        fields.next();
+        if let Some(ppid) = fields.next().and_then(|value| value.parse::<u32>().ok()) {
+            pairs.push((pid, ppid));
+        }
+    }
+    let mut found = Vec::new();
+    let mut frontier = vec![root_pid];
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for (pid, ppid) in &pairs {
+            if frontier.contains(ppid) && !found.contains(pid) && !next.contains(pid) {
+                found.push(*pid);
+                next.push(*pid);
+            }
+        }
+        frontier = next;
+    }
+    found
+}
+
+fn kill_descendants(root_pid: u32) {
+    let descendants = descendant_pids(Path::new("/proc"), root_pid);
+    for pid in descendants.iter().rev() {
+        // SAFETY: `pid` came from /proc and was a child of our own child;
+        // an already-exited pid simply yields ESRCH which is ignored.
+        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
 impl Drop for AcpProcess {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        kill_descendants(self.child.id());
         drop(self.stdin.take());
         if let Err(error) = self.child.kill() {
             tracing::error!(%error, "acp: failed to stop agent process");
@@ -469,11 +551,17 @@ pub fn now_unix_seconds() -> i64 {
         .unwrap_or_default()
 }
 
-pub fn scan_entry(bin: Option<&Path>, entry: &RegistryEntry, node: &str, cwd: &str) -> EntryScan {
+pub fn scan_entry(
+    bin: Option<&Path>,
+    args: &[String],
+    entry: &RegistryEntry,
+    node: &str,
+    cwd: &str,
+) -> EntryScan {
     let Some(bin) = bin.filter(|bin| bin.is_file()) else {
         return not_found(entry, node);
     };
-    let mut process = match AcpProcess::start(bin) {
+    let mut process = match AcpProcess::start_with_env(bin, args, &[], Path::new(cwd)) {
         Ok(process) => process,
         Err(error) => return failed(entry, node, Some(error.to_string())),
     };
@@ -524,6 +612,8 @@ mod tests {
             icon: "A".to_string(),
             distribution: "binary".to_string(),
             auth_methods: Vec::new(),
+            fd_bin: String::new(),
+            fd_args: Vec::new(),
         }
     }
 
@@ -582,18 +672,24 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
 
     #[test]
     fn missing_binary_is_not_found() {
-        let scan = scan_entry(None, &entry(), "devbox", "/tmp");
+        let scan = scan_entry(None, &[], &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_NOT_FOUND);
         assert_eq!(scan.probe.fd_node, "devbox");
         assert!(scan.sessions.is_empty());
-        let scan = scan_entry(Some(Path::new("missing-agent")), &entry(), "devbox", "/tmp");
+        let scan = scan_entry(
+            Some(Path::new("missing-agent")),
+            &[],
+            &entry(),
+            "devbox",
+            "/tmp",
+        );
         assert_eq!(scan.probe.status, PROBE_NOT_FOUND);
     }
 
     #[test]
     fn failed_start_is_reported() {
         let path = script("not executable\n");
-        let result = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
+        let result = scan_entry(Some(&path), &[], &entry(), "devbox", "/tmp");
         assert_eq!(result.probe.status, PROBE_FAILED);
         std::fs::remove_file(path).unwrap();
     }
@@ -604,10 +700,10 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         let err = looping_agent(
             r#"    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"nope\"}}" ;;"#,
         );
-        let scan = scan_entry(Some(&ok), &entry(), "devbox", "/tmp");
+        let scan = scan_entry(Some(&ok), &[], &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_READY);
         assert!(scan.error.is_none());
-        let failed = scan_entry(Some(&err), &entry(), "devbox", "/tmp");
+        let failed = scan_entry(Some(&err), &[], &entry(), "devbox", "/tmp");
         assert_eq!(failed.probe.status, PROBE_FAILED);
         assert_eq!(failed.probe.fd_reason.as_deref(), Some("nope"));
         std::fs::remove_file(ok).unwrap();
@@ -617,7 +713,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn initialize_bad_json_is_reported() {
         let path = script("#!/bin/sh\nread line\nprintf '%s\\n' 'not-json'\n");
-        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
+        let scan = scan_entry(Some(&path), &[], &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_FAILED);
         std::fs::remove_file(path).unwrap();
     }
@@ -659,7 +755,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn initialize_timeout_is_reported() {
         let path = script("#!/bin/sh\nread line\nsleep 3\n");
-        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
+        let scan = scan_entry(Some(&path), &[], &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
@@ -673,7 +769,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn unsupported_protocol_version_is_rejected() {
         let path = one_shot(r#""result":{"protocolVersion":99}"#);
-        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
+        let scan = scan_entry(Some(&path), &[], &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
@@ -687,7 +783,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     #[test]
     fn missing_protocol_version_is_rejected() {
         let path = one_shot(r#""result":{}"#);
-        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
+        let scan = scan_entry(Some(&path), &[], &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_FAILED);
         assert!(scan
             .probe
@@ -703,7 +799,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         let path = looping_agent(&format!(
             "{INIT_OK}\n    *'\"session/list\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"sessions\\\":[{{\\\"id\\\":\\\"s1\\\",\\\"title\\\":\\\"t\\\",\\\"cwd\\\":\\\"/tmp\\\"}}]}}}}\" ;;"
         ));
-        let scan = scan_entry(Some(&path), &entry(), "devbox", "/tmp");
+        let scan = scan_entry(Some(&path), &[], &entry(), "devbox", "/tmp");
         assert_eq!(scan.sessions.len(), 1);
         assert_eq!(scan.sessions[0].id, "s1");
         assert_eq!(scan.sessions[0].fd_agent.as_deref(), Some("amp"));
@@ -713,7 +809,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         let empty = looping_agent(&format!(
             "{INIT_OK}\n    *'\"session/list\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{}}}}\" ;;"
         ));
-        let scan = scan_entry(Some(&empty), &entry(), "devbox", "/tmp");
+        let scan = scan_entry(Some(&empty), &[], &entry(), "devbox", "/tmp");
         assert_eq!(scan.probe.status, PROBE_READY);
         assert!(scan
             .error
@@ -766,7 +862,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             "{INIT_OK}\n    *'\"session/resume\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\" ;;"
         ));
         let mut process = AcpProcess::start(&path).unwrap();
-        let response = process.session_resume("s1").unwrap();
+        let response = process.session_resume("s1", "/tmp").unwrap();
         assert!(response.result.is_some());
         std::fs::remove_file(path).unwrap();
     }
@@ -938,6 +1034,30 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
     }
 
     #[test]
+    fn session_new_sends_configured_mcp_servers() {
+        let log =
+            std::env::temp_dir().join(format!("fdnode-session-new-{}.log", std::process::id()));
+        let log_text = log.display().to_string();
+        let path = looping_agent(&format!(
+            "{INIT_OK}\n    *'\"session/new\"'*) printf '%s\\n' \"$line\" > \"{log_text}\"; printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\" ;;"
+        ));
+        let mut process = AcpProcess::start(&path).unwrap();
+        let servers = vec![McpServerSettings {
+            name: "staging-mysql".to_string(),
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), "mysql-mcp".to_string()],
+        }];
+        let response = process.session_new("/tmp", &servers).unwrap();
+        assert_eq!(response.result.unwrap()["sessionId"], "s1");
+        let request = std::fs::read_to_string(&log).unwrap();
+        assert!(request.contains("\"mcpServers\""));
+        assert!(request.contains("staging-mysql"));
+        assert!(request.contains("mysql-mcp"));
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn session_list_reports_rpc_errors() {
         let path = looping_agent(&format!(
             "{INIT_OK}\n    *'\"session/list\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"error\\\":{{\\\"code\\\":-1,\\\"message\\\":\\\"no list\\\"}}}}\" ;;"
@@ -966,6 +1086,77 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         assert!(AcpProcess::start(&path).is_err());
         drop(busy);
         assert!(AcpProcess::start(&path).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn descendant_pids_finds_nested_children_and_skips_malformed_entries() {
+        let root = std::env::temp_dir().join(format!("fdnode-proc-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(root.join("101")).unwrap();
+        std::fs::create_dir_all(root.join("102")).unwrap();
+        std::fs::create_dir_all(root.join("103")).unwrap();
+        std::fs::create_dir_all(root.join("200")).unwrap();
+        std::fs::create_dir_all(root.join("abc")).unwrap();
+        std::fs::create_dir_all(root.join("104")).unwrap();
+        std::fs::write(root.join("101/stat"), "101 (node worker) S 42 101 101").unwrap();
+        std::fs::write(root.join("102/stat"), "102 (child) S 101 102 102").unwrap();
+        std::fs::write(root.join("103/stat"), "103 (grandchild) S 102 103 103").unwrap();
+        std::fs::write(root.join("200/stat"), "200 (other) S 1 200 200").unwrap();
+        std::fs::write(root.join("104/stat"), "malformed-no-paren").unwrap();
+        std::fs::create_dir_all(root.join("105")).unwrap();
+        std::fs::write(root.join("105/stat"), "105 (bad-ppid) S nope 105").unwrap();
+        // 999 does not exist on disk and 42 is the root pid argument.
+
+        let mut pids = descendant_pids(&root, 42);
+        pids.sort();
+        assert_eq!(pids, vec![101, 102, 103]);
+        assert!(descendant_pids(&root, 777).is_empty());
+        assert!(descendant_pids(&root.join("missing"), 42).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_reaps_detached_grandchild_processes() {
+        let path = script(
+            "#!/bin/sh
+sh -c 'sleep 300 >/dev/null 2>&1; :' &
+while read line; do :; done
+",
+        );
+        let process = AcpProcess::start(&path).unwrap();
+        let root_pid = process.child.id();
+        let mut grandchild = None;
+        for _ in 0..200 {
+            let kids = descendant_pids(Path::new("/proc"), root_pid);
+            if kids.len() >= 2 {
+                grandchild = kids.iter().copied().max();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let grandchild = grandchild.expect("detached grandchild process was spawned");
+        let stat_path = format!("/proc/{grandchild}/stat");
+        let stopped = |path: &str| {
+            std::fs::read_to_string(path)
+                .map(|text| {
+                    text.rsplit_once(')')
+                        .and_then(|(_, tail)| tail.trim().chars().next())
+                        .is_none_or(|state| state == 'Z')
+                })
+                .unwrap_or(true)
+        };
+        assert!(
+            !stopped(&stat_path),
+            "grandchild should be alive before drop"
+        );
+        drop(process);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            stopped(&stat_path),
+            "grandchild {grandchild} survived AcpProcess drop"
+        );
         std::fs::remove_file(path).unwrap();
     }
 

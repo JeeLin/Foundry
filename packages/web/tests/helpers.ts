@@ -9,6 +9,7 @@ import type {
   ChatSession,
   Environment,
   HubSettings,
+  ImportableSession,
   Notification,
   Preference,
   Provider,
@@ -29,6 +30,7 @@ export type HubStore = {
   environments: Environment[]
   nodes: RuntimeNode[]
   sessions: ChatSession[]
+  importable: ImportableSession[]
   tags: Tag[]
   providers: Provider[]
   skills: Skill[]
@@ -65,8 +67,8 @@ export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSessio
   }
 }
 
-export function resourceFixture(id: number, name: string) {
-  return { id, name, address: '127.0.0.1:3306', mcp: true, mode: '只读', fd_sensitive: false, fd_session_grants: '', fd_kind: 'SQL', fd_username: '', fd_credential_ref: '' }
+export function resourceFixture(id: number, name: string, overrides: Partial<Environment['resources'][number]> = {}) {
+  return { id, name, address: '127.0.0.1:3306', mcp: true, mode: '只读', fd_sensitive: false, fd_session_grants: '', fd_kind: 'SQL', fd_username: '', fd_credential_ref: '', ...overrides }
 }
 
 export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
@@ -77,10 +79,11 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
       { name: 'lab', purpose: '实验环境', admission: '一次性令牌', resources: [], next_resource_id: 1, nodes: [], agents: [] },
     ],
     nodes: [
-      { name: 'devbox', fingerprint: 'fp-devbox', environment: 'work', status: '在线', last_seen: 1_700_000_000, agents: [{ id: 'opencode', name: 'opencode', status: '能用' }], tags: ['linux'], current: '' },
+      { name: 'devbox', fingerprint: 'fp-devbox', environment: 'work', status: '在线', last_seen: 1_700_000_000, agents: [{ id: 'opencode', name: 'opencode', status: '能用' }, { id: 'missing-agent', name: 'missing-agent', status: '没找到' }], tags: ['linux'], current: '' },
       { name: 'mac-mini', fingerprint: 'fp-mac', environment: 'lab', status: '离线', last_seen: 1_699_000_000, agents: [{ id: 'goose', name: 'goose', status: '起不来' }], tags: ['gpu'], current: '任务 #1' },
     ],
     sessions: [],
+    importable: [],
     tags: [{ name: 'foundry', environments: ['work'], node_selector: 'linux', defaults: '技能 3 项' }],
     providers: [{ name: 'Anthropic', endpoint: 'https://api.anthropic.com', default_model: 'claude-sonnet-4.5', models: ['claude-sonnet-4.5', 'claude-opus-4'], credential_hint: 'sk-…', has_credential: true }],
     skills: [{ name: 'rust-review', body: '审 Rust' }],
@@ -174,6 +177,7 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       }
       return json({
         agents: ['opencode'],
+        environments: store.environments.map((env) => env.name),
         providers: store.providers,
         tags: store.tags,
         nodes: store.nodes,
@@ -184,9 +188,31 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       })
     }
     if (path === '/api/sessions' && method === 'GET') return json(store.sessions)
+    if (path === '/api/sessions/importable' && method === 'GET') return json(store.importable)
+    if (path === '/api/sessions/import' && method === 'POST') {
+      const item = store.importable.find((row) => row.id === body.session_id && row.node === body.node)
+      if (!item) return json({ error: '节点没有找到这个会话' }, 400)
+      const imported = sessionFixture({
+        id: `imported-${store.sessions.length + 1}`,
+        title: item.title,
+        message: '',
+        environment: item.environment,
+        agent: item.agent,
+        model_provider: '',
+        model: '',
+        tag: '',
+        node: item.node,
+        agent_session_id: item.id,
+        status: '完成',
+        updated_at: item.updated_at,
+      })
+      store.importable = store.importable.filter((row) => !(row.id === item.id && row.node === item.node))
+      store.sessions = [imported, ...store.sessions]
+      return json(imported)
+    }
     if (path === '/api/sessions' && method === 'POST') {
       const message = String(body.message ?? '')
-      const title = body.title ? String(body.title) : message.slice(0, 24)
+      const title = body.title ? String(body.title) : message.slice(0, 30)
       const created = sessionFixture({
         id: `s${store.sessions.length + 1}`,
         title,
@@ -246,6 +272,17 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         env.next_resource_id += 1
       }
       return json(resource)
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'resources' && parts[5] === 'grant' && method === 'POST') {
+      const session = store.sessions.find((row) => row.id === parts[2])
+      const env = store.environments.find((item) => item.name === session?.environment)
+      const found = env?.resources.find((item) => item.id === Number(parts[4]))
+      if (!found) return json({ error: '资源不存在' }, 400)
+      const grants = found.fd_session_grants.split(',').map((item) => item.trim()).filter(Boolean)
+      if (!grants.includes(parts[2])) grants.push(parts[2])
+      const updated = { ...found, fd_session_grants: grants.join(',') }
+      env!.resources = env!.resources.map((item) => (item.id === updated.id ? updated : item))
+      return json(updated)
     }
     if (parts[1] === 'environments' && parts[3] === 'resources' && parts.length === 5 && method === 'DELETE') {
       const env = store.environments.find((e) => e.name === parts[2])

@@ -94,6 +94,7 @@ type LastSessionChoices = { agent: string; provider: string; model: string; tag:
 export type HubSettings = { default_environment: string; last_choices: LastSessionChoices }
 export type SessionOptions = {
   agents: string[]
+  environments: string[]
   providers: Provider[]
   tags: Tag[]
   nodes: RuntimeNode[]
@@ -273,6 +274,23 @@ export function listSessions(): Promise<ChatSession[]> {
   return request<ChatSession[]>(apiPaths.sessions)
 }
 
+export type ImportableSession = {
+  id: string
+  title: string
+  node: string
+  agent: string
+  environment: string
+  updated_at: number
+}
+
+export function listImportableSessions(): Promise<ImportableSession[]> {
+  return request<ImportableSession[]>('/api/sessions/importable')
+}
+
+export function importSession(sessionId: string, node: string): Promise<ChatSession> {
+  return jsonBody('POST', '/api/sessions/import', { session_id: sessionId, node })
+}
+
 export function listTags(): Promise<Tag[]> {
   return request<Tag[]>('/api/tags')
 }
@@ -341,6 +359,10 @@ export function deleteEnvironment(name: string): Promise<unknown> {
 
 export function addResource(environment: string, resource: Omit<Resource, 'id' | 'fd_session_grants'>): Promise<Resource> {
   return jsonBody('POST', `${apiPaths.environments}/${segment(environment)}/resources`, resource)
+}
+
+export function grantSessionResource(sessionId: string, resourceId: number): Promise<Resource> {
+  return jsonBody('POST', `/api/sessions/${segment(sessionId)}/resources/${resourceId}/grant`)
 }
 
 export function removeResource(environment: string, id: number): Promise<unknown> {

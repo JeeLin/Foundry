@@ -127,9 +127,9 @@ async fn pending_row(
     request_id: &str,
 ) -> Result<Option<sqlx::sqlite::SqliteRow>, AppError> {
     let sql = if request_id.trim().is_empty() {
-        format!("SELECT request_id, session_id, title, tool_name, status, options FROM permission_requests WHERE session_id = ?1 AND status = '{PENDING}' ORDER BY updated_at DESC, request_id DESC LIMIT 1")
+        format!("SELECT request_id, session_id, title, tool_name, status, options, node_name FROM permission_requests WHERE session_id = ?1 AND status = '{PENDING}' ORDER BY updated_at DESC, request_id DESC LIMIT 1")
     } else {
-        format!("SELECT request_id, session_id, title, tool_name, status, options FROM permission_requests WHERE session_id = ?1 AND request_id = ?2 AND status = '{PENDING}' LIMIT 1")
+        format!("SELECT request_id, session_id, title, tool_name, status, options, node_name FROM permission_requests WHERE session_id = ?1 AND request_id = ?2 AND status = '{PENDING}' LIMIT 1")
     };
     let mut query = sqlx::query(&sql).bind(session_id);
     if !request_id.trim().is_empty() {
@@ -154,9 +154,12 @@ pub(crate) async fn record_request(
     .fetch_optional(&mut *tx)
     .await?;
     let Some((session_id, bypass)) = session else {
-        return Err(AppError::BadRequest("permission session not found"));
+        return Err(AppError::InvalidRequest(
+            "permission session not found".to_string(),
+        ));
     };
-    let options_json = serde_json::to_string(&request.options).map_err(crate::api::internal_error)?;
+    let options_json =
+        serde_json::to_string(&request.options).map_err(crate::api::internal_error)?;
     let now = unix_seconds();
     sqlx::query(
         "INSERT INTO permission_requests (request_id, node_name, session_id, title, tool_name, options, status, decision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, ?8) ON CONFLICT(node_name, request_id) DO UPDATE SET title = excluded.title, tool_name = excluded.tool_name, options = excluded.options",
@@ -186,7 +189,9 @@ pub(crate) async fn record_request(
     let auto_by_session = session_allowed.is_some() && !bypass;
     let row = pending_row(&mut tx, &session_id, &request.request_id)
         .await?
-        .ok_or(AppError::BadRequest("permission request missing"))?;
+        .ok_or(AppError::InvalidRequest(
+            "permission request missing".to_string(),
+        ))?;
     let view = if bypass || auto_by_session {
         let view = finish_request(
             &mut tx,
@@ -233,14 +238,8 @@ pub(crate) async fn decide(
     let mut tx = pool.begin().await?;
     let row = pending_row(&mut tx, session_id, request_id)
         .await?
-        .ok_or(AppError::BadRequest("没有待批准的权限请求"))?;
-    let node_name: String = sqlx::query_scalar(
-        "SELECT node_name FROM permission_requests WHERE request_id = ?1 AND session_id = ?2",
-    )
-    .bind(row.get::<String, _>(0))
-    .bind(session_id)
-    .fetch_one(&mut *tx)
-    .await?;
+        .ok_or(AppError::InvalidRequest("没有待批准的权限请求".to_string()))?;
+    let node_name: String = row.get(6);
     let status = decision_label(decision);
     let view = finish_request(&mut tx, &node_name, &row, status, decision, decision).await?;
     record_audit(&mut tx, session_id, status, "页面", OUTCOME_OK).await?;
@@ -264,7 +263,7 @@ pub(crate) async fn set_bypass(
             .execute(&mut *tx)
             .await?;
     if updated.rows_affected() == 0 {
-        return Err(AppError::BadRequest("会话不存在"));
+        return Err(AppError::InvalidRequest("会话不存在".to_string()));
     }
     let body = if enabled {
         "已开启 bypass：权限自动放行"
@@ -286,23 +285,16 @@ pub(crate) async fn set_bypass(
     .await?;
     if enabled {
         let rows = sqlx::query(
-            "SELECT request_id, session_id, title, tool_name, status, options FROM permission_requests WHERE session_id = ?1 AND status = ?2 ORDER BY updated_at, request_id",
+            "SELECT request_id, session_id, title, tool_name, status, options, node_name FROM permission_requests WHERE session_id = ?1 AND status = ?2 ORDER BY updated_at, request_id",
         )
         .bind(session_id)
         .bind(PENDING)
         .fetch_all(&mut *tx)
         .await?;
         for row in &rows {
-            let node_name: String = sqlx::query_scalar(
-                "SELECT node_name FROM permission_requests WHERE request_id = ?1 AND session_id = ?2",
-            )
-            .bind(row.get::<String, _>(0))
-            .bind(session_id)
-            .fetch_one(&mut *tx)
-            .await?;
             finish_request(
                 &mut tx,
-                &node_name,
+                row.get(6),
                 row,
                 AUTO_ALLOWED,
                 AUTO_DECISION,
@@ -328,7 +320,7 @@ pub(crate) async fn current(
 ) -> Result<Option<PermissionView>, AppError> {
     let mut connection = pool.acquire().await?;
     let row = sqlx::query(
-        "SELECT request_id, session_id, title, tool_name, status, options FROM permission_requests WHERE session_id = ?1 AND status = ?2 ORDER BY updated_at DESC, request_id DESC LIMIT 1",
+        "SELECT request_id, session_id, title, tool_name, status, options, node_name FROM permission_requests WHERE session_id = ?1 AND status = ?2 ORDER BY updated_at DESC, request_id DESC LIMIT 1",
     )
     .bind(session_id)
     .bind(PENDING)

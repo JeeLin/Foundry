@@ -1,9 +1,29 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { injectApp } from '../app-context'
+import { PROBE_FAILED, PROBE_NOT_FOUND, PROBE_READY } from '../model'
 
 const { runtimeNodes, runtimeRegistry, scanRegistry, refreshRegistryAction, addBin, show } = injectApp()
 const binText = ref('')
+
+function readyAgents(node: (typeof runtimeNodes.value)[number]): string[] {
+  return node.agents.filter((agent) => agent.status === PROBE_READY).map((agent) => agent.name)
+}
+
+function probeSummary(status: string, count: number): string {
+  if (status === PROBE_NOT_FOUND) return `${count} 个 agent 没找到可执行文件`
+  if (status === PROBE_FAILED) return `${count} 个 agent 起不来（initialize 握手失败）`
+  return `${count} 个 agent ${status}`
+}
+
+function unavailableSummary(node: (typeof runtimeNodes.value)[number]): string {
+  const counts = new Map<string, number>()
+  for (const agent of node.agents) {
+    if (agent.status === PROBE_READY) continue
+    counts.set(agent.status, (counts.get(agent.status) ?? 0) + 1)
+  }
+  return [...counts.entries()].map(([status, count]) => probeSummary(status, count)).join(' · ')
+}
 
 function addBinNow() {
   void addBin(binText.value).then(() => { binText.value = '' })
@@ -18,7 +38,7 @@ function addBinNow() {
         <div class="panel-head"><h2>已接入</h2></div>
         <table class="tbl">
           <thead><tr><th>节点</th><th>环境</th><th>状态</th><th>能跑</th><th>标签</th><th>当前执行</th></tr></thead><tbody>
-            <tr v-for="node in runtimeNodes" :key="node.name" data-test="node-row"><td>{{ node.name }}</td><td>{{ node.environment }}</td><td>{{ node.status }}</td><td>{{ node.agents.map((a) => a.name).join(' · ') || '—' }}</td><td>{{ node.tags.join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td></tr>
+            <tr v-for="node in runtimeNodes" :key="node.name" data-test="node-row"><td>{{ node.name }}</td><td>{{ node.environment }}</td><td>{{ node.status }}</td><td><span data-test="node-ready-agents">{{ readyAgents(node).join(' · ') || '—' }}</span><span v-if="unavailableSummary(node)" class="hint" data-test="node-unavailable-summary">（{{ unavailableSummary(node) }}）</span></td><td>{{ node.tags.join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td></tr>
             <tr v-if="!runtimeNodes.length"><td colspan="6">暂无接入节点；在环境页生成准入令牌后启动 fdnode</td></tr>
           </tbody>
         </table>

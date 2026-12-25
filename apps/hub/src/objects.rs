@@ -146,13 +146,33 @@ pub struct ObjectStore {
 }
 
 pub(crate) fn normalize_tag_name(raw: &str) -> String {
-    raw.trim().trim_start_matches('#').trim().to_string()
+    crate::preview::normalize_tag(raw).to_string()
+}
+
+async fn validate_tag_environments(
+    pool: &SqlitePool,
+    environments: &[String],
+) -> Result<Vec<String>, AppError> {
+    let mut envs: Vec<String> = Vec::new();
+    for env in environments {
+        let trimmed = env.trim();
+        if trimmed.is_empty() {
+            return Err(bad("标签的环境名称不能为空"));
+        }
+        if !crate::environments::EnvironmentState::exists(pool, trimmed).await? {
+            return Err(bad(format!("环境 {trimmed} 不存在")));
+        }
+        if !envs.contains(&trimmed.to_string()) {
+            envs.push(trimmed.to_string());
+        }
+    }
+    Ok(envs)
 }
 
 fn validate_plain_name(raw: &str, required: &'static str) -> Result<String, AppError> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err(AppError::BadRequest(required));
+        return Err(AppError::InvalidRequest(required.to_string()));
     }
     if name.len() > 128 || name.contains(char::is_control) {
         return Err(bad("名称过长或包含控制字符"));
@@ -169,14 +189,6 @@ fn validate_models(models: &[String]) -> Vec<String> {
         }
     }
     out
-}
-
-async fn environment_exists(pool: &SqlitePool, name: &str) -> Result<bool, AppError> {
-    let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM environments WHERE name = ?1")
-        .bind(name)
-        .fetch_optional(pool)
-        .await?;
-    Ok(found.is_some())
 }
 
 pub(crate) fn tag_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Tag, AppError> {
@@ -217,18 +229,13 @@ impl ObjectStore {
     }
 
     pub(crate) async fn list_tags(&self) -> Result<Vec<Tag>, AppError> {
-        let rows = sqlx::query(
-            "SELECT name, environments, node_selector, defaults FROM tags ORDER BY name",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(tag_from_row).collect()
+        list_tag_records(&self.pool).await
     }
 
     pub(crate) async fn create_tag(&self, request: TagRequest) -> Result<Tag, AppError> {
         let name = normalize_tag_name(&request.name);
         if name.is_empty() {
-            return Err(AppError::BadRequest(TAG_NAME_REQUIRED));
+            return Err(AppError::InvalidRequest(TAG_NAME_REQUIRED.to_string()));
         }
         if name.len() > 64 || name.contains(char::is_control) {
             return Err(bad("标签名称过长或包含控制字符"));
@@ -240,19 +247,7 @@ impl ObjectStore {
         if existing.is_some() {
             return Err(bad(format!("标签 {name} 已存在")));
         }
-        let mut envs: Vec<String> = Vec::new();
-        for env in &request.environments {
-            let trimmed = env.trim();
-            if trimmed.is_empty() {
-                return Err(bad("标签的环境名称不能为空"));
-            }
-            if !environment_exists(&self.pool, trimmed).await? {
-                return Err(bad(format!("环境 {trimmed} 不存在")));
-            }
-            if !envs.contains(&trimmed.to_string()) {
-                envs.push(trimmed.to_string());
-            }
-        }
+        let envs = validate_tag_environments(&self.pool, &request.environments).await?;
         let body = serde_json::to_string(&envs).map_err(crate::api::internal_error)?;
         sqlx::query("INSERT INTO tags (name, environments, node_selector, defaults) VALUES (?1, ?2, ?3, ?4)")
             .bind(&name)
@@ -284,23 +279,12 @@ impl ObjectStore {
     ) -> Result<Tag, AppError> {
         let normalized = normalize_tag_name(name);
         let mut updated = self.get_tag(&normalized).await?;
-        let mut envs: Vec<String> = Vec::new();
-        for env in &request.environments {
-            let trimmed = env.trim();
-            if trimmed.is_empty() {
-                return Err(bad("标签的环境名称不能为空"));
-            }
-            if !environment_exists(&self.pool, trimmed).await? {
-                return Err(bad(format!("环境 {trimmed} 不存在")));
-            }
-            if !envs.contains(&trimmed.to_string()) {
-                envs.push(trimmed.to_string());
-            }
-        }
+        let envs = validate_tag_environments(&self.pool, &request.environments).await?;
         updated.environments = envs;
         updated.node_selector = request.node_selector.trim().to_string();
         updated.defaults = request.defaults.trim().to_string();
-        let body = serde_json::to_string(&updated.environments).map_err(crate::api::internal_error)?;
+        let body =
+            serde_json::to_string(&updated.environments).map_err(crate::api::internal_error)?;
         sqlx::query(
             "UPDATE tags SET environments = ?2, node_selector = ?3, defaults = ?4 WHERE name = ?1",
         )
@@ -327,10 +311,7 @@ impl ObjectStore {
     }
 
     pub(crate) async fn list_providers(&self) -> Result<Vec<Provider>, AppError> {
-        let rows = sqlx::query("SELECT name, endpoint, default_model, models, credential_hint FROM providers ORDER BY name")
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter().map(provider_from_row).collect()
+        list_provider_records(&self.pool).await
     }
 
     async fn get_provider(&self, name: &str) -> Result<Provider, AppError> {
@@ -452,7 +433,7 @@ impl ObjectStore {
         let name = validate_plain_name(&request.name, SKILL_NAME_REQUIRED)?;
         let body = request.body.trim();
         if body.is_empty() {
-            return Err(AppError::BadRequest(SKILL_BODY_REQUIRED));
+            return Err(AppError::InvalidRequest(SKILL_BODY_REQUIRED.to_string()));
         }
         let existing: Option<i64> = sqlx::query_scalar("SELECT 1 FROM skills WHERE name = ?1")
             .bind(&name)
@@ -479,7 +460,7 @@ impl ObjectStore {
     ) -> Result<Skill, AppError> {
         let body = request.body.trim();
         if body.is_empty() {
-            return Err(AppError::BadRequest(SKILL_BODY_REQUIRED));
+            return Err(AppError::InvalidRequest(SKILL_BODY_REQUIRED.to_string()));
         }
         let updated = sqlx::query("UPDATE skills SET body = ?2 WHERE name = ?1")
             .bind(name)
@@ -528,7 +509,9 @@ impl ObjectStore {
     ) -> Result<Preference, AppError> {
         let text = request.text.trim();
         if text.is_empty() {
-            return Err(AppError::BadRequest(PREFERENCE_TEXT_REQUIRED));
+            return Err(AppError::InvalidRequest(
+                PREFERENCE_TEXT_REQUIRED.to_string(),
+            ));
         }
         let id: i64 =
             sqlx::query_scalar("INSERT INTO preferences (tag, text) VALUES (?1, ?2) RETURNING id")
@@ -550,7 +533,9 @@ impl ObjectStore {
     ) -> Result<Preference, AppError> {
         let text = request.text.trim();
         if text.is_empty() {
-            return Err(AppError::BadRequest(PREFERENCE_TEXT_REQUIRED));
+            return Err(AppError::InvalidRequest(
+                PREFERENCE_TEXT_REQUIRED.to_string(),
+            ));
         }
         let updated = sqlx::query("UPDATE preferences SET tag = ?2, text = ?3 WHERE id = ?1")
             .bind(id as i64)
@@ -617,9 +602,9 @@ impl ObjectStore {
         let env = request.environment.trim();
         let action = request.action.trim();
         if action.is_empty() {
-            return Err(AppError::BadRequest(RULE_ACTION_REQUIRED));
+            return Err(AppError::InvalidRequest(RULE_ACTION_REQUIRED.to_string()));
         }
-        if !environment_exists(&self.pool, env).await? {
+        if !crate::environments::EnvironmentState::exists(&self.pool, env).await? {
             return Err(bad(format!("环境 {env} 不存在")));
         }
         let id: i64 = sqlx::query_scalar(
@@ -662,7 +647,9 @@ impl ObjectStore {
     ) -> Result<HubSettings, AppError> {
         if let Some(env) = request.default_environment {
             let env = env.trim();
-            if !env.is_empty() && !environment_exists(&self.pool, env).await? {
+            if !env.is_empty()
+                && !crate::environments::EnvironmentState::exists(&self.pool, env).await?
+            {
                 return Err(bad(format!("环境 {env} 不存在")));
             }
             sqlx::query(
@@ -747,10 +734,6 @@ pub(crate) async fn list_provider_records(pool: &SqlitePool) -> Result<Vec<Provi
     .fetch_all(pool)
     .await?;
     rows.iter().map(provider_from_row).collect()
-}
-
-pub(crate) async fn hub_settings(pool: &SqlitePool) -> Result<HubSettings, AppError> {
-    read_settings(pool).await
 }
 
 pub async fn list_tags(State(store): State<ObjectStore>) -> Result<Json<Vec<Tag>>, AppError> {
@@ -1422,6 +1405,15 @@ mod tests {
             .await
             .unwrap();
         add_env(&store, "second").await;
+        assert_eq!(store.settings().await.unwrap().default_environment, "");
+        // A default environment that no longer exists is ignored instead of
+        // being handed to the page as a dangling choice.
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('default_environment', 'deleted') ON CONFLICT(key) DO UPDATE SET value = 'deleted'",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
         assert_eq!(store.settings().await.unwrap().default_environment, "");
         store
             .create_provider(ProviderRequest {

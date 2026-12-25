@@ -5,6 +5,7 @@ export default defineConfig({
   plugins: [vue()],
   test: {
     environment: 'happy-dom',
+    css: true,
     globals: true,
     coverage: {
       provider: 'v8',

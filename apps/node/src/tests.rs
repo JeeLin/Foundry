@@ -30,6 +30,69 @@ fn parse_hub_url_removes_trailing_slash() {
 }
 
 #[test]
+fn session_work_dir_honours_absolute_relative_default_and_file_errors() {
+    let config = test_config("http://hub", temp_dir("workdir"));
+    let mut request: SessionCommand =
+        serde_json::from_str(r#"{"session_id":"1234567890xyz"}"#).unwrap();
+    let default_dir = session_work_dir(&request, &config).unwrap();
+    assert_eq!(default_dir, config.work_dir.join("1234567890xy"));
+
+    let absolute = temp_dir("abs-workdir").join("nested");
+    request.fd_work_dir = absolute.to_string_lossy().to_string();
+    assert_eq!(session_work_dir(&request, &config).unwrap(), absolute);
+    assert_eq!(session_work_dir(&request, &config).unwrap(), absolute);
+
+    request.fd_work_dir = "relative/sub".to_string();
+    assert_eq!(
+        session_work_dir(&request, &config).unwrap(),
+        config.work_dir.join("relative/sub")
+    );
+
+    let blocked = config.work_dir.join("blocked");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    request.fd_work_dir = "blocked".to_string();
+    assert!(session_work_dir(&request, &config)
+        .unwrap_err()
+        .contains("不是目录"));
+    request.fd_work_dir = "blocked/child".to_string();
+    assert!(session_work_dir(&request, &config)
+        .unwrap_err()
+        .contains("无法创建工作目录"));
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn resume_without_session_ids_falls_through_to_a_fresh_command() {
+    let (hub, _calls) = stub_hub(|path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok("[]"),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("resume-empty-ids"));
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let command = NodeCommand {
+        id: 1,
+        kind: COMMAND_RESUME_SESSION.to_string(),
+        payload: serde_json::json!({ "fd_message": "继续" }).to_string(),
+    };
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert!(sessions.is_empty());
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[test]
 fn request_target_is_the_path_and_query() {
     assert_eq!(
         request_target("http://hub:8080/api/nodes/join?retry=1"),
@@ -105,6 +168,8 @@ fn merge_registry_adds_manual_bins_without_duplicate_ids() {
         icon: String::new(),
         distribution: "binary".to_string(),
         auth_methods: Vec::new(),
+        fd_bin: String::new(),
+        fd_args: Vec::new(),
     };
     let merged = merge_registry(
         vec![entry],
@@ -228,19 +293,41 @@ fn bin_for_entry_prefers_real_file_and_matches_manual_bins() {
         icon: String::new(),
         distribution: direct.to_string_lossy().to_string(),
         auth_methods: Vec::new(),
+        fd_bin: String::new(),
+        fd_args: Vec::new(),
     };
     let manual_bins = vec![manual.to_string_lossy().to_string()];
-    assert_eq!(
-        bin_for_entry(&entry, &manual_bins),
-        Some(direct.to_str().unwrap())
-    );
+    assert_eq!(bin_for_entry(&entry, &manual_bins), Some(direct.clone()));
     entry.distribution = "missing".to_string();
-    assert_eq!(
-        bin_for_entry(&entry, &manual_bins),
-        Some(manual.to_str().unwrap())
-    );
+    assert_eq!(bin_for_entry(&entry, &manual_bins), Some(manual.clone()));
     entry.id = "unknown".to_string();
     assert_eq!(bin_for_entry(&entry, &manual_bins), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bin_for_entry_uses_registry_binary_name_from_path() {
+    let entry = RegistryEntry {
+        id: "sh".to_string(),
+        name: "Shell".to_string(),
+        version: String::new(),
+        description: String::new(),
+        repository: String::new(),
+        license: String::new(),
+        icon: String::new(),
+        distribution: "binary".to_string(),
+        auth_methods: Vec::new(),
+        fd_bin: "sh".to_string(),
+        fd_args: vec!["-c".to_string(), "true".to_string()],
+    };
+    let resolved = bin_for_entry(&entry, &[]).expect("sh should be found on PATH");
+    assert!(resolved.is_file());
+    let dir = std::env::temp_dir().join(format!("foundry-path-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("present");
+    std::fs::write(&file, b"").unwrap();
+    assert_eq!(find_in_path_var("present", dir.as_os_str()), Some(file));
+    assert_eq!(find_in_path_var("absent", dir.as_os_str()), None);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -299,6 +386,13 @@ fn config_requires_a_token_and_reads_overrides() {
     // being passed to agents as their cwd.
     std::env::set_var("FDNODE_DATA_DIR", "");
     assert!(Config::from_env().is_err());
+    std::env::remove_var("FDNODE_DATA_DIR");
+    std::env::set_var("FDNODE_WORK_DIR", "/nonexistent-fdnode-work-dir-xyz");
+    assert!(Config::from_env().is_err());
+    std::env::remove_var("FDNODE_WORK_DIR");
+    std::env::set_var("FDNODE_WORK_DIR", "");
+    assert!(Config::from_env().is_err());
+    std::env::remove_var("FDNODE_WORK_DIR");
     std::env::set_var("FDHUB_URL", "http://hub:8080/");
     std::env::set_var("FDNODE_NAME", "devbox");
     std::env::set_var("FDNODE_DATA_DIR", "/tmp/fdnode-data");
@@ -309,6 +403,11 @@ fn config_requires_a_token_and_reads_overrides() {
     assert_eq!(config.token, "join-token");
     assert_eq!(config.name, "devbox");
     assert_eq!(config.base, PathBuf::from("/tmp/fdnode-data"));
+    assert_eq!(config.work_dir, std::path::absolute(".").unwrap());
+    std::env::set_var("FDNODE_WORK_DIR", "/tmp");
+    let work_config = Config::from_env().unwrap();
+    assert_eq!(work_config.work_dir, PathBuf::from("/tmp"));
+    std::env::remove_var("FDNODE_WORK_DIR");
     assert_eq!(config.resume_session.as_deref(), Some("s1"));
     assert_eq!(config.resume_bin, Some(PathBuf::from("/bin/agent")));
     for key in [
@@ -755,6 +854,7 @@ fn test_config(hub: &str, base: PathBuf) -> Config {
         hub: hub.to_string(),
         token: "join".to_string(),
         name: "node-a".to_string(),
+        work_dir: base.clone(),
         base,
         resume_session: None,
         resume_bin: None,
@@ -833,7 +933,7 @@ async fn agent_bin_resolves_auto_and_reports_missing_binaries() {
     // here would be a second source of truth.
     assert_eq!(
         agent_bin(&client, &hub, "", &key).await.unwrap(),
-        (agent.clone(), "amp".to_string())
+        (agent.clone(), Vec::new(), "amp".to_string())
     );
     let labelled = agent_bin(&client, &hub, "自动选择", &key)
         .await
@@ -841,7 +941,7 @@ async fn agent_bin_resolves_auto_and_reports_missing_binaries() {
     assert!(labelled.to_string().contains("not found"));
     assert_eq!(
         agent_bin(&client, &hub, "amp", &key).await.unwrap(),
-        (agent, "amp".to_string())
+        (agent, Vec::new(), "amp".to_string())
     );
     let error = agent_bin(&client, &hub, "nobin", &key).await.unwrap_err();
     assert!(error.to_string().contains("has no binary"));
@@ -1058,6 +1158,59 @@ done
         "the shutdown waited {:?} for the scan",
         started.elapsed()
     );
+}
+
+/// Events the Hub refuses must not end the node, but the exit status must
+/// say a report was left undelivered.
+#[tokio::test]
+async fn a_failed_event_report_keeps_the_node_running_and_marks_the_exit() {
+    let agent = agent_script(r#"{"sessions":[]}"#);
+    let base = temp_dir("event-report-fails");
+    std::fs::create_dir_all(&base).unwrap();
+    let heartbeats = Arc::new(AtomicU64::new(0));
+    let (hub, calls) = stub_hub({
+        let agent = agent.to_string_lossy().to_string();
+        let heartbeats = heartbeats.clone();
+        move |path, _body| match path {
+            NODE_JOIN_PATH => StubReply::ok("{}"),
+            NODE_REGISTRY_BINS_PATH => StubReply::ok(serde_json::json!([agent]).to_string()),
+            NODE_REGISTRY_PATH => StubReply::ok(
+                serde_json::json!([registry_entry_json("amp", &agent)]).to_string(),
+            ),
+            NODE_COMMANDS_PATH | NODE_SESSIONS_PATH | NODE_AGENTS_PATH => StubReply::ok("{}"),
+            NODE_EVENTS_PATH => StubReply::error(500, "events down"),
+            NODE_HEARTBEAT_PATH => {
+                let first = heartbeats.fetch_add(1, Ordering::SeqCst) == 0;
+                let commands = if first {
+                    serde_json::json!([{ "id": 9, "kind": "启动会话", "payload": serde_json::json!({"session_id":"s1","title":"新会话","agent":"amp","fd_message":"你好"}).to_string() }])
+                } else {
+                    serde_json::json!([])
+                };
+                StubReply::ok(
+                    serde_json::json!({ "ok": true, "scan_epoch": 0, "commands": commands })
+                        .to_string(),
+                )
+            }
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let mut config = test_config(&hub, base);
+    config.heartbeat_interval = Duration::from_millis(10);
+    let shutdown = async move {
+        shutdown_after(&calls, format!("POST {NODE_EVENTS_PATH}"), 1).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+    let error = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("command or session report never reached the Hub"),
+        "{error}"
+    );
+    assert!(heartbeats.load(Ordering::SeqCst) >= 2);
 }
 
 #[tokio::test]
@@ -1412,6 +1565,7 @@ fn live_session(script: &std::path::Path, id: &str) -> LiveSession {
             fd_updated_at: None,
         },
         process: acp_client::AcpProcess::start(script).unwrap(),
+        chat_id: String::new(),
     }
 }
 
@@ -1451,11 +1605,12 @@ async fn run_executes_hub_commands() {
                 StubReply::ok("{}")
             }
             NODE_AGENTS_PATH => StubReply::ok("{}"),
+            NODE_EVENTS_PATH => StubReply::ok("{}"),
             NODE_HEARTBEAT_PATH => {
                 let first = heartbeats.fetch_add(1, Ordering::Relaxed) == 0;
                 let commands = if first {
                     serde_json::json!([
-                        { "id": 2, "kind": "启动会话", "payload": serde_json::json!({"session_id":"s1","title":"新会话","agent":"amp"}).to_string() },
+                        { "id": 2, "kind": "启动会话", "payload": serde_json::json!({"session_id":"s1","title":"新会话","agent":"amp","fd_message":"你好"}).to_string() },
                         { "id": 3, "kind": "恢复会话", "payload": serde_json::json!({"session_id":"s1","agent":"amp"}).to_string() },
                         { "id": 4, "kind": "未知命令", "payload": "{}" },
                     ])
@@ -1473,10 +1628,11 @@ async fn run_executes_hub_commands() {
     .await;
     let config = test_config(&hub, base.clone());
     let shutdown_heartbeats = heartbeats.clone();
+    let shutdown_calls = calls.clone();
     let shutdown = async move {
         // The second heartbeat is the empty-command reply, so waiting
         // for it also proves a quiet heartbeat is harmless.
-        shutdown_after(&calls, "POST /api/nodes/commands", 3).await;
+        shutdown_after(&shutdown_calls, "POST /api/nodes/commands", 3).await;
         until(move || shutdown_heartbeats.load(Ordering::Relaxed) >= 2).await;
     };
     let result = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
@@ -1501,6 +1657,19 @@ async fn run_executes_hub_commands() {
         .unwrap()
         .contains("command failed: unknown command"));
     assert!(stub_is_drained(&hub).await);
+    let calls = calls.lock().unwrap().clone();
+    let commands_at = calls
+        .iter()
+        .position(|call| call == "POST /api/nodes/commands")
+        .unwrap();
+    let events_at = calls
+        .iter()
+        .position(|call| call == "POST /api/nodes/events")
+        .unwrap();
+    assert!(
+        commands_at < events_at,
+        "session events must follow the command result: {calls:?}"
+    );
     // Each report replaces the Hub's whole list: the initial scan reports
     // nothing, and every session command reports the rows it just started
     // so they stay visible until the next scan.
@@ -1521,7 +1690,9 @@ async fn run_executes_hub_commands() {
     };
     assert_eq!(rows(&reports[0]), Vec::<String>::new());
     assert_eq!(rows(&reports[1]), vec!["new-s1:amp"]);
-    assert_eq!(rows(&reports[2]), vec!["new-s1:amp", "s1:amp"]);
+    // The follow-up reuses the live process of chat session `s1` instead of
+    // spawning a second agent process.
+    assert_eq!(rows(&reports[2]), vec!["new-s1:amp"]);
     std::fs::remove_dir_all(base).unwrap();
 }
 
@@ -1572,7 +1743,6 @@ done
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -1593,7 +1763,6 @@ done
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -1614,7 +1783,6 @@ done
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -1632,7 +1800,6 @@ done
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -1651,7 +1818,6 @@ done
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -2020,7 +2186,6 @@ async fn events_are_reported_only_after_the_session_start_succeeded() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let sink = RecordingSink::new();
     let outcome = execute_command(
         &start,
         &config,
@@ -2028,16 +2193,13 @@ async fn events_are_reported_only_after_the_session_start_succeeded() {
         &key,
         &mut sessions,
         &Default::default(),
-        &sink,
     )
     .await;
     assert!(outcome.ok, "{}", outcome.detail);
     assert!(outcome.detail.contains("new-s1"), "{}", outcome.detail);
     assert_eq!(outcome.fd_agent_session_id.as_deref(), Some("new-s1"));
-    let reported = sink.events();
-    assert_eq!(reported.len(), 1);
-    assert_eq!(reported[0].0, "new-s1");
-    assert!(!reported[0].1.is_empty());
+    assert!(!outcome.events.is_empty());
+    assert!(outcome.events.iter().any(|event| !event.body.is_empty()));
     assert!(!calls
         .lock()
         .unwrap()
@@ -2075,7 +2237,6 @@ async fn resume_prompt_error_fails_the_command_without_reporting_events() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let sink = RecordingSink::new();
     let outcome = execute_command(
         &resume,
         &config,
@@ -2083,7 +2244,6 @@ async fn resume_prompt_error_fails_the_command_without_reporting_events() {
         &key,
         &mut sessions,
         &Default::default(),
-        &sink,
     )
     .await;
     assert!(!outcome.ok);
@@ -2095,7 +2255,7 @@ async fn resume_prompt_error_fails_the_command_without_reporting_events() {
         outcome.detail
     );
     assert!(sessions.is_empty());
-    assert!(sink.events().is_empty());
+    assert!(outcome.events.is_empty());
     assert!(!calls
         .lock()
         .unwrap()
@@ -2140,7 +2300,6 @@ async fn start_prompt_error_reports_the_stream_then_fails_the_command() {
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -2200,7 +2359,6 @@ done
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -2239,7 +2397,6 @@ async fn resume_with_a_message_sends_the_prompt_and_reports_events() {
         .to_string(),
     };
     let key = KeyPair::from_bytes([1u8; 32]);
-    let sink = RecordingSink::new();
     let outcome = execute_command(
         &resume,
         &config,
@@ -2247,15 +2404,12 @@ async fn resume_with_a_message_sends_the_prompt_and_reports_events() {
         &key,
         &mut sessions,
         &Default::default(),
-        &sink,
     )
     .await;
     assert!(outcome.ok, "{}", outcome.detail);
     assert!(outcome.detail.contains("已恢复"), "{}", outcome.detail);
     assert_eq!(outcome.fd_agent_session_id.as_deref(), Some("s1"));
-    let reported = sink.events();
-    assert_eq!(reported.len(), 1);
-    assert_eq!(reported[0].0, "s1");
+    assert!(!outcome.events.is_empty());
     assert!(!calls
         .lock()
         .unwrap()
@@ -2299,7 +2453,6 @@ async fn resume_prompt_without_updates_reports_no_events() {
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -2406,16 +2559,8 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
             payload: serde_json::json!({ "title": "t", "agent": "agent", "fd_message": "go" })
                 .to_string(),
         };
-        let outcome = execute_command(
-            &start,
-            &config,
-            &client,
-            &key,
-            &mut sessions,
-            &decisions,
-            &NoopSink,
-        )
-        .await;
+        let outcome =
+            execute_command(&start, &config, &client, &key, &mut sessions, &decisions).await;
         let (ok, detail) = (outcome.ok, outcome.detail);
         assert!(ok, "{mode}: {detail}");
         let reply = std::fs::read_to_string(format!("{}.out", script.to_string_lossy()))
@@ -2459,7 +2604,10 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
         }
     }
     hb.abort();
-    assert_eq!(seen, vec![COMMAND_PERMISSION_DECISION, COMMAND_PERMISSION_DECISION]);
+    assert_eq!(
+        seen,
+        vec![COMMAND_PERMISSION_DECISION, COMMAND_PERMISSION_DECISION]
+    );
     assert!(
         !lock(&decisions).contains_key("k1"),
         "heartbeat must not pre-apply permission decisions"
@@ -2477,7 +2625,6 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
         &KeyPair::from_bytes([1u8; 32]),
         &mut Vec::new(),
         &decisions,
-        &NoopSink,
     )
     .await;
     assert!(outcome3.ok, "{}", outcome3.detail);
@@ -2492,7 +2639,6 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
         &KeyPair::from_bytes([1u8; 32]),
         &mut Vec::new(),
         &decisions,
-        &NoopSink,
     )
     .await;
     assert!(!outcome4.ok);
@@ -2687,7 +2833,6 @@ done
         &key,
         &mut sessions,
         &Default::default(),
-        &NoopSink,
     )
     .await;
     let (ok, detail) = (outcome.ok, outcome.detail);
@@ -2704,4 +2849,408 @@ done
     );
     drop(sessions);
     std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn follow_up_reuses_live_process_aggregates_chunks_and_reads_nested_updates() {
+    let marker_dir = temp_dir("reuse-marker");
+    std::fs::create_dir_all(&marker_dir).unwrap();
+    let marker_path = marker_dir.join("prompts.log");
+    let marker_str = serde_json::to_string(&marker_path.to_string_lossy().as_ref()).unwrap();
+    let script_body = format!(
+        r#"#!/usr/bin/env python3
+import sys, json
+count = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize':
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'protocolVersion':1}}}}), flush=True)
+    elif method == 'session/new':
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'sessionId':'agent-s1'}}}}), flush=True)
+    elif method == 'session/resume':
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'sessionId':'agent-s1'}}}}), flush=True)
+    elif method == 'session/prompt':
+        count += 1
+        for text in ['p', 'on', 'g']:
+            print(json.dumps({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionId':'agent-s1','update':{{'sessionUpdate':'agent_message_chunk','content':{{'type':'text','text':text}}}}}}}}), flush=True)
+        print(json.dumps({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionId':'agent-s1','update':{{'sessionUpdate':'tool_call','title':'read','status':'in_progress'}}}}}}), flush=True)
+        print(json.dumps({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionId':'agent-s1','update':{{'sessionUpdate':'agent_message_chunk','content':{{'type':'text','text':'!'}}}}}}}}), flush=True)
+        with open({marker_str}, 'a') as fh:
+            fh.write('prompt-%d\n' % count)
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'stopReason':'end_turn'}}}}), flush=True)
+"#
+    );
+    let script_path = node_script(&script_body);
+    let agent_script = script_path.clone();
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json(
+                "agent",
+                &agent_script.to_string_lossy()
+            )])
+            .to_string(),
+        ),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("reuse-live"));
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+
+    let start = NodeCommand {
+        id: 1,
+        kind: COMMAND_START_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-1", "title": "t", "agent": "agent", "fd_message": "ping"
+        })
+        .to_string(),
+    };
+    let first = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(first.ok, "{}", first.detail);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(first.events.len(), 3, "{:?}", first.events);
+    assert_eq!(first.events[0].kind, "agent");
+    assert_eq!(first.events[0].body, "pong");
+    assert_eq!(first.events[0].fd_chat_session_id, "hub-1");
+    assert_eq!(first.events[1].kind, "tool");
+    assert_eq!(first.events[1].fd_chat_session_id, "hub-1");
+
+    let resume = NodeCommand {
+        id: 2,
+        kind: COMMAND_RESUME_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-1", "fd_agent_session_id": "agent-s1", "agent": "agent", "fd_message": "again"
+        }).to_string(),
+    };
+    let second = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(second.ok, "{}", second.detail);
+    assert_eq!(
+        sessions.len(),
+        1,
+        "resume must not spawn a second agent process"
+    );
+    assert_eq!(second.fd_agent_session_id.as_deref(), Some("agent-s1"));
+    assert_eq!(second.events.len(), 3);
+    assert_eq!(second.events[0].body, "pong");
+    assert_eq!(second.events[2].body, "!");
+
+    std::fs::remove_dir_all(config.base).unwrap();
+    std::fs::remove_dir_all(marker_dir).unwrap();
+}
+
+#[tokio::test]
+async fn follow_up_matches_a_live_process_by_agent_session_id() {
+    let script = agent_script("{}");
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json("amp", &script.to_string_lossy())]).to_string(),
+        ),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("reuse-hint"));
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let start = NodeCommand {
+        id: 1,
+        kind: COMMAND_START_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-a", "title": "t", "agent": "amp", "fd_message": "你好"
+        })
+        .to_string(),
+    };
+    let first = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(first.ok, "{}", first.detail);
+    assert_eq!(sessions.len(), 1);
+    let agent_id = sessions[0].summary.id.clone();
+    // A different Hub session id still reaches the live process through the
+    // agent session id recorded on it.
+    let resume = NodeCommand {
+        id: 2,
+        kind: COMMAND_RESUME_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-b",
+            "fd_agent_session_id": agent_id,
+            "agent": "amp",
+            "fd_message": "继续"
+        })
+        .to_string(),
+    };
+    let second = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(second.ok, "{}", second.detail);
+    assert!(second.detail.contains("复用进程"), "{}", second.detail);
+    assert_eq!(sessions.len(), 1);
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn follow_up_on_an_exited_live_process_is_reported() {
+    let live_script = node_script("#!/bin/sh\nexit 0\n");
+    let live_process = acp_client::AcpProcess::start(&live_script).unwrap();
+    let (hub, _calls) = stub_hub(|_, _body| StubReply::ok("[]")).await;
+    let config = test_config(&hub, temp_dir("exited-live"));
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "agent-gone".to_string(),
+            title: "t".to_string(),
+            cwd: "/tmp".to_string(),
+            fd_node: None,
+            fd_agent: None,
+            fd_updated_at: None,
+        },
+        process: live_process,
+        chat_id: "hub-gone".to_string(),
+    }];
+    // The script exits at once; wait for it to actually go away so the exit
+    // check cannot race the spawn.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sessions[0].process.has_exited() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live script never exited"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let resume = NodeCommand {
+        id: 1,
+        kind: COMMAND_RESUME_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-gone", "agent": "amp", "fd_message": "继续"
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert!(
+        outcome
+            .detail
+            .contains("agent process for this session has exited"),
+        "{}",
+        outcome.detail
+    );
+    std::fs::remove_file(live_script).unwrap();
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn follow_up_prompt_failure_on_a_live_process_is_reported() {
+    let count_path = temp_dir("reuse-fail-count").join("count");
+    std::fs::create_dir_all(count_path.parent().unwrap()).unwrap();
+    let count_text = count_path.display().to_string();
+    let script = node_script(&format!(
+        r#"#!/bin/sh
+count=0
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
+    *'"session/new"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agent-s1\"}}}}" ;;
+    *'"session/resume"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agent-s1\"}}}}" ;;
+    *'"session/prompt"'*)
+      count=$((count + 1))
+      echo "$count" > "{count_text}"
+      if [ "$count" = "1" ]; then
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-1,\"message\":\"second prompt broke\"}}}}"
+      fi
+      ;;
+  esac
+done
+"#
+    ));
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json("amp", &script.to_string_lossy())]).to_string(),
+        ),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("reuse-fail"));
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let start = NodeCommand {
+        id: 1,
+        kind: COMMAND_START_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-1", "title": "t", "agent": "amp", "fd_message": "你好"
+        })
+        .to_string(),
+    };
+    let first = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(first.ok, "{}", first.detail);
+    let resume = NodeCommand {
+        id: 2,
+        kind: COMMAND_RESUME_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-1", "agent": "amp", "fd_message": "again"
+        })
+        .to_string(),
+    };
+    let second = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!second.ok);
+    assert!(
+        second
+            .detail
+            .contains("session/prompt failed: second prompt broke"),
+        "{}",
+        second.detail
+    );
+    std::fs::remove_dir_all(count_path.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn session_resume_transport_failure_and_session_new_transport_failure_are_reported() {
+    let exits_on_new = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/new"'*) exit 0 ;;
+  esac
+done
+"#,
+    );
+    let exits_on_resume = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/resume"'*) exit 0 ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([
+                registry_entry_json("new-quits", &exits_on_new.to_string_lossy()),
+                registry_entry_json("resume-quits", &exits_on_resume.to_string_lossy()),
+            ])
+            .to_string(),
+        ),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("session-transport-fail"));
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let start = NodeCommand {
+        id: 1,
+        kind: COMMAND_START_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "s1", "title": "t", "agent": "new-quits", "fd_message": "你好"
+        })
+        .to_string(),
+    };
+    let start_outcome = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!start_outcome.ok);
+    assert!(
+        start_outcome.detail.contains("session command failed: "),
+        "{}",
+        start_outcome.detail
+    );
+    let resume = NodeCommand {
+        id: 2,
+        kind: COMMAND_RESUME_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "s1", "agent": "resume-quits", "fd_message": "你好"
+        })
+        .to_string(),
+    };
+    let resume_outcome = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!resume_outcome.ok);
+    assert!(
+        resume_outcome.detail.contains("session command failed: "),
+        "{}",
+        resume_outcome.detail
+    );
+    assert!(sessions.is_empty());
+    std::fs::remove_dir_all(config.base).unwrap();
 }
