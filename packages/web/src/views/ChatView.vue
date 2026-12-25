@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { injectApp } from '../app-context'
 
 const {
@@ -16,13 +17,22 @@ const {
   onPromptKey,
   submitPrompt,
 } = injectApp()
+
+const selectedProject = computed(() => sessionOptions.value?.projects.find((project) => project.id === sel.project))
+const projectLabel = computed(() => selectedProject.value?.name || '无项目')
+const environmentCandidates = computed(() => {
+  const all = sessionOptions.value?.environments ?? []
+  const project = selectedProject.value
+  return project ? all.filter((env) => project.environments.includes(env)) : all
+})
+const showEnvironment = computed(() => environmentCandidates.value.length > 1)
 </script>
 
 <template>
   <div class="compose" data-test="view-chat">
     <div class="compose-inner">
       <h1>要做什么？</h1>
-      <p class="lead">选好 Agent、模型、标签就能开始；不选标签就落到默认环境「{{ sessionOptions?.default_environment || '未设置' }}」。各项默认记住上次选择。</p>
+      <p class="lead">选好 Agent、模型和项目（可选）就能开始；不选项目就落到默认环境「{{ sessionOptions?.default_environment || '未设置' }}」。各项默认记住上次选择。</p>
       <div class="composer">
         <textarea v-model="prompt" data-test="prompt-input" placeholder="写下要做的事…" @keydown="onPromptKey"></textarea>
         <div class="sel-row">
@@ -44,17 +54,18 @@ const {
             </div>
           </div>
           <div class="sel" :class="{ open: openSel === 'project' }" data-sel="project">
-            <button type="button" data-test="sel-project-btn" @click.stop="toggleSel('project')"><span class="k">项目</span><b>{{ sel.project || '无项目' }}</b>▾</button>
+            <button type="button" data-test="sel-project-btn" @click.stop="toggleSel('project')"><span class="k">项目</span><b>{{ projectLabel }}</b>▾</button>
             <div class="menu" data-options="project">
-              <button type="button" :class="{ on: sel.project === '' }" data-test="opt-project-" @click.stop="pick('project', '')">无项目（落默认环境 {{ sessionOptions?.default_environment || '—' }}）</button>
-              <button v-for="project in sessionOptions?.projects ?? []" :key="project.id" type="button" :class="{ on: sel.project === project.name }" :data-test="`opt-project-${project.name}`" @click.stop="pick('project', project.name)">{{ project.name }} <span class="hint">{{ project.environments.join(' / ') }}<template v-if="project.defaults_text"> · {{ project.defaults_text }}</template></span></button>
+              <button type="button" :class="{ on: sel.project === '' }" data-test="opt-project-none" @click.stop="pick('project', '')">无项目 <span class="hint">落默认环境 {{ sessionOptions?.default_environment || '—' }}</span></button>
+              <button v-for="project in sessionOptions?.projects ?? []" :key="project.id" type="button" :class="{ on: sel.project === project.id }" :data-test="`opt-project-${project.id}`" @click.stop="pick('project', project.id)">{{ project.name }} <span class="hint">{{ project.environments.join(' / ') }}<template v-if="project.git_repo"> · {{ project.git_repo }} · {{ project.base_branch }}</template><template v-if="project.defaults_text"> · {{ project.defaults_text }}</template></span></button>
+              <div class="note">项目可留空；选中后按项目环境过滤节点，并预填默认做法</div>
             </div>
           </div>
-          <div v-if="sessionOptions && sessionOptions.environments.length > 1" class="sel" :class="{ open: openSel === 'environment' }" data-sel="environment">
+          <div v-if="showEnvironment" class="sel" :class="{ open: openSel === 'environment' }" data-sel="environment">
             <button type="button" data-test="sel-environment-btn" @click.stop="toggleSel('environment')"><span class="k">落点</span><b>{{ sel.environment || '自动' }}</b>▾</button>
             <div class="menu" data-options="environment">
               <button type="button" :class="{ on: !sel.environment }" data-test="opt-environment-auto" @click.stop="pick('environment', '')">自动</button>
-              <button v-for="env in sessionOptions?.environments" :key="env" type="button" :class="{ on: sel.environment === env }" :data-test="`opt-environment-${env}`" @click.stop="pick('environment', env)">{{ env }}</button>
+              <button v-for="env in environmentCandidates" :key="env" type="button" :class="{ on: sel.environment === env }" :data-test="`opt-environment-${env}`" @click.stop="pick('environment', env)">{{ env }}</button>
               <div class="note">项目对应多个环境时，在这里选择会话落点</div>
             </div>
           </div>
@@ -69,7 +80,10 @@ const {
         </div>
         <div class="preview" data-test="preview">
           <template v-if="preview">
-            <span>将落到</span><b>{{ preview.can_submit ? preview.environment : '—' }}</b><span>·</span><span>节点</span><b>{{ preview.can_submit ? nodePreviewText : '无' }}</b><span>·</span><span>agent</span><b>{{ sel.agent || '默认' }}</b><span>·</span><span>模型</span><b>{{ modelPreviewText }}</b>
+            <span>将落到</span><b>{{ preview.can_submit ? preview.environment : '—' }}</b><span>·</span><span>节点</span><b>{{ preview.can_submit ? nodePreviewText : '无' }}</b><span>·</span><span>项目</span><b>{{ projectLabel }}</b>
+            <template v-if="preview.git_repo"><span>·</span><span>仓库</span><b>{{ preview.git_repo }}</b><span>·</span><span>基线</span><b>{{ preview.base_branch }}</b></template>
+            <template v-if="preview.branch_prefix"><span>·</span><span>分支前缀</span><b>{{ preview.branch_prefix }}</b></template>
+            <span>·</span><span>agent</span><b>{{ sel.agent || '默认' }}</b><span>·</span><span>模型</span><b>{{ modelPreviewText }}</b>
             <span v-if="preview.defaults">·</span><span v-if="preview.defaults">默认做法：{{ preview.defaults }}</span>
             <span v-if="!preview.can_submit" class="bad">无法提交：{{ preview.reason }}</span>
           </template>

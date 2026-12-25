@@ -46,6 +46,11 @@ import {
   listSkills,
   listProjects,
   listGitPlatforms,
+  completeSession,
+  handoffSession,
+  mergeSession,
+  cleanupWorktree,
+  syncSessionBranch,
   createProject,
   updateProject,
   archiveProject,
@@ -130,7 +135,7 @@ export function useAppState() {
   const runtimeAudit = ref<AuditRecord[]>([])
   const environments = ref<Environment[]>([])
   const tokens = ref<AdmissionToken[]>([])
-  const settings = ref<HubSettings>({ default_environment: '', last_choices: { agent: '', provider: '', model: '', project: '', node: '' } })
+  const settings = ref<HubSettings>({ default_environment: '', last_choices: { agent: '', provider: '', model: '', project_id: '', node: '' } })
   const sessionOptions = ref<SessionOptions | null>(null)
 
   const projects = ref<Project[]>([])
@@ -240,12 +245,15 @@ export function useAppState() {
     if (last.agent) sel.agent = last.agent
     if (last.provider) sel.provider = last.provider
     if (last.model) sel.model = last.model
-    if (last.project) sel.project = last.project
+    if (last.project_id) {
+      const remembered = projects.value.find((project) => project.id === last.project_id && !project.archived)
+      sel.project = remembered ? remembered.id : ''
+    }
     if (last.node) sel.node = last.node
   }
 
   async function refreshOptions(applyLast = false): Promise<void> {
-    const options = await getSessionOptions({ ...sel })
+    const options = await getSessionOptions({ agent: sel.agent, provider: sel.provider, model: sel.model, project_id: sel.project, node: sel.node, environment: sel.environment })
     sessionOptions.value = options
     if (applyLast) applyLastChoices()
   }
@@ -283,11 +291,11 @@ export function useAppState() {
       tokens.value = data.tokens
       settings.value = data.settings
       sessionOptions.value = data.sessionOptions
-      applyLastChoices()
       if (!environmentTab.value && environments.value.length) {
         environmentTab.value = settings.value.default_environment || environments.value[0].name
       }
       await loadObjects()
+      applyLastChoices()
     } catch (error) {
       if (isUnauthorized(error)) {
         renewOpen.value = true
@@ -394,7 +402,16 @@ export function useAppState() {
       sel.model = value
       sel.provider = provider
     }
-    if (kind === 'project') sel.project = value
+    if (kind === 'project') {
+      sel.project = value
+      const project = projects.value.find((item) => item.id === value)
+      if (project) {
+        if (project.defaults.agent) sel.agent = project.defaults.agent
+        if (project.defaults.provider) sel.provider = project.defaults.provider
+        if (project.defaults.model) sel.model = project.defaults.model
+        if (!project.environments.includes(sel.environment)) sel.environment = project.environments[0] ?? ''
+      }
+    }
     if (kind === 'node') sel.node = value
     if (kind === 'environment') sel.environment = value
     const result = await callApi(() => refreshOptions())
@@ -431,7 +448,7 @@ export function useAppState() {
       message: text,
       provider: sel.provider,
       model: sel.model,
-      project_id: projects.value.find((p) => p.name === sel.project)?.id ?? sel.project,
+      project_id: sel.project,
       bypass: false,
       environment: sel.environment || preview.value?.environment || '',
     }))
@@ -970,6 +987,81 @@ export function useAppState() {
     }
   }
 
+  const mergeChoices = reactive<Record<string, string>>({})
+
+  function projectForSession(session: ChatSession | null | undefined): Project | undefined {
+    return session?.project_id ? projects.value.find((project) => project.id === session.project_id) : undefined
+  }
+
+  function branchTooltip(session: ChatSession | null | undefined): string {
+    return `base_commit: ${session?.base_commit || '未锁定'}\n工作目录: ${session?.work_dir || '未设置'}`
+  }
+
+  function nodeOfflineFor(session: ChatSession | null | undefined): boolean {
+    if (!session) return false
+    const node = runtimeNodes.value.find((item) => item.name === session.node)
+    return node ? node.status !== NODE_ONLINE : false
+  }
+
+  function mergeStrategyFor(session: ChatSession | null | undefined): string {
+    if (!session) return 'pr_manual'
+    return mergeChoices[session.id] || projectForSession(session)?.merge_strategy || 'pr_manual'
+  }
+
+  function mergeStateLabel(state: string | undefined): string {
+    if (state === 'pushing') return '正在推送分支'
+    if (state === 'creating_pr') return '正在创建 PR/MR'
+    if (state === 'pr_open') return 'PR/MR 已建，等待合并'
+    if (state === 'merging_local') return '正在本地合并'
+    if (state === 'cleaning') return '正在清理工作目录'
+    return ''
+  }
+
+  function replaceSession(updated: ChatSession): void {
+    sessions.value = sessions.value.map((session) => (session.id === updated.id ? updated : session))
+    if (activeSession.value?.id === updated.id) activeSession.value = updated
+  }
+
+  async function mergeSessionAction(id: string, strategy: string): Promise<void> {
+    const updated = await callApi(() => mergeSession(id, strategy))
+    if (updated === API_FAILED) return
+    replaceSession(updated)
+    toast('已提交合入任务')
+    void refreshSessionState(updated)
+  }
+
+  async function completeSessionAction(id: string): Promise<void> {
+    const updated = await callApi(() => completeSession(id))
+    if (updated === API_FAILED) return
+    replaceSession(updated)
+    toast('已标记完成')
+    void refreshSessionState(updated)
+  }
+
+  async function syncBranchAction(id: string): Promise<void> {
+    const updated = await callApi(() => syncSessionBranch(id))
+    if (updated === API_FAILED) return
+    replaceSession(updated)
+    toast('已下发同步主分支任务')
+    void refreshSessionState(updated)
+  }
+
+  async function cleanupWorktreeAction(id: string, force: boolean): Promise<void> {
+    const updated = await callApi(() => cleanupWorktree(id, force))
+    if (updated === API_FAILED) return
+    replaceSession(updated)
+    toast('已下发工作目录清理任务')
+    void refreshSessionState(updated)
+  }
+
+  async function handoffAction(sessionId: string, payload: { project_id: string; environment: string; node: string; message: string }): Promise<void> {
+    const created = await callApi(() => handoffSession(sessionId, payload))
+    if (created === API_FAILED) return
+    sessions.value = [created.session, ...sessions.value.filter((session) => session.id !== created.session.id)]
+    toast('已创建交接会话')
+    await openSession(created.session)
+  }
+
   function openProject(id: string): void {
     activeProjectId.value = id
     show('project')
@@ -1190,6 +1282,17 @@ export function useAppState() {
     sessionOptions,
     projects,
     gitPlatforms,
+    mergeChoices,
+    projectForSession,
+    branchTooltip,
+    nodeOfflineFor,
+    mergeStrategyFor,
+    mergeStateLabel,
+    mergeSessionAction,
+    completeSessionAction,
+    syncBranchAction,
+    cleanupWorktreeAction,
+    handoffAction,
     activeProjectId,
     projectFormOpen,
     editingProjectId,

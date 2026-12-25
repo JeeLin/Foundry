@@ -97,7 +97,7 @@ export type SessionStep = {
   fd_detail: { history?: Array<{ started_at: number | null; finished_at: number | null }>; note?: string } & Record<string, unknown>
 }
 type CreatedSession = { session: ChatSession; event: SessionEvent }
-type SessionInput = { agent: string; provider: string; model: string; project: string; node: string; environment: string }
+type SessionInput = { agent: string; provider: string; model: string; project_id: string; node: string; environment: string }
 type SessionPlan = {
   environment: string
   node: string
@@ -140,7 +140,7 @@ export type ProjectInput = {
 }
 export type Preference = { id: number; tag: string; text: string }
 export type ApprovalRule = { id: number; environment: string; action: string; condition: string; enabled: boolean }
-type LastSessionChoices = { agent: string; provider: string; model: string; project: string; node: string }
+type LastSessionChoices = { agent: string; provider: string; model: string; project_id: string; node: string }
 export type HubSettings = { default_environment: string; last_choices: LastSessionChoices }
 export type SessionOptions = {
   agents: string[]
@@ -278,7 +278,7 @@ export async function loadRuntimeData(): Promise<RuntimeData> {
 
 export function getSessionOptions(input: Partial<SessionInput> = {}): Promise<SessionOptions> {
   const query = new URLSearchParams()
-  for (const key of ['agent', 'provider', 'model', 'project', 'node', 'environment'] as const) {
+  for (const key of ['agent', 'provider', 'model', 'project_id', 'node', 'environment'] as const) {
     const value = input[key]
     if (value && !(key === 'node' && value === '自动')) query.set(key, value)
   }

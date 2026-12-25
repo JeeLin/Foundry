@@ -509,4 +509,206 @@ describe('multi-pane workspace', () => {
     expect(wrapper.findAll('[data-test="pane"]')[0].get('[data-test="perm-chip"]').text()).toBe('权限：需要批准')
     wrapper.unmount()
   })
+  it('shows project, branch and node chips with base commit tooltip and opens the project board', async () => {
+    const store = makeStore({
+      sessions: [
+        sessionFixture({ status: '待验收', work_dir: '/var/lib/foundry/worktrees/foundry/s1', base_commit: '9f2c1ab', fd_work_branch: 'fd/session-s1' }),
+        sessionFixture({ id: 's2', title: '无基线', status: '待验收', fd_work_branch: 'fd/fallback' }),
+      ],
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="conv-project-chip"]').text()).toContain('Foundry')
+    expect(wrapper.get('[data-test="conv-node-chip"]').text()).toBe('devbox')
+    const branch = wrapper.get('[data-test="conv-branch-chip"]')
+    expect(branch.text()).toBe('fd/session-s1')
+    expect(branch.attributes('title')).toContain('base_commit: 9f2c1ab')
+    expect(branch.attributes('title')).toContain('工作目录: /var/lib/foundry/worktrees/foundry/s1')
+
+    await clickTest(wrapper, '[data-test="rail-session-s2"]')
+    expect(wrapper.get('[data-test="conv-branch-chip"]').attributes('title')).toContain('base_commit: 未锁定')
+
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="conv-project-chip"]')
+    expect(wrapper.find('[data-test="view-project"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('completes a no-project session and resumes it back to running', async () => {
+    const store = makeStore({ sessions: [sessionFixture({ project_id: '', status: '待验收' })], events: { s1: [] } })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+
+    expect(wrapper.find('[data-test="merge-btn"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="merge-hint"]').text()).toContain('未绑定 Git 仓库')
+    await clickTest(wrapper, '[data-test="complete-session"]')
+    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/sessions/s1/complete')).toBe(true)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已标记完成')
+    expect(store.sessions[0].status).toBe('已完成')
+    expect(wrapper.get('[data-test="rail-session-s1"] .dot').classes()).toContain('dot-on')
+    expect(wrapper.get('[data-test="complete-session"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-test="draft-input"]').setValue('继续处理')
+    await clickTest(wrapper, '[data-test="send-draft"]')
+    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/sessions/resume')).toBe(true)
+    expect(store.sessions[0].status).toBe('在跑')
+    expect(wrapper.get('[data-test="rail-session-s1"] .dot').classes()).toContain('dot-run')
+    wrapper.unmount()
+  })
+
+  it('keeps the merge button disabled with a hint when the project has no git binding', async () => {
+    const store = makeStore({ sessions: [sessionFixture({ status: '待验收' })] })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="merge-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-test="merge-hint"]').text()).toBe('该项目未绑定 Git 平台仓库')
+    expect(wrapper.find('[data-test="sync-branch"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('merges with the chosen strategy, links the PR and renders all merge states', async () => {
+    const base = makeStore()
+    const bound = { ...base.projects[0], git_platform_id: 'g1', git_repo: 'acme/foundry' }
+    const states = ['pushing', 'creating_pr', 'pr_open', 'merging_local', 'cleaning', '', 'weird']
+    const sessions = states.map((state, index) => sessionFixture({
+      id: `m${index + 1}`,
+      title: `合入 ${index + 1}`,
+      status: '待验收',
+      fd_merge_state: state,
+      fd_pr_url: index === 0 ? 'https://github.com/acme/foundry/pull/7' : '',
+      work_dir: '/tmp/work',
+      base_commit: 'abc123',
+      fd_work_branch: 'fd/m',
+    }))
+    const store = makeStore({ projects: [bound], sessions })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+
+    await clickTest(wrapper, '[data-test="rail-session-m1"]')
+    expect(wrapper.get('[data-test="pr-link"]').attributes('href')).toBe('https://github.com/acme/foundry/pull/7')
+    expect(wrapper.get('[data-test="merge-state"]').text()).toBe('正在推送分支')
+    expect(wrapper.get('[data-test="merge-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-test="sync-branch"]').exists()).toBe(true)
+
+    const labels = ['正在创建 PR/MR', 'PR/MR 已建，等待合并', '正在本地合并', '正在清理工作目录']
+    for (let i = 0; i < labels.length; i++) {
+      await clickTest(wrapper, `[data-test="rail-session-m${i + 2}"]`)
+      expect(wrapper.get('[data-test="merge-state"]').text()).toBe(labels[i])
+      expect(wrapper.get('[data-test="merge-btn"]').attributes('disabled')).toBeDefined()
+    }
+
+    await clickTest(wrapper, '[data-test="rail-session-m6"]')
+    expect(wrapper.find('[data-test="merge-state"]').exists()).toBe(false)
+    const select = wrapper.get('[data-test="merge-strategy-select"]')
+    expect(select.attributes('disabled')).toBeUndefined()
+    await select.setValue('local_merge')
+    await clickTest(wrapper, '[data-test="merge-btn"]')
+    const mergeCall = calls.find((c) => c.method === 'POST' && c.url === '/api/sessions/m6/merge')
+    expect(mergeCall?.body).toEqual({ strategy: 'local_merge' })
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已提交合入任务')
+
+    await clickTest(wrapper, '[data-test="rail-session-m7"]')
+    expect(wrapper.get('[data-test="merge-state"]').text()).toBe('')
+    expect(wrapper.get('[data-test="merge-btn"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('syncs the base branch and confirms worktree cleanup with both force flags', async () => {
+    const base = makeStore()
+    const bound = { ...base.projects[0], git_platform_id: 'g1', git_repo: 'acme/foundry' }
+    const store = makeStore({
+      projects: [bound],
+      sessions: [sessionFixture({ status: '待验收', work_dir: '/tmp/wd', base_commit: 'abc', fd_work_branch: 'fd/s1' })],
+    })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+
+    await clickTest(wrapper, '[data-test="sync-branch"]')
+    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/sessions/s1/sync-branch')).toBe(true)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已下发同步主分支任务')
+
+    await clickTest(wrapper, '[data-test="cleanup-btn"]')
+    expect(wrapper.find('[data-test="cleanup-dialog"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="cleanup-cancel"]')
+    expect(wrapper.find('[data-test="cleanup-dialog"]').exists()).toBe(false)
+
+    await clickTest(wrapper, '[data-test="cleanup-btn"]')
+    await clickTest(wrapper, '[data-test="cleanup-clean-btn"]')
+    expect(calls.filter((c) => c.url === '/api/sessions/s1/cleanup-worktree').at(-1)?.body).toEqual({ force_cleanup: false })
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已下发工作目录清理任务')
+
+    await clickTest(wrapper, '[data-test="cleanup-btn"]')
+    await clickTest(wrapper, '[data-test="cleanup-force-btn"]')
+    expect(calls.filter((c) => c.url === '/api/sessions/s1/cleanup-worktree').at(-1)?.body).toEqual({ force_cleanup: true })
+    wrapper.unmount()
+  })
+
+  it('shows the offline bar and disables sending when the pinned node is offline', async () => {
+    const store = makeStore({ sessions: [sessionFixture({ status: '待验收' })] })
+    store.nodes[0].status = '离线'
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="node-offline-bar"]').text()).toContain('devbox')
+    expect(wrapper.get('[data-test="send-draft"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('hands off to a new session on another node and opens the transfer target', async () => {
+    const base = makeStore()
+    const bound = { ...base.projects[0], git_platform_id: 'g1', git_repo: 'acme/foundry' }
+    const labProject = { ...base.projects[0], id: 'p2', name: 'Lab', environments: ['lab'], git_platform_id: '', git_repo: '' }
+    const store = makeStore({
+      projects: [bound, labProject],
+      sessions: [sessionFixture({ status: '待验收' })],
+      events: { s1: [] },
+    })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+
+    await clickTest(wrapper, '[data-test="handoff-btn"]')
+    expect(wrapper.find('[data-test="handoff-dialog"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="handoff-env-select"]').findAll('option').map((o) => o.text())).toEqual(['work'])
+    await clickTest(wrapper, '[data-test="handoff-cancel"]')
+    expect(wrapper.find('[data-test="handoff-dialog"]').exists()).toBe(false)
+
+    await clickTest(wrapper, '[data-test="handoff-btn"]')
+    await wrapper.get('[data-test="handoff-project-select"]').setValue('')
+    await flushPromises()
+    expect(wrapper.get('[data-test="handoff-env-select"]').findAll('option').map((o) => o.text())).toEqual(['work', 'lab'])
+    await wrapper.get('[data-test="handoff-env-select"]').setValue('lab')
+    await flushPromises()
+    expect(wrapper.find('[data-test="handoff-no-node"]').exists()).toBe(true)
+    await wrapper.get('[data-test="handoff-env-select"]').setValue('work')
+    await flushPromises()
+    await wrapper.get('[data-test="handoff-node-select"]').setValue('devbox')
+    await flushPromises()
+
+    await wrapper.get('[data-test="handoff-project-select"]').setValue('p2')
+    await flushPromises()
+    expect(wrapper.get('[data-test="handoff-env-select"]').findAll('option').map((o) => o.text())).toEqual(['lab'])
+    expect(wrapper.find('[data-test="handoff-no-node"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="handoff-submit"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-test="handoff-project-select"]').setValue('p1')
+    await flushPromises()
+    await wrapper.get('[data-test="handoff-message"]').setValue('请继续处理')
+    await clickTest(wrapper, '[data-test="handoff-submit"]')
+    const handoffCall = calls.find((c) => c.method === 'POST' && c.url === '/api/sessions/s1/handoff')
+    expect(handoffCall?.body).toEqual({ project_id: 'p1', environment: 'work', node: 'devbox', message: '请继续处理' })
+    expect(wrapper.get('.conv-head .meta').text()).toContain('h2')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已创建交接会话')
+
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="transfer-chip"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="transfer-chip"]')
+    expect(wrapper.get('.conv-head .meta').text()).toContain('h2')
+    wrapper.unmount()
+  })
+
 })

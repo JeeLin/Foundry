@@ -102,7 +102,7 @@ pub struct LastSessionChoices {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
-    pub project: String,
+    pub project_id: String,
     #[serde(default)]
     pub node: String,
 }

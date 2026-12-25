@@ -150,6 +150,10 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .conv-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--border-soft) }
 .conv-head .title { color: var(--text); font-size: 13.5px; font-weight: 600 }
 .conv-head .meta { color: var(--faint); font: 10.5px var(--mono) }
+.conv-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 16px; border-bottom: 1px solid var(--border-soft) }
+.conv-actions select { background: var(--bg-sunken); border: 1px solid var(--border); border-radius: 6px; color: var(--text); padding: 4px 6px; font-size: 11px }
+.merge-controls { display: flex; align-items: center; gap: 6px }
+.conv-notice { margin: 10px 16px 0 }
 .switch { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--border); border-radius: 999px; padding: 3px 9px; font-size: 11px; color: var(--muted) }
 .switch.on { border-color: var(--warning); color: var(--warning) }
 .switch .knob { width: 22px; height: 12px; border-radius: 999px; background: var(--border-strong); position: relative }

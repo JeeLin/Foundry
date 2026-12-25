@@ -388,7 +388,7 @@ impl RuntimeState {
             agent,
             provider: provider_choice,
             model: model_choice,
-            project: request.project_id.clone(),
+            project_id: request.project_id.clone(),
             node: request.node.clone(),
             environment: request.environment.clone(),
         };
@@ -459,7 +459,7 @@ impl RuntimeState {
             agent: input.agent.trim().to_string(),
             provider: input.provider.trim().to_string(),
             model,
-            project: resolved.project_id.clone(),
+            project_id: resolved.project_id.clone(),
             node: request.node.trim().to_string(),
         })
         .map_err(crate::api::internal_error)?;

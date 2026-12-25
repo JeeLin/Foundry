@@ -18,7 +18,7 @@ describe('remaining UI coverage branches', () => {
     const wrapper = await mountApp()
 
     await clickTest(wrapper, '[data-test="sel-project-btn"]')
-    await clickTest(wrapper, '[data-test="opt-project-Foundry"]')
+    await clickTest(wrapper, '[data-test="opt-project-p1"]')
     expect(wrapper.get('[data-test="sel-project-btn"]').text()).toContain('Foundry')
 
     await clickTest(wrapper, '[data-test="sel-node-btn"]')

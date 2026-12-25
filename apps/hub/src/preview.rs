@@ -15,7 +15,7 @@ pub struct SessionInput {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
-    pub project: String,
+    pub project_id: String,
     #[serde(default)]
     pub node: String,
     #[serde(default)]
@@ -111,7 +111,7 @@ fn find_project<'a>(
     input: &SessionInput,
     ctx: &'a PlanContext,
 ) -> Result<Option<&'a ProjectChoice>, String> {
-    let id = input.project.trim();
+    let id = input.project_id.trim();
     if id.is_empty() {
         return Ok(None);
     }
@@ -409,7 +409,7 @@ mod tests {
             agent: agent.to_string(),
             provider: String::new(),
             model: String::new(),
-            project: project.to_string(),
+            project_id: project.to_string(),
             node: node.to_string(),
             environment: env.to_string(),
         }

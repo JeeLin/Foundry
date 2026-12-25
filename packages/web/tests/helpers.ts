@@ -114,7 +114,7 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     tokens: [],
     events: {},
     steps: {},
-    settings: { default_environment: 'work', last_choices: { agent: '', provider: '', model: '', project: '', node: '' } },
+    settings: { default_environment: 'work', last_choices: { agent: '', provider: '', model: '', project_id: '', node: '' } },
     ...overrides,
   }
 }
@@ -257,7 +257,12 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       store.sessions = [created, ...store.sessions]
       return json({ session: created, event })
     }
-    if (path === '/api/sessions/resume' && method === 'POST') return json({ ok: true })
+    if (path === '/api/sessions/resume' && method === 'POST') {
+      const target = String(body.session_id ?? '')
+      const found = store.sessions.find((row) => row.id === target || row.agent_session_id === target)
+      if (found) found.status = '在跑'
+      return json({ ok: true })
+    }
     if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'permission') {
       const found = store.permissions?.[parts[2]] ?? null
       if (method === 'GET') return json(found)

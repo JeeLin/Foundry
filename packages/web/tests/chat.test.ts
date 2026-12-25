@@ -15,7 +15,7 @@ describe('chat landing and rail', () => {
 
   it('renders last choices as defaults and updates preview text on selection', async () => {
     const store = makeStore()
-    store.settings.last_choices = { agent: 'opencode', provider: 'Anthropic', model: 'claude-opus-4', project: 'Foundry', node: 'devbox' }
+    store.settings.last_choices = { agent: 'opencode', provider: 'Anthropic', model: 'claude-opus-4', project_id: 'p1', node: 'devbox' }
     store.optionsOverride = { preview: { environment: 'work', node: 'devbox', candidates: ['devbox'], defaults: '技能 3 项', project_id: 'p1', project_name: 'Foundry', git_repo: '', base_branch: 'main', branch_prefix: '', can_submit: true, reason: '' } }
     installHub({ store })
     const wrapper = await mountApp()
@@ -55,7 +55,7 @@ describe('chat landing and rail', () => {
 
     // project: clear to none, then reselect
     await clickTest(wrapper, '[data-test="sel-project-btn"]')
-    await clickTest(wrapper, '[data-test="opt-project-"]')
+    await clickTest(wrapper, '[data-test="opt-project-none"]')
     expect(wrapper.get('[data-test="sel-project-btn"]').text()).toContain('无项目')
 
     // node auto
@@ -294,4 +294,71 @@ describe('chat landing environment and mobile rail drawer', () => {
     expect(wrapper.find('[data-test="rail-mask"]').exists()).toBe(false)
     wrapper.unmount()
   })
+  it('picks a project by id, filters environments, prefills defaults and previews git info', async () => {
+    const { store, calls } = installHub()
+    store.projects = [{
+      id: 'p1',
+      name: 'Foundry',
+      environments: ['work', 'lab'],
+      git_platform_id: 'g1',
+      git_repo: 'acme/foundry',
+      base_branch: 'main',
+      defaults: { agent: 'opencode', provider: 'Anthropic', model: 'claude-opus-4', skills: '技能 3 项' },
+      merge_strategy: 'pr_manual',
+      archived: false,
+    }]
+    store.optionsOverride = {
+      preview: {
+        environment: 'work',
+        node: 'devbox',
+        candidates: ['devbox'],
+        defaults: '技能 3 项',
+        project_id: 'p1',
+        project_name: 'Foundry',
+        git_repo: 'acme/foundry',
+        base_branch: 'main',
+        branch_prefix: 'fd/session-',
+        can_submit: true,
+        reason: '',
+      },
+    }
+    const wrapper = await mountApp()
+
+    await clickTest(wrapper, '[data-test="sel-project-btn"]')
+    expect(wrapper.get('[data-test="opt-project-none"]').text()).toContain('无项目')
+    expect(wrapper.get('[data-test="opt-project-p1"]').text()).toContain('Foundry')
+    await clickTest(wrapper, '[data-test="opt-project-p1"]')
+
+    expect(wrapper.get('[data-test="sel-project-btn"]').text()).toContain('Foundry')
+    expect(wrapper.get('[data-test="sel-project-btn"]').text()).not.toContain('p1')
+    expect(wrapper.get('[data-test="sel-agent-btn"]').text()).toContain('opencode')
+    expect(wrapper.get('[data-test="sel-model-btn"]').text()).toContain('claude-opus-4')
+    expect(calls.some((c) => c.url.includes('/api/session-options') && c.url.includes('project_id=p1'))).toBe(true)
+    const preview = wrapper.get('[data-test="preview"]').text()
+    expect(preview).toContain('Foundry')
+    expect(preview).toContain('acme/foundry')
+    expect(preview).toContain('main')
+    expect(preview).toContain('fd/session-')
+
+    await clickTest(wrapper, '[data-test="sel-environment-btn"]')
+    expect(wrapper.find('[data-test="opt-environment-work"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="opt-environment-lab"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="opt-environment-work"]')
+
+    await wrapper.get('[data-test="prompt-input"]').setValue('项目任务')
+    await clickTest(wrapper, '[data-test="send-prompt"]')
+    const createCall = calls.find((c) => c.method === 'POST' && c.url === '/api/sessions')
+    expect(createCall?.body.project_id).toBe('p1')
+    expect(createCall?.body.environment).toBe('work')
+
+    await clickTest(wrapper, '[data-test="rail-new-chat"]')
+    await clickTest(wrapper, '[data-test="sel-project-btn"]')
+    await clickTest(wrapper, '[data-test="opt-project-none"]')
+    await wrapper.get('[data-test="prompt-input"]').setValue('无项目任务')
+    await clickTest(wrapper, '[data-test="send-prompt"]')
+    const noProjectCall = calls.filter((c) => c.method === 'POST' && c.url === '/api/sessions').at(-1)
+    expect(noProjectCall?.body.project_id).toBe('')
+    wrapper.unmount()
+  })
+
 })
