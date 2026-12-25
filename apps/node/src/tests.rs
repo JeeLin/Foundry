@@ -32,7 +32,7 @@ fn session_env_never_exposes_the_git_token() {
     request.fd_git_token = "super-secret".to_string();
     request.fd_model = "qwen3".to_string();
     let env = session_env(&request, &config.base).unwrap();
-    assert!(env.iter().all(|(key, value)| key != "FD_GIT_TOKEN"));
+    assert!(env.iter().all(|(key, _value)| key != "FD_GIT_TOKEN"));
     assert!(!env.iter().any(|(_, value)| value.contains("super-secret")));
     std::fs::remove_dir_all(config.base).unwrap();
 }

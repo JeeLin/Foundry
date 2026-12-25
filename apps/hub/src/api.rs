@@ -57,7 +57,7 @@ impl IntoResponse for AppError {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct OkResponse {
     pub ok: bool,
 }

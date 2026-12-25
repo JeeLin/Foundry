@@ -207,6 +207,8 @@ fn build_app(
         )
         .route("/api/sessions/:id/bypass", post(runtime::toggle_bypass))
         .route("/api/sessions/:id/complete", post(runtime::complete_session))
+        .route("/api/sessions/:id/handoff", post(runtime::handoff_session))
+        .route("/api/sessions/:id/sync-branch", post(runtime::sync_session_branch))
         .route(
             "/api/sessions/:id/resources/:resource_id/grant",
             post(runtime::grant_session_resource),

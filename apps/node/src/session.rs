@@ -5,9 +5,9 @@ use crate::{
 use acp::SessionSummary;
 use identity::KeyPair;
 use protocol::{
-    NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
-    COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
-    NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
+    GitCommandPayload, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
+    COMMAND_GIT_SYNC, COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION,
+    COMMAND_START_SESSION, NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -572,6 +572,20 @@ pub(crate) fn apply_permission_decision(
     Ok(format!("权限决策 {} 已记录", parsed.decision))
 }
 
+fn apply_git_sync(payload: &str) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
+    let payload: GitCommandPayload = serde_json::from_str(payload)?;
+    let detail = workspace::sync_branch(&payload, &workspace::ProcessGitExec)?;
+    Ok(CommandOutcome {
+        ok: true,
+        detail,
+        fd_agent_session_id: None,
+        fd_work_dir: None,
+        fd_base_commit: None,
+        fd_work_branch: None,
+        events: Vec::new(),
+    })
+}
+
 fn ask_permission(
     ctx: &PromptContext,
     session_id: &str,
@@ -742,6 +756,7 @@ pub(crate) async fn execute_command(
                 events: Vec::new(),
             }),
         ),
+        COMMAND_GIT_SYNC => ("git sync failed", apply_git_sync(&command.payload)),
         other => (
             "command failed",
             Err(format!("unknown command: {other}").into()),

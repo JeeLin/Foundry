@@ -2,9 +2,9 @@
 //! and notifications. Split out of `state.rs` so each module owns one area.
 
 use super::state::{
-    AuditRecord, AuditRow, CreatedSession, ImportSessionRequest, ImportableSession, NodeProjection,
-    NotificationRecord, NotificationRow, RuntimeState, SessionCreateRequest, SessionOptions,
-    SessionResumeRequest,
+    AuditRecord, AuditRow, CreatedSession, HandoffRequest, ImportSessionRequest,
+    ImportableSession, NodeProjection, NotificationRecord, NotificationRow, RuntimeState,
+    SessionCreateRequest, SessionOptions, SessionResumeRequest,
 };
 use crate::api::{AppError, OkResponse};
 use crate::auth::{random_token, unix_seconds};
@@ -15,8 +15,9 @@ use crate::preview;
 use crate::status::{NODE_ONLINE, OUTCOME_OK, TASK_DONE, TASK_RUNNING};
 use acp::SessionSummary;
 use protocol::{
-    McpServerSettings, PlanReportEntry, PlanReportRequest, ProviderSettings, SessionCommand,
-    SkillSettings, COMMAND_RESUME_SESSION, COMMAND_START_SESSION, PROBE_READY,
+    GitCommandPayload, McpServerSettings, PlanReportEntry, PlanReportRequest, ProviderSettings,
+    SessionCommand, SkillSettings, COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION,
+    COMMAND_START_SESSION, PROBE_READY,
 };
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,7 @@ struct GitCommandContext {
     git_kind: String,
     project_slug: String,
     work_branch: String,
+    merge_strategy: String,
 }
 
 fn project_slug(name: &str) -> String {
@@ -151,7 +153,7 @@ impl RuntimeState {
         let now = unix_seconds();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, created_at, updated_at) VALUES (?1, ?2, '', ?3, ?4, '', '', '', ?5, ?6, 0, ?7, ?8, ?8)",
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, created_at, updated_at, fd_node_id) VALUES (?1, ?2, '', ?3, ?4, '', '', '', ?5, ?6, 0, ?7, ?8, ?8, ?5)",
         )
         .bind(&id)
         .bind(&title)
@@ -266,7 +268,7 @@ impl RuntimeState {
             return Ok(GitCommandContext::default());
         }
         let row = sqlx::query(
-            "SELECT name, git_platform_id, git_repo, base_branch FROM projects WHERE id = ?1",
+            "SELECT name, git_platform_id, git_repo, base_branch, merge_strategy FROM projects WHERE id = ?1",
         )
         .bind(project_id)
         .fetch_optional(&self.pool)
@@ -278,6 +280,7 @@ impl RuntimeState {
         let platform_id: String = row.get(1);
         let repo: String = row.get(2);
         let base_branch: String = row.get(3);
+        let merge_strategy: String = row.get(4);
         let slug = project_slug(&name);
         let short: String = session_id.chars().take(8).collect();
         let work_branch = format!("fd/{slug}/{short}");
@@ -286,6 +289,7 @@ impl RuntimeState {
             project_slug: slug,
             work_branch,
             base_branch: base_branch.clone(),
+            merge_strategy,
             ..GitCommandContext::default()
         };
         if platform_id.trim().is_empty() || repo.trim().is_empty() {
@@ -724,6 +728,291 @@ impl RuntimeState {
         Ok(OkResponse { ok: true })
     }
 
+    pub async fn handoff_session(
+        &self,
+        session_id: &str,
+        request: HandoffRequest,
+    ) -> Result<CreatedSession, AppError> {
+        let old = crate::events::fetch_session(&self.pool, session_id).await?;
+        let project_id = request.project_id.trim().to_string();
+        let environment = if request.environment.trim().is_empty() {
+            old.environment.clone()
+        } else {
+            request.environment.trim().to_string()
+        };
+        let node = request.node.trim().to_string();
+        if node.is_empty() {
+            return Err(AppError::InvalidRequest("目标节点不能为空".to_string()));
+        }
+        let old_node = if old.fd_node_id.trim().is_empty() {
+            old.node.clone()
+        } else {
+            old.fd_node_id.clone()
+        };
+        if project_id == old.project_id && node == old_node {
+            return Err(AppError::InvalidRequest(
+                "换项目与目标节点均未变化，无需新建交接会话".to_string(),
+            ));
+        }
+        let project_name = if project_id.is_empty() {
+            "无项目".to_string()
+        } else {
+            let project =
+                crate::projects::require_active_project(&self.pool, &project_id).await?;
+            if !project.environments.iter().any(|env| env == &environment) {
+                return Err(AppError::InvalidRequest(format!(
+                    "目标环境 {environment} 不在项目 {} 的环境列表中",
+                    project.name
+                )));
+            }
+            project.name
+        };
+        let node_row = sqlx::query("SELECT environment, last_seen FROM nodes WHERE name = ?1")
+            .bind(&node)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(node_row) = node_row else {
+            return Err(AppError::InvalidRequest(format!("节点 {node} 不存在")));
+        };
+        let node_env: String = node_row.get(0);
+        let last_seen: i64 = node_row.get(1);
+        if !super::state::online(last_seen as u64, unix_seconds() as u64) {
+            return Err(AppError::InvalidRequest(format!("节点 {node} 当前离线")));
+        }
+        if node_env != environment {
+            return Err(AppError::InvalidRequest(format!(
+                "节点 {node} 不属于环境 {environment}"
+            )));
+        }
+        let mut event_rows = sqlx::query(
+            "SELECT kind, body FROM session_events WHERE session_id = ?1 ORDER BY id DESC LIMIT 300",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        event_rows.reverse();
+        let mut users: Vec<String> = Vec::new();
+        let mut agents: Vec<String> = Vec::new();
+        for row in event_rows {
+            let kind: String = row.get(0);
+            let body: String = row.get(1);
+            if kind == "user" {
+                users.push(body);
+            } else if kind == "agent" {
+                agents.push(body);
+            }
+        }
+        let tail = |items: &[String], count: usize| -> Vec<String> {
+            let start = items.len().saturating_sub(count);
+            items[start..].to_vec()
+        };
+        let new_id = random_token();
+        let git_ctx = self.git_context(&project_id, &new_id).await?;
+        let new_base = if git_ctx.base_branch.is_empty() {
+            "main".to_string()
+        } else {
+            git_ctx.base_branch.clone()
+        };
+        let short_old: String = session_id.chars().take(8).collect();
+        let base_title = old
+            .title
+            .split(" · 续自 #")
+            .next()
+            .unwrap_or(&old.title)
+            .to_string();
+        let title = format!("{base_title} · 续自 #{short_old}");
+        let old_branch = if old.fd_work_branch.is_empty() {
+            "（无）"
+        } else {
+            old.fd_work_branch.as_str()
+        };
+        let old_dir = if old.work_dir.is_empty() {
+            "（未知）"
+        } else {
+            old.work_dir.as_str()
+        };
+        let old_commit = if old.base_commit.is_empty() {
+            "（未记录）"
+        } else {
+            old.base_commit.as_str()
+        };
+        let mut context = format!(
+            "【交接自会话 #{short_old}：{base_title}】\n原节点：{old_node}；原工作目录：{old_dir}；原分支：{old_branch}；基线 commit：{old_commit}\n跨节点时本地未提交改动不会自动带过来；新会话基于基线 {new_base}。\n"
+        );
+        let recent_users = tail(&users, 6);
+        let recent_agents = tail(&agents, 4);
+        if !recent_users.is_empty() || !recent_agents.is_empty() {
+            context.push_str("最近对话：\n");
+            for item in recent_users {
+                context.push_str(&format!("user: {}\n", truncate_chars(&item, 500)));
+            }
+            for item in recent_agents {
+                context.push_str(&format!("agent: {}\n", truncate_chars(&item, 500)));
+            }
+        }
+        if !request.message.trim().is_empty() {
+            context.push_str(&format!("【本次任务】\n{}\n", request.message.trim()));
+        }
+        let context = truncate_chars(&context, 6000);
+        let provider = list_provider_records(&self.pool)
+            .await?
+            .into_iter()
+            .find(|provider| provider.name == old.model_provider);
+        let payload = self
+            .start_session_payload(
+                &new_id,
+                &title,
+                &old.agent,
+                &context,
+                &environment,
+                &old.model,
+                provider.as_ref(),
+                old.bypass,
+                "",
+                "",
+                &git_ctx,
+            )
+            .await?;
+        let now = unix_seconds();
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &node).await?;
+        sqlx::query(
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, bypass, status, created_at, updated_at, work_dir, fd_work_branch, fd_node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, '', ?13, ?9)",
+        )
+        .bind(&new_id)
+        .bind(&title)
+        .bind(&context)
+        .bind(&environment)
+        .bind(&old.agent)
+        .bind(&old.model_provider)
+        .bind(&old.model)
+        .bind(&project_id)
+        .bind(&node)
+        .bind(old.bypass)
+        .bind(TASK_RUNNING)
+        .bind(now)
+        .bind(&git_ctx.work_branch)
+        .execute(&mut *tx)
+        .await?;
+        let event = crate::events::insert_event(&mut tx, &new_id, "user", &context).await?;
+        enqueue_command(
+            &mut tx,
+            &node,
+            COMMAND_START_SESSION,
+            &payload.to_string(),
+            self.cipher.as_ref(),
+        )
+        .await?;
+        sqlx::query("UPDATE chat_sessions SET fd_transfer_to = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(&new_id)
+            .bind(now)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        let new_short: String = new_id.chars().take(8).collect();
+        crate::events::insert_event_full(
+            &mut tx,
+            session_id,
+            "tool",
+            &format!("已转交至会话 #{new_short}（项目 {project_name} / 节点 {node}）"),
+            "fd.handoff",
+            "",
+        )
+        .await?;
+        record_audit(&mut tx, session_id, "session.handoff", "页面", OUTCOME_OK).await?;
+        tx.commit().await?;
+        let session = crate::events::fetch_session(&self.pool, &new_id).await?;
+        Ok(CreatedSession { session, event })
+    }
+
+    pub async fn sync_session_branch(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::events::ChatSession, AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        let not_git = "无项目或未绑定 Git 仓库的会话不能同步主分支";
+        if session.project_id.trim().is_empty() {
+            return Err(AppError::InvalidRequest(not_git.to_string()));
+        }
+        let repo: Option<String> =
+            sqlx::query_scalar("SELECT git_repo FROM projects WHERE id = ?1")
+                .bind(&session.project_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        if repo.unwrap_or_default().trim().is_empty() {
+            return Err(AppError::InvalidRequest(not_git.to_string()));
+        }
+        if session.status == TASK_RUNNING
+            || session.status == crate::permissions::SESSION_PENDING_DECISION
+        {
+            return Err(AppError::InvalidRequest(
+                "会话正在执行或等待权限决定，暂不能同步主分支".to_string(),
+            ));
+        }
+        if session.work_dir.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "会话还没有工作目录，不能同步主分支".to_string(),
+            ));
+        }
+        let node = if session.fd_node_id.trim().is_empty() {
+            session.node.clone()
+        } else {
+            session.fd_node_id.clone()
+        };
+        let last_seen: Option<i64> =
+            sqlx::query_scalar("SELECT last_seen FROM nodes WHERE name = ?1")
+                .bind(&node)
+                .fetch_optional(&self.pool)
+                .await?;
+        match last_seen {
+            None => {
+                return Err(AppError::InvalidRequest(format!("节点 {node} 不存在")));
+            }
+            Some(seen) if !super::state::online(seen as u64, unix_seconds() as u64) => {
+                return Err(AppError::InvalidRequest(format!(
+                    "节点 {node} 当前离线，无法同步主分支"
+                )));
+            }
+            Some(_) => {}
+        }
+        let git_ctx = self.git_context(&session.project_id, &session.id).await?;
+        if git_ctx.git_url.is_empty() {
+            return Err(AppError::InvalidRequest(not_git.to_string()));
+        }
+        let payload = GitCommandPayload {
+            session_id: session.id.clone(),
+            title: session.title.clone(),
+            fd_work_dir: session.work_dir.clone(),
+            fd_base_branch: git_ctx.base_branch.clone(),
+            fd_work_branch: session.fd_work_branch.clone(),
+            fd_base_commit: session.base_commit.clone(),
+            fd_git_url: git_ctx.git_url.clone(),
+            fd_git_token: git_ctx.git_token.clone(),
+            fd_git_kind: git_ctx.git_kind.clone(),
+            fd_merge_strategy: git_ctx.merge_strategy.clone(),
+            fd_force_cleanup: false,
+            fd_repo_key: String::new(),
+        };
+        let now = unix_seconds();
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &node).await?;
+        enqueue_command(
+            &mut tx,
+            &node,
+            COMMAND_GIT_SYNC,
+            &serde_json::to_string(&payload).map_err(crate::api::internal_error)?,
+            self.cipher.as_ref(),
+        )
+        .await?;
+        sqlx::query("UPDATE chat_sessions SET updated_at = ?1 WHERE id = ?2")
+            .bind(now)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        crate::events::fetch_session(&self.pool, session_id).await
+    }
+
     pub async fn resume_session(
         &self,
         request: SessionResumeRequest,
@@ -731,20 +1020,37 @@ impl RuntimeState {
         let session = find_session_for_resume(&self.pool, &request.session_id).await?;
         let (hub_id, node, payload) = match session {
             Some(session) => {
-                let node = if request.fd_node.trim().is_empty() {
+                // Node stickiness: a session always runs on the node that
+                // created its working directory, whatever the caller asked.
+                let node = if session.fd_node_id.trim().is_empty() {
                     session.node.clone()
                 } else {
-                    request.fd_node.trim().to_string()
+                    session.fd_node_id.clone()
                 };
+                let last_seen: Option<i64> =
+                    sqlx::query_scalar("SELECT last_seen FROM nodes WHERE name = ?1")
+                        .bind(&node)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                match last_seen {
+                    None => {
+                        return Err(AppError::InvalidRequest(format!("节点 {node} 不存在")));
+                    }
+                    Some(seen)
+                        if !super::state::online(seen as u64, unix_seconds() as u64) =>
+                    {
+                        return Err(AppError::InvalidRequest(format!(
+                            "节点 {node} 当前离线，工作目录 {} 在其本地，无法继续执行；请换节点新建会话",
+                            session.work_dir
+                        )));
+                    }
+                    Some(_) => {}
+                }
                 let provider = list_provider_records(&self.pool)
                     .await?
                     .into_iter()
                     .find(|provider| provider.name == session.model_provider);
-                let agent = if request.fd_agent.trim().is_empty() {
-                    session.agent.clone()
-                } else {
-                    request.fd_agent.trim().to_string()
-                };
+                let agent = session.agent.clone();
                 let git_ctx = self.git_context(&session.project_id, &session.id).await?;
                 let payload = self
                     .start_session_payload(
@@ -777,10 +1083,11 @@ impl RuntimeState {
         let node = node.clone();
         let mut tx = self.pool.begin().await?;
         Self::require_node(&mut tx, &node).await?;
-        sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3")
+        sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2, fd_node_id = COALESCE(NULLIF(fd_node_id, ''), ?4) WHERE id = ?3")
             .bind(TASK_RUNNING)
             .bind(unix_seconds())
             .bind(&hub_id)
+            .bind(&node)
             .execute(&mut *tx)
             .await?;
         if !request.fd_message.trim().is_empty() {
@@ -914,6 +1221,15 @@ impl RuntimeState {
             })
             .collect())
     }
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
 }
 
 /// Resumes a conversation by its Hub id or the agent session id recorded on

@@ -269,6 +269,20 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       store.events[parts[2]] = [...(store.events[parts[2]] ?? []), { id: 100, session_id: parts[2], kind: 'warn', body: s.bypass ? '已开启 bypass：权限自动放行' : '已关闭 bypass：恢复需要批准', tool_name: '', tool_detail: '', diff: '', created_at: 1700000002 }]
       return json({ ok: true })
     }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'handoff' && method === 'POST') {
+      const old = store.sessions.find((row) => row.id === parts[2])
+      if (!old) return json({ error: '会话不存在' }, 400)
+      const created = sessionFixture({ id: `h${store.sessions.length + 1}`, title: `${old.title} · 续自 #${old.id.slice(0, 8)}`, message: String(body.message ?? ''), project_id: String(body.project_id ?? ''), node: String(body.node ?? ''), fd_node_id: String(body.node ?? '') })
+      store.sessions = [created, ...store.sessions]
+      old.fd_transfer_to = created.id
+      const event = { id: 300, session_id: created.id, kind: 'user', body: created.message, tool_name: '', tool_detail: '', diff: '', created_at: 1700000300 }
+      store.events[created.id] = [event]
+      return json({ session: created, event })
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'sync-branch' && method === 'POST') {
+      const found = store.sessions.find((row) => row.id === parts[2])
+      return found ? json(found) : json({ error: '会话不存在' }, 400)
+    }
     if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'steps' && method === 'GET') {
       return json(store.steps[parts[2]] ?? [])
     }

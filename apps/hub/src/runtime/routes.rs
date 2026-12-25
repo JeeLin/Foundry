@@ -256,6 +256,21 @@ pub async fn session_events(
     Ok(Json(state.session_events(&id).await?))
 }
 
+pub async fn handoff_session(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<HandoffRequest>,
+) -> Result<Json<CreatedSession>, AppError> {
+    Ok(Json(state.handoff_session(&id, request).await?))
+}
+
+pub async fn sync_session_branch(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<crate::events::ChatSession>, AppError> {
+    Ok(Json(state.sync_session_branch(&id).await?))
+}
+
 pub async fn session_steps(
     State(state): State<RuntimeState>,
     axum::extract::Path(id): axum::extract::Path<String>,

@@ -32,6 +32,7 @@ pub fn signing_payload(method: &str, target: &str, body: &[u8]) -> Vec<u8> {
 pub const COMMAND_START_SESSION: &str = "启动会话";
 pub const COMMAND_RESUME_SESSION: &str = "恢复会话";
 pub const COMMAND_PERMISSION_DECISION: &str = "permission_decision";
+pub const COMMAND_GIT_SYNC: &str = "git_sync";
 
 pub const DECISION_APPROVE_ONCE: &str = "approve_once";
 pub const DECISION_ALLOW_SESSION: &str = "allow_session";
@@ -144,6 +145,35 @@ pub struct SessionCommand {
     pub fd_project_slug: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fd_work_branch: String,
+}
+
+/// Payload for node-side Git operations (sync, and later merge/push/cleanup).
+/// Every Foundry-added field keeps the `fd_` prefix.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GitCommandPayload {
+    pub session_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub fd_work_dir: String,
+    #[serde(default)]
+    pub fd_base_branch: String,
+    #[serde(default)]
+    pub fd_work_branch: String,
+    #[serde(default)]
+    pub fd_base_commit: String,
+    #[serde(default)]
+    pub fd_git_url: String,
+    #[serde(default)]
+    pub fd_git_token: String,
+    #[serde(default)]
+    pub fd_git_kind: String,
+    #[serde(default)]
+    pub fd_merge_strategy: String,
+    #[serde(default)]
+    pub fd_force_cleanup: bool,
+    #[serde(default)]
+    pub fd_repo_key: String,
 }
 
 /// One MCP server passed to the ACP agent through `session/new`. The Hub

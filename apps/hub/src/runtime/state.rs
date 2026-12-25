@@ -11,7 +11,7 @@ use crate::status::{
 use acp::AgentProbe;
 pub use protocol::{
     CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse, JoinRequest,
-    NodeCommand, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
+    NodeCommand, COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
@@ -158,6 +158,19 @@ pub struct SessionResumeRequest {
     pub fd_agent: String,
     #[serde(default)]
     pub fd_message: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HandoffRequest {
+    /// Empty means the new session has no project.
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub node: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -761,6 +774,39 @@ impl RuntimeState {
                 None,
             )
             .await?;
+        } else if kind == protocol::COMMAND_GIT_SYNC {
+            let hub_id = text("session_id");
+            if !hub_id.is_empty() {
+                if result.ok {
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "tool",
+                        &result.detail,
+                        "fd.git",
+                        "",
+                    )
+                    .await?;
+                } else {
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "error",
+                        &result.detail,
+                        "fd.git",
+                        "",
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                    )
+                    .bind(TASK_FAILED)
+                    .bind(unix_seconds())
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                }
+            }
         } else if !result.ok {
             let hub_id = text("session_id");
             if !hub_id.is_empty() {
@@ -2847,6 +2893,355 @@ mod coverage_edges {
             .unwrap();
         assert_eq!(evented.work_dir, "/work/worktrees/docs/y");
         assert_eq!(evented.base_commit, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    }
+
+
+    async fn git_test_state() -> (RuntimeState, crate::crypto::CredentialCipher) {
+        let state = joined_with_environment().await;
+        let cipher = crate::crypto::CredentialCipher::new(&[11u8; 32]).unwrap();
+        let state = state.with_cipher(cipher.clone());
+        ready_opencode(&state).await;
+        set_default_environment(&state, "准入环境").await;
+        let sealed = cipher.encrypt("git-secret").unwrap();
+        sqlx::query(
+            "INSERT INTO git_platforms (id, name, kind, base_url, credential_enc, credential_hint, clone_protocol, created_at, updated_at) VALUES ('gh', 'GitHub', 'github', 'https://github.com', ?1, 'ghp_…', 'https', 1, 1)",
+        )
+        .bind(&sealed)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        for (id, name, repo) in [("docs", "Docs", "acme/docs"), ("other", "Other", "acme/other")] {
+            sqlx::query(
+                "INSERT INTO projects (id, name, environments, git_platform_id, git_repo, base_branch, defaults, merge_strategy, created_at, updated_at) VALUES (?1, ?2, '[\"准入环境\"]', 'gh', ?3, 'main', '{}', 'pr_manual', 1, 1)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(repo)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        (state, cipher)
+    }
+
+    #[tokio::test]
+    async fn resume_sticks_to_original_node_and_rejects_offline_nodes() {
+        let (state, _cipher) = git_test_state().await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "开始".to_string(),
+                project_id: "docs".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let hub_id = created.session.id.clone();
+        state
+            .resume_session(SessionResumeRequest {
+                session_id: hub_id.clone(),
+                fd_node: "other-node".to_string(),
+                fd_agent: "not-an-agent".to_string(),
+                fd_message: "继续".to_string(),
+            })
+            .await
+            .unwrap();
+        let (node, kind): (String, String) = sqlx::query_as(
+            "SELECT node_name, kind FROM node_commands ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(node, "devbox");
+        assert_eq!(kind, COMMAND_RESUME_SESSION);
+
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id = ?1")
+            .bind(&hub_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let commands_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_commands")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE nodes SET last_seen = 1 WHERE name = 'devbox'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state
+            .resume_session(SessionResumeRequest {
+                session_id: hub_id.clone(),
+                fd_node: "devbox".to_string(),
+                fd_agent: String::new(),
+                fd_message: "离线继续".to_string(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("devbox"));
+        assert!(error.contains("换节点新建会话"));
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id = ?1")
+            .bind(&hub_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let commands_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_commands")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(commands_before, commands_after);
+    }
+
+    #[tokio::test]
+    async fn handoff_creates_a_continuation_session_and_marks_the_old_one() {
+        let (state, _cipher) = git_test_state().await;
+        let old = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "旧任务".to_string(),
+                project_id: "docs".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', work_dir = '/work/docs/old', fd_work_branch = 'fd/docs/old', base_commit = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE id = ?1")
+            .bind(&old.session.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_events (session_id, kind, body, created_at) VALUES (?1, 'user', '原问题', 1), (?1, 'agent', '原回答', 2)")
+            .bind(&old.session.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let created = state
+            .handoff_session(
+                &old.session.id,
+                HandoffRequest {
+                    project_id: "other".to_string(),
+                    node: "devbox".to_string(),
+                    environment: "准入环境".to_string(),
+                    message: "接着做".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.session.project_id, "other");
+        assert_eq!(created.session.fd_node_id, "devbox");
+        assert_eq!(created.session.status, "在跑");
+        assert!(created.session.title.contains("续自 #"));
+        assert!(created.session.message.contains("原工作目录"));
+        assert!(created.session.message.contains("原问题"));
+        assert!(created.session.message.contains("接着做"));
+        assert!(created.session.fd_work_branch.starts_with("fd/other/"));
+        assert_eq!(created.event.kind, "user");
+        let command: (String, String) = sqlx::query_as(
+            "SELECT node_name, kind FROM node_commands ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(command, ("devbox".to_string(), COMMAND_START_SESSION.to_string()));
+        let old_after = crate::events::fetch_session(&state.pool, &old.session.id)
+            .await
+            .unwrap();
+        assert_eq!(old_after.fd_transfer_to, created.session.id);
+        assert_eq!(old_after.status, "待验收");
+        let old_events = state.session_events(&old.session.id).await.unwrap();
+        assert!(old_events.iter().any(|e| e.tool_name == "fd.handoff"));
+
+        // No-op handoff and invalid target combinations are rejected.
+        let same = state
+            .handoff_session(
+                &created.session.id,
+                HandoffRequest {
+                    project_id: "other".to_string(),
+                    node: "devbox".to_string(),
+                    environment: "准入环境".to_string(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(same.contains("无需新建交接会话"));
+        sqlx::query("CREATE TABLE IF NOT EXISTS dummy_noop (x INTEGER)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let bad_env = state
+            .handoff_session(
+                &old.session.id,
+                HandoffRequest {
+                    project_id: "other".to_string(),
+                    node: "devbox".to_string(),
+                    environment: "别处".to_string(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(bad_env.contains("环境列表"));
+        sqlx::query("UPDATE projects SET archived = 1 WHERE id = 'other'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let archived = state
+            .handoff_session(
+                &old.session.id,
+                HandoffRequest {
+                    project_id: "other".to_string(),
+                    node: "devbox".to_string(),
+                    environment: "准入环境".to_string(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(archived.contains("已归档"));
+    }
+
+    #[tokio::test]
+    async fn sync_branch_enqueues_encrypted_git_command_and_records_result() {
+        let (state, cipher) = git_test_state().await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "开始".to_string(),
+                project_id: "docs".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let hub_id = created.session.id.clone();
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', work_dir = '/work/docs/x', fd_work_branch = 'fd/docs/x' WHERE id = ?1")
+            .bind(&hub_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let first_id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: first_id,
+                        ok: true,
+                        detail: "started".to_string(),
+                        fd_agent_session_id: Some("agent-1".to_string()),
+                        fd_work_dir: None,
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let synced = state.sync_session_branch(&hub_id).await.unwrap();
+        assert_eq!(synced.status, "待验收");
+        let (kind, stored): (String, String) = sqlx::query_as(
+            "SELECT kind, payload FROM node_commands ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(kind, COMMAND_GIT_SYNC);
+        assert!(!stored.contains("git-secret"));
+        let decoded = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(payload["fd_git_token"], "git-secret");
+        assert_eq!(payload["fd_work_dir"], "/work/docs/x");
+
+        let sync_id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: sync_id,
+                        ok: true,
+                        detail: "已同步主分支 origin/main：aaaa -> bbbb".to_string(),
+                        fd_agent_session_id: None,
+                        fd_work_dir: None,
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let events = state.session_events(&hub_id).await.unwrap();
+        assert!(events.iter().any(|e| e.tool_name == "fd.git" && e.kind == "tool"));
+        assert_eq!(
+            crate::events::fetch_session(&state.pool, &hub_id)
+                .await
+                .unwrap()
+                .status,
+            "待验收"
+        );
+
+        // A failed sync marks the session failed and writes an error event.
+        state.sync_session_branch(&hub_id).await.unwrap();
+        let fail_id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: fail_id,
+                        ok: false,
+                        detail: "rebase failed".to_string(),
+                        fd_agent_session_id: None,
+                        fd_work_dir: None,
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::events::fetch_session(&state.pool, &hub_id)
+                .await
+                .unwrap()
+                .status,
+            "失败"
+        );
+        let events = state.session_events(&hub_id).await.unwrap();
+        assert!(events.iter().any(|e| e.tool_name == "fd.git" && e.kind == "error"));
+
+        // Running sessions and non-git sessions are rejected.
+        let plain = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "闲聊".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(state.sync_session_branch(&plain.session.id).await.is_err());
+        sqlx::query("UPDATE chat_sessions SET status = '在跑' WHERE id = ?1")
+            .bind(&hub_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state.sync_session_branch(&hub_id).await.is_err());
     }
 
 }

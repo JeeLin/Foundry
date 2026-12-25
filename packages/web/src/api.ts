@@ -150,6 +150,7 @@ export type SessionOptions = {
   last_choices: LastSessionChoices
   preview: SessionPlan
 }
+export type HandoffRequest = { project_id: string; node: string; environment: string; message?: string }
 type SessionCreateRequest = {
   title?: string
   node: string
@@ -365,6 +366,14 @@ export function archiveProject(id: string, confirmRunning = false): Promise<Proj
 
 export function restoreProject(id: string): Promise<Project> {
   return jsonBody('POST', `/api/projects/${segment(id)}/restore`, {})
+}
+
+export function handoffSession(id: string, body: HandoffRequest): Promise<{ session: ChatSession; event: SessionEvent }> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/handoff`, body) as Promise<{ session: ChatSession; event: SessionEvent }>
+}
+
+export function syncSessionBranch(id: string): Promise<ChatSession> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/sync-branch`, {}) as Promise<ChatSession>
 }
 
 export function completeSession(id: string): Promise<ChatSession> {

@@ -6,7 +6,7 @@
 //! are redacted from every error message.
 
 use crate::Config;
-use protocol::SessionCommand;
+use protocol::{GitCommandPayload, SessionCommand};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -334,6 +334,102 @@ pub(crate) fn prepare_workspace(
     })
 }
 
+/// Syncs the session worktree with the base branch without ever forcing or
+/// auto-stashing. A dirty worktree is refused; a rebase conflict is aborted
+/// so the user's branch is left exactly where it was.
+pub(crate) fn sync_branch(payload: &GitCommandPayload, git: &dyn GitExec) -> Result<String, String> {
+    let token = payload.fd_git_token.trim();
+    let work_dir = payload.fd_work_dir.trim();
+    if work_dir.is_empty() {
+        return Err("会话没有工作目录，无法同步主分支".to_string());
+    }
+    let dir = PathBuf::from(work_dir);
+    if !dir.is_dir() {
+        return Err(format!("工作目录 {work_dir} 不存在"));
+    }
+    let dir_text = dir.to_string_lossy().into_owned();
+    let status = git_open(
+        git,
+        &["-C".to_string(), dir_text.clone(), "status".to_string(), "--porcelain".to_string()],
+        token,
+    )?;
+    if !status.trim().is_empty() {
+        let preview: Vec<&str> = status.lines().take(10).collect();
+        return Err(format!(
+            "工作区存在未提交改动，请先提交或清理后再同步主分支：\n{}",
+            preview.join("\n")
+        ));
+    }
+    let base_branch = if payload.fd_base_branch.trim().is_empty() {
+        "main".to_string()
+    } else {
+        payload.fd_base_branch.trim().to_string()
+    };
+    let auth = git_auth_args(token);
+    let mut fetch = vec!["-C".to_string(), dir_text.clone()];
+    fetch.extend(auth);
+    fetch.extend([
+        "fetch".to_string(),
+        "origin".to_string(),
+        format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"),
+    ]);
+    git_open(git, &fetch, token)?;
+    let old_head = git_open(
+        git,
+        &["-C".to_string(), dir_text.clone(), "rev-parse".to_string(), "HEAD".to_string()],
+        token,
+    )?;
+    let rebase = git_open(
+        git,
+        &[
+            "-C".to_string(),
+            dir_text.clone(),
+            "-c".to_string(),
+            "rebase.autoStash=false".to_string(),
+            "rebase".to_string(),
+            format!("origin/{base_branch}"),
+        ],
+        token,
+    );
+    if let Err(error) = rebase {
+        let files = git_open(
+            git,
+            &[
+                "-C".to_string(),
+                dir_text.clone(),
+                "diff".to_string(),
+                "--name-only".to_string(),
+                "--diff-filter=U".to_string(),
+            ],
+            token,
+        )
+        .unwrap_or_default();
+        let abort = git_open(
+            git,
+            &["-C".to_string(), dir_text.clone(), "rebase".to_string(), "--abort".to_string()],
+            token,
+        );
+        let abort_note = match abort {
+            Ok(_) => "已中止并恢复原分支".to_string(),
+            Err(abort_error) => format!("中止变基失败：{abort_error}"),
+        };
+        return Err(format!(
+            "同步主分支 rebase 冲突（{abort_note}）：\n冲突文件：{}\n{error}",
+            if files.trim().is_empty() { "（未知）" } else { files.trim() }
+        ));
+    }
+    let new_head = git_open(
+        git,
+        &["-C".to_string(), dir_text, "rev-parse".to_string(), "HEAD".to_string()],
+        token,
+    )?;
+    Ok(format!(
+        "已同步主分支 origin/{base_branch}：{} -> {}",
+        old_head.chars().take(7).collect::<String>(),
+        new_head.chars().take(7).collect::<String>()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,4 +678,200 @@ mod tests {
         let again = prepare_workspace(&first, &cfg, &git).unwrap();
         assert_eq!(again.cwd, one.cwd);
     }
+
+    struct SyncFake {
+        calls: Mutex<Vec<Vec<String>>>,
+        status: String,
+        conflict: bool,
+    }
+
+    impl GitExec for SyncFake {
+        fn run(&self, args: &[String], _envs: &[(String, String)]) -> Result<String, String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            if args.iter().any(|arg| arg == "status") {
+                return Ok(self.status.clone());
+            }
+            if args.iter().any(|arg| arg == "--diff-filter=U") {
+                return Ok("src/main.rs".to_string());
+            }
+            if args.iter().any(|arg| arg == "rebase") && args.iter().any(|arg| arg == "--abort") {
+                return Ok(String::new());
+            }
+            if args.iter().any(|arg| arg == "rebase") {
+                if self.conflict {
+                    return Err("CONFLICT (content): Merge conflict in src/main.rs".to_string());
+                }
+                return Ok(String::new());
+            }
+            if args.iter().any(|arg| arg == "rev-parse") {
+                let is_new = self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call.iter().any(|arg| arg == "rev-parse"))
+                    .count()
+                    > 1;
+                return Ok(if is_new {
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()
+                } else {
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()
+                });
+            }
+            Ok(String::new())
+        }
+    }
+
+    fn sync_payload() -> GitCommandPayload {
+        GitCommandPayload {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+            fd_work_dir: "/tmp/whatever".to_string(),
+            fd_base_branch: "main".to_string(),
+            fd_work_branch: "fd/proj/abcd".to_string(),
+            fd_base_commit: String::new(),
+            fd_git_url: "https://example.invalid/a/b.git".to_string(),
+            fd_git_token: "tok".to_string(),
+            fd_git_kind: "github".to_string(),
+            fd_merge_strategy: String::new(),
+            fd_force_cleanup: false,
+            fd_repo_key: String::new(),
+        }
+    }
+
+    #[test]
+    fn sync_branch_refuses_a_dirty_worktree_before_any_fetch() {
+        let root = temp_root("sync-dirty");
+        let git = SyncFake {
+            calls: Mutex::new(Vec::new()),
+            status: " M src/main.rs".to_string(),
+            conflict: false,
+        };
+        let mut payload = sync_payload();
+        payload.fd_work_dir = root.to_string_lossy().into_owned();
+        let error = sync_branch(&payload, &git).unwrap_err();
+        assert!(error.contains("未提交改动"));
+        assert!(error.contains("src/main.rs"));
+        let calls = git.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].iter().any(|arg| arg == "status"));
+    }
+
+    #[test]
+    fn sync_branch_fetches_then_rebases() {
+        let root = temp_root("sync-ok");
+        let git = SyncFake {
+            calls: Mutex::new(Vec::new()),
+            status: String::new(),
+            conflict: false,
+        };
+        let mut payload = sync_payload();
+        payload.fd_work_dir = root.to_string_lossy().into_owned();
+        let detail = sync_branch(&payload, &git).unwrap();
+        assert!(detail.contains("origin/main"));
+        assert!(detail.contains("aaaaaaa"));
+        assert!(detail.contains("bbbbbbb"));
+        let calls = git.calls.lock().unwrap();
+        let fetch = calls.iter().position(|args| args.iter().any(|a| a == "fetch")).unwrap();
+        let rebase = calls.iter().position(|args| args.iter().any(|a| a == "rebase")).unwrap();
+        assert!(fetch < rebase);
+        let fetch_args = &calls[fetch];
+        assert!(fetch_args.iter().any(|a| a.contains("Authorization: Bearer tok")));
+        assert!(fetch_args
+            .iter()
+            .any(|a| a == "+refs/heads/main:refs/remotes/origin/main"));
+    }
+
+    #[test]
+    fn sync_branch_aborts_rebase_on_conflict() {
+        let root = temp_root("sync-conflict");
+        let git = SyncFake {
+            calls: Mutex::new(Vec::new()),
+            status: String::new(),
+            conflict: true,
+        };
+        let mut payload = sync_payload();
+        payload.fd_work_dir = root.to_string_lossy().into_owned();
+        let error = sync_branch(&payload, &git).unwrap_err();
+        assert!(error.contains("冲突"));
+        assert!(error.contains("src/main.rs"));
+        let calls = git.calls.lock().unwrap();
+        assert!(calls.iter().any(|args| {
+            args.iter().any(|a| a == "rebase") && args.iter().any(|a| a == "--abort")
+        }));
+    }
+
+
+    #[test]
+    fn real_git_sync_rebases_clean_worktree_and_aborts_conflict() {
+        let root = temp_root("realsync");
+        let origin = root.join("origin.git");
+        let seed = root.join("seed");
+        let run = |args: &[&str], cwd: &Path| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        std::fs::create_dir_all(&seed).unwrap();
+        run(&["init", "--bare", origin.to_str().unwrap()], &root);
+        run(&["init", "-b", "main"], &seed);
+        run(&["config", "user.email", "test@example.invalid"], &seed);
+        run(&["config", "user.name", "Test"], &seed);
+        std::fs::write(seed.join("a.txt"), "one\n").unwrap();
+        run(&["add", "."], &seed);
+        run(&["commit", "-m", "one"], &seed);
+        run(&["remote", "add", "origin", origin.to_str().unwrap()], &seed);
+        run(&["push", "origin", "main"], &seed);
+
+        let cfg = Config {
+            work_dir: root.join("work"),
+            base: root.clone(),
+            ..config(&root)
+        };
+        let git = ProcessGitExec;
+        let mut request = git_request("syncsess1");
+        request.fd_git_url = origin.to_string_lossy().into_owned();
+        request.fd_git_token = String::new();
+        let prepared = prepare_workspace(&request, &cfg, &git).unwrap();
+
+        // origin advances; a clean worktree fast-forwards onto the new base.
+        std::fs::write(seed.join("a.txt"), "two\n").unwrap();
+        run(&["add", "."], &seed);
+        run(&["commit", "-m", "two"], &seed);
+        run(&["push", "origin", "main"], &seed);
+        let remote_head = run(&["rev-parse", "HEAD"], &seed);
+        let mut payload = sync_payload();
+        payload.fd_work_dir = prepared.cwd.to_string_lossy().into_owned();
+        payload.fd_git_token = String::new();
+        let detail = sync_branch(&payload, &git).unwrap();
+        assert!(detail.contains("已同步主分支"));
+        assert_eq!(run(&["rev-parse", "HEAD"], &prepared.cwd), remote_head);
+
+        // Conflicting local commit: rebase aborts and HEAD stays put.
+        std::fs::write(prepared.cwd.join("a.txt"), "local\n").unwrap();
+        run(&["config", "user.email", "test@example.invalid"], &prepared.cwd);
+        run(&["config", "user.name", "Test"], &prepared.cwd);
+        run(&["add", "."], &prepared.cwd);
+        run(&["commit", "-m", "local"], &prepared.cwd);
+        let local_head = run(&["rev-parse", "HEAD"], &prepared.cwd);
+        std::fs::write(seed.join("a.txt"), "remote\n").unwrap();
+        run(&["add", "."], &seed);
+        run(&["commit", "-m", "remote"], &seed);
+        run(&["push", "origin", "main"], &seed);
+        let error = sync_branch(&payload, &git).unwrap_err();
+        assert!(error.contains("冲突"));
+        assert!(error.contains("a.txt"));
+        assert_eq!(run(&["rev-parse", "HEAD"], &prepared.cwd), local_head);
+        assert!(run(&["status", "--porcelain"], &prepared.cwd).is_empty());
+    }
+
 }
