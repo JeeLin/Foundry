@@ -4,16 +4,18 @@
 
 ## 开发基线
 
-- 当前 `main` 已从零实现 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`），旧定位的项目 / 看板 / 任务抽屉 / 工作区多 pane / 环境配置同步已下线。
+- 当前 `main` 已实现对话优先的 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`）：新对话、会话事件流、权限经 Hub 应答与 bypass、模型提供商 / 技能 / 偏好、环境作用域与资源工作台、Registry 在线缓存均已落地。
+- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前里程碑为 `v0.1.9`（2026-12-25 按 §32 重新规划）。
+- 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-v2/index.html`，操作路径真相源是 `docs/design-prototype-v2/README.md`；旧原型 `docs/design-prototype-final/` 已删除。v2 原型先按 `docs/CONFIRMATIONS.md` §32 补齐项目 / Git 平台 / 导航改造，再作为后续 UI 子任务的比对基准。
+- 2026-12-24 §31 确认对话优先入口与环境 / 节点作用域；**2026-12-25 §32 重新拍板「项目回归、标签退役」**：项目按 `project_id` 归属会话（0 或 1 个），绑定多环境候选（至少 1 个）、可选 Git 平台仓库与合入方式、默认做法；只归档 / 恢复不删除；「任务」即项目会话，不恢复 `project_tasks` 表与静态任务抽屉；新增全局「Git 平台」对象；工作目录固定于 node `${FDNODE_WORK_DIR}` 并按需使用 `git worktree`；Foundry 托管会话的步骤状态以 Hub DB（ACP `plan` 上报）为唯一真相源，不读不写仓库 `.mdflow/` 文件。
+- **代码与 SQL 均不兼容旧版（未发布阶段，用户 2026-12-24 与 2026-12-25 两次裁定）**：schema 直接重写初始建表脚本，不保留迁移链 / `ALTER` 回填 / 兼容视图 / 双写；旧 `tags` 表、标签 API、标签前端视图与测试直接删除，不留弃用层或兼容开关。
 - 旧 `develop` / `agent/*` 仅作参考，不继承旧实现、旧文档和旧目录结构。
-- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前里程碑为 `v0.1.9`。
 - 一次只规划一个里程碑；方案审核需要用户确认。
 - Rust 与前端行覆盖率门槛均为 100%。
 - Rust 门禁必须走 `mise exec -- <command>` 或 `mise run <task>`。
-- 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-v2/index.html`，操作路径真相源是 `docs/design-prototype-v2/README.md`；旧原型 `docs/design-prototype-final/` 已删除，只作历史。
-- 2026-12-24：产品重新定位已确认（`docs/PRODUCT.md`、`docs/CONFIRMATIONS.md` §31）。v0.1.9 里程碑文档已创建（`.mdflow/milestones/v0.1.9-chat-first-repositioning.md`）；其旧条目（基于旧定位的会话对话通道与 Registry 在线拉取）已由下方按新定位重写的 v0.1.9 取代，缺陷池 2 个 bug 保留到新条目的步骤1 搬入 `## Bugs` 表。
-- 2026-12-24 用户裁定：**SQLite schema 不要求兼容旧库**（尚未发布版本）。schema 可直接按新定位重建；现有 `legacy_upgrade_*` 迁移代码可删除或简化，不为旧列保留兼容路径。
-- 2026-12-24 用户裁定：**代码也不兼容旧逻辑**。旧定位的模块、API、前端视图、测试直接删除，不保留弃用层 / 双轨 / 兼容开关；新实现按新定位重写。
+
+
+
 
 ## 里程碑划分
 
@@ -193,30 +195,32 @@
   - v0.1.7 已有后端能力在前端有可见入口与反馈，真实 API 成功 / 失败路径可验证。
   - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%。
 
-### v0.1.9 新定位：对话入口、标签与环境作用域 🔄 当前
-- **核心功能**：按重新定位（`docs/PRODUCT.md`、`docs/design-prototype-v2/`）把产品改成对话优先：进入就是「新对话」，开始会话有 Agent / 模型 / 标签 / 节点四个选择与提交预览，标签决定环境落点；会话详情展示单列事件流、步骤清单和权限卡片（含 bypass）；全局对象（标签、模型提供商、技能、用户偏好）与环境作用域（节点、资源 / MCP、批准规则、默认环境）按新作用域落库和呈现；删除项目 / 看板 / 任务抽屉 / 工作区多 pane / 环境配置同步。
-- **承接阶段**：`docs/PRODUCT.md` §0-§10（对话入口、会话、标签、全局对象、环境、节点）；旧定位的里程碑产物按 §1「删除或降级」逐项下线。
+### v0.1.9 对话入口、项目回归与 Git 工作区 🔄 当前
+- **核心功能**：在已实现的对话优先底座上按 `docs/CONFIRMATIONS.md` §32 完成「项目回归、标签退役」：项目绑定会话（`project_id`）与多环境候选、Git 仓库与合入方式、默认做法；全局新增 Git 平台对象；会话统一 5 态并落进左栏、收件箱与项目看板；node 提供固定工作目录与独立 `git worktree`（锁定 `base_commit`、节点粘性、合入后干净自动清理）；步骤进度改为 ACP `plan` 通知上报并持久化到 Hub DB。代码与 SQL 不兼容旧版，直接重建 schema、彻底删除标签实现，不保留任何兼容层。
+- **承接阶段**：`docs/CONFIRMATIONS.md` §32（全部 A–G 已确认项）；`docs/PRODUCT.md` §0–§12（v0.1.9 功能状态已标 `[已规划]`）。
 - **子任务预估**：8 个
-  1. 数据层与 schema 重建：按新定位直接重建建表脚本（用户裁定不兼容旧库，删除 / 简化 `legacy_upgrade_*` 迁移代码）；新增标签（全局唯一，含环境集合、可选节点条件、可选默认做法）、模型提供商（含 Hub 加密保存的凭据引用）、技能、用户偏好、批准规则、默认环境设置；会话增加环境、agent、模型、标签、节点、bypass 字段；移除 `projects` / `project_tasks` 路由与表。
-  2. 开始会话的四个选择与提交预览：`POST /api/sessions` 接受 Agent、提供商·模型、标签、节点（默认自动）与用户说的话；按标签环境 / 节点条件筛选，交集为空或在指定节点不在会话环境 / 缺能力时提交前拒绝并说明原因；无标签落到默认环境；记住上次选择。
-  3. 会话对话通道：`crates/acp` 增加 `session/prompt` 请求与流式回复投影（字段名照抄 ACP，自增字段带 `fd_` 前缀），node 侧接入；Hub 保存并投影 `user` / `agent` / `tool` / `warn` / `error` 事件流，不读 agent 私有数据库。
-  4. 会话详情前端：新对话页、会话详情（头部元信息、步骤清单、事件流、权限确认卡片、bypass 开关与自动放行记录、输入区）；左侧改为新对话 / 收件箱 / 会话列表 / 对象入口 / 设置；窄屏规则按 v2 原型。
-  5. 权限经 Hub 应答与 bypass：Hub 收到 node 权限请求时写确认卡片事件，用户批准 / 本会话都允许此类 / 拒绝后回给 node；bypass 打开后自动回复允许并记「自动放行」与审计；node 侧硬边界仍生效。
-  6. 全局对象页面：标签、模型提供商（Hub 加密存凭据）、技能、用户偏好、设置（默认环境、会话默认、登录与节点入口）；凭据不出现在日志、通知、审计或刷新后的页面明文里。
-  7. 环境与节点作用域：环境页改为节点归属 + 资源 / MCP + 批准规则 + 准入令牌（删除配置同步 / 复制 / 配置清单）；节点页展示单环境、状态、能跑、标签、当前执行；资源 / MCP 页与资源工作台（直接打开、不需会话）按 v2 原型；provider / skill 在会话开始时随节点下发。
-  8. 下线旧定位前后端与收尾：直接删除旧定位的后端模块、API、前端视图（项目页、看板、任务抽屉、工作区多 pane / 分栏 / 网格、环境配置同步 UI）及对应测试，不保留弃用层 / 兼容开关；旧原型引用改为 v2；补用户可见行为测试与旧库不兼容下的首启测试，100% 行覆盖率，逐项 `mise run ci` 记录。
-- **依赖**：v0.1.8 前端与原型对齐（已完成的节点接入、ACP 会话创建 / 恢复、环境资源与身份能力沿用）。
+  1. Schema 与标签彻底下线（不兼容旧库）：重写 `apps/hub/migrations/` 为单一直接建库 schema（或清理后单一版本），删除 `tags` 表与 `chat_sessions.tag` 列；新建 `projects`（`id`、`name`、`environments` JSON 至少 1 个、`git_platform_id`、`git_repo`、`base_branch`、`defaults`、`merge_strategy`、`archived`）、`git_platforms`（`id`、`name`、`kind`、`base_url`、`credential_enc`、`credential_hint`、`clone_protocol`）、`session_steps`（`(session_id, seq)`、`title`、`status`、`started_at`、`finished_at`、`attempt`、`fd_detail`）；`chat_sessions` 增加 `project_id`、`fd_flow`、`fd_step_current`、`fd_step_done`、`fd_step_total`、`base_commit`、`fd_work_branch`、`fd_node_id` 并迁移旧 `tag` 字段相关全部代码；彻底删除标签 CRUD API、路由、`TagsView.vue` 与标签测试，会话绑定改用 `project_id`。
+  2. 全局 Git 平台对象与加密凭据：新增 `git_platforms` 后端 store 与 CRUD API（`kind` 支持 `github` / `gitlab`、`base_url` 支持自建实例、`clone_protocol` 为 `https`/`ssh`），Token 用现有 `CredentialCipher` 加密入库、接口只回掩码 hint；实现 GitHub / GitLab REST 封装（创建 PR/MR、查询 PR/MR 合并状态、合并 PR/MR），错误可读且不泄漏 Token；补齐设置 / 对象作用域文档与测试（断言 Token 不出现在响应明文、日志、通知、审计）。
+  3. 项目模型、CRUD、归档 / 恢复与 5 态会话状态机：实现 `projects` store 与 API（名称全局唯一、`environments` 非空校验、可选 Git 平台/仓库、`merge_strategy` 枚举 `pr_manual`/`pr_auto`/`local_merge`、只允许归档 / 恢复不提供 DELETE 物理删除接口）；会话改为通过 `project_id` 关联项目（创建后不变）；实现统一 5 态（`在跑` / `等你决定` / `待验收` / `已完成` / `失败`：turn 正常结束且无未答权限请求进入 `待验收`，合入成功或手动标记进入 `已完成`，继续 prompt 回到 `在跑`）与手动标记完成接口；归档项目（确认时返回在跑计数）在会话列表 / 收件箱查询中隐藏其名下会话但不中断执行，恢复归档一并恢复；环境 rename/delete 对 `projects.environments` 与 `project_id` 的引用处理同步更新。
+  4. ACP `plan` 步骤上报与 Hub DB 投影：在 `crates/acp` 与 `crates/protocol` 照抄 ACP `plan` 条目字段与 `pending` / `in_progress` / `completed` 枚举投影（自加字段带 `fd_` 前缀），node 收到 `session/update` `plan` 时通过 node → Hub 签名接口上报；Hub 写入 `session_steps`（首次进入 `in_progress` 记 `started_at`，进入 `completed` 记 `finished_at`，重跑递增 `attempt` 并保留历史），更新会话 `fd_flow` / `fd_step_current` / `fd_step_done` / `fd_step_total`，并在事件流写一条 `tool_name = "fd.step"` 的 `tool` 事件；不支持 `plan` 的会话 `session_steps` 为空、不伪造步骤；Foundry 不读取也不写入仓库 `.mdflow/` 文件。
+  5. node 固定工作目录、Git bare 缓存与 worktree 管理：node 在 `${FDNODE_WORK_DIR}` 下按会话固定分配目录——无项目 `default/<session_id>/`、绑仓库项目 `worktrees/<project_id>/<session_id>/`（分支 `fd/<project_slug>/<short_session_id>`）、纯目录项目 `projects/<project_id>/<session_id>/`；Git 项目在 `${FDNODE_WORK_DIR}/repos/<repo_key>.git` 维护 bare 缓存，首次创建前 `git fetch` 解析 `origin/<base_branch>` 的 commit 作为 `base_commit` 回传 Hub 落库，执行 `git worktree add -b` 创建目录；HTTPS Token 通过已加密 `SessionCommand` payload 下发，node 用 `git -c http.extraHeader=...` 临时传递（不写 `.git/config`、不改 remote URL、不进 agent 环境变量）；`ssh` 使用节点本机 SSH；追问与 resume 始终复用落库 `work_dir` 与 `fd_node_id`，绝不 reset 本地未提交改动。
+  6. 节点粘性、换项目 / 换节点交接、Git 同步与三种合入及自动清理：resume / 追问固定路由到会话 `fd_node_id` 节点（不再按环境挑其他在线节点），节点离线时返回明确可读错误；实现「换项目 / 换节点新建会话」（新会话带 `project_id`、摘要 + 最近几轮上下文、标「续自 #N」，旧会话标「已转交」）；实现「同步主分支」（仅工作区干净且非运行态时 `fetch` + `rebase origin/<base_branch>`，冲突或脏目录明确报错并写事件流）；实现三种 `merge_strategy`（`pr_manual` push 分支 + Hub 建 PR/MR 并轮询确认合并、`pr_auto` 建后立即合并且失败置 `失败`、`local_merge` node 同步后本地 merge + push 且冲突/非快进拒绝报错绝不 `--force`）；合并确认后下发清理命令，仅当 worktree 干净且无未推送 commit 时 `git worktree remove` + 删临时分支并置 `已完成`，有残留改动则返回残留状态供二次确认清理。
+  7. v2 原型更新与前端导航 / 页面改造（1440×900 与 390×844）：先更新 `docs/design-prototype-v2/`（`index.html`、`README.md`、截图）加入新左栏、顶栏 Git 平台、项目看板与 Git 平台页面、新对话项目选择器与移除标签页并核对 `show()` / hash 切换可见性；生产前端对齐：顶栏改为环境/节点/资源·MCP/模型提供商/技能/Git 平台 + 搜索/审计/设置，左栏改为顶部「新对话 / 收件箱（带角标）」+ 项目分组（进全部项目页、＋新建、未归档列表与 `⋯` 打开/编辑/归档）+ 会话分组（项目筛选下拉、项目名灰字标注）+ 默认收起的资源分组（窄屏为 `☰` 点击抽屉，无底部导航）；实现 `ProjectsView`（列表 + 归档显示/恢复 + 详情头部 + 5 态统计卡与 5 列看板，窄屏按状态单列）、项目编辑表单（多环境至少 1 个、Git 平台/仓库/分支、默认做法、合入方式）、`GitPlatformsView`（凭据只写掩码回显）、全部项目与收件箱按项目筛选（收件箱含 `等你决定` / `待验收` / `失败`）；`ChatView` 标签选择器改「项目」首项「无项目」并记住上次选择，多环境项目提供环境下拉，预览行含项目/仓库/分支；`ConversationView` 头部显示项目 chip（点击回项目看板）、分支 chip（悬停显示 `base_commit` 与工作目录）、合入方式选择与「合入」「同步主分支」「标记完成」按钮、节点离线提示条与「换节点 / 换项目新建会话」入口；⌘K 命令面板、快捷键与搜索文案去掉标签换成项目。
+  8. 全量回归、文档同步与质量门禁：逐项对照 `docs/design-prototype-v2/index.html` / `README.md` 核对 1440×900 与 390×844（无横向溢出、抽屉点击开关、目标元素真实可见），保留少量截图证据；全仓 `grep` 确认无 `tags` 表 / 标签路由 / 标签视图残留，确认无 `project_tasks` 表与对项目仓库 `.mdflow/` 的读取代码；同步更新 `README.md`、`docs/PRODUCT.md`、`docs/DEVELOPMENT.md`、`AGENTS.md`（如有偏差）与 `docs/E2E.md`；测试只断言用户可见行为（无 `wrapper.vm` 白盒断言），Rust 与前端行覆盖率均 100%，逐项记录 `mise run lint` / `fmt` / `test-doc` / `cov-gate` / `check` / `cargo test` / `web-check` / `web-test` / `web-cov` / `web-build`。
+- **依赖**：当前 `main` 上 v0.1.9 前序已完成的对话通道、权限经 Hub 应答与 bypass、模型提供商加密凭据下发、环境 / 资源作用域与 Registry 缓存；v0.1.8 的登录 / 身份 / 节点接入底座。开始步骤 1 前将旧里程碑文档改写为本条对应的里程碑文档并回到步骤 1（流程状态由重写的 `## Flow Status` 表达）。
 - **版本类型**：minor
 - **版本号**：v0.1.9
-- **缺陷池 bug**：2 个（新建 Agent 会话只收名称而不是用户要对 Agent 说的话（🟡）、Registry 元数据始终为空（🟡）——步骤1 创建里程碑文档时原样搬入 `## Bugs` 表，写入行数 == 缺陷池条目数后从 `docs/BUGS.md` 删行）
-- **实施进度**：子任务 1（数据层与 schema 重建）完成 —— 迁移合并为 `apps/hub/migrations/0001_chat_first.sql`（含 `chat_sessions`、`session_events`、`tags`、`providers`、`skills`、`preferences`、`approval_rules`、`settings` 等表，无 `projects` / `project_tasks`）；`db.rs` 只保留全新库建表，旧 `legacy_upgrade_*` 兼容路径已删除；新增 `crypto.rs`（ChaCha20-Poly1305，主密钥存数据目录 `credential-master.key`，0600）与 `objects.rs`（标签 / 提供商 / 技能 / 偏好 / 批准规则 / 设置的 CRUD 与校验，凭据只存密文、读取不回显明文）；`chat_sessions` 与鉴权 `sessions` 分表，避免语义冲突；子任务 2（开始会话的四个选择、提交预览与拒绝规则）完成 —— 新增 `apps/hub/src/preview.rs` 纯函数（落点环境 / 候选节点 / 默认做法 / 可读拒绝原因，支持多标签环境交集），`GET /api/session-options` 返回选项与预览，`POST /api/sessions` 校验并写入初始 `user` 事件，记住上次选择（`settings.session_last_choices`），`start_session` 载荷下发 `fd_message` / `fd_model` / `fd_provider`（仅命令载荷含解密凭据）/ `fd_skills` / `fd_bypass`。 子任务 3（会话对话通道与事件流投影）完成 —— `crates/acp` 新增 `project_update`（`session/update` → `agent` / `tool` 事件，未知更新忽略），node 的 `AcpProcess` 新增 `session_prompt` 流式发送并逐条回调；`start_session` / `resume_session` 在 `fd_message` 非空时发送 `session/prompt` 并把事件经签名 `POST /api/nodes/events` 回报 Hub（出错时先回报已产生事件再令命令失败）；Hub 在启动命令成功时按 `会话 {title} 已启动：{agent_session}` 关联 `agent_session_id`，把事件含 `tool_name` / `tool_detail` 写入 `session_events`（未关联会话返回 400）。 子任务 4（会话详情与左栏前端）完成 —— 外壳改为左栏「新对话 / 收件箱（角标）/ 会话列表（独立滚动）/ 对象入口 / 底部审计与设置」，新增 `ChatView.vue`（四个选择 + 落点预览 + 不可提交原因与禁用发送）、`ConversationView.vue`（头部元信息、步骤清单收起展开、事件流与 tool 卡片展开、权限卡片与 bypass 开关、底部输入与资源 dock）、`InboxView.vue`（等你决定 / 失败 / 已完成分组与全部已读）及标签 / 提供商 / 技能 / 节点 / 环境 / 资源 / 工作台 / 设置 / 会话列表 / 审计页面；删除 `WorkspaceView.vue` / `ProjectsView.vue` / `TaskView.vue` / `NotificationsView.vue` / `RegistryView.vue` 与多 pane `use-panes.ts` / 旧表单 `use-forms.ts`；`/api/sessions/resume` 增加 `fd_message` 以支持会话内追问；快捷键 `g c` / `g i` / `g e` / `g n` / `g t` 与 Ctrl/Cmd+K 命令面板同步到新视图。 子任务 5（权限确认经 Hub 应答、bypass 与审计）完成 —— 新增 `apps/hub/src/permissions.rs`（状态机：待批准 / 已批准 / 本会话允许此类 / 已拒绝 / 自动放行，含会话级规则与 bypass 自动放行，写确认事件与审计）与 `permission_requests` 表；node 在 ACP `session/prompt` 流中应答 agent 的 `session/request_permission`：签名上报 `POST /api/node/permission-request` 后轮询内存决策表（超时或取消回 cancelled / deny），Hub 经心跳下发 `permission_decision` 命令，node 回传命令结果；Web 端 `GET /api/sessions/:id/permission`、`POST .../permission/decision`、`POST .../bypass` 驱动权限卡片与 bypass 开关并刷新事件流。 子任务 6（全局对象页面与设置）完成 —— 标签 / 提供商 / 技能 / 用户偏好 / 设置页面按 v2 原型提供 CRUD（标签唯一名与环境校验、提供商凭据加密存储与脱敏回显、偏好编辑删除、默认环境选择）；删除 node 旧配置同步（`sync_config` / `write_private` / `COMMAND_CONFIG_SYNC`），改为会话启动与恢复时随 `SessionCommand` 下发 `fd_provider` / `fd_model` / `fd_skills`，node 通过 `AcpProcess::start_with_env` 把凭据与模型注入 agent 进程环境、把技能写入会话目录 `skills/`，不落库到 node；测试覆盖凭据不出现在命令详情、审计、通知与刷新后的页面。 子任务 7（环境与节点作用域、资源 / MCP 页与资源工作台）完成 —— 删除旧环境页「全部」标签，环境页顶部按环境切换一次只看一个环境，展示节点（状态 / 可运行 agent / 当前执行）、资源 / MCP、批准规则与准入令牌（初始化 / 复制接入命令 / 撤销），并保留环境创建与删除；节点页改为列表（节点 / 环境 / 状态 / 能跑 / 标签 / 当前执行）+ 接入说明 + 手填 bin，不再承载绑定环境 / 同步配置 / 预置凭据；资源页按环境过滤，每行「打开工作台」与（MCP 资源）「在会话中打开」；新增整页 `WorkbenchView`（返回资源页、资源名 / 环境 / 模式 / 仅你可见、SQL / SSH / S3 mock 面板，不经会话与 agent）；敏感资源授权端点统一为 `POST /api/sessions/:id/resources/:resource_id/grant`（按会话所在环境校验资源归属，删除旧环境级 grant 路由与 `ResourceGrantRequest`）；`RuntimeState::pool()` 放宽为非测试可见；测试覆盖环境归属 / 批准规则 / 令牌、节点投影、资源按环境过滤、工作台三种面板、资源行两个入口与无会话提示。 子任务 8（下线旧定位前后端与收尾）完成 —— 删除旧定位的项目 / 看板 / 任务抽屉 / 工作区多 pane / 环境配置同步模块、路由、视图与测试，不保留弃用层；Registry 改为在线拉取 `registry.json` + 本地缓存（`apps/hub/src/registry.rs` 负责拉取，`crates/acp` 的 `project_distribution` / `parse_registry_document` 负责把 `binary` / `npx` / `uvx` 对象显式投影为字符串），页面「刷新 Registry」与「重新扫描」分离，失败保留旧缓存并报错；新对话页支持用户输入并据此派生标题；旧原型引用全部改为 `docs/design-prototype-v2/`；补首启与旧库不兼容测试，Rust 与前端行覆盖率 100%。
-- **不在范围**：S2 电脑能力边界、桌面端操作电脑、mdflow 反向写入、跨环境选择资源、Hub 中转模型请求或按请求签发临时密钥、凭据预先同步到节点、项目 / 任务 / 看板恢复、Registry 自动安装或升级、node 自动升级。
-- **待确认项**：标签节点条件第一版暴露程度、标签默认做法字段范围、资源面板宽度可否拖动、plan 模式兼容方式（`docs/PRODUCT.md` §10）；不擅自定案。
+- **缺陷池 bug**：0 个（`docs/BUGS.md` 当前为空；此前 2 个缺陷池 bug「新建 Agent 会话只收名称」「Registry 元数据始终为空」已在 v0.1.9 前序开发中修复，里程碑 Bugs 表已标 `[x]` 并保留作历史证据）
+- **不在范围**：项目落点环境提交前硬约束（TODO）、Git 平台 issue 同步、computer use 节点能力模型与 S2 电脑能力边界、项目物理删除、`project_tasks` 独立任务表与静态任务抽屉、对项目仓库 `.mdflow/` 文件的读取或写入、跨环境选择资源、Hub 中转模型请求、Registry 自动安装 / 升级、node 自动升级、旧库 / 旧代码迁移兼容层。
+- **待确认项**：无新增阻塞设计项（S2 与 ACP Registry 消费细节维持原状态，不在本里程碑强制定案）。
 - **完成判据**：
-  - 登录后进入新对话页；四个选择可用，提交预览写明环境 / 节点 / 默认做法；无可用节点或条件冲突在发送前拒绝并说明原因。
-  - 会话详情展示用户消息、Agent 回复、tool 事件、步骤清单与权限确认；bypass 打开后权限请求自动放行并留记录；凭据不泄漏。
-  - 标签 / 环境 / 节点 / 资源 / 工作台 / 提供商 / 技能 / 设置页面按 `docs/design-prototype-v2/` 可浏览可操作，项目 / 看板 / 工作区多 pane 不再存在。
-  - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%。
+  - 数据库全新初始化只建 §32 新 schema；全仓不存在 `tags` 表、标签 API / 视图，不存在 `project_tasks` 表；不存在读写项目仓库 `.mdflow/` 的代码路径。
+  - 可在「Git 平台」页配置 GitHub / GitLab 凭据（页面只回显掩码），新建项目绑定多环境（至少 1 个）、可选仓库与合入方式；项目只支持归档（隐藏项目及名下会话且不杀在跑会话）与恢复。
+  - 新对话可选「无项目」或某项目，记住上次选择，选项目自动预填默认 agent/模型并展示仓库/分支预览；会话归属按 `project_id`，改名不受影响。
+  - 会话在 node 固定工作目录执行：无项目落 `${FDNODE_WORK_DIR}/default/<session_id>/`，Git 项目落独立 worktree 且并发会话基于各自锁定的 `base_commit` 互不干扰；追问与 resume 固定回同一节点与同一 cwd，节点离线给出明确提示且提供「换节点新建会话」。
+  - 三种合入方式（`pr_manual` / `pr_auto` / `local_merge`）均可按项目默认或单次覆盖执行，遇冲突/保护分支拒绝报错可读且不 `--force`；确认合并且工作区干净、无未推送 commit 后自动清理 worktree，对话与 diff 摘要仍留在 Hub。
+  - 支持 ACP `plan` 的 agent 上报步骤后在会话详情与看板卡片看到真实步骤状态、起止时间与 `3 / 6` 步数进度；统一 5 态状态流转正确，收件箱包含 `等你决定` / `待验收` / `失败` 且支持按项目筛选。
+  - 1440×900 与 390×844 下顶栏 / 左栏 / 项目页 / Git 平台页 / 新对话 / 会话详情与更新后的 `docs/design-prototype-v2/` 一致，目标元素真实可见；全部质量门禁通过，Rust 与前端行覆盖率保持 100%，`mise run ci` 逐项记录。
 
 ## 体验改进候选（待用户核对）
 

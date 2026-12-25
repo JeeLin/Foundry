@@ -1,23 +1,22 @@
-# Foundry ↔ mdflow 适配规则
+# Foundry 会话步骤与任务规范
 
-本文件只定义 Foundry 对 mdflow 的适配规则，不复制 mdflow 流程全文；mdflow 文档是任务流程状态唯一真相源。
+本文件定义 Foundry 产品托管会话的步骤与流程规则（设计拍板见 `docs/CONFIRMATIONS.md` §32）。
 
-## 只读投影
+## 状态真相源
 
-- mdflow 流程文档降级为仓库里的流程文件；Foundry 只读、不反向写入。
-- 任何 Foundry 写操作不得修改 `.mdflow/`；不以流程状态驱动 mdflow GUARD。
+- Foundry 托管会话的步骤与流程状态以 **Hub DB** 为唯一真相源：明细在 `session_steps`（`title`、`status`、`started_at`、`finished_at`、`attempt`、`fd_detail`），摘要挂在会话行 `fd_flow` / `fd_step_current` / `fd_step_done` / `fd_step_total`。
+- Foundry 不读取也不写入项目仓库里的 `.mdflow/` 文件，不反向修改任何外部流程文档。
+- 边界：Foundry 自身仓库的开发流程若手动运行 `/mdflow` 技能，仍由 `.mdflow/milestones/` 驱动；与本产品托管会话互不影响。
 
-## 调度事件
+## 步骤来源与状态投影
 
-- 会话权限确认经 Hub 在会话内应答（`POST /api/sessions/:id/permission/decision`），写确认事件、通知与审计记录；node 侧硬边界仍生效。
-- 事件时间线追加，不编造进度百分比。
+- 步骤状态来自 ACP 原生 `session/update` 的 `plan` 通知，经 node → Hub 签名上报写入 `session_steps`；字段名与 `pending` / `in_progress` / `completed` 枚举照抄 ACP，自加字段带 `fd_` 前缀。
+- 不支持 `plan` 的 agent 不显示步骤区，Foundry 不编造步骤或进度百分比；步骤进度只按已完成步数显示（如 `3 / 6`），时间轴只用真实起止时间。
+- 会话可见状态统一为五态：`在跑` / `等你决定` / `待验收` / `已完成` / `失败`；收件箱收纳 `等你决定` + `待验收` + `失败`。
 
-## 资源授权
+## Git 与工作区规则
 
-- 环境资源通过 `fd_sensitive` 与 `fd_session_grants` 标记敏感性与会话授权；敏感资源默认拒绝，按会话授权（`POST /api/sessions/:id/resources/:resource_id/grant`）。
-- 会话授权是资源 MCP 暴露后的第二层开关，不替代权限确认，也不放宽 S2 能力边界。
-
-## UI 对齐
-
-- 桌面与手机端 UI 逐项对照 `docs/design-prototype-v2/index.html` 与 `docs/design-prototype-v2/README.md`。
-- 手机端不引入底部导航，沿用 W3 抽屉规则。
+- 「任务」即绑定项目的会话（`project_id`），不另建 `project_tasks` 表；项目只归档 / 恢复，不物理删除。
+- 每个会话工作目录在 node 上固定：无项目为 `${FDNODE_WORK_DIR}/default/<session_id>/`；项目 Git 会话为独立 `git worktree`（`${FDNODE_WORK_DIR}/worktrees/<project_id>/<session_id>/`），基于创建时锁定的 `base_commit` 与独立分支 `fd/...`。
+- 续跑 / resume 固定发往首次执行节点（节点粘性）；节点离线时提示并支持「换节点新建会话」，不静默漂移。
+- 合入方式按项目 `merge_strategy`（`pr_manual` / `pr_auto` / `local_merge`）执行；仅在已合并且 worktree 干净、无未推送 commit 时自动 `git worktree remove`。Git Token 不落 `.git/config`、不进 agent 环境变量、不出现在日志与审计明文里。
