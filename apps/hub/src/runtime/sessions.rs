@@ -12,7 +12,7 @@ use crate::commands::enqueue_command;
 use crate::history::record_audit;
 use crate::objects::{list_provider_records, read_settings};
 use crate::preview;
-use crate::status::{COMMAND_PENDING, NODE_ONLINE, OUTCOME_OK, TASK_DONE};
+use crate::status::{NODE_ONLINE, OUTCOME_OK, TASK_DONE, TASK_RUNNING};
 use acp::SessionSummary;
 use protocol::{
     McpServerSettings, ProviderSettings, SessionCommand, SkillSettings, COMMAND_RESUME_SESSION,
@@ -176,31 +176,19 @@ impl RuntimeState {
                 .fetch_all(&self.pool)
                 .await?;
         let runtime_nodes = self.nodes().await?;
-        let project_rows = sqlx::query(
-            "SELECT id, name, environments, defaults, git_repo, base_branch FROM projects WHERE archived = 0 ORDER BY name",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let mut projects = Vec::new();
-        for row in project_rows {
-            let environments: Vec<String> = serde_json::from_str(&row.get::<String, _>(2))
-                .map_err(crate::api::internal_error)?;
-            let defaults: serde_json::Value = serde_json::from_str(&row.get::<String, _>(3))
-                .map_err(crate::api::internal_error)?;
-            let defaults_text = defaults
-                .get("text")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .to_string();
-            projects.push(preview::ProjectChoice {
-                id: row.get(0),
-                name: row.get(1),
-                environments,
-                defaults_text,
-                git_repo: row.get(4),
-                base_branch: row.get(5),
-            });
-        }
+        let projects = crate::projects::list_project_records(&self.pool)
+            .await?
+            .into_iter()
+            .filter(|project| !project.archived)
+            .map(|project| preview::ProjectChoice {
+                id: project.id,
+                name: project.name,
+                environments: project.environments,
+                defaults_text: crate::projects::defaults_summary(&project.defaults),
+                git_repo: project.git_repo,
+                base_branch: project.base_branch,
+            })
+            .collect::<Vec<_>>();
         let providers = list_provider_records(&self.pool).await?;
         let ctx = preview::PlanContext {
             environments: environments.clone(),
@@ -243,10 +231,37 @@ impl RuntimeState {
         request: SessionCreateRequest,
     ) -> Result<CreatedSession, AppError> {
         let ctx = self.plan_context().await?;
+        let project = if request.project_id.trim().is_empty() {
+            None
+        } else {
+            Some(
+                crate::projects::require_active_project(&self.pool, request.project_id.trim())
+                    .await?,
+            )
+        };
+        let defaults = project
+            .as_ref()
+            .map(|project| project.defaults.clone())
+            .unwrap_or_default();
+        let agent = if request.agent.trim().is_empty() {
+            defaults.agent.clone()
+        } else {
+            request.agent.clone()
+        };
+        let provider_choice = if request.provider.trim().is_empty() {
+            defaults.provider.clone()
+        } else {
+            request.provider.clone()
+        };
+        let model_choice = if request.model.trim().is_empty() {
+            defaults.model.clone()
+        } else {
+            request.model.clone()
+        };
         let input = preview::SessionInput {
-            agent: request.agent.clone(),
-            provider: request.provider.clone(),
-            model: request.model.clone(),
+            agent,
+            provider: provider_choice,
+            model: model_choice,
             project: request.project_id.clone(),
             node: request.node.clone(),
             environment: request.environment.clone(),
@@ -258,20 +273,20 @@ impl RuntimeState {
         let provider = list_provider_records(&self.pool)
             .await?
             .into_iter()
-            .find(|provider| provider.name == request.provider.trim());
-        let model = if request.model.trim().is_empty() {
+            .find(|provider| provider.name == input.provider.trim());
+        let model = if input.model.trim().is_empty() {
             provider
                 .as_ref()
                 .map(|provider| provider.default_model.clone())
                 .unwrap_or_default()
         } else {
-            request.model.trim().to_string()
+            input.model.trim().to_string()
         };
         let payload = self
             .start_session_payload(
                 &id,
                 &title,
-                &request.agent,
+                &input.agent,
                 &request.message,
                 &resolved.environment,
                 &model,
@@ -291,13 +306,13 @@ impl RuntimeState {
         .bind(&title)
         .bind(&request.message)
         .bind(&resolved.environment)
-        .bind(request.agent.trim())
-        .bind(request.provider.trim())
+        .bind(input.agent.trim())
+        .bind(input.provider.trim())
         .bind(&model)
         .bind(&resolved.project_id)
         .bind(&resolved.node)
         .bind(request.bypass)
-        .bind(COMMAND_PENDING)
+        .bind(TASK_RUNNING)
         .bind(now)
         .bind(request.work_dir.trim())
         .execute(&mut *tx)
@@ -312,8 +327,8 @@ impl RuntimeState {
         )
         .await?;
         let choices = serde_json::to_string(&crate::objects::LastSessionChoices {
-            agent: request.agent.trim().to_string(),
-            provider: request.provider.trim().to_string(),
+            agent: input.agent.trim().to_string(),
+            provider: input.provider.trim().to_string(),
             model,
             project: resolved.project_id.clone(),
             node: request.node.trim().to_string(),
@@ -479,7 +494,7 @@ impl RuntimeState {
         let mut tx = self.pool.begin().await?;
         Self::require_node(&mut tx, &node).await?;
         sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3")
-            .bind(COMMAND_PENDING)
+            .bind(TASK_RUNNING)
             .bind(unix_seconds())
             .bind(&hub_id)
             .execute(&mut *tx)
@@ -572,14 +587,29 @@ impl RuntimeState {
         sqlx::query("UPDATE notifications SET read = 1 WHERE read = 0")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE status = ?3")
-            .bind(TASK_DONE)
-            .bind(unix_seconds())
-            .bind(crate::permissions::SESSION_PENDING_DECISION)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(OkResponse { ok: true })
+    }
+
+    pub async fn mark_session_done(&self, session_id: &str) -> Result<crate::events::ChatSession, AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        if session.status == TASK_RUNNING {
+            return Err(AppError::InvalidRequest(
+                "会话正在执行，请等本轮结束后再标记完成".to_string(),
+            ));
+        }
+        if session.status == crate::permissions::SESSION_PENDING_DECISION {
+            return Err(AppError::InvalidRequest(
+                "会话有待决定的权限请求，请先处理后再标记完成".to_string(),
+            ));
+        }
+        sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(TASK_DONE)
+            .bind(unix_seconds())
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+        crate::events::fetch_session(&self.pool, session_id).await
     }
 
     pub async fn audit(&self) -> Result<Vec<AuditRecord>, AppError> {

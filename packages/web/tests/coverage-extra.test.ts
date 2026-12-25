@@ -63,14 +63,14 @@ describe('remaining UI coverage branches', () => {
   })
 
   it('covers inbox failed/done card clicks, nodes environment shortcut and resources selects', async () => {
-    installHub({ store: makeStore({ sessions: [sessionFixture({ id: 'f', status: '失败' }), sessionFixture({ id: 'd', status: '完成' })] }) })
+    installHub({ store: makeStore({ sessions: [sessionFixture({ id: 'f', status: '失败' }), sessionFixture({ id: 'd', status: '待验收' })] }) })
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-inbox"]')
     await wrapper.find('[data-test="inbox-failed"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
     await clickTest(wrapper, '[data-test="rail-inbox"]')
-    await wrapper.find('[data-test="inbox-done"]').trigger('click')
+    await wrapper.find('[data-test="inbox-review"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
 

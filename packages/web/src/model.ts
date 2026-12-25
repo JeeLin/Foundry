@@ -1,7 +1,8 @@
 export const SESSION_RUNNING = '在跑'
 export const SESSION_PENDING_DECISION = '等你决定'
+export const SESSION_REVIEW = '待验收'
 export const SESSION_FAILED = '失败'
-export const SESSION_DONE = '完成'
+export const SESSION_DONE = '已完成'
 
 export const NODE_ONLINE = '在线'
 export const NODE_OFFLINE = '离线'
@@ -46,6 +47,7 @@ export const pageRoutes: Record<ViewName, string> = {
 export function sessionDotClass(status: string): string {
   if (status === SESSION_RUNNING) return 'dot-run'
   if (status === SESSION_PENDING_DECISION) return 'dot-warn'
+  if (status === SESSION_REVIEW) return 'dot-warn'
   if (status === SESSION_FAILED) return 'dot-err'
   if (status === SESSION_DONE) return 'dot-on'
   return 'dot-off'

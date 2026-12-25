@@ -225,7 +225,7 @@ describe('auth scenes, renewal and errors', () => {
     await wrapper.get('[data-test="inbox-read-all"]').trigger('click')
     await vi.advanceTimersByTimeAsync(0)
     expect(wrapper.find('[data-test="toast"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="inbox-pending"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="inbox-pending"]').exists()).toBe(true)
     await vi.advanceTimersByTimeAsync(4100)
     expect(wrapper.find('[data-test="toast"]').exists()).toBe(false)
     wrapper.unmount()

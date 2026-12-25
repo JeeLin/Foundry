@@ -12,10 +12,10 @@ describe('object pages and inbox', () => {
   it('groups inbox into pending, failed and done and opens sessions on card click', async () => {
     const store = makeStore({
       sessions: [
-        sessionFixture({ id: 'p1', title: '待批', status: '等你决定' }),
-        sessionFixture({ id: 'p2', title: '待批2', status: '等你决定' }),
-        sessionFixture({ id: 'f1', title: '失败单', status: '失败' }),
-        sessionFixture({ id: 'd1', title: '完成单', status: '完成' }),
+        sessionFixture({ id: 'p1', title: '待批', status: '等你决定', project_id: 'p1' }),
+        sessionFixture({ id: 'p2', title: '待批2', status: '等你决定', project_id: '' }),
+        sessionFixture({ id: 'f1', title: '失败单', status: '失败', project_id: 'p1' }),
+        sessionFixture({ id: 'd1', title: '完成单', status: '待验收', project_id: '' }),
         sessionFixture({ id: 'run', title: '在跑单', status: '在跑' }),
       ],
     })
@@ -25,7 +25,15 @@ describe('object pages and inbox', () => {
     expect(wrapper.get('[data-test="view-inbox"]').text()).toContain('等你决定')
     expect(wrapper.findAll('[data-test="inbox-pending"]').length).toBe(2)
     expect(wrapper.findAll('[data-test="inbox-failed"]').length).toBe(1)
-    expect(wrapper.findAll('[data-test="inbox-done"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="inbox-review"]').length).toBe(1)
+
+    await wrapper.get('[data-test="inbox-project-filter"]').setValue('p1')
+    expect(wrapper.findAll('[data-test="inbox-pending"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="inbox-failed"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="inbox-review"]').length).toBe(0)
+    await wrapper.get('[data-test="inbox-project-filter"]').setValue('none')
+    expect(wrapper.findAll('[data-test="inbox-pending"]').length).toBe(1)
+    await wrapper.get('[data-test="inbox-project-filter"]').setValue('all')
 
     await wrapper.findAll('[data-test="inbox-pending"]')[0].trigger('click')
     await flushPromises()
@@ -38,10 +46,32 @@ describe('object pages and inbox', () => {
     await clickTest(empty, '[data-test="rail-inbox"]')
     expect(empty.get('[data-test="view-inbox"]').text()).toContain('没有等你决定的会话')
     expect(empty.get('[data-test="view-inbox"]').text()).toContain('没有失败的会话')
-    expect(empty.get('[data-test="view-inbox"]').text()).toContain('还没有已完成的会话')
+    expect(empty.get('[data-test="view-inbox"]').text()).toContain('没有待验收的会话')
     await clickTest(empty, '[data-test="inbox-read-all"]')
     expect(empty.get('[data-test="toast"]').text()).toContain('全部通知已标为已读')
     empty.unmount()
+  })
+
+  it('filters sessions by project and shows project names', async () => {
+    const store = makeStore({
+      sessions: [
+        sessionFixture({ id: 's1', title: '项目会话', status: '待验收', project_id: 'p1' }),
+        sessionFixture({ id: 's2', title: '无项目会话', status: '待验收', project_id: '' }),
+      ],
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    await clickTest(wrapper, '[data-test="command-page-sessions"]')
+    expect(wrapper.findAll('[data-test="session-row-s1"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="session-row-s2"]').length).toBe(1)
+    await wrapper.get('[data-test="sessions-project-filter"]').setValue('p1')
+    expect(wrapper.findAll('[data-test="session-row-s1"]').length).toBe(1)
+    expect(wrapper.findAll('[data-test="session-row-s2"]').length).toBe(0)
+    await wrapper.get('[data-test="sessions-project-filter"]').setValue('none')
+    expect(wrapper.findAll('[data-test="session-row-s1"]').length).toBe(0)
+    expect(wrapper.findAll('[data-test="session-row-s2"]').length).toBe(1)
+    wrapper.unmount()
   })
 
   it('manages providers with write-only credentials', async () => {
@@ -365,5 +395,27 @@ describe('object pages and inbox', () => {
     expect(store.sessions.some((row) => row.agent_session_id === 'agent-old')).toBe(true)
     expect(store.importable).toHaveLength(0)
     wrapper.unmount()
+  })
+
+  it('exposes project CRUD and session completion APIs', async () => {
+    const { calls } = installHub({ store: makeStore({ sessions: [sessionFixture({ id: 'p1', status: '待验收' })] }) })
+    const api = await import('../src/api')
+    await api.listProjects()
+    await api.getProject('p1')
+    await api.createProject({ name: 'New', environments: ['work'], defaults: { agent: 'opencode', provider: '', model: '', skills: '' } })
+    await api.updateProject('p1', { name: 'Renamed', environments: ['work'] })
+    await api.archiveProject('p1', true)
+    await api.restoreProject('p1')
+    await api.completeSession('p1')
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      'GET /api/projects',
+      'GET /api/projects/p1',
+      'POST /api/projects',
+      'PUT /api/projects/p1',
+      'POST /api/projects/p1/archive',
+      'POST /api/projects/p1/restore',
+      'POST /api/sessions/p1/complete',
+    ])
+    expect(calls[4].body).toEqual({ confirm_running: true })
   })
 })

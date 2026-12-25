@@ -65,7 +65,7 @@ import {
   NODE_AUTO,
   NODE_ONLINE,
   pageRoutes,
-  SESSION_DONE,
+  SESSION_REVIEW,
   SESSION_FAILED,
   SESSION_PENDING_DECISION,
   SESSION_RUNNING,
@@ -838,10 +838,22 @@ export function useAppState() {
       : []
   }
 
-  const inboxPending = computed(() => sessions.value.filter((s) => s.status === SESSION_PENDING_DECISION))
-  const inboxFailed = computed(() => sessions.value.filter((s) => s.status === SESSION_FAILED))
-  const inboxDone = computed(() => sessions.value.filter((s) => s.status === SESSION_DONE))
-  const inboxCount = computed(() => inboxPending.value.length + inboxFailed.value.length)
+  const inboxProjectFilter = ref('all')
+  const sessionsProjectFilter = ref('all')
+  function matchesProjectFilter(session: ChatSession, filter: string): boolean {
+    if (filter === 'all') return true
+    if (filter === 'none') return !session.project_id
+    return session.project_id === filter
+  }
+  function projectNameOf(id: string): string {
+    if (!id) return '无项目'
+    return projects.value.find((project) => project.id === id)?.name ?? id
+  }
+  const inboxPending = computed(() => sessions.value.filter((s) => s.status === SESSION_PENDING_DECISION && matchesProjectFilter(s, inboxProjectFilter.value)))
+  const inboxReview = computed(() => sessions.value.filter((s) => s.status === SESSION_REVIEW && matchesProjectFilter(s, inboxProjectFilter.value)))
+  const inboxFailed = computed(() => sessions.value.filter((s) => s.status === SESSION_FAILED && matchesProjectFilter(s, inboxProjectFilter.value)))
+  const inboxCount = computed(() => inboxPending.value.length + inboxReview.value.length + inboxFailed.value.length)
+  const filteredSessions = computed(() => sessions.value.filter((s) => matchesProjectFilter(s, sessionsProjectFilter.value)))
 
 
   const commandItems = computed(() => {
@@ -922,7 +934,6 @@ export function useAppState() {
   async function markAllRead(): Promise<void> {
     if (await callApi(() => readAllNotifications()) !== API_FAILED) {
       runtimeNotifications.value = runtimeNotifications.value.map((n) => ({ ...n, read: true }))
-      sessions.value = sessions.value.map((s) => (s.status === SESSION_PENDING_DECISION ? { ...s, status: SESSION_DONE } : s))
       toast('全部通知已标为已读')
     }
   }
@@ -1132,8 +1143,12 @@ export function useAppState() {
     nodePreviewText,
     modelPreviewText,
     inboxPending,
+    inboxReview,
     inboxFailed,
-    inboxDone,
+    inboxProjectFilter,
+    sessionsProjectFilter,
+    filteredSessions,
+    projectNameOf,
     inboxCount,
     commandItems,
     toast,

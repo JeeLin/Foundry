@@ -10,6 +10,7 @@ mod history;
 mod objects;
 mod permissions;
 mod preview;
+mod projects;
 mod registry;
 mod runtime;
 mod status;
@@ -203,6 +204,7 @@ fn build_app(
             post(runtime::decide_permission),
         )
         .route("/api/sessions/:id/bypass", post(runtime::toggle_bypass))
+        .route("/api/sessions/:id/complete", post(runtime::complete_session))
         .route(
             "/api/sessions/:id/resources/:resource_id/grant",
             post(runtime::grant_session_resource),
@@ -211,6 +213,19 @@ fn build_app(
         .route("/api/notifications/read-all", post(runtime::read_all))
         .route("/api/audit", get(runtime::audit))
         .with_state(runtime.clone());
+    let project_store = projects::ProjectStore::new(runtime.pool().clone());
+    let project_router = Router::new()
+        .route(
+            "/api/projects",
+            get(projects::list_projects).post(projects::create_project),
+        )
+        .route(
+            "/api/projects/:id",
+            get(projects::get_project).put(projects::update_project),
+        )
+        .route("/api/projects/:id/archive", post(projects::archive_project))
+        .route("/api/projects/:id/restore", post(projects::restore_project))
+        .with_state(project_store);
     let git_platform_store =
         git_platforms::GitPlatformStore::new(runtime.pool().clone(), objects.cipher());
     let git_platform_router = Router::new()
@@ -289,6 +304,7 @@ fn build_app(
     let web_router = Router::new()
         .merge(runtime_router)
         .merge(git_platform_router)
+        .merge(project_router)
         .merge(object_router)
         .merge(environment_router)
         .layer(from_fn_with_state(state.clone(), AppState::require_login));
@@ -1093,7 +1109,7 @@ mod tests {
             send_json(&app, "GET", "/api/resources", &cookie, None).await;
         assert_eq!(status, 200);
         assert_eq!(all_resources.as_array().map(Vec::len), Some(0));
-        assert_eq!(send(&app, "GET", "/api/projects", &cookie, None).await, 404);
+        assert_eq!(send(&app, "GET", "/api/projects", &cookie, None).await, 200);
         assert_eq!(
             send(&app, "DELETE", "/api/environments/renamed", &cookie, None).await,
             200

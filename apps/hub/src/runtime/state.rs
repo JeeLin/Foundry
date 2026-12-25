@@ -6,7 +6,7 @@ use crate::history::{notify, record_audit};
 use crate::preview;
 use crate::status::{
     COMMAND_DELIVERED, COMMAND_DONE, COMMAND_FAILED, COMMAND_PENDING, OUTCOME_FAILED, OUTCOME_OK,
-    TASK_DONE, TASK_FAILED, TASK_RUNNING,
+    TASK_FAILED, TASK_REVIEW, TASK_RUNNING,
 };
 use acp::AgentProbe;
 pub use protocol::{
@@ -716,7 +716,26 @@ impl RuntimeState {
                 (false, false) => "恢复失败",
             };
             let hub_id = text("session_id");
-            let status = if result.ok { TASK_DONE } else { TASK_FAILED };
+            let current: Option<String> =
+                sqlx::query_scalar("SELECT status FROM chat_sessions WHERE id = ?1")
+                    .bind(&hub_id)
+                    .fetch_optional(&mut *connection)
+                    .await?;
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM permission_requests WHERE session_id = ?1 AND status = '待批准'",
+            )
+            .bind(&hub_id)
+            .fetch_one(&mut *connection)
+            .await?;
+            let status = if !result.ok {
+                TASK_FAILED
+            } else if pending > 0 {
+                crate::permissions::SESSION_PENDING_DECISION
+            } else if current.as_deref() == Some(TASK_FAILED) {
+                TASK_FAILED
+            } else {
+                TASK_REVIEW
+            };
             sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2, work_dir = COALESCE(?4, work_dir) WHERE id = ?3")
                 .bind(status)
                 .bind(unix_seconds())
@@ -781,7 +800,11 @@ impl RuntimeState {
                 "agent session is not linked to a chat session".to_string(),
             ));
         };
+        let mut failed = false;
         for event in &request.events {
+            if event.kind == "error" {
+                failed = true;
+            }
             crate::events::insert_event_full(
                 &mut tx,
                 &session_id,
@@ -791,6 +814,14 @@ impl RuntimeState {
                 &event.tool_detail,
             )
             .await?;
+        }
+        if failed {
+            sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3")
+                .bind(TASK_FAILED)
+                .bind(unix_seconds())
+                .bind(&session_id)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(OkResponse { ok: true })

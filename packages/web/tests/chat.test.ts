@@ -133,13 +133,13 @@ describe('chat landing and rail', () => {
       sessionFixture({ id: 'r', title: '在跑任务', status: '在跑' }),
       sessionFixture({ id: 'p', title: '待决定', status: '等你决定' }),
       sessionFixture({ id: 'f', title: '失败项', status: '失败' }),
-      sessionFixture({ id: 'd', title: '已完成', status: '完成' }),
+      sessionFixture({ id: 'd', title: '已完成', status: '待验收' }),
       sessionFixture({ id: 'x', title: '未知状态', status: '新建' }),
     ]
     installHub({ store })
     const wrapper = await mountApp()
 
-    expect(wrapper.get('[data-test="inbox-count"]').text()).toBe('2')
+    expect(wrapper.get('[data-test="inbox-count"]').text()).toBe('3')
     for (const id of ['r', 'p', 'f', 'd', 'x']) {
       expect(wrapper.find(`[data-test="rail-session-${id}"] .dot`).exists()).toBe(true)
     }

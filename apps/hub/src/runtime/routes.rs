@@ -232,6 +232,13 @@ pub async fn create_session(
     Ok(Json(state.create_session(request).await?))
 }
 
+pub async fn complete_session(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<crate::events::ChatSession>, AppError> {
+    Ok(Json(state.mark_session_done(&id).await?))
+}
+
 pub async fn session_events(
     State(state): State<RuntimeState>,
     axum::extract::Path(id): axum::extract::Path<String>,

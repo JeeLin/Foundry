@@ -95,7 +95,7 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     ],
     sessions: [],
     importable: [],
-    projects: [{ id: 'p1', name: 'Foundry', environments: ['work'], git_platform_id: '', git_repo: '', base_branch: 'main', defaults: { text: '技能 3 项' }, merge_strategy: 'pr_manual', archived: false }],
+    projects: [{ id: 'p1', name: 'Foundry', environments: ['work'], git_platform_id: '', git_repo: '', base_branch: 'main', defaults: { agent: '', provider: '', model: '', skills: '技能 3 项' }, merge_strategy: 'pr_manual', archived: false }],
     providers: [{ name: 'Anthropic', endpoint: 'https://api.anthropic.com', default_model: 'claude-sonnet-4.5', models: ['claude-sonnet-4.5', 'claude-opus-4'], credential_hint: 'sk-…', has_credential: true }],
     skills: [{ name: 'rust-review', body: '审 Rust' }],
     preferences: [{ id: 1, tag: 'bun', text: '用 bun 不用 npm' }],
@@ -195,7 +195,7 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         agents: ['opencode'],
         environments: store.environments.map((env) => env.name),
         providers: store.providers,
-        projects: store.projects.map((p) => ({ id: p.id, name: p.name, environments: p.environments, defaults_text: p.defaults.text ?? '', git_repo: p.git_repo, base_branch: p.base_branch })),
+        projects: store.projects.map((p) => ({ id: p.id, name: p.name, environments: p.environments, defaults_text: [p.defaults.agent, p.defaults.provider, p.defaults.model, p.defaults.skills ? `技能 ${p.defaults.skills}` : ''].filter(Boolean).join(' · '), git_repo: p.git_repo, base_branch: p.base_branch })),
         nodes: store.nodes,
         default_environment: store.settings.default_environment,
         last_choices: store.settings.last_choices,
@@ -253,7 +253,7 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       const statusMap: Record<string, string> = { approve_once: '已批准', allow_session: '本会话允许此类', deny: '已拒绝' }
       const status = statusMap[decision] ?? '已批准'
       const s = store.sessions.find((row) => row.id === parts[2])
-      if (s) s.status = '完成'
+      if (s) s.status = '待验收'
       const result = found ? { ...found, status, decision } : { request_id: 'r1', session_id: parts[2], title: 't', tool_name: 'bash', options: [], status, decision, auto: false }
       if (store.permissions) delete store.permissions[parts[2]]
       store.events[parts[2]] = [...(store.events[parts[2]] ?? []), { id: 99, session_id: parts[2], kind: 'warn', body: `${status}：t`, tool_name: '', tool_detail: '', diff: '', created_at: 1700000001 }]
@@ -315,12 +315,31 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         git_platform_id: String(body.git_platform_id ?? ''),
         git_repo: String(body.git_repo ?? ''),
         base_branch: String(body.base_branch ?? 'main'),
-        defaults: (body.defaults as Project['defaults']) ?? {},
+        defaults: (body.defaults as Project['defaults']) ?? { agent: '', provider: '', model: '', skills: '' },
         merge_strategy: String(body.merge_strategy ?? 'pr_manual'),
         archived: false,
       }
       store.projects = [...store.projects, project]
       return json(project)
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'complete' && method === 'POST') {
+      const s = store.sessions.find((row) => row.id === parts[2])
+      if (!s) return json({ error: '会话不存在' }, 400)
+      s.status = '已完成'
+      store.events[parts[2]] = [...(store.events[parts[2]] ?? []), { id: 101, session_id: parts[2], kind: 'tool', body: '标记完成', tool_name: 'fd.status', tool_detail: '', diff: '', created_at: 1700000003 }]
+      return json(s)
+    }
+    if (parts[1] === 'projects' && parts.length === 4 && parts[3] === 'archive' && method === 'POST') {
+      const found = store.projects.find((p) => p.id === parts[2])
+      if (!found) return json({ error: '项目不存在' }, 400)
+      found.archived = true
+      return json(found)
+    }
+    if (parts[1] === 'projects' && parts.length === 4 && parts[3] === 'restore' && method === 'POST') {
+      const found = store.projects.find((p) => p.id === parts[2])
+      if (!found) return json({ error: '项目不存在' }, 400)
+      found.archived = false
+      return json(found)
     }
     if (parts[1] === 'projects' && parts.length === 3 && method === 'GET') {
       const found = store.projects.find((p) => p.id === parts[2])

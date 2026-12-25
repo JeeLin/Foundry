@@ -23,8 +23,9 @@ pub const NODE_OFFLINE: &str = "离线";
 /// Session statuses. They are persisted and shown verbatim, so a typo in a
 /// literal would silently create a status no filter or count ever matches.
 pub const TASK_RUNNING: &str = "在跑";
+pub const TASK_REVIEW: &str = "待验收";
 pub const TASK_FAILED: &str = "失败";
-pub const TASK_DONE: &str = "完成";
+pub const TASK_DONE: &str = "已完成";
 
 /// Outcomes recorded in the audit log and used as notification kinds. They are
 /// stored verbatim next to command and task results, so every writer reads the

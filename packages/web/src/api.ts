@@ -103,7 +103,7 @@ type SessionPlan = {
 }
 export type Provider = { name: string; endpoint: string; default_model: string; models: string[]; credential_hint: string; has_credential: boolean }
 export type Skill = { name: string; body: string }
-export type ProjectDefaults = { text?: string; agent?: string; provider?: string; model?: string; skills?: string[] }
+export type ProjectDefaults = { agent: string; provider: string; model: string; skills: string }
 export type Project = {
   id: string
   name: string
@@ -115,6 +115,7 @@ export type Project = {
   merge_strategy: string
   archived: boolean
   running_count?: number
+  pending_count?: number
 }
 export type ProjectInput = {
   name: string
