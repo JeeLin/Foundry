@@ -42,6 +42,8 @@ mod route_tests {
             .route("/api/sessions/:id/events", get(session_events))
             .route("/api/sessions/:id/steps", get(session_steps))
             .route("/api/sessions/:id/complete", post(complete_session))
+            .route("/api/sessions/:id/merge", post(merge_session))
+            .route("/api/sessions/:id/cleanup-worktree", post(cleanup_worktree))
             .route("/api/sessions/:id/permission", get(session_permission))
             .route(
                 "/api/sessions/:id/permission/decision",
@@ -645,6 +647,15 @@ mod route_tests {
         assert_eq!(unknown.status(), 400);
         let signed = signed_post(&router, "/api/nodes/events", &body, &key()).await;
         assert_eq!(signed.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn merge_and_cleanup_routes_report_missing_sessions() {
+        let (_runtime, router) = app().await;
+        let merge = post_body(&router, "/api/sessions/missing/merge", "{}").await;
+        assert_eq!(merge.status(), 400);
+        let cleanup = post_body(&router, "/api/sessions/missing/cleanup-worktree", "{}").await;
+        assert_eq!(cleanup.status(), 400);
     }
 
     #[tokio::test]

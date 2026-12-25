@@ -6,8 +6,9 @@ use acp::SessionSummary;
 use identity::KeyPair;
 use protocol::{
     GitCommandPayload, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
-    COMMAND_GIT_SYNC, COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION,
-    COMMAND_START_SESSION, NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
+    COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH, COMMAND_GIT_SYNC,
+    COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
+    COMMAND_WORKTREE_CLEANUP, NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -107,6 +108,7 @@ pub(crate) fn skill_file_name(name: &str) -> String {
 }
 
 /// A started agent process plus the session row the Hub should see for it.
+#[cfg(test)]
 pub(crate) fn session_work_dir(
     request: &SessionCommand,
     config: &Config,
@@ -586,6 +588,44 @@ fn apply_git_sync(payload: &str) -> Result<CommandOutcome, Box<dyn std::error::E
     })
 }
 
+fn git_command_outcome(detail: String) -> CommandOutcome {
+    CommandOutcome {
+        ok: true,
+        detail,
+        fd_agent_session_id: None,
+        fd_work_dir: None,
+        fd_base_commit: None,
+        fd_work_branch: None,
+        events: Vec::new(),
+    }
+}
+
+fn apply_git_push_branch(payload: &str) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
+    let payload: GitCommandPayload = serde_json::from_str(payload)?;
+    let detail = workspace::push_branch(&payload, &workspace::ProcessGitExec)?;
+    Ok(git_command_outcome(detail))
+}
+
+fn apply_git_local_merge(payload: &str) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
+    let payload: GitCommandPayload = serde_json::from_str(payload)?;
+    let detail = workspace::local_merge(&payload, &workspace::ProcessGitExec)?;
+    Ok(git_command_outcome(detail))
+}
+
+fn apply_worktree_cleanup(
+    payload: &str,
+    config: &Config,
+) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
+    let payload: GitCommandPayload = serde_json::from_str(payload)?;
+    let detail = workspace::cleanup_worktree(
+        &payload,
+        payload.fd_force_cleanup,
+        &config.work_dir,
+        &workspace::ProcessGitExec,
+    )?;
+    Ok(git_command_outcome(detail))
+}
+
 fn ask_permission(
     ctx: &PromptContext,
     session_id: &str,
@@ -757,6 +797,15 @@ pub(crate) async fn execute_command(
             }),
         ),
         COMMAND_GIT_SYNC => ("git sync failed", apply_git_sync(&command.payload)),
+        COMMAND_GIT_PUSH_BRANCH => ("git push failed", apply_git_push_branch(&command.payload)),
+        COMMAND_GIT_LOCAL_MERGE => (
+            "git local merge failed",
+            apply_git_local_merge(&command.payload),
+        ),
+        COMMAND_WORKTREE_CLEANUP => (
+            "worktree cleanup failed",
+            apply_worktree_cleanup(&command.payload, config),
+        ),
         other => (
             "command failed",
             Err(format!("unknown command: {other}").into()),

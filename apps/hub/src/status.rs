@@ -27,6 +27,14 @@ pub const TASK_REVIEW: &str = "待验收";
 pub const TASK_FAILED: &str = "失败";
 pub const TASK_DONE: &str = "已完成";
 
+/// Intermediate merge/cleanup steps stored in `chat_sessions.fd_merge_state`.
+/// They never replace the five-state session status.
+pub const MERGE_PUSHING: &str = "pushing";
+pub const MERGE_CREATING_PR: &str = "creating_pr";
+pub const MERGE_PR_OPEN: &str = "pr_open";
+pub const MERGE_MERGING_LOCAL: &str = "merging_local";
+pub const MERGE_CLEANING: &str = "cleaning";
+
 /// Outcomes recorded in the audit log and used as notification kinds. They are
 /// stored verbatim next to command and task results, so every writer reads the
 /// same words from here.

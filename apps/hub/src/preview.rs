@@ -145,7 +145,11 @@ fn resolve_environment(
             }
             return Err("还没有环境，请先创建环境".to_string());
         }
-        if !ctx.environments.iter().any(|env| env == &ctx.default_environment) {
+        if !ctx
+            .environments
+            .iter()
+            .any(|env| env == &ctx.default_environment)
+        {
             return Err(format!("默认环境 {} 不存在", ctx.default_environment));
         }
         return Ok(ctx.default_environment.clone());
@@ -260,8 +264,7 @@ pub fn resolve(input: &SessionInput, ctx: &PlanContext) -> Result<ResolvedPlan, 
         }
         requested.to_string()
     };
-    let (project_id, project_name, git_repo, base_branch, branch_prefix, defaults) = match project
-    {
+    let (project_id, project_name, git_repo, base_branch, branch_prefix, defaults) = match project {
         Some(project) => (
             project.id.clone(),
             project.name.clone(),
@@ -331,8 +334,12 @@ pub fn plan(input: &SessionInput, ctx: &PlanContext) -> SessionPlan {
             defaults: project
                 .map(|project| project.defaults_text.clone())
                 .unwrap_or_default(),
-            project_id: project.map(|project| project.id.clone()).unwrap_or_default(),
-            project_name: project.map(|project| project.name.clone()).unwrap_or_default(),
+            project_id: project
+                .map(|project| project.id.clone())
+                .unwrap_or_default(),
+            project_name: project
+                .map(|project| project.name.clone())
+                .unwrap_or_default(),
             git_repo: project
                 .map(|project| project.git_repo.clone())
                 .unwrap_or_default(),

@@ -1,17 +1,19 @@
 use crate::api::{AppError, OkResponse};
 use crate::auth::{random_token, unix_seconds};
+use crate::commands::enqueue_command;
 use crate::crypto::CredentialCipher;
 use crate::environments::EnvironmentState;
 use crate::history::{notify, record_audit};
 use crate::preview;
 use crate::status::{
-    COMMAND_DELIVERED, COMMAND_DONE, COMMAND_FAILED, COMMAND_PENDING, OUTCOME_FAILED, OUTCOME_OK,
-    TASK_FAILED, TASK_REVIEW, TASK_RUNNING,
+    COMMAND_DELIVERED, COMMAND_DONE, COMMAND_FAILED, COMMAND_PENDING, MERGE_CLEANING,
+    MERGE_CREATING_PR, OUTCOME_FAILED, OUTCOME_OK, TASK_DONE, TASK_FAILED, TASK_REVIEW,
+    TASK_RUNNING,
 };
 use acp::AgentProbe;
 pub use protocol::{
     CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse, JoinRequest,
-    NodeCommand, COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
+    NodeCommand, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
@@ -171,6 +173,19 @@ pub struct HandoffRequest {
     pub environment: String,
     #[serde(default)]
     pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MergeRequest {
+    /// Empty uses the project's default merge strategy.
+    #[serde(default)]
+    pub strategy: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CleanupRequest {
+    #[serde(default)]
+    pub force_cleanup: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -618,7 +633,15 @@ impl RuntimeState {
             .await?;
             let payload = crate::commands::decrypt_payload(&payload, self.cipher.as_ref())?;
             Self::link_agent_session(&mut tx, &kind, &payload, result).await?;
-            Self::apply_command_result(&mut tx, &kind, &payload, result, &request.node_name).await?;
+            Self::apply_command_result(
+                &mut tx,
+                &kind,
+                &payload,
+                result,
+                &request.node_name,
+                self.cipher.as_ref(),
+            )
+            .await?;
             record_audit(
                 &mut tx,
                 &request.node_name,
@@ -633,6 +656,9 @@ impl RuntimeState {
             .await?;
         }
         tx.commit().await?;
+        if let Err(error) = self.process_git_transitions_once().await {
+            tracing::warn!(%error, "git transition processing failed");
+        }
         Ok(OkResponse { ok: true })
     }
 
@@ -711,6 +737,7 @@ impl RuntimeState {
         payload: &str,
         result: &CommandResult,
         node_name: &str,
+        cipher: Option<&CredentialCipher>,
     ) -> Result<(), AppError> {
         let payload_json: serde_json::Value =
             serde_json::from_str(payload).map_err(crate::api::internal_error)?;
@@ -807,6 +834,147 @@ impl RuntimeState {
                     .await?;
                 }
             }
+        } else if kind == protocol::COMMAND_GIT_PUSH_BRANCH {
+            let hub_id = text("session_id");
+            if !hub_id.is_empty() {
+                if result.ok {
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "tool",
+                        "分支已推送，正在创建 PR/MR…",
+                        "fd.merge",
+                        "",
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE chat_sessions SET fd_merge_state = ?1, updated_at = ?2 WHERE id = ?3",
+                    )
+                    .bind(MERGE_CREATING_PR)
+                    .bind(unix_seconds())
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                } else {
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "error",
+                        &format!("推送分支失败：{}", result.detail),
+                        "fd.merge",
+                        "",
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE chat_sessions SET status = ?1, fd_merge_state = '', updated_at = ?2 WHERE id = ?3",
+                    )
+                    .bind(TASK_FAILED)
+                    .bind(unix_seconds())
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                }
+            }
+        } else if kind == protocol::COMMAND_GIT_LOCAL_MERGE {
+            let hub_id = text("session_id");
+            if !hub_id.is_empty() {
+                if result.ok {
+                    sqlx::query(
+                        "UPDATE chat_sessions SET status = ?1, fd_merge_state = ?2, updated_at = ?3 WHERE id = ?4",
+                    )
+                    .bind(TASK_DONE)
+                    .bind(MERGE_CLEANING)
+                    .bind(unix_seconds())
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "tool",
+                        &result.detail,
+                        "fd.merge",
+                        "",
+                    )
+                    .await?;
+                    let mut cleanup: protocol::GitCommandPayload =
+                        serde_json::from_str(payload).map_err(crate::api::internal_error)?;
+                    cleanup.fd_force_cleanup = false;
+                    let serialized =
+                        serde_json::to_string(&cleanup).map_err(crate::api::internal_error)?;
+                    enqueue_command(
+                        connection,
+                        node_name,
+                        protocol::COMMAND_WORKTREE_CLEANUP,
+                        &serialized,
+                        cipher,
+                    )
+                    .await?;
+                } else {
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "error",
+                        &format!(
+                            "本地合入失败：{}；可在会话里让 agent 处理冲突或同步主分支后重试",
+                            result.detail
+                        ),
+                        "fd.merge",
+                        "",
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE chat_sessions SET status = ?1, fd_merge_state = '', updated_at = ?2 WHERE id = ?3",
+                    )
+                    .bind(TASK_FAILED)
+                    .bind(unix_seconds())
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                }
+            }
+        } else if kind == protocol::COMMAND_WORKTREE_CLEANUP {
+            let hub_id = text("session_id");
+            if !hub_id.is_empty() {
+                if result.ok && result.detail.starts_with("kept:") {
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "warn",
+                        &result.detail,
+                        "fd.worktree",
+                        "",
+                    )
+                    .await?;
+                } else if result.ok {
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "tool",
+                        &result.detail,
+                        "fd.worktree",
+                        "",
+                    )
+                    .await?;
+                } else {
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "error",
+                        &format!("清理工作目录失败：{}", result.detail),
+                        "fd.worktree",
+                        "",
+                    )
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE chat_sessions SET fd_merge_state = '', updated_at = ?1 WHERE id = ?2",
+                )
+                .bind(unix_seconds())
+                .bind(&hub_id)
+                .execute(&mut *connection)
+                .await?;
+            }
         } else if !result.ok {
             let hub_id = text("session_id");
             if !hub_id.is_empty() {
@@ -858,9 +1026,7 @@ impl RuntimeState {
                 failed = true;
             }
             if event.tool_name == "fd.workdir" {
-                if let Ok(detail) =
-                    serde_json::from_str::<serde_json::Value>(&event.tool_detail)
-                {
+                if let Ok(detail) = serde_json::from_str::<serde_json::Value>(&event.tool_detail) {
                     let text = |key: &str| {
                         detail
                             .get(key)
@@ -2779,12 +2945,11 @@ mod coverage_edges {
             .unwrap();
         assert!(created.session.fd_work_branch.starts_with("fd/docs/"));
         assert_eq!(created.session.fd_node_id, "devbox");
-        let stored: String = sqlx::query_scalar(
-            "SELECT payload FROM node_commands ORDER BY id DESC LIMIT 1",
-        )
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
+        let stored: String =
+            sqlx::query_scalar("SELECT payload FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         assert!(!stored.contains("git-secret"));
         let delivered = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
         let payload: serde_json::Value = serde_json::from_str(&delivered).unwrap();
@@ -2795,10 +2960,11 @@ mod coverage_edges {
         assert_eq!(payload["fd_project_id"], "docs");
         assert_eq!(payload["fd_project_slug"], "docs");
 
-        let command_id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+        let command_id: i64 =
+            sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         let session_id = created.session.id.clone();
         state
             .report_commands(
@@ -2810,7 +2976,9 @@ mod coverage_edges {
                         detail: "已启动".to_string(),
                         fd_agent_session_id: Some("agent-git".to_string()),
                         fd_work_dir: Some("/work/worktrees/docs/x".to_string()),
-                        fd_base_commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+                        fd_base_commit: Some(
+                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                        ),
                         fd_work_branch: Some(created.session.fd_work_branch.clone()),
                     }],
                 },
@@ -2821,7 +2989,10 @@ mod coverage_edges {
         let after = crate::events::fetch_session(&state.pool, &session_id)
             .await
             .unwrap();
-        assert_eq!(after.base_commit, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(
+            after.base_commit,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
         assert_eq!(after.work_dir, "/work/worktrees/docs/x");
         assert_eq!(after.fd_node_id, "devbox");
 
@@ -2851,7 +3022,9 @@ mod coverage_edges {
                         detail: "已恢复".to_string(),
                         fd_agent_session_id: Some("agent-git".to_string()),
                         fd_work_dir: Some("/work/worktrees/docs/x".to_string()),
-                        fd_base_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+                        fd_base_commit: Some(
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                        ),
                         fd_work_branch: Some("fd/other".to_string()),
                     }],
                 },
@@ -2862,7 +3035,10 @@ mod coverage_edges {
         let resumed = crate::events::fetch_session(&state.pool, &session_id)
             .await
             .unwrap();
-        assert_eq!(resumed.base_commit, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(
+            resumed.base_commit,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
         assert_eq!(resumed.fd_work_branch, created.session.fd_work_branch);
 
         // A workdir event can fill the workspace before the turn finishes.
@@ -2892,9 +3068,11 @@ mod coverage_edges {
             .await
             .unwrap();
         assert_eq!(evented.work_dir, "/work/worktrees/docs/y");
-        assert_eq!(evented.base_commit, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(
+            evented.base_commit,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
     }
-
 
     async fn git_test_state() -> (RuntimeState, crate::crypto::CredentialCipher) {
         let state = joined_with_environment().await;
@@ -2910,7 +3088,10 @@ mod coverage_edges {
         .execute(&state.pool)
         .await
         .unwrap();
-        for (id, name, repo) in [("docs", "Docs", "acme/docs"), ("other", "Other", "acme/other")] {
+        for (id, name, repo) in [
+            ("docs", "Docs", "acme/docs"),
+            ("other", "Other", "acme/other"),
+        ] {
             sqlx::query(
                 "INSERT INTO projects (id, name, environments, git_platform_id, git_repo, base_branch, defaults, merge_strategy, created_at, updated_at) VALUES (?1, ?2, '[\"准入环境\"]', 'gh', ?3, 'main', '{}', 'pr_manual', 1, 1)",
             )
@@ -2946,20 +3127,20 @@ mod coverage_edges {
             })
             .await
             .unwrap();
-        let (node, kind): (String, String) = sqlx::query_as(
-            "SELECT node_name, kind FROM node_commands ORDER BY id DESC LIMIT 1",
-        )
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
+        let (node, kind): (String, String) =
+            sqlx::query_as("SELECT node_name, kind FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         assert_eq!(node, "devbox");
         assert_eq!(kind, COMMAND_RESUME_SESSION);
 
-        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id = ?1")
-            .bind(&hub_id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+        let before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id = ?1")
+                .bind(&hub_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         let commands_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_commands")
             .fetch_one(&state.pool)
             .await
@@ -2980,11 +3161,12 @@ mod coverage_edges {
             .to_string();
         assert!(error.contains("devbox"));
         assert!(error.contains("换节点新建会话"));
-        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id = ?1")
-            .bind(&hub_id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+        let after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id = ?1")
+                .bind(&hub_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         let commands_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_commands")
             .fetch_one(&state.pool)
             .await
@@ -3037,13 +3219,15 @@ mod coverage_edges {
         assert!(created.session.message.contains("接着做"));
         assert!(created.session.fd_work_branch.starts_with("fd/other/"));
         assert_eq!(created.event.kind, "user");
-        let command: (String, String) = sqlx::query_as(
-            "SELECT node_name, kind FROM node_commands ORDER BY id DESC LIMIT 1",
-        )
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
-        assert_eq!(command, ("devbox".to_string(), COMMAND_START_SESSION.to_string()));
+        let command: (String, String) =
+            sqlx::query_as("SELECT node_name, kind FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            command,
+            ("devbox".to_string(), COMMAND_START_SESSION.to_string())
+        );
         let old_after = crate::events::fetch_session(&state.pool, &old.session.id)
             .await
             .unwrap();
@@ -3123,10 +3307,11 @@ mod coverage_edges {
             .execute(&state.pool)
             .await
             .unwrap();
-        let first_id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+        let first_id: i64 =
+            sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         state
             .report_commands(
                 CommandResultRequest {
@@ -3147,23 +3332,23 @@ mod coverage_edges {
             .unwrap();
         let synced = state.sync_session_branch(&hub_id).await.unwrap();
         assert_eq!(synced.status, "待验收");
-        let (kind, stored): (String, String) = sqlx::query_as(
-            "SELECT kind, payload FROM node_commands ORDER BY id DESC LIMIT 1",
-        )
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
-        assert_eq!(kind, COMMAND_GIT_SYNC);
+        let (kind, stored): (String, String) =
+            sqlx::query_as("SELECT kind, payload FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(kind, protocol::COMMAND_GIT_SYNC);
         assert!(!stored.contains("git-secret"));
         let decoded = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
         let payload: serde_json::Value = serde_json::from_str(&decoded).unwrap();
         assert_eq!(payload["fd_git_token"], "git-secret");
         assert_eq!(payload["fd_work_dir"], "/work/docs/x");
 
-        let sync_id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+        let sync_id: i64 =
+            sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         state
             .report_commands(
                 CommandResultRequest {
@@ -3183,7 +3368,9 @@ mod coverage_edges {
             .await
             .unwrap();
         let events = state.session_events(&hub_id).await.unwrap();
-        assert!(events.iter().any(|e| e.tool_name == "fd.git" && e.kind == "tool"));
+        assert!(events
+            .iter()
+            .any(|e| e.tool_name == "fd.git" && e.kind == "tool"));
         assert_eq!(
             crate::events::fetch_session(&state.pool, &hub_id)
                 .await
@@ -3194,10 +3381,11 @@ mod coverage_edges {
 
         // A failed sync marks the session failed and writes an error event.
         state.sync_session_branch(&hub_id).await.unwrap();
-        let fail_id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+        let fail_id: i64 =
+            sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         state
             .report_commands(
                 CommandResultRequest {
@@ -3224,7 +3412,9 @@ mod coverage_edges {
             "失败"
         );
         let events = state.session_events(&hub_id).await.unwrap();
-        assert!(events.iter().any(|e| e.tool_name == "fd.git" && e.kind == "error"));
+        assert!(events
+            .iter()
+            .any(|e| e.tool_name == "fd.git" && e.kind == "error"));
 
         // Running sessions and non-git sessions are rejected.
         let plain = state
@@ -3244,4 +3434,1024 @@ mod coverage_edges {
         assert!(state.sync_session_branch(&hub_id).await.is_err());
     }
 
+    async fn merge_ready_session(state: &RuntimeState, project: &str, status: &str) -> String {
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "任务".to_string(),
+                project_id: project.to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id;
+        sqlx::query(
+            "UPDATE chat_sessions SET status = ?1, work_dir = '/work/docs/sess', fd_work_branch = 'fd/docs/sess', base_commit = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE id = ?2",
+        )
+        .bind(status)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn latest_command(state: &RuntimeState) -> (String, String) {
+        sqlx::query_as("SELECT kind, payload FROM node_commands ORDER BY id DESC LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn queue_report(state: &RuntimeState, kind: &str, payload: &str, ok: bool, detail: &str) {
+        let mut connection = state.pool.acquire().await.unwrap();
+        enqueue_command(&mut connection, "devbox", kind, payload, None)
+            .await
+            .unwrap();
+        drop(connection);
+        let id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        report(
+            state,
+            vec![CommandResult {
+                id,
+                ok,
+                detail: detail.to_string(),
+                fd_agent_session_id: None,
+                fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
+            }],
+        )
+        .await;
+    }
+
+    fn pr_payload(session_id: &str) -> String {
+        serde_json::json!({
+            "session_id": session_id,
+            "title": "任务",
+            "fd_project_id": "docs",
+            "fd_work_dir": "/work/docs/sess",
+            "fd_base_branch": "main",
+            "fd_work_branch": "fd/docs/sess",
+            "fd_git_url": "https://github.com/acme/docs.git",
+            "fd_git_token": "git-secret",
+            "fd_git_kind": "github",
+            "fd_merge_strategy": "pr_manual",
+            "fd_force_cleanup": false,
+        })
+        .to_string()
+    }
+
+    fn serve_sequence(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let _ = tx.send(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    async fn set_platform_base(state: &RuntimeState, platform: &str, base: &str) {
+        sqlx::query("UPDATE git_platforms SET base_url = ?1 WHERE id = ?2")
+            .bind(base)
+            .bind(platform)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn merge_session_validates_inputs_and_enqueues_strategies() {
+        let (state, cipher) = git_test_state().await;
+        // A session without a project cannot merge.
+        let plain = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "闲聊".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(state
+            .merge_session(&plain.session.id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("标记完成"));
+
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        assert!(state
+            .merge_session(
+                &id,
+                MergeRequest {
+                    strategy: Some("nope".to_string())
+                }
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("不支持的合入方式"));
+
+        // Missing platform row leaves no git URL.
+        sqlx::query("UPDATE projects SET git_platform_id = 'ghost' WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("标记完成"));
+        sqlx::query("UPDATE projects SET git_platform_id = 'gh' WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        // Archived project, missing work tree and busy session are rejected.
+        sqlx::query("UPDATE projects SET archived = 1 WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("已归档"));
+        sqlx::query("UPDATE projects SET archived = 0 WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET work_dir = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("尚未建立工作目录"));
+        sqlx::query("UPDATE chat_sessions SET work_dir = '/work/docs/sess' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        for status in ["在跑", "等你决定"] {
+            sqlx::query("UPDATE chat_sessions SET status = ?1 WHERE id = ?2")
+                .bind(status)
+                .bind(&id)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+            assert!(state
+                .merge_session(&id, MergeRequest::default())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("正在执行"));
+        }
+        sqlx::query(
+            "UPDATE chat_sessions SET status = '已完成', fd_pr_url = 'https://x/1' WHERE id = ?1",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        assert!(state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("已合入完成"));
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', fd_pr_url = '', fd_merge_state = 'pushing' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("已有进行中"));
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        // Offline node.
+        sqlx::query("UPDATE nodes SET last_seen = 1 WHERE name = 'devbox'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("离线"));
+        sqlx::query("UPDATE nodes SET last_seen = ?1 WHERE name = 'devbox'")
+            .bind(crate::auth::unix_seconds())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        // Project with a platform but no repository bound.
+        sqlx::query("INSERT INTO projects (id, name, environments, git_platform_id, git_repo, base_branch, defaults, merge_strategy, created_at, updated_at) VALUES ('empty', 'Empty', '[\"准入环境\"]', 'gh', '', 'main', '{}', 'pr_manual', 1, 1)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let empty = merge_ready_session(&state, "empty", "待验收").await;
+        assert!(state
+            .merge_session(&empty, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("标记完成"));
+
+        // Default strategy pr_manual enqueues a push.
+        let merged = state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(merged.fd_merge_state, "pushing");
+        let (kind, stored) = latest_command(&state).await;
+        assert_eq!(kind, protocol::COMMAND_GIT_PUSH_BRANCH);
+        assert!(!stored.contains("git-secret"));
+        let decoded = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(payload["fd_git_token"], "git-secret");
+        assert_eq!(payload["fd_merge_strategy"], "pr_manual");
+        assert_eq!(payload["fd_work_branch"], "fd/docs/sess");
+
+        // local_merge overrides the project default.
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let local = state
+            .merge_session(
+                &id,
+                MergeRequest {
+                    strategy: Some("local_merge".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(local.fd_merge_state, "merging_local");
+        let (kind, _) = latest_command(&state).await;
+        assert_eq!(kind, protocol::COMMAND_GIT_LOCAL_MERGE);
+
+        // pr_auto overrides the project default too.
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let auto = state
+            .merge_session(
+                &id,
+                MergeRequest {
+                    strategy: Some("pr_auto".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto.fd_merge_state, "pushing");
+        let (kind, stored) = latest_command(&state).await;
+        assert_eq!(kind, protocol::COMMAND_GIT_PUSH_BRANCH);
+        let decoded = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(payload["fd_merge_strategy"], "pr_auto");
+
+        // An empty project strategy falls back to pr_manual.
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE projects SET merge_strategy = '' WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap();
+        let (kind, stored) = latest_command(&state).await;
+        assert_eq!(kind, protocol::COMMAND_GIT_PUSH_BRANCH);
+        let decoded = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
+        assert!(decoded.contains("\"fd_merge_strategy\":\"pr_manual\""));
+    }
+
+    #[tokio::test]
+    async fn cleanup_worktree_endpoint_validates_and_enqueues() {
+        let (state, cipher) = git_test_state().await;
+        let plain = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "闲聊".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(state
+            .cleanup_worktree(&plain.session.id, CleanupRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("不能清理工作目录"));
+
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query("UPDATE chat_sessions SET work_dir = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .cleanup_worktree(&id, CleanupRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("尚未建立工作目录"));
+        sqlx::query("UPDATE chat_sessions SET work_dir = '/work/docs/sess', fd_merge_state = 'cleaning' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .cleanup_worktree(&id, CleanupRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("已有进行中"));
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET status = '在跑' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .cleanup_worktree(&id, CleanupRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("正在执行"));
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE nodes SET last_seen = 1 WHERE name = 'devbox'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .cleanup_worktree(&id, CleanupRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("离线"));
+        sqlx::query("UPDATE nodes SET last_seen = ?1 WHERE name = 'devbox'")
+            .bind(crate::auth::unix_seconds())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let cleaned = state
+            .cleanup_worktree(
+                &id,
+                CleanupRequest {
+                    force_cleanup: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleaned.fd_merge_state, "cleaning");
+        let (kind, stored) = latest_command(&state).await;
+        assert_eq!(kind, protocol::COMMAND_WORKTREE_CLEANUP);
+        let decoded = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(payload["fd_force_cleanup"], true);
+    }
+
+    #[tokio::test]
+    async fn git_command_results_advance_merge_and_cleanup_states() {
+        let (state, cipher) = git_test_state().await;
+        // Use a project without a platform so the post-report PR transition
+        // performs no network call during this state-machine test.
+        sqlx::query("INSERT INTO projects (id, name, environments, git_platform_id, git_repo, base_branch, defaults, merge_strategy, created_at, updated_at) VALUES ('nop', 'NoPlatform', '[\"准入环境\"]', '', '', 'main', '{}', 'pr_manual', 1, 1)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let id = merge_ready_session(&state, "nop", "待验收").await;
+
+        queue_report(
+            &state,
+            protocol::COMMAND_GIT_PUSH_BRANCH,
+            &pr_payload(&id),
+            true,
+            "已推送",
+        )
+        .await;
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.fd_merge_state, "creating_pr");
+        let events = state.session_events(&id).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.tool_name == "fd.merge" && event.kind == "tool"));
+
+        queue_report(
+            &state,
+            protocol::COMMAND_GIT_PUSH_BRANCH,
+            &pr_payload(&id),
+            false,
+            "rejected",
+        )
+        .await;
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "失败");
+        assert_eq!(session.fd_merge_state, "");
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.tool_name == "fd.merge" && event.kind == "error"));
+
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        queue_report(
+            &state,
+            protocol::COMMAND_GIT_LOCAL_MERGE,
+            &pr_payload(&id),
+            true,
+            "已本地合并 fd/docs/sess 到 main 并推送",
+        )
+        .await;
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "已完成");
+        assert_eq!(session.fd_merge_state, "cleaning");
+        let (kind, stored) = latest_command(&state).await;
+        assert_eq!(kind, protocol::COMMAND_WORKTREE_CLEANUP);
+        let decoded = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(payload["fd_force_cleanup"], false);
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.tool_name == "fd.merge" && event.kind == "tool"));
+
+        queue_report(
+            &state,
+            protocol::COMMAND_WORKTREE_CLEANUP,
+            &pr_payload(&id),
+            true,
+            "kept:存在未提交改动",
+        )
+        .await;
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "已完成");
+        assert_eq!(session.fd_merge_state, "");
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.tool_name == "fd.worktree" && event.kind == "warn"));
+
+        queue_report(
+            &state,
+            protocol::COMMAND_WORKTREE_CLEANUP,
+            &pr_payload(&id),
+            true,
+            "removed:工作目录已清理",
+        )
+        .await;
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.tool_name == "fd.worktree" && event.kind == "tool"));
+
+        queue_report(
+            &state,
+            protocol::COMMAND_WORKTREE_CLEANUP,
+            &pr_payload(&id),
+            false,
+            "boom",
+        )
+        .await;
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.tool_name == "fd.worktree" && event.kind == "error"));
+
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        queue_report(
+            &state,
+            protocol::COMMAND_GIT_LOCAL_MERGE,
+            &pr_payload(&id),
+            false,
+            "冲突 a.txt",
+        )
+        .await;
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "失败");
+        assert_eq!(session.fd_merge_state, "");
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.tool_name == "fd.merge" && event.kind == "error"));
+    }
+
+    #[tokio::test]
+    async fn process_git_transitions_creates_prs_and_polls_merges() {
+        let (state, _cipher) = git_test_state().await;
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = 'creating_pr' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (base, requests) = serve_sequence(vec![
+            (
+                "201 Created",
+                r#"{"html_url":"http://example.invalid/pull/7","number":7}"#.to_string(),
+            ),
+            (
+                "200 OK",
+                r#"{"merged":false,"state":"open","html_url":"http://example.invalid/pull/7"}"#
+                    .to_string(),
+            ),
+        ]);
+        set_platform_base(&state, "gh", &base).await;
+        let processed = state.process_git_transitions_once().await.unwrap();
+        assert_eq!(processed, 1);
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.fd_pr_url, "http://example.invalid/pull/7");
+        assert_eq!(session.fd_merge_state, "pr_open");
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.tool_name == "fd.merge"
+                && event.kind == "tool"
+                && event.tool_detail == "http://example.invalid/pull/7"));
+        let first = requests.recv().unwrap();
+        assert!(first.starts_with("POST "));
+        assert!(first.contains("/api/v3/repos/acme/docs/pulls"));
+        let polled = requests.recv().unwrap();
+        assert!(polled.starts_with("GET "));
+        assert!(polled.contains("/api/v3/repos/acme/docs/pulls/7"));
+    }
+
+    #[tokio::test]
+    async fn process_git_transitions_auto_merges_and_handles_failures() {
+        let (state, _cipher) = git_test_state().await;
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query("UPDATE projects SET merge_strategy = 'pr_auto' WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = 'creating_pr' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (base, _requests) = serve_sequence(vec![
+            (
+                "201 Created",
+                r#"{"html_url":"http://example.invalid/pull/8","number":8}"#.to_string(),
+            ),
+            ("200 OK", r#"{"merged":false}"#.to_string()),
+            (
+                "200 OK",
+                r#"{"merged":false,"state":"open","html_url":"http://example.invalid/pull/8"}"#
+                    .to_string(),
+            ),
+        ]);
+        set_platform_base(&state, "gh", &base).await;
+        state.process_git_transitions_once().await.unwrap();
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "待验收");
+        assert_eq!(session.fd_merge_state, "pr_open");
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.body.contains("自动合并")));
+
+        // Merge API rejection marks the session failed but keeps polling.
+        let (bad_base, _bad) = serve_sequence(vec![
+            (
+                "201 Created",
+                r#"{"html_url":"http://example.invalid/pull/9","number":9}"#.to_string(),
+            ),
+            (
+                "405 Method Not Allowed",
+                r#"{"message":"not allowed"}"#.to_string(),
+            ),
+            (
+                "200 OK",
+                r#"{"merged":false,"state":"open","html_url":"http://example.invalid/pull/9"}"#
+                    .to_string(),
+            ),
+        ]);
+        set_platform_base(&state, "gh", &bad_base).await;
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', fd_pr_url = '', fd_merge_state = 'creating_pr' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state.process_git_transitions_once().await.unwrap();
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "失败");
+        assert_eq!(session.fd_merge_state, "pr_open");
+        assert_eq!(session.fd_pr_url, "http://example.invalid/pull/9");
+        let events = state.session_events(&id).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.kind == "error" && event.body.contains("自动合并失败")));
+        assert!(!events.iter().any(|event| event.body.contains("git-secret")));
+    }
+
+    #[tokio::test]
+    async fn process_git_transitions_polls_merged_closed_and_errors() {
+        let (state, _cipher) = git_test_state().await;
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = 'pr_open', fd_pr_url = 'http://example.invalid/pull/7' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (base, requests) = serve_sequence(vec![(
+            "200 OK",
+            r#"{"merged":true,"state":"closed","html_url":"http://example.invalid/pull/7"}"#
+                .to_string(),
+        )]);
+        set_platform_base(&state, "gh", &base).await;
+        let processed = state.process_git_transitions_once().await.unwrap();
+        assert_eq!(processed, 1);
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "已完成");
+        assert_eq!(session.fd_merge_state, "cleaning");
+        let poll = requests.recv().unwrap();
+        assert!(poll.starts_with("GET "));
+        let (kind, _) = latest_command(&state).await;
+        assert_eq!(kind, protocol::COMMAND_WORKTREE_CLEANUP);
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.body.contains("正在清理工作目录")));
+
+        // Closed without merge clears polling and writes a warning.
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', fd_merge_state = 'pr_open', fd_pr_url = 'http://example.invalid/pull/8' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (base, _requests) = serve_sequence(vec![(
+            "200 OK",
+            r#"{"merged":false,"state":"closed","html_url":"http://example.invalid/pull/8"}"#
+                .to_string(),
+        )]);
+        set_platform_base(&state, "gh", &base).await;
+        let processed = state.process_git_transitions_once().await.unwrap();
+        assert_eq!(processed, 1);
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.fd_merge_state, "");
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "warn" && event.body.contains("已关闭但未合并")));
+
+        // Open PR and API errors keep polling.
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = 'pr_open', fd_pr_url = 'http://example.invalid/pull/9' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (base, _requests) = serve_sequence(vec![(
+            "200 OK",
+            r#"{"merged":false,"state":"open","html_url":"http://example.invalid/pull/9"}"#
+                .to_string(),
+        )]);
+        set_platform_base(&state, "gh", &base).await;
+        assert_eq!(state.process_git_transitions_once().await.unwrap(), 0);
+        let (base, _requests) = serve_sequence(vec![(
+            "500 Internal Server Error",
+            r#"{"message":"boom"}"#.to_string(),
+        )]);
+        set_platform_base(&state, "gh", &base).await;
+        assert_eq!(state.process_git_transitions_once().await.unwrap(), 0);
+        assert_eq!(
+            crate::events::fetch_session(&state.pool, &id)
+                .await
+                .unwrap()
+                .fd_merge_state,
+            "pr_open"
+        );
+
+        // Unparseable URL and broken credentials are skipped, not failed.
+        sqlx::query("UPDATE chat_sessions SET fd_pr_url = 'http://example.invalid/pull/not-a-number' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(state.process_git_transitions_once().await.unwrap(), 0);
+        sqlx::query(
+            "UPDATE chat_sessions SET fd_pr_url = 'http://example.invalid/pull/10' WHERE id = ?1",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE git_platforms SET credential_enc = 'v1:garbage' WHERE id = 'gh'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(state.process_git_transitions_once().await.unwrap(), 0);
+        assert_eq!(
+            crate::events::fetch_session(&state.pool, &id)
+                .await
+                .unwrap()
+                .fd_merge_state,
+            "pr_open"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_git_transitions_reports_pr_creation_failures_and_conflicts() {
+        let (state, _cipher) = git_test_state().await;
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = 'creating_pr' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (base, _requests) = serve_sequence(vec![(
+            "500 Internal Server Error",
+            r#"{"message":"creation failed"}"#.to_string(),
+        )]);
+        set_platform_base(&state, "gh", &base).await;
+        let processed = state.process_git_transitions_once().await.unwrap();
+        assert_eq!(processed, 1);
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "失败");
+        assert_eq!(session.fd_merge_state, "");
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "error" && event.body.contains("合入失败")));
+
+        // A concurrent update leaving the row unclaimed is ignored.
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', fd_merge_state = 'creating_pr' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER block_pr_update BEFORE UPDATE OF fd_pr_url ON chat_sessions WHEN OLD.fd_pr_url = '' BEGIN SELECT RAISE(IGNORE); END")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (base, _requests) = serve_sequence(vec![(
+            "201 Created",
+            r#"{"html_url":"http://example.invalid/pull/11","number":11}"#.to_string(),
+        )]);
+        set_platform_base(&state, "gh", &base).await;
+        let processed = state.process_git_transitions_once().await.unwrap();
+        assert_eq!(processed, 0);
+        sqlx::query("DROP TRIGGER block_pr_update")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn merge_and_cleanup_reject_unknown_nodes_and_unbound_projects() {
+        let (state, _cipher) = git_test_state().await;
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query("UPDATE chat_sessions SET node = 'ghost', fd_node_id = 'ghost' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("节点 ghost 不存在"));
+        assert!(state
+            .cleanup_worktree(&id, CleanupRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("节点 ghost 不存在"));
+
+        sqlx::query("UPDATE chat_sessions SET node = 'devbox', fd_node_id = 'devbox', project_id = 'ghost' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .cleanup_worktree(&id, CleanupRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("不能清理工作目录"));
+
+        sqlx::query("INSERT INTO projects (id, name, environments, git_platform_id, git_repo, base_branch, defaults, merge_strategy, created_at, updated_at) VALUES ('empty', 'Empty', '[\"准入环境\"]', 'gh', '', 'main', '{}', 'pr_manual', 1, 1)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let empty = merge_ready_session(&state, "empty", "待验收").await;
+        assert!(state
+            .cleanup_worktree(&empty, CleanupRequest::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("不能清理工作目录"));
+    }
+
+    #[tokio::test]
+    async fn command_results_without_a_session_id_are_ignored() {
+        let (state, _cipher) = git_test_state().await;
+        for kind in [
+            protocol::COMMAND_GIT_PUSH_BRANCH,
+            protocol::COMMAND_GIT_LOCAL_MERGE,
+            protocol::COMMAND_WORKTREE_CLEANUP,
+        ] {
+            queue_report(&state, kind, "{}", true, "ignored").await;
+            queue_report(&state, kind, "{}", false, "ignored").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn creating_pr_handles_empty_titles_and_broken_credentials() {
+        let (state, _cipher) = git_test_state().await;
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query(
+            "UPDATE chat_sessions SET title = '', fd_merge_state = 'creating_pr' WHERE id = ?1",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let (base, _requests) = serve_sequence(vec![
+            (
+                "201 Created",
+                r#"{"html_url":"http://example.invalid/pull/12","number":12}"#.to_string(),
+            ),
+            (
+                "200 OK",
+                r#"{"merged":false,"state":"open","html_url":"http://example.invalid/pull/12"}"#
+                    .to_string(),
+            ),
+        ]);
+        set_platform_base(&state, "gh", &base).await;
+        assert_eq!(state.process_git_transitions_once().await.unwrap(), 1);
+
+        sqlx::query(
+            "UPDATE chat_sessions SET fd_merge_state = 'creating_pr', fd_pr_url = '' WHERE id = ?1",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE git_platforms SET credential_enc = 'v1:garbage' WHERE id = 'gh'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(state.process_git_transitions_once().await.unwrap(), 1);
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "失败");
+        assert_eq!(session.fd_merge_state, "");
+    }
+
+    #[tokio::test]
+    async fn poll_merged_uses_fallback_node_and_skips_cleanup_without_work_dir() {
+        let (state, _cipher) = git_test_state().await;
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = 'pr_open', fd_pr_url = 'http://example.invalid/pull/7', fd_node_id = '', node = 'devbox', work_dir = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let commands_before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM node_commands WHERE kind = ?1")
+                .bind(protocol::COMMAND_WORKTREE_CLEANUP)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        let (base, _requests) = serve_sequence(vec![(
+            "200 OK",
+            r#"{"merged":true,"state":"closed","html_url":"http://example.invalid/pull/7"}"#
+                .to_string(),
+        )]);
+        set_platform_base(&state, "gh", &base).await;
+        assert_eq!(state.process_git_transitions_once().await.unwrap(), 1);
+        let commands_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM node_commands WHERE kind = ?1")
+                .bind(protocol::COMMAND_WORKTREE_CLEANUP)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(commands_before, commands_after);
+
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', fd_merge_state = 'pr_open', fd_pr_url = 'http://example.invalid/pull/7', fd_node_id = '', node = 'devbox', work_dir = '/work/docs/sess' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (base, _requests) = serve_sequence(vec![(
+            "200 OK",
+            r#"{"merged":true,"state":"closed","html_url":"http://example.invalid/pull/7"}"#
+                .to_string(),
+        )]);
+        set_platform_base(&state, "gh", &base).await;
+        assert_eq!(state.process_git_transitions_once().await.unwrap(), 1);
+        let (node, kind): (String, String) =
+            sqlx::query_as("SELECT node_name, kind FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(node, "devbox");
+        assert_eq!(kind, protocol::COMMAND_WORKTREE_CLEANUP);
+    }
 }

@@ -28,8 +28,9 @@ use axum::{Json, Router};
 #[cfg(feature = "embed-web")]
 use include_dir::{include_dir, Dir};
 use protocol::{
-    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_PLAN_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
-    NODE_PERMISSION_PATH, NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
+    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
+    NODE_PERMISSION_PATH, NODE_PLAN_PATH, NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH,
+    NODE_SESSIONS_PATH,
 };
 use runtime::RuntimeState;
 use std::net::SocketAddr;
@@ -206,9 +207,20 @@ fn build_app(
             post(runtime::decide_permission),
         )
         .route("/api/sessions/:id/bypass", post(runtime::toggle_bypass))
-        .route("/api/sessions/:id/complete", post(runtime::complete_session))
+        .route(
+            "/api/sessions/:id/complete",
+            post(runtime::complete_session),
+        )
         .route("/api/sessions/:id/handoff", post(runtime::handoff_session))
-        .route("/api/sessions/:id/sync-branch", post(runtime::sync_session_branch))
+        .route(
+            "/api/sessions/:id/sync-branch",
+            post(runtime::sync_session_branch),
+        )
+        .route("/api/sessions/:id/merge", post(runtime::merge_session))
+        .route(
+            "/api/sessions/:id/cleanup-worktree",
+            post(runtime::cleanup_worktree),
+        )
         .route(
             "/api/sessions/:id/resources/:resource_id/grant",
             post(runtime::grant_session_resource),
@@ -355,6 +367,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "hub listening");
     let runtime = runtime.with_cipher(objects.cipher());
+    let poller = runtime.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            ticker.tick().await;
+            if let Err(error) = poller.process_git_transitions_once().await {
+                tracing::warn!(%error, "git transition processing failed");
+            }
+        }
+    });
     axum::serve(listener, build_app(state, runtime, environments, objects)).await?;
     Ok(())
 }

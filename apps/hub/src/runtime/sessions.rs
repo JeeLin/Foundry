@@ -2,9 +2,9 @@
 //! and notifications. Split out of `state.rs` so each module owns one area.
 
 use super::state::{
-    AuditRecord, AuditRow, CreatedSession, HandoffRequest, ImportSessionRequest,
-    ImportableSession, NodeProjection, NotificationRecord, NotificationRow, RuntimeState,
-    SessionCreateRequest, SessionOptions, SessionResumeRequest,
+    AuditRecord, AuditRow, CleanupRequest, CreatedSession, HandoffRequest, ImportSessionRequest,
+    ImportableSession, MergeRequest, NodeProjection, NotificationRecord, NotificationRow,
+    RuntimeState, SessionCreateRequest, SessionOptions, SessionResumeRequest,
 };
 use crate::api::{AppError, OkResponse};
 use crate::auth::{random_token, unix_seconds};
@@ -12,15 +12,21 @@ use crate::commands::enqueue_command;
 use crate::history::record_audit;
 use crate::objects::{list_provider_records, read_settings};
 use crate::preview;
-use crate::status::{NODE_ONLINE, OUTCOME_OK, TASK_DONE, TASK_RUNNING};
+use crate::status::{
+    MERGE_CLEANING, MERGE_CREATING_PR, MERGE_MERGING_LOCAL, MERGE_PR_OPEN, MERGE_PUSHING,
+    NODE_ONLINE, OUTCOME_OK, TASK_DONE, TASK_FAILED, TASK_RUNNING,
+};
 use acp::SessionSummary;
 use protocol::{
     GitCommandPayload, McpServerSettings, PlanReportEntry, PlanReportRequest, ProviderSettings,
-    SessionCommand, SkillSettings, COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION,
-    COMMAND_START_SESSION, PROBE_READY,
+    SessionCommand, SkillSettings, COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH,
+    COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION, COMMAND_WORKTREE_CLEANUP,
+    PROBE_READY,
 };
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
+
+type PlanRowState = (String, Option<i64>, Option<i64>, i64, serde_json::Value);
 
 struct PlanBundle {
     ctx: preview::PlanContext,
@@ -40,6 +46,21 @@ struct GitCommandContext {
     project_slug: String,
     work_branch: String,
     merge_strategy: String,
+}
+
+fn sanitize_token(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(token, "***")
+    }
+}
+
+fn pull_number_from_url(url: &str) -> Option<u64> {
+    url.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .and_then(|segment| segment.parse::<u64>().ok())
 }
 
 fn project_slug(name: &str) -> String {
@@ -608,12 +629,11 @@ impl RuntimeState {
         .bind(&session_id)
         .fetch_all(&mut *tx)
         .await?;
-        let mut old: HashMap<i64, (String, Option<i64>, Option<i64>, i64, serde_json::Value)> =
-            HashMap::new();
+        let mut old: HashMap<i64, PlanRowState> = HashMap::new();
         for row in rows {
             let detail: String = row.get(5);
-            let detail: serde_json::Value = serde_json::from_str(&detail)
-                .unwrap_or_else(|_| serde_json::json!({}));
+            let detail: serde_json::Value =
+                serde_json::from_str(&detail).unwrap_or_else(|_| serde_json::json!({}));
             old.insert(
                 row.get(0),
                 (row.get(1), row.get(2), row.get(3), row.get(4), detail),
@@ -654,8 +674,7 @@ impl RuntimeState {
                 },
             };
             let detail = serde_json::json!({ "history": history });
-            let detail_text =
-                serde_json::to_string(&detail).map_err(crate::api::internal_error)?;
+            let detail_text = serde_json::to_string(&detail).map_err(crate::api::internal_error)?;
             sqlx::query(
                 "INSERT INTO session_steps (session_id, seq, title, status, started_at, finished_at, attempt, fd_detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(session_id, seq) DO UPDATE SET title = excluded.title, status = excluded.status, started_at = excluded.started_at, finished_at = excluded.finished_at, attempt = excluded.attempt, fd_detail = excluded.fd_detail",
             )
@@ -712,8 +731,7 @@ impl RuntimeState {
         .fetch_optional(&mut *tx)
         .await?;
         if latest.as_deref() != Some(body.as_str()) {
-            let detail =
-                serde_json::to_string(&snapshot).map_err(crate::api::internal_error)?;
+            let detail = serde_json::to_string(&snapshot).map_err(crate::api::internal_error)?;
             crate::events::insert_event_full(
                 &mut tx,
                 &session_id,
@@ -757,8 +775,7 @@ impl RuntimeState {
         let project_name = if project_id.is_empty() {
             "无项目".to_string()
         } else {
-            let project =
-                crate::projects::require_active_project(&self.pool, &project_id).await?;
+            let project = crate::projects::require_active_project(&self.pool, &project_id).await?;
             if !project.environments.iter().any(|env| env == &environment) {
                 return Err(AppError::InvalidRequest(format!(
                     "目标环境 {environment} 不在项目 {} 的环境列表中",
@@ -982,6 +999,7 @@ impl RuntimeState {
         let payload = GitCommandPayload {
             session_id: session.id.clone(),
             title: session.title.clone(),
+            fd_project_id: session.project_id.clone(),
             fd_work_dir: session.work_dir.clone(),
             fd_base_branch: git_ctx.base_branch.clone(),
             fd_work_branch: session.fd_work_branch.clone(),
@@ -1013,6 +1031,532 @@ impl RuntimeState {
         crate::events::fetch_session(&self.pool, session_id).await
     }
 
+    async fn require_online_node(&self, node: &str, action: &str) -> Result<(), AppError> {
+        let last_seen: Option<i64> =
+            sqlx::query_scalar("SELECT last_seen FROM nodes WHERE name = ?1")
+                .bind(node)
+                .fetch_optional(&self.pool)
+                .await?;
+        match last_seen {
+            None => Err(AppError::InvalidRequest(format!("节点 {node} 不存在"))),
+            Some(seen) if !super::state::online(seen as u64, unix_seconds() as u64) => Err(
+                AppError::InvalidRequest(format!("节点 {node} 当前离线，无法{action}")),
+            ),
+            Some(_) => Ok(()),
+        }
+    }
+
+    async fn session_node(&self, session: &crate::events::ChatSession) -> String {
+        if session.fd_node_id.trim().is_empty() {
+            session.node.clone()
+        } else {
+            session.fd_node_id.clone()
+        }
+    }
+
+    /// Starts one of the three merge strategies: `pr_manual` and `pr_auto`
+    /// push the branch first, `local_merge` merges through a temporary
+    /// worktree on the node. The five-state session status is untouched.
+    pub async fn merge_session(
+        &self,
+        session_id: &str,
+        request: MergeRequest,
+    ) -> Result<crate::events::ChatSession, AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        if session.project_id.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "会话未归属项目，不能合入；可使用标记完成".to_string(),
+            ));
+        }
+        let project_row = sqlx::query(
+            "SELECT archived, git_platform_id, git_repo, base_branch, merge_strategy FROM projects WHERE id = ?1",
+        )
+        .bind(&session.project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(project_row) = project_row else {
+            return Err(AppError::InvalidRequest(
+                "项目不存在，不能合入；可使用标记完成".to_string(),
+            ));
+        };
+        let archived: i64 = project_row.get(0);
+        if archived != 0 {
+            return Err(AppError::InvalidRequest(
+                "项目已归档，请先恢复后再合入".to_string(),
+            ));
+        }
+        let platform_id: String = project_row.get(1);
+        let repo: String = project_row.get(2);
+        let project_strategy: String = project_row.get(4);
+        if platform_id.trim().is_empty() || repo.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "该项目未绑定 Git 平台仓库，不能合入，请使用标记完成".to_string(),
+            ));
+        }
+        let strategy = match request
+            .strategy
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => {
+                if !matches!(raw, "pr_manual" | "pr_auto" | "local_merge") {
+                    return Err(AppError::InvalidRequest(format!("不支持的合入方式：{raw}")));
+                }
+                raw.to_string()
+            }
+            None => {
+                if project_strategy.trim().is_empty() {
+                    "pr_manual".to_string()
+                } else {
+                    project_strategy
+                }
+            }
+        };
+        if session.fd_work_branch.trim().is_empty() || session.work_dir.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "会话尚未建立工作目录，无法合入".to_string(),
+            ));
+        }
+        if session.status == TASK_RUNNING
+            || session.status == crate::permissions::SESSION_PENDING_DECISION
+        {
+            return Err(AppError::InvalidRequest(
+                "会话正在执行或有待处理权限，请等待本轮完成后再合入".to_string(),
+            ));
+        }
+        if session.status == TASK_DONE && !session.fd_pr_url.trim().is_empty() {
+            return Err(AppError::InvalidRequest("该会话已合入完成".to_string()));
+        }
+        if !session.fd_merge_state.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "该会话已有进行中的合入/清理操作".to_string(),
+            ));
+        }
+        let node = self.session_node(&session).await;
+        self.require_online_node(&node, "合入").await?;
+        let git_ctx = self.git_context(&session.project_id, &session.id).await?;
+        if git_ctx.git_url.is_empty() {
+            return Err(AppError::InvalidRequest(
+                "该项目未绑定 Git 平台仓库，不能合入，请使用标记完成".to_string(),
+            ));
+        }
+        let payload = GitCommandPayload {
+            session_id: session.id.clone(),
+            title: session.title.clone(),
+            fd_project_id: session.project_id.clone(),
+            fd_work_dir: session.work_dir.clone(),
+            fd_base_branch: git_ctx.base_branch.clone(),
+            fd_work_branch: session.fd_work_branch.clone(),
+            fd_base_commit: session.base_commit.clone(),
+            fd_git_url: git_ctx.git_url.clone(),
+            fd_git_token: git_ctx.git_token.clone(),
+            fd_git_kind: git_ctx.git_kind.clone(),
+            fd_merge_strategy: strategy.clone(),
+            fd_force_cleanup: false,
+            fd_repo_key: String::new(),
+        };
+        let (kind, merge_state) = if strategy == "local_merge" {
+            (COMMAND_GIT_LOCAL_MERGE, MERGE_MERGING_LOCAL)
+        } else {
+            (COMMAND_GIT_PUSH_BRANCH, MERGE_PUSHING)
+        };
+        let serialized = serde_json::to_string(&payload).map_err(crate::api::internal_error)?;
+        let now = unix_seconds();
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &node).await?;
+        enqueue_command(&mut tx, &node, kind, &serialized, self.cipher.as_ref()).await?;
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(merge_state)
+            .bind(now)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        crate::events::fetch_session(&self.pool, session_id).await
+    }
+
+    /// Queues a worktree cleanup on the session's pinned node. The session
+    /// status is not changed: only a confirmed merge marks it done.
+    pub async fn cleanup_worktree(
+        &self,
+        session_id: &str,
+        request: CleanupRequest,
+    ) -> Result<crate::events::ChatSession, AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        let not_git = "无项目或未绑定 Git 仓库的会话不能清理工作目录";
+        if session.project_id.trim().is_empty() {
+            return Err(AppError::InvalidRequest(not_git.to_string()));
+        }
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT git_platform_id, git_repo FROM projects WHERE id = ?1")
+                .bind(&session.project_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((platform_id, repo)) = row else {
+            return Err(AppError::InvalidRequest(not_git.to_string()));
+        };
+        if platform_id.trim().is_empty() || repo.trim().is_empty() {
+            return Err(AppError::InvalidRequest(not_git.to_string()));
+        }
+        if session.work_dir.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "会话尚未建立工作目录，无法清理".to_string(),
+            ));
+        }
+        if session.status == TASK_RUNNING
+            || session.status == crate::permissions::SESSION_PENDING_DECISION
+        {
+            return Err(AppError::InvalidRequest(
+                "会话正在执行或有待处理权限，请等待本轮完成后再清理".to_string(),
+            ));
+        }
+        if !session.fd_merge_state.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "该会话已有进行中的合入/清理操作".to_string(),
+            ));
+        }
+        let node = self.session_node(&session).await;
+        self.require_online_node(&node, "清理工作目录").await?;
+        let git_ctx = self.git_context(&session.project_id, &session.id).await?;
+        let payload = GitCommandPayload {
+            session_id: session.id.clone(),
+            title: session.title.clone(),
+            fd_project_id: session.project_id.clone(),
+            fd_work_dir: session.work_dir.clone(),
+            fd_base_branch: git_ctx.base_branch.clone(),
+            fd_work_branch: session.fd_work_branch.clone(),
+            fd_base_commit: session.base_commit.clone(),
+            fd_git_url: git_ctx.git_url.clone(),
+            fd_git_token: git_ctx.git_token.clone(),
+            fd_git_kind: git_ctx.git_kind.clone(),
+            fd_merge_strategy: git_ctx.merge_strategy.clone(),
+            fd_force_cleanup: request.force_cleanup,
+            fd_repo_key: String::new(),
+        };
+        let serialized = serde_json::to_string(&payload).map_err(crate::api::internal_error)?;
+        let now = unix_seconds();
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &node).await?;
+        enqueue_command(
+            &mut tx,
+            &node,
+            COMMAND_WORKTREE_CLEANUP,
+            &serialized,
+            self.cipher.as_ref(),
+        )
+        .await?;
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(MERGE_CLEANING)
+            .bind(now)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        crate::events::fetch_session(&self.pool, session_id).await
+    }
+
+    async fn merge_event(
+        &self,
+        session_id: &str,
+        kind: &str,
+        body: &str,
+        tool_detail: &str,
+    ) -> Result<(), AppError> {
+        let mut conn = self.pool.acquire().await?;
+        crate::events::insert_event_full(
+            &mut conn,
+            session_id,
+            kind,
+            body,
+            "fd.merge",
+            tool_detail,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Runs both transitions: create PRs for pushed branches, then poll open
+    /// PRs for a merge. The background loop and the post-command hook share
+    /// this one entry point.
+    pub async fn process_git_transitions_once(&self) -> Result<usize, AppError> {
+        let created = self.create_pull_requests_once().await?;
+        let polled = self.poll_merged_prs_once().await?;
+        Ok(created + polled)
+    }
+
+    async fn create_pull_requests_once(&self) -> Result<usize, AppError> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.title, s.fd_work_branch, p.git_repo, p.base_branch, p.merge_strategy, gp.id, gp.name, gp.kind, gp.base_url, gp.clone_protocol, gp.credential_enc, gp.credential_hint FROM chat_sessions s JOIN projects p ON p.id = s.project_id JOIN git_platforms gp ON gp.id = p.git_platform_id WHERE s.fd_merge_state = ?1 AND s.fd_pr_url = ''",
+        )
+        .bind(MERGE_CREATING_PR)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut processed = 0;
+        for row in rows {
+            let session_id: String = row.get(0);
+            let title: String = row.get(1);
+            let branch: String = row.get(2);
+            let repo: String = row.get(3);
+            let base_branch: String = row.get(4);
+            let merge_strategy: String = row.get(5);
+            let record = crate::git_platforms::GitPlatformRecord {
+                id: row.get(6),
+                name: row.get(7),
+                kind: row.get(8),
+                base_url: row.get(9),
+                clone_protocol: row.get(10),
+                credential_enc: row.get(11),
+                credential_hint: row.get(12),
+            };
+            let platform = crate::git_platforms::GitPlatform {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                kind: record.kind.clone(),
+                base_url: record.base_url.clone(),
+                clone_protocol: record.clone_protocol.clone(),
+                credential_hint: record.credential_hint.clone(),
+            };
+            let token = match crate::git_platforms::decrypt_git_token(self.cipher.as_ref(), &record)
+            {
+                Ok(token) => token,
+                Err(error) => {
+                    self.fail_merge(&session_id, &error.to_string()).await?;
+                    processed += 1;
+                    continue;
+                }
+            };
+            let client = crate::git_platforms::GitApiClient::new();
+            let pr_title = if title.trim().is_empty() {
+                branch.clone()
+            } else {
+                title.clone()
+            };
+            let body = format!("Foundry 会话 {session_id} 的改动：{branch} → {base_branch}");
+            match client
+                .create_pull_request(
+                    &platform,
+                    &token,
+                    &repo,
+                    &branch,
+                    &base_branch,
+                    &pr_title,
+                    &body,
+                )
+                .await
+            {
+                Ok(info) => {
+                    let changed = sqlx::query(
+                        "UPDATE chat_sessions SET fd_pr_url = ?1, fd_merge_state = ?2, updated_at = ?3 WHERE id = ?4 AND fd_pr_url = ''",
+                    )
+                    .bind(&info.url)
+                    .bind(MERGE_PR_OPEN)
+                    .bind(unix_seconds())
+                    .bind(&session_id)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+                    if changed == 0 {
+                        continue;
+                    }
+                    self.merge_event(
+                        &session_id,
+                        "tool",
+                        &format!("已创建 PR/MR：{}", info.url),
+                        &info.url,
+                    )
+                    .await?;
+                    if merge_strategy == "pr_auto" {
+                        match client
+                            .merge_pull_request(&platform, &token, &repo, info.number)
+                            .await
+                        {
+                            Ok(_) => {
+                                self.merge_event(
+                                    &session_id,
+                                    "tool",
+                                    "已发起自动合并，等待平台确认",
+                                    &info.url,
+                                )
+                                .await?;
+                            }
+                            Err(error) => {
+                                let text = sanitize_token(&error.to_string(), &token);
+                                self.merge_event(
+                                    &session_id,
+                                    "error",
+                                    &format!("自动合并失败：{text}"),
+                                    &info.url,
+                                )
+                                .await?;
+                                sqlx::query(
+                                    "UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                                )
+                                .bind(TASK_FAILED)
+                                .bind(unix_seconds())
+                                .bind(&session_id)
+                                .execute(&self.pool)
+                                .await?;
+                            }
+                        }
+                    }
+                    processed += 1;
+                }
+                Err(error) => {
+                    let text = sanitize_token(&error.to_string(), &token);
+                    self.fail_merge(&session_id, &text).await?;
+                    processed += 1;
+                }
+            }
+        }
+        Ok(processed)
+    }
+
+    async fn fail_merge(&self, session_id: &str, message: &str) -> Result<(), AppError> {
+        self.merge_event(session_id, "error", &format!("合入失败：{message}"), "")
+            .await?;
+        sqlx::query(
+            "UPDATE chat_sessions SET status = ?1, fd_merge_state = '', updated_at = ?2 WHERE id = ?3",
+        )
+        .bind(TASK_FAILED)
+        .bind(unix_seconds())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn poll_merged_prs_once(&self) -> Result<usize, AppError> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.title, s.work_dir, s.base_commit, s.fd_work_branch, s.node, s.fd_node_id, s.project_id, s.fd_pr_url, p.git_repo, p.base_branch, p.merge_strategy, gp.id, gp.name, gp.kind, gp.base_url, gp.clone_protocol, gp.credential_enc, gp.credential_hint FROM chat_sessions s JOIN projects p ON p.id = s.project_id JOIN git_platforms gp ON gp.id = p.git_platform_id WHERE s.fd_merge_state = ?1 AND s.fd_pr_url <> ''",
+        )
+        .bind(MERGE_PR_OPEN)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut processed = 0;
+        for row in rows {
+            let session_id: String = row.get(0);
+            let title: String = row.get(1);
+            let work_dir: String = row.get(2);
+            let base_commit: String = row.get(3);
+            let branch: String = row.get(4);
+            let node: String = row.get(5);
+            let fd_node_id: String = row.get(6);
+            let project_id: String = row.get(7);
+            let pr_url: String = row.get(8);
+            let repo: String = row.get(9);
+            let base_branch: String = row.get(10);
+            let merge_strategy: String = row.get(11);
+            let record = crate::git_platforms::GitPlatformRecord {
+                id: row.get(12),
+                name: row.get(13),
+                kind: row.get(14),
+                base_url: row.get(15),
+                clone_protocol: row.get(16),
+                credential_enc: row.get(17),
+                credential_hint: row.get(18),
+            };
+            let platform = crate::git_platforms::GitPlatform {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                kind: record.kind.clone(),
+                base_url: record.base_url.clone(),
+                clone_protocol: record.clone_protocol.clone(),
+                credential_hint: record.credential_hint.clone(),
+            };
+            let Some(number) = pull_number_from_url(&pr_url) else {
+                tracing::warn!(%session_id, %pr_url, "cannot parse pull request number");
+                continue;
+            };
+            let token = match crate::git_platforms::decrypt_git_token(self.cipher.as_ref(), &record)
+            {
+                Ok(token) => token,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "cannot decrypt git token for polling");
+                    continue;
+                }
+            };
+            let client = crate::git_platforms::GitApiClient::new();
+            let state = match client
+                .pull_request_merged(&platform, &token, &repo, number)
+                .await
+            {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::warn!(%session_id, error = %sanitize_token(&error.to_string(), &token), "pull request polling failed");
+                    continue;
+                }
+            };
+            if state.merged {
+                sqlx::query(
+                    "UPDATE chat_sessions SET status = ?1, fd_merge_state = ?2, updated_at = ?3 WHERE id = ?4",
+                )
+                .bind(TASK_DONE)
+                .bind(MERGE_CLEANING)
+                .bind(unix_seconds())
+                .bind(&session_id)
+                .execute(&self.pool)
+                .await?;
+                self.merge_event(
+                    &session_id,
+                    "tool",
+                    "PR/MR 已合并，正在清理工作目录",
+                    &pr_url,
+                )
+                .await?;
+                let node = if fd_node_id.trim().is_empty() {
+                    node
+                } else {
+                    fd_node_id
+                };
+                if !work_dir.trim().is_empty() {
+                    let git_url =
+                        crate::git_platforms::clone_url(&platform, &repo).unwrap_or_default();
+                    let payload = GitCommandPayload {
+                        session_id: session_id.clone(),
+                        title,
+                        fd_project_id: project_id,
+                        fd_work_dir: work_dir,
+                        fd_base_branch: base_branch,
+                        fd_work_branch: branch,
+                        fd_base_commit: base_commit,
+                        fd_git_url: git_url,
+                        fd_git_token: token,
+                        fd_git_kind: record.kind.clone(),
+                        fd_merge_strategy: merge_strategy,
+                        fd_force_cleanup: false,
+                        fd_repo_key: String::new(),
+                    };
+                    let serialized =
+                        serde_json::to_string(&payload).map_err(crate::api::internal_error)?;
+                    let mut tx = self.pool.begin().await?;
+                    enqueue_command(
+                        &mut tx,
+                        &node,
+                        COMMAND_WORKTREE_CLEANUP,
+                        &serialized,
+                        self.cipher.as_ref(),
+                    )
+                    .await?;
+                    tx.commit().await?;
+                }
+                processed += 1;
+            } else if state.closed_unmerged {
+                self.merge_event(&session_id, "warn", "PR/MR 已关闭但未合并", &pr_url)
+                    .await?;
+                sqlx::query(
+                    "UPDATE chat_sessions SET fd_merge_state = '', updated_at = ?1 WHERE id = ?2",
+                )
+                .bind(unix_seconds())
+                .bind(&session_id)
+                .execute(&self.pool)
+                .await?;
+                processed += 1;
+            }
+        }
+        Ok(processed)
+    }
+
     pub async fn resume_session(
         &self,
         request: SessionResumeRequest,
@@ -1036,9 +1580,7 @@ impl RuntimeState {
                     None => {
                         return Err(AppError::InvalidRequest(format!("节点 {node} 不存在")));
                     }
-                    Some(seen)
-                        if !super::state::online(seen as u64, unix_seconds() as u64) =>
-                    {
+                    Some(seen) if !super::state::online(seen as u64, unix_seconds() as u64) => {
                         return Err(AppError::InvalidRequest(format!(
                             "节点 {node} 当前离线，工作目录 {} 在其本地，无法继续执行；请换节点新建会话",
                             session.work_dir
@@ -1182,7 +1724,10 @@ impl RuntimeState {
         Ok(OkResponse { ok: true })
     }
 
-    pub async fn mark_session_done(&self, session_id: &str) -> Result<crate::events::ChatSession, AppError> {
+    pub async fn mark_session_done(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::events::ChatSession, AppError> {
         let session = crate::events::fetch_session(&self.pool, session_id).await?;
         if session.status == TASK_RUNNING {
             return Err(AppError::InvalidRequest(

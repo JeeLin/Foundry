@@ -33,6 +33,9 @@ pub const COMMAND_START_SESSION: &str = "启动会话";
 pub const COMMAND_RESUME_SESSION: &str = "恢复会话";
 pub const COMMAND_PERMISSION_DECISION: &str = "permission_decision";
 pub const COMMAND_GIT_SYNC: &str = "git_sync";
+pub const COMMAND_GIT_PUSH_BRANCH: &str = "git_push_branch";
+pub const COMMAND_GIT_LOCAL_MERGE: &str = "git_local_merge";
+pub const COMMAND_WORKTREE_CLEANUP: &str = "worktree_cleanup";
 
 pub const DECISION_APPROVE_ONCE: &str = "approve_once";
 pub const DECISION_ALLOW_SESSION: &str = "allow_session";
@@ -147,13 +150,15 @@ pub struct SessionCommand {
     pub fd_work_branch: String,
 }
 
-/// Payload for node-side Git operations (sync, and later merge/push/cleanup).
+/// Payload for node-side Git operations (sync, push, local merge, cleanup).
 /// Every Foundry-added field keeps the `fd_` prefix.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct GitCommandPayload {
     pub session_id: String,
     #[serde(default)]
     pub title: String,
+    #[serde(default)]
+    pub fd_project_id: String,
     #[serde(default)]
     pub fd_work_dir: String,
     #[serde(default)]

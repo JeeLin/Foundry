@@ -251,10 +251,16 @@ pub struct PlanEntry {
 /// Empty contents and unknown statuses are dropped so a malformed entry never
 /// breaks the turn or invents a step.
 pub fn parse_plan_entries(update: &serde_json::Value) -> Option<Vec<PlanEntry>> {
-    if update.get("sessionUpdate").and_then(serde_json::Value::as_str) != Some("plan") {
+    if update
+        .get("sessionUpdate")
+        .and_then(serde_json::Value::as_str)
+        != Some("plan")
+    {
         return None;
     }
-    let entries = update.get("entries").and_then(serde_json::Value::as_array)?;
+    let entries = update
+        .get("entries")
+        .and_then(serde_json::Value::as_array)?;
     let mut out = Vec::new();
     for entry in entries {
         let content = entry
@@ -477,9 +483,15 @@ mod tests {
 
     #[test]
     fn parse_plan_entries_ignores_non_plan_and_missing_entries() {
-        assert!(parse_plan_entries(&serde_json::json!({"sessionUpdate": "agent_message_chunk"})).is_none());
+        assert!(
+            parse_plan_entries(&serde_json::json!({"sessionUpdate": "agent_message_chunk"}))
+                .is_none()
+        );
         assert!(parse_plan_entries(&serde_json::json!({"sessionUpdate": "plan"})).is_none());
-        assert!(parse_plan_entries(&serde_json::json!({"sessionUpdate": "plan", "entries": "x"})).is_none());
+        assert!(
+            parse_plan_entries(&serde_json::json!({"sessionUpdate": "plan", "entries": "x"}))
+                .is_none()
+        );
     }
 
     #[test]

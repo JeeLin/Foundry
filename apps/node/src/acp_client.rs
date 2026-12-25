@@ -405,6 +405,7 @@ impl AcpProcess {
 
     /// Sends `session/prompt` and streams each projected update through the
     /// callback. Returns the RPC envelope once the agent reports completion.
+    #[cfg(test)]
     pub fn session_prompt(
         &mut self,
         session_id: &str,
@@ -412,13 +413,7 @@ impl AcpProcess {
         on_event: &mut dyn FnMut(AcpEvent),
         on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
     ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
-        self.session_prompt_with_plan(
-            session_id,
-            prompt,
-            on_event,
-            on_request,
-            &mut |_| {},
-        )
+        self.session_prompt_with_plan(session_id, prompt, on_event, on_request, &mut |_| {})
     }
 
     /// Sends `session/prompt` and also forwards every raw ACP `plan` update to
@@ -438,13 +433,8 @@ impl AcpProcess {
             "prompt": [{ "type": "text", "text": prompt }],
         });
         let request = RpcRequest::new(SESSION_PROMPT, Some(params));
-        let value = self.request_streaming_with(
-            &request,
-            PROMPT_TIMEOUT,
-            on_event,
-            on_request,
-            on_plan,
-        )?;
+        let value =
+            self.request_streaming_with(&request, PROMPT_TIMEOUT, on_event, on_request, on_plan)?;
         Ok(serde_json::from_value(value)?)
     }
 }
@@ -1360,5 +1350,4 @@ done
         drop(process);
         std::fs::remove_file(path).unwrap();
     }
-
 }

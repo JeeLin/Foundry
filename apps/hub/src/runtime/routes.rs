@@ -271,6 +271,22 @@ pub async fn sync_session_branch(
     Ok(Json(state.sync_session_branch(&id).await?))
 }
 
+pub async fn merge_session(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<MergeRequest>,
+) -> Result<Json<crate::events::ChatSession>, AppError> {
+    Ok(Json(state.merge_session(&id, request).await?))
+}
+
+pub async fn cleanup_worktree(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<CleanupRequest>,
+) -> Result<Json<crate::events::ChatSession>, AppError> {
+    Ok(Json(state.cleanup_worktree(&id, request).await?))
+}
+
 pub async fn session_steps(
     State(state): State<RuntimeState>,
     axum::extract::Path(id): axum::extract::Path<String>,

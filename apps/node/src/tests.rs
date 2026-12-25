@@ -27,8 +27,7 @@ fn session_command_reads_the_hub_wire_payload() {
 #[test]
 fn session_env_never_exposes_the_git_token() {
     let config = test_config("http://hub", temp_dir("env-token"));
-    let mut request: SessionCommand =
-        serde_json::from_str(r#"{"session_id":"s1"}"#).unwrap();
+    let mut request: SessionCommand = serde_json::from_str(r#"{"session_id":"s1"}"#).unwrap();
     request.fd_git_token = "super-secret".to_string();
     request.fd_model = "qwen3".to_string();
     let env = session_env(&request, &config.base).unwrap();
@@ -48,7 +47,10 @@ fn session_work_dir_honours_absolute_relative_default_and_file_errors() {
     let mut request: SessionCommand =
         serde_json::from_str(r#"{"session_id":"1234567890xyz"}"#).unwrap();
     let default_dir = session_work_dir(&request, &config).unwrap();
-    assert_eq!(default_dir, config.work_dir.join("default").join("1234567890xyz"));
+    assert_eq!(
+        default_dir,
+        config.work_dir.join("default").join("1234567890xyz")
+    );
 
     let absolute = temp_dir("abs-workdir").join("nested");
     request.fd_work_dir = absolute.to_string_lossy().to_string();
@@ -3272,7 +3274,6 @@ done
     std::fs::remove_dir_all(config.base).unwrap();
 }
 
-
 #[tokio::test]
 async fn report_plan_posts_the_snapshot_and_survives_an_unreachable_hub() {
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3347,4 +3348,49 @@ async fn report_plan_posts_the_snapshot_and_survives_an_unreachable_hub() {
     .await
     .unwrap();
     assert!(failed.is_err());
+}
+
+#[tokio::test]
+async fn git_merge_and_cleanup_commands_are_dispatched() {
+    let (hub, _calls) = stub_hub(|_, _| StubReply::ok("{}")).await;
+    let config = test_config(&hub, temp_dir("git-commands"));
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([9u8; 32]);
+    let mut sessions = Vec::new();
+    let decisions = Default::default();
+    for (kind, expected) in [
+        (protocol::COMMAND_GIT_PUSH_BRANCH, "git push failed"),
+        (protocol::COMMAND_GIT_LOCAL_MERGE, "git local merge failed"),
+        (
+            protocol::COMMAND_WORKTREE_CLEANUP,
+            "worktree cleanup failed",
+        ),
+    ] {
+        let command = NodeCommand {
+            id: 1,
+            kind: kind.to_string(),
+            payload: serde_json::json!({"session_id":"s1"}).to_string(),
+        };
+        let outcome =
+            execute_command(&command, &config, &client, &key, &mut sessions, &decisions).await;
+        assert!(!outcome.ok);
+        assert!(outcome.detail.contains(expected), "{}", outcome.detail);
+    }
+    let plain = config.work_dir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let command = NodeCommand {
+        id: 2,
+        kind: protocol::COMMAND_WORKTREE_CLEANUP.to_string(),
+        payload: serde_json::json!({
+            "session_id": "s1",
+            "fd_work_dir": plain.to_string_lossy(),
+        })
+        .to_string(),
+    };
+    let outcome =
+        execute_command(&command, &config, &client, &key, &mut sessions, &decisions).await;
+    assert!(outcome.ok);
+    assert!(outcome.detail.starts_with("removed:"));
+    assert!(!plain.exists());
+    std::fs::remove_dir_all(config.base).unwrap();
 }

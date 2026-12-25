@@ -376,6 +376,14 @@ export function syncSessionBranch(id: string): Promise<ChatSession> {
   return jsonBody('POST', `/api/sessions/${segment(id)}/sync-branch`, {}) as Promise<ChatSession>
 }
 
+export function mergeSession(id: string, strategy?: string): Promise<ChatSession> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/merge`, strategy ? { strategy } : {}) as Promise<ChatSession>
+}
+
+export function cleanupWorktree(id: string, confirmForce: boolean): Promise<ChatSession> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/cleanup-worktree`, { force_cleanup: confirmForce }) as Promise<ChatSession>
+}
+
 export function completeSession(id: string): Promise<ChatSession> {
   return jsonBody('POST', `/api/sessions/${segment(id)}/complete`, {}) as Promise<ChatSession>
 }

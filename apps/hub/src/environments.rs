@@ -361,10 +361,9 @@ impl EnvironmentState {
         .bind(&to)
         .execute(&mut *transaction)
         .await?;
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, environments FROM projects")
-                .fetch_all(&mut *transaction)
-                .await?;
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, environments FROM projects")
+            .fetch_all(&mut *transaction)
+            .await?;
         for (id, raw) in rows {
             let mut envs: Vec<String> = serde_json::from_str(&raw).map_err(|error| {
                 AppError::Internal(format!("invalid project environments: {error}"))

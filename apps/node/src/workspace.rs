@@ -43,7 +43,12 @@ impl GitExec for ProcessGitExec {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
-            return Err(format!("git {} 失败: {}{}", args.join(" "), stderr.trim(), stdout.trim()));
+            return Err(format!(
+                "git {} 失败: {}{}",
+                args.join(" "),
+                stderr.trim(),
+                stdout.trim()
+            ));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
@@ -94,11 +99,7 @@ pub(crate) fn resolve_work_dir(request: &SessionCommand, config: &Config) -> Pat
     if request.fd_project_id.trim().is_empty() {
         config.work_dir.join("default").join(session)
     } else if request.fd_git_url.trim().is_empty() {
-        config
-            .work_dir
-            .join("projects")
-            .join(project)
-            .join(session)
+        config.work_dir.join("projects").join(project).join(session)
     } else {
         config
             .work_dir
@@ -158,13 +159,12 @@ fn repo_key(project_slug: &str, git_url: &str) -> String {
     )
 }
 
-fn git_open(
-    git: &dyn GitExec,
-    args: &[String],
-    token: &str,
-) -> Result<String, String> {
-    git.run(args, &[("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())])
-        .map_err(|error| redact(&error, &[token]))
+fn git_open(git: &dyn GitExec, args: &[String], token: &str) -> Result<String, String> {
+    git.run(
+        args,
+        &[("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())],
+    )
+    .map_err(|error| redact(&error, &[token]))
 }
 
 fn ensure_git_worktree(
@@ -265,7 +265,10 @@ fn ensure_git_worktree(
             .next()
             .is_none();
         if !empty {
-            return Err(format!("工作目录 {} 已存在且不是 git worktree", cwd.display()));
+            return Err(format!(
+                "工作目录 {} 已存在且不是 git worktree",
+                cwd.display()
+            ));
         }
     }
     if let Some(parent) = cwd.parent() {
@@ -337,7 +340,10 @@ pub(crate) fn prepare_workspace(
 /// Syncs the session worktree with the base branch without ever forcing or
 /// auto-stashing. A dirty worktree is refused; a rebase conflict is aborted
 /// so the user's branch is left exactly where it was.
-pub(crate) fn sync_branch(payload: &GitCommandPayload, git: &dyn GitExec) -> Result<String, String> {
+pub(crate) fn sync_branch(
+    payload: &GitCommandPayload,
+    git: &dyn GitExec,
+) -> Result<String, String> {
     let token = payload.fd_git_token.trim();
     let work_dir = payload.fd_work_dir.trim();
     if work_dir.is_empty() {
@@ -350,7 +356,12 @@ pub(crate) fn sync_branch(payload: &GitCommandPayload, git: &dyn GitExec) -> Res
     let dir_text = dir.to_string_lossy().into_owned();
     let status = git_open(
         git,
-        &["-C".to_string(), dir_text.clone(), "status".to_string(), "--porcelain".to_string()],
+        &[
+            "-C".to_string(),
+            dir_text.clone(),
+            "status".to_string(),
+            "--porcelain".to_string(),
+        ],
         token,
     )?;
     if !status.trim().is_empty() {
@@ -376,7 +387,12 @@ pub(crate) fn sync_branch(payload: &GitCommandPayload, git: &dyn GitExec) -> Res
     git_open(git, &fetch, token)?;
     let old_head = git_open(
         git,
-        &["-C".to_string(), dir_text.clone(), "rev-parse".to_string(), "HEAD".to_string()],
+        &[
+            "-C".to_string(),
+            dir_text.clone(),
+            "rev-parse".to_string(),
+            "HEAD".to_string(),
+        ],
         token,
     )?;
     let rebase = git_open(
@@ -406,7 +422,12 @@ pub(crate) fn sync_branch(payload: &GitCommandPayload, git: &dyn GitExec) -> Res
         .unwrap_or_default();
         let abort = git_open(
             git,
-            &["-C".to_string(), dir_text.clone(), "rebase".to_string(), "--abort".to_string()],
+            &[
+                "-C".to_string(),
+                dir_text.clone(),
+                "rebase".to_string(),
+                "--abort".to_string(),
+            ],
             token,
         );
         let abort_note = match abort {
@@ -415,12 +436,21 @@ pub(crate) fn sync_branch(payload: &GitCommandPayload, git: &dyn GitExec) -> Res
         };
         return Err(format!(
             "同步主分支 rebase 冲突（{abort_note}）：\n冲突文件：{}\n{error}",
-            if files.trim().is_empty() { "（未知）" } else { files.trim() }
+            if files.trim().is_empty() {
+                "（未知）"
+            } else {
+                files.trim()
+            }
         ));
     }
     let new_head = git_open(
         git,
-        &["-C".to_string(), dir_text, "rev-parse".to_string(), "HEAD".to_string()],
+        &[
+            "-C".to_string(),
+            dir_text,
+            "rev-parse".to_string(),
+            "HEAD".to_string(),
+        ],
         token,
     )?;
     Ok(format!(
@@ -428,6 +458,397 @@ pub(crate) fn sync_branch(payload: &GitCommandPayload, git: &dyn GitExec) -> Res
         old_head.chars().take(7).collect::<String>(),
         new_head.chars().take(7).collect::<String>()
     ))
+}
+
+fn require_clean_worktree(dir: &Path, git: &dyn GitExec, token: &str) -> Result<(), String> {
+    let dir_text = dir.to_string_lossy().into_owned();
+    let status = git_open(
+        git,
+        &[
+            "-C".to_string(),
+            dir_text,
+            "status".to_string(),
+            "--porcelain".to_string(),
+        ],
+        token,
+    )?;
+    if !status.trim().is_empty() {
+        let preview: Vec<&str> = status.lines().take(10).collect();
+        return Err(format!(
+            "工作区存在未提交改动，请先提交后再继续：\n{}",
+            preview.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+/// Pushes the session branch without forcing so an out-of-date remote branch
+/// is reported instead of overwritten.
+pub(crate) fn push_branch(
+    payload: &GitCommandPayload,
+    git: &dyn GitExec,
+) -> Result<String, String> {
+    let token = payload.fd_git_token.trim();
+    let work_dir = payload.fd_work_dir.trim();
+    if work_dir.is_empty() {
+        return Err("会话没有工作目录，无法推送分支".to_string());
+    }
+    let dir = PathBuf::from(work_dir);
+    if !dir.is_dir() {
+        return Err(format!("工作目录 {work_dir} 不存在"));
+    }
+    let branch = payload.fd_work_branch.trim();
+    if branch.is_empty() {
+        return Err("会话没有工作分支，无法推送".to_string());
+    }
+    require_clean_worktree(&dir, git, token)?;
+    let mut args = vec!["-C".to_string(), dir.to_string_lossy().into_owned()];
+    args.extend(git_auth_args(token));
+    args.extend([
+        "push".to_string(),
+        "origin".to_string(),
+        format!("{branch}:{branch}"),
+    ]);
+    git_open(git, &args, token)?;
+    Ok(format!("已推送分支 {branch}"))
+}
+
+fn resolve_bare(work_dir: &Path, git: &dyn GitExec, token: &str) -> Result<PathBuf, String> {
+    let raw = git_open(
+        git,
+        &[
+            "-C".to_string(),
+            work_dir.to_string_lossy().into_owned(),
+            "rev-parse".to_string(),
+            "--git-common-dir".to_string(),
+        ],
+        token,
+    )?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("无法解析仓库的 bare 缓存目录".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(work_dir.join(path))
+    }
+}
+
+fn remove_temp_worktree(
+    bare: &Path,
+    tmp: &Path,
+    git: &dyn GitExec,
+    token: &str,
+) -> Result<(), String> {
+    let removed = git_open(
+        git,
+        &[
+            "-C".to_string(),
+            bare.to_string_lossy().into_owned(),
+            "worktree".to_string(),
+            "remove".to_string(),
+            "--force".to_string(),
+            tmp.to_string_lossy().into_owned(),
+        ],
+        token,
+    );
+    match removed {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            if tmp.exists() {
+                std::fs::remove_dir_all(tmp)
+                    .map_err(|error| format!("无法清理临时目录 {}: {error}", tmp.display()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn merge_failure_note(result: Result<(), String>, context: &str) -> String {
+    match result {
+        Ok(_) => String::new(),
+        Err(error) => format!("\n{context}：{error}"),
+    }
+}
+
+/// Merges the session branch into the base branch through a temporary
+/// integration worktree and pushes it without forcing. A conflict or a
+/// non-fast-forward rejection leaves the remote base branch untouched.
+pub(crate) fn local_merge(
+    payload: &GitCommandPayload,
+    git: &dyn GitExec,
+) -> Result<String, String> {
+    let token = payload.fd_git_token.trim();
+    let work_dir = payload.fd_work_dir.trim();
+    if work_dir.is_empty() {
+        return Err("会话没有工作目录，无法合入".to_string());
+    }
+    let dir = PathBuf::from(work_dir);
+    if !dir.is_dir() {
+        return Err(format!("工作目录 {work_dir} 不存在"));
+    }
+    let branch = payload.fd_work_branch.trim();
+    if branch.is_empty() {
+        return Err("会话没有工作分支，无法合入".to_string());
+    }
+    let base_branch = if payload.fd_base_branch.trim().is_empty() {
+        "main".to_string()
+    } else {
+        payload.fd_base_branch.trim().to_string()
+    };
+    require_clean_worktree(&dir, git, token)?;
+    let bare = resolve_bare(&dir, git, token)?;
+    let bare_text = bare.to_string_lossy().into_owned();
+    let auth = git_auth_args(token);
+    let mut fetch = vec!["-C".to_string(), bare_text.clone()];
+    fetch.extend(auth.clone());
+    fetch.extend([
+        "fetch".to_string(),
+        "origin".to_string(),
+        format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"),
+    ]);
+    git_open(git, &fetch, token)?;
+    let tmp = bare
+        .parent()
+        .ok_or_else(|| "bare 缓存目录缺少父目录，无法创建临时整合目录".to_string())?
+        .join(format!(
+            "tmp-merge-{}",
+            short_session_id(&payload.session_id)
+        ));
+    if tmp.exists() {
+        let cleanup = remove_temp_worktree(&bare, &tmp, git, token);
+        if let Err(error) = cleanup {
+            return Err(format!("无法清理残留临时目录：{error}"));
+        }
+    }
+    let tmp_text = tmp.to_string_lossy().into_owned();
+    git_open(
+        git,
+        &[
+            "-C".to_string(),
+            bare_text.clone(),
+            "worktree".to_string(),
+            "add".to_string(),
+            "--detach".to_string(),
+            tmp_text.clone(),
+            format!("refs/remotes/origin/{base_branch}"),
+        ],
+        token,
+    )?;
+    let merged = git_open(
+        git,
+        &[
+            "-C".to_string(),
+            tmp_text.clone(),
+            "-c".to_string(),
+            "user.name=Foundry".to_string(),
+            "-c".to_string(),
+            "user.email=foundry@localhost".to_string(),
+            "merge".to_string(),
+            "--no-ff".to_string(),
+            format!("refs/heads/{branch}"),
+            "-m".to_string(),
+            format!("Merge {branch}"),
+        ],
+        token,
+    );
+    if let Err(error) = merged {
+        let files = git_open(
+            git,
+            &[
+                "-C".to_string(),
+                tmp_text.clone(),
+                "diff".to_string(),
+                "--name-only".to_string(),
+                "--diff-filter=U".to_string(),
+            ],
+            token,
+        )
+        .unwrap_or_default();
+        let abort_note = merge_failure_note(
+            git_open(
+                git,
+                &[
+                    "-C".to_string(),
+                    tmp_text.clone(),
+                    "merge".to_string(),
+                    "--abort".to_string(),
+                ],
+                token,
+            )
+            .map(|_| ()),
+            "中止合并失败",
+        );
+        let cleanup_note = merge_failure_note(
+            remove_temp_worktree(&bare, &tmp, git, token),
+            "清理临时目录失败",
+        );
+        if !files.trim().is_empty() {
+            return Err(format!(
+                "合入冲突，未改动主分支（未强推）：\n冲突文件：\n{files}{abort_note}{cleanup_note}\n{error}"
+            ));
+        }
+        return Err(format!(
+            "合入失败，未改动主分支（未强推）：{error}{abort_note}{cleanup_note}"
+        ));
+    }
+    let mut push = vec!["-C".to_string(), tmp_text.clone()];
+    push.extend(auth);
+    push.extend([
+        "push".to_string(),
+        "origin".to_string(),
+        format!("HEAD:refs/heads/{base_branch}"),
+    ]);
+    if let Err(error) = git_open(git, &push, token) {
+        let cleanup_note = merge_failure_note(
+            remove_temp_worktree(&bare, &tmp, git, token),
+            "清理临时目录失败",
+        );
+        return Err(format!(
+            "远端 {base_branch} 分支已更新（非快进拒绝），本次未合入；请点「同步主分支」或「重试合入」重试：{error}{cleanup_note}"
+        ));
+    }
+    let cleanup_note = merge_failure_note(
+        remove_temp_worktree(&bare, &tmp, git, token),
+        "清理临时目录失败",
+    );
+    Ok(format!(
+        "已本地合并 {branch} 到 {base_branch} 并推送{cleanup_note}"
+    ))
+}
+
+/// Removes a session worktree after checking it is clean and has no unpushed
+/// commits. Anything left behind is reported with a `kept:` prefix so the UI
+/// can ask for an explicit force cleanup.
+pub(crate) fn cleanup_worktree(
+    payload: &GitCommandPayload,
+    force: bool,
+    work_dir_root: &Path,
+    git: &dyn GitExec,
+) -> Result<String, String> {
+    let token = payload.fd_git_token.trim();
+    let work_dir = payload.fd_work_dir.trim();
+    if work_dir.is_empty() {
+        return Err("会话没有工作目录，无法清理".to_string());
+    }
+    let dir = PathBuf::from(work_dir);
+    if dir.strip_prefix(work_dir_root).is_err() {
+        return Err(format!(
+            "工作目录 {work_dir} 不在节点工作根目录 {} 下，拒绝清理",
+            work_dir_root.display()
+        ));
+    }
+    if !dir.exists() {
+        return Ok("removed:工作目录已不存在".to_string());
+    }
+    if !dir.join(".git").exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|error| format!("无法删除工作目录 {}: {error}", dir.display()))?;
+        return Ok("removed:工作目录已清理".to_string());
+    }
+    let dir_text = dir.to_string_lossy().into_owned();
+    if !force {
+        let status = git_open(
+            git,
+            &[
+                "-C".to_string(),
+                dir_text.clone(),
+                "status".to_string(),
+                "--porcelain".to_string(),
+            ],
+            token,
+        )?;
+        if !status.trim().is_empty() {
+            let count = status.lines().count();
+            return Ok(format!(
+                "kept:工作区存在未提交改动（{count} 个文件），未删除目录"
+            ));
+        }
+        let branch = payload.fd_work_branch.trim();
+        if !branch.is_empty() {
+            let base_branch = if payload.fd_base_branch.trim().is_empty() {
+                "main".to_string()
+            } else {
+                payload.fd_base_branch.trim().to_string()
+            };
+            let auth = git_auth_args(token);
+            let mut fetch = vec!["-C".to_string(), dir_text.clone()];
+            fetch.extend(auth);
+            fetch.extend([
+                "fetch".to_string(),
+                "origin".to_string(),
+                format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
+            ]);
+            let has_unpushed = match git_open(git, &fetch, token) {
+                Ok(_) => match git_open(
+                    git,
+                    &[
+                        "-C".to_string(),
+                        dir_text.clone(),
+                        "rev-list".to_string(),
+                        "--count".to_string(),
+                        format!("refs/remotes/origin/{branch}..HEAD"),
+                    ],
+                    token,
+                ) {
+                    Ok(text) => text
+                        .trim()
+                        .parse::<u64>()
+                        .map(|count| count > 0)
+                        .unwrap_or(true),
+                    Err(_) => true,
+                },
+                Err(_) => git_open(
+                    git,
+                    &[
+                        "-C".to_string(),
+                        dir_text.clone(),
+                        "merge-base".to_string(),
+                        "--is-ancestor".to_string(),
+                        "HEAD".to_string(),
+                        format!("refs/remotes/origin/{base_branch}"),
+                    ],
+                    token,
+                )
+                .is_err(),
+            };
+            if has_unpushed {
+                return Ok("kept:存在未推送的本地提交，未删除目录".to_string());
+            }
+        }
+    }
+    let bare = resolve_bare(&dir, git, token)?;
+    let bare_text = bare.to_string_lossy().into_owned();
+    let mut remove = vec!["-C".to_string(), bare_text.clone()];
+    remove.extend(["worktree".to_string(), "remove".to_string()]);
+    if force {
+        remove.push("--force".to_string());
+    }
+    remove.push(dir_text);
+    git_open(git, &remove, token)?;
+    let branch = payload.fd_work_branch.trim();
+    let branch_note = if branch.is_empty() {
+        String::new()
+    } else {
+        match git_open(
+            git,
+            &[
+                "-C".to_string(),
+                bare_text,
+                "branch".to_string(),
+                "-D".to_string(),
+                branch.to_string(),
+            ],
+            token,
+        ) {
+            Ok(_) => String::new(),
+            Err(error) => format!("\n分支 {branch} 删除失败：{error}"),
+        }
+    };
+    Ok(format!("removed:工作目录已清理{branch_note}"))
 }
 
 #[cfg(test)]
@@ -440,10 +861,8 @@ mod tests {
 
     fn temp_root(name: &str) -> PathBuf {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "foundry-ws-{name}-{}-{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("foundry-ws-{name}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -510,9 +929,10 @@ mod tests {
             self.envs.lock().unwrap().push(envs.to_vec());
             if let Some(needle) = &self.fail_on {
                 if args.iter().any(|arg| arg.contains(needle)) {
-                    return Err(format!(
+                    return Err(
                         "fatal: could not read from https://user:super-secret@example.invalid"
-                    ));
+                            .to_string(),
+                    );
                 }
             }
             if args.iter().any(|arg| arg == "rev-parse") {
@@ -542,7 +962,10 @@ mod tests {
         let worktree = resolve_work_dir(&request, &cfg);
         assert!(worktree.starts_with(root.join("worktrees").join("p_1")));
         request.fd_work_dir = "/tmp/explicit-dir".to_string();
-        assert_eq!(resolve_work_dir(&request, &cfg), PathBuf::from("/tmp/explicit-dir"));
+        assert_eq!(
+            resolve_work_dir(&request, &cfg),
+            PathBuf::from("/tmp/explicit-dir")
+        );
     }
 
     #[test]
@@ -578,10 +1001,19 @@ mod tests {
         assert_eq!(clone[0], "-c");
         assert!(clone[1].contains("Authorization: Bearer super-secret"));
         assert!(clone.iter().any(|arg| arg == "clone"));
-        assert!(clone.iter().any(|arg| arg == "https://github.com/acme/app.git"));
-        assert!(!clone.iter().any(|arg| arg.contains("super-secret") && !arg.contains("extraHeader")));
-        let fetch = calls.iter().find(|args| args.iter().any(|a| a == "fetch")).unwrap();
-        assert!(fetch.iter().any(|arg| arg == "+refs/heads/*:refs/remotes/origin/*"));
+        assert!(clone
+            .iter()
+            .any(|arg| arg == "https://github.com/acme/app.git"));
+        assert!(!clone
+            .iter()
+            .any(|arg| arg.contains("super-secret") && !arg.contains("extraHeader")));
+        let fetch = calls
+            .iter()
+            .find(|args| args.iter().any(|a| a == "fetch"))
+            .unwrap();
+        assert!(fetch
+            .iter()
+            .any(|arg| arg == "+refs/heads/*:refs/remotes/origin/*"));
         let add = calls
             .iter()
             .find(|args| args.iter().any(|arg| arg == "worktree"))
@@ -589,12 +1021,9 @@ mod tests {
         assert!(add.iter().any(|arg| arg == "-b"));
         assert!(add.iter().any(|arg| arg == "fd/Foundry/abcdefgh"));
         assert!(add.iter().any(|arg| arg == sha));
-        assert!(git
-            .envs
-            .lock()
-            .unwrap()
+        assert!(git.envs.lock().unwrap().iter().all(|env| env
             .iter()
-            .all(|env| env.iter().any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v == "0")));
+            .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v == "0")));
     }
 
     #[test]
@@ -609,7 +1038,9 @@ mod tests {
         let resolved = prepare_workspace(&request, &cfg, &git).unwrap();
         assert_eq!(resolved.cwd, cwd);
         let calls = git.calls.lock().unwrap();
-        assert!(!calls.iter().any(|args| args.iter().any(|arg| arg == "worktree")));
+        assert!(!calls
+            .iter()
+            .any(|args| args.iter().any(|arg| arg == "worktree")));
     }
 
     #[test]
@@ -650,10 +1081,17 @@ mod tests {
         std::fs::write(seed.join("a.txt"), "one").unwrap();
         run(&["add", "."], &seed);
         run(&["commit", "-m", "one"], &seed);
-        run(&["remote", "add", "origin", origin.to_str().unwrap()], &seed);
+        run(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &seed,
+        );
         run(&["push", "origin", "main"], &seed);
 
-        let cfg = Config { work_dir: root.join("work"), base: root.clone(), ..config(&root) };
+        let cfg = Config {
+            work_dir: root.join("work"),
+            base: root.clone(),
+            ..config(&root)
+        };
         let git = ProcessGitExec;
         let mut first = git_request("sess1111aaaa");
         first.fd_git_url = origin.to_string_lossy().into_owned();
@@ -736,6 +1174,7 @@ mod tests {
             fd_merge_strategy: String::new(),
             fd_force_cleanup: false,
             fd_repo_key: String::new(),
+            fd_project_id: String::new(),
         }
     }
 
@@ -772,11 +1211,19 @@ mod tests {
         assert!(detail.contains("aaaaaaa"));
         assert!(detail.contains("bbbbbbb"));
         let calls = git.calls.lock().unwrap();
-        let fetch = calls.iter().position(|args| args.iter().any(|a| a == "fetch")).unwrap();
-        let rebase = calls.iter().position(|args| args.iter().any(|a| a == "rebase")).unwrap();
+        let fetch = calls
+            .iter()
+            .position(|args| args.iter().any(|a| a == "fetch"))
+            .unwrap();
+        let rebase = calls
+            .iter()
+            .position(|args| args.iter().any(|a| a == "rebase"))
+            .unwrap();
         assert!(fetch < rebase);
         let fetch_args = &calls[fetch];
-        assert!(fetch_args.iter().any(|a| a.contains("Authorization: Bearer tok")));
+        assert!(fetch_args
+            .iter()
+            .any(|a| a.contains("Authorization: Bearer tok")));
         assert!(fetch_args
             .iter()
             .any(|a| a == "+refs/heads/main:refs/remotes/origin/main"));
@@ -800,7 +1247,6 @@ mod tests {
             args.iter().any(|a| a == "rebase") && args.iter().any(|a| a == "--abort")
         }));
     }
-
 
     #[test]
     fn real_git_sync_rebases_clean_worktree_and_aborts_conflict() {
@@ -829,7 +1275,10 @@ mod tests {
         std::fs::write(seed.join("a.txt"), "one\n").unwrap();
         run(&["add", "."], &seed);
         run(&["commit", "-m", "one"], &seed);
-        run(&["remote", "add", "origin", origin.to_str().unwrap()], &seed);
+        run(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &seed,
+        );
         run(&["push", "origin", "main"], &seed);
 
         let cfg = Config {
@@ -858,7 +1307,10 @@ mod tests {
 
         // Conflicting local commit: rebase aborts and HEAD stays put.
         std::fs::write(prepared.cwd.join("a.txt"), "local\n").unwrap();
-        run(&["config", "user.email", "test@example.invalid"], &prepared.cwd);
+        run(
+            &["config", "user.email", "test@example.invalid"],
+            &prepared.cwd,
+        );
         run(&["config", "user.name", "Test"], &prepared.cwd);
         run(&["add", "."], &prepared.cwd);
         run(&["commit", "-m", "local"], &prepared.cwd);
@@ -874,4 +1326,534 @@ mod tests {
         assert!(run(&["status", "--porcelain"], &prepared.cwd).is_empty());
     }
 
+    fn run_git(args: &[&str], cwd: &Path) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn real_origin(root: &Path) -> (PathBuf, PathBuf) {
+        let origin = root.join("origin.git");
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git(&["init", "--bare", origin.to_str().unwrap()], root);
+        run_git(&["init", "-b", "main"], &seed);
+        run_git(&["config", "user.email", "test@example.invalid"], &seed);
+        run_git(&["config", "user.name", "Test"], &seed);
+        std::fs::write(seed.join("a.txt"), "base").unwrap();
+        run_git(&["add", "."], &seed);
+        run_git(&["commit", "-m", "base"], &seed);
+        run_git(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &seed,
+        );
+        run_git(&["push", "origin", "main"], &seed);
+        (origin, seed)
+    }
+
+    fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
+        std::fs::write(dir.join(name), content).unwrap();
+        run_git(&["config", "user.email", "test@example.invalid"], dir);
+        run_git(&["config", "user.name", "Test"], dir);
+        run_git(&["add", "."], dir);
+        run_git(&["commit", "-m", message], dir);
+    }
+
+    fn real_session(
+        root: &Path,
+        origin: &Path,
+        session: &str,
+    ) -> (Config, ResolvedWorkspace, GitCommandPayload) {
+        let cfg = Config {
+            work_dir: root.join("work"),
+            base: root.to_path_buf(),
+            ..config(root)
+        };
+        let mut request = git_request(session);
+        request.fd_git_url = origin.to_string_lossy().into_owned();
+        request.fd_git_token = String::new();
+        let ws = prepare_workspace(&request, &cfg, &ProcessGitExec).unwrap();
+        let payload = GitCommandPayload {
+            session_id: session.to_string(),
+            title: "t".to_string(),
+            fd_project_id: "p/1".to_string(),
+            fd_work_dir: ws.cwd.to_string_lossy().into_owned(),
+            fd_base_branch: "main".to_string(),
+            fd_work_branch: ws.work_branch.clone(),
+            fd_base_commit: ws.base_commit.clone(),
+            fd_git_url: origin.to_string_lossy().into_owned(),
+            fd_git_token: String::new(),
+            fd_git_kind: "github".to_string(),
+            fd_merge_strategy: "local_merge".to_string(),
+            fd_force_cleanup: false,
+            fd_repo_key: String::new(),
+        };
+        (cfg, ws, payload)
+    }
+
+    struct FnGit<F> {
+        f: F,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl<F> GitExec for FnGit<F>
+    where
+        F: Fn(&[String]) -> Result<String, String> + Send + Sync,
+    {
+        fn run(&self, args: &[String], _envs: &[(String, String)]) -> Result<String, String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            (self.f)(args)
+        }
+    }
+
+    fn has(args: &[String], needle: &str) -> bool {
+        args.iter().any(|arg| arg == needle)
+    }
+
+    #[test]
+    fn real_git_push_branch_reports_dirty_and_pushes() {
+        let root = temp_root("push");
+        let (origin, _seed) = real_origin(&root);
+        let (_cfg, ws, payload) = real_session(&root, &origin, "push1111");
+        commit_file(&ws.cwd, "s.txt", "from session", "session change");
+        let detail = push_branch(&payload, &ProcessGitExec).unwrap();
+        assert!(detail.contains("已推送分支"));
+        let ref_output = run_git(
+            &["show-ref", &format!("refs/heads/{}", ws.work_branch)],
+            &origin,
+        );
+        assert!(!ref_output.is_empty());
+        std::fs::write(ws.cwd.join("dirty.txt"), "dirty").unwrap();
+        let error = push_branch(&payload, &ProcessGitExec).unwrap_err();
+        assert!(error.contains("未提交改动"));
+    }
+
+    #[test]
+    fn real_git_local_merge_succeeds_and_rejects_conflicts() {
+        let root = temp_root("merge-ok");
+        let (origin, _seed) = real_origin(&root);
+        let (cfg, ws, payload) = real_session(&root, &origin, "merge111");
+        commit_file(&ws.cwd, "s.txt", "from session", "session change");
+        let detail = local_merge(&payload, &ProcessGitExec).unwrap();
+        assert!(detail.contains("已本地合并"));
+        assert_eq!(run_git(&["show", "main:s.txt"], &origin), "from session");
+        let leftovers = std::fs::read_dir(cfg.work_dir.join("repos"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("tmp-merge-")
+            });
+        assert!(!leftovers);
+
+        let root = temp_root("merge-conflict");
+        let (origin, seed) = real_origin(&root);
+        let (_cfg, ws, payload) = real_session(&root, &origin, "merge222");
+        commit_file(&ws.cwd, "a.txt", "ours", "ours");
+        commit_file(&seed, "a.txt", "theirs", "theirs");
+        run_git(&["push", "origin", "main"], &seed);
+        let error = local_merge(&payload, &ProcessGitExec).unwrap_err();
+        assert!(error.contains("合入冲突"));
+        assert!(error.contains("a.txt"));
+        assert_eq!(run_git(&["show", "main:a.txt"], &origin), "theirs");
+    }
+
+    #[test]
+    fn real_git_local_merge_never_forces_over_a_rejected_push() {
+        let root = temp_root("merge-reject");
+        let (origin, _seed) = real_origin(&root);
+        let (cfg, ws, payload) = real_session(&root, &origin, "merge333");
+        commit_file(&ws.cwd, "s.txt", "from session", "session change");
+        let before = run_git(&["rev-parse", "main"], &origin);
+        let hook = origin.join("hooks/pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho 'non-fast-forward' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let error = local_merge(&payload, &ProcessGitExec).unwrap_err();
+        assert!(error.contains("已更新"));
+        assert_eq!(run_git(&["rev-parse", "main"], &origin), before);
+        let leftovers = std::fs::read_dir(cfg.work_dir.join("repos"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("tmp-merge-")
+            });
+        assert!(!leftovers);
+    }
+
+    #[test]
+    fn real_git_cleanup_worktree_covers_clean_dirty_unpushed_force_and_boundary() {
+        let root = temp_root("cleanup");
+        let (origin, _seed) = real_origin(&root);
+        let (cfg, ws, payload) = real_session(&root, &origin, "clean111");
+        commit_file(&ws.cwd, "s.txt", "x", "session");
+        push_branch(&payload, &ProcessGitExec).unwrap();
+        let removed = cleanup_worktree(&payload, false, &cfg.work_dir, &ProcessGitExec).unwrap();
+        assert!(removed.starts_with("removed:"));
+        assert!(!ws.cwd.exists());
+
+        let (_cfg2, ws2, payload2) = real_session(&root, &origin, "clean222");
+        let removed = cleanup_worktree(&payload2, false, &cfg.work_dir, &ProcessGitExec).unwrap();
+        assert!(removed.starts_with("removed:"));
+        assert!(!ws2.cwd.exists());
+
+        let (_cfg3, ws3, payload3) = real_session(&root, &origin, "clean333");
+        std::fs::write(ws3.cwd.join("dirty.txt"), "dirty").unwrap();
+        let kept = cleanup_worktree(&payload3, false, &cfg.work_dir, &ProcessGitExec).unwrap();
+        assert!(kept.contains("未提交改动"));
+        let removed = cleanup_worktree(&payload3, true, &cfg.work_dir, &ProcessGitExec).unwrap();
+        assert!(removed.starts_with("removed:"));
+        assert!(!ws3.cwd.exists());
+
+        let missing = cleanup_worktree(&payload3, false, &cfg.work_dir, &ProcessGitExec).unwrap();
+        assert!(missing.contains("工作目录已不存在"));
+
+        let mut outside = payload.clone();
+        outside.fd_work_dir = root.to_string_lossy().into_owned();
+        let error = cleanup_worktree(&outside, false, &cfg.work_dir, &ProcessGitExec).unwrap_err();
+        assert!(error.contains("不在节点工作根目录"));
+
+        let plain = cfg.work_dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut plain_payload = payload.clone();
+        plain_payload.fd_work_dir = plain.to_string_lossy().into_owned();
+        plain_payload.fd_work_branch = String::new();
+        let removed =
+            cleanup_worktree(&plain_payload, false, &cfg.work_dir, &ProcessGitExec).unwrap();
+        assert_eq!(removed, "removed:工作目录已清理");
+        assert!(!plain.exists());
+
+        let mut empty_dir = payload.clone();
+        empty_dir.fd_work_dir = String::new();
+        assert!(
+            cleanup_worktree(&empty_dir, false, &cfg.work_dir, &ProcessGitExec)
+                .unwrap_err()
+                .contains("没有工作目录")
+        );
+
+        let file = cfg.work_dir.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let mut file_payload = payload.clone();
+        file_payload.fd_work_dir = file.to_string_lossy().into_owned();
+        assert!(cleanup_worktree(&file_payload, false, &cfg.work_dir, &ProcessGitExec).is_err());
+    }
+
+    #[test]
+    fn push_and_merge_reject_early_input_errors() {
+        let root = temp_root("push-errors");
+        let ok = FnGit {
+            f: |_: &[String]| Ok(String::new()),
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut payload = sync_payload();
+        payload.fd_work_dir = String::new();
+        assert!(push_branch(&payload, &ok)
+            .unwrap_err()
+            .contains("没有工作目录"));
+        payload.fd_work_dir = root.join("nope").to_string_lossy().into_owned();
+        assert!(push_branch(&payload, &ok).unwrap_err().contains("不存在"));
+        payload.fd_work_dir = root.to_string_lossy().into_owned();
+        payload.fd_work_branch = String::new();
+        assert!(push_branch(&payload, &ok)
+            .unwrap_err()
+            .contains("没有工作分支"));
+        payload.fd_work_branch = "fd/x".to_string();
+        let failing = FnGit {
+            f: |args: &[String]| {
+                if has(args, "push") {
+                    Err("boom tok".to_string())
+                } else {
+                    Ok(String::new())
+                }
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let error = push_branch(&payload, &failing).unwrap_err();
+        assert!(error.contains("***"));
+        assert!(!error.contains("tok"));
+
+        payload.fd_work_dir = String::new();
+        assert!(local_merge(&payload, &ok)
+            .unwrap_err()
+            .contains("没有工作目录"));
+        payload.fd_work_dir = root.join("nope").to_string_lossy().into_owned();
+        assert!(local_merge(&payload, &ok).unwrap_err().contains("不存在"));
+        payload.fd_work_dir = root.to_string_lossy().into_owned();
+        payload.fd_work_branch = String::new();
+        assert!(local_merge(&payload, &ok)
+            .unwrap_err()
+            .contains("没有工作分支"));
+    }
+
+    #[test]
+    fn local_merge_covers_fake_fetch_merge_and_push_failures() {
+        let root = temp_root("merge-fake");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        let bare_text = bare.to_string_lossy().into_owned();
+        let mut payload = sync_payload();
+        payload.fd_work_dir = work.to_string_lossy().into_owned();
+
+        let fetch_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "fetch") {
+                    return Err("fetch failed".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(local_merge(&payload, &fetch_fail)
+            .unwrap_err()
+            .contains("fetch failed"));
+
+        let merge_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "merge") && has(args, "--no-ff") {
+                    return Err("cannot merge".to_string());
+                }
+                if has(args, "merge") && has(args, "--abort") {
+                    return Err("abort failed".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let error = local_merge(&payload, &merge_fail).unwrap_err();
+        assert!(error.contains("合入失败"));
+        assert!(error.contains("中止合并失败"));
+
+        let push_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "push") {
+                    return Err("non-fast-forward".to_string());
+                }
+                if has(args, "remove") {
+                    return Err("cannot remove".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(local_merge(&payload, &push_fail)
+            .unwrap_err()
+            .contains("已更新"));
+
+        let add_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "add") {
+                    return Err("add failed".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(local_merge(&payload, &add_fail)
+            .unwrap_err()
+            .contains("add failed"));
+
+        let empty_bare = FnGit {
+            f: |_: &[String]| Ok(String::new()),
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(local_merge(&payload, &empty_bare)
+            .unwrap_err()
+            .contains("无法解析仓库"));
+
+        let root_bare = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok("/".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(local_merge(&payload, &root_bare)
+            .unwrap_err()
+            .contains("缺少父目录"));
+
+        let relative = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok("bare.git".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut no_base = payload.clone();
+        no_base.fd_base_branch = String::new();
+        assert!(local_merge(&no_base, &relative)
+            .unwrap()
+            .contains("已本地合并"));
+        assert!(relative.calls.lock().unwrap().iter().any(|call| {
+            call.iter().any(|arg| {
+                arg.ends_with("bare.git") && arg.starts_with(&work.to_string_lossy().to_string())
+            })
+        }));
+    }
+
+    #[test]
+    fn local_merge_cleans_a_stale_temp_dir_and_reports_cleanup_notes() {
+        let root = temp_root("merge-tmp");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        let bare_text = bare.to_string_lossy().into_owned();
+        let tmp = root.join(format!("tmp-merge-{}", short_session_id("sess0001")));
+        let mut payload = sync_payload();
+        payload.session_id = "sess0001".to_string();
+        payload.fd_work_dir = work.to_string_lossy().into_owned();
+
+        // A stale directory is removed before the new integration worktree.
+        std::fs::create_dir_all(&tmp).unwrap();
+        let stale = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "remove") && tmp.exists() {
+                    std::fs::remove_dir_all(&tmp).unwrap();
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(local_merge(&payload, &stale)
+            .unwrap()
+            .contains("已本地合并"));
+        assert!(!tmp.exists());
+
+        // A cleanup failure after a successful push is reported as a note.
+        let tmp_path = tmp.clone();
+        let cleanup_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "add") {
+                    std::fs::write(&tmp_path, "not a dir").unwrap();
+                }
+                if has(args, "remove") {
+                    return Err("cannot remove".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let detail = local_merge(&payload, &cleanup_fail).unwrap();
+        assert!(detail.contains("清理临时目录失败"));
+
+        // A stale temp path that cannot be removed rejects the merge up front.
+        std::fs::write(&tmp, "not a dir").unwrap();
+        let stale_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "remove") {
+                    return Err("cannot remove".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(local_merge(&payload, &stale_fail)
+            .unwrap_err()
+            .contains("无法清理残留临时目录"));
+    }
+
+    #[test]
+    fn cleanup_worktree_covers_fake_status_and_branch_delete_failures() {
+        let root = temp_root("cleanup-fake");
+        let work = root.join("work");
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        let bare_text = bare.to_string_lossy().into_owned();
+        let git_dir = work.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let mut payload = sync_payload();
+        payload.fd_work_dir = work.to_string_lossy().into_owned();
+        payload.fd_work_branch = "fd/x".to_string();
+
+        let status_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "status") {
+                    return Err("status failed".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(cleanup_worktree(&payload, false, &root, &status_fail)
+            .unwrap_err()
+            .contains("status failed"));
+
+        payload.fd_base_branch = String::new();
+        let rev_list_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "rev-list") {
+                    return Err("rev-list failed".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(cleanup_worktree(&payload, false, &root, &rev_list_fail)
+            .unwrap()
+            .contains("未推送"));
+
+        let branch_fail = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                if has(args, "branch") {
+                    return Err("branch delete failed".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let detail = cleanup_worktree(&payload, true, &root, &branch_fail).unwrap();
+        assert!(detail.starts_with("removed:"));
+        assert!(detail.contains("删除失败"));
+    }
 }

@@ -409,6 +409,9 @@ describe('object pages and inbox', () => {
     await api.completeSession('p1')
     await api.handoffSession('p1', { project_id: '', node: 'devbox', environment: 'work', message: '继续' })
     await api.syncSessionBranch('p1')
+    await api.mergeSession('p1')
+    await api.mergeSession('p1', 'pr_auto')
+    await api.cleanupWorktree('p1', true)
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       'GET /api/projects',
       'GET /api/projects/p1',
@@ -419,7 +422,12 @@ describe('object pages and inbox', () => {
       'POST /api/sessions/p1/complete',
       'POST /api/sessions/p1/handoff',
       'POST /api/sessions/p1/sync-branch',
+      'POST /api/sessions/p1/merge',
+      'POST /api/sessions/p1/merge',
+      'POST /api/sessions/p1/cleanup-worktree',
     ])
+    expect(calls[10].body).toEqual({ strategy: 'pr_auto' })
+    expect(calls[11].body).toEqual({ force_cleanup: true })
     expect(calls[4].body).toEqual({ confirm_running: true })
   })
 })

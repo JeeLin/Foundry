@@ -125,7 +125,10 @@ impl GitPlatformStore {
         get_git_platform_record(&self.pool, id).await
     }
 
-    pub(crate) async fn create(&self, request: GitPlatformRequest) -> Result<GitPlatform, AppError> {
+    pub(crate) async fn create(
+        &self,
+        request: GitPlatformRequest,
+    ) -> Result<GitPlatform, AppError> {
         let name = request.name.trim();
         if name.is_empty() {
             return Err(bad("Git 平台名称不能为空"));
@@ -244,7 +247,14 @@ impl GitPlatformStore {
                 .await?;
             }
         }
-        record_audit(&mut tx, &current.name, "git_platform.update", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            &current.name,
+            "git_platform.update",
+            "页面",
+            OUTCOME_OK,
+        )
+        .await?;
         tx.commit().await?;
         self.get(id).await.map(|record| GitPlatform {
             id: record.id,
@@ -272,7 +282,14 @@ impl GitPlatformStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        record_audit(&mut tx, &current.name, "git_platform.delete", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            &current.name,
+            "git_platform.delete",
+            "页面",
+            OUTCOME_OK,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -337,7 +354,10 @@ pub(crate) fn clone_url(platform: &GitPlatform, repo: &str) -> Result<String, Ap
         }
         return Ok(format!("git@{host}:{repo}.git"));
     }
-    Ok(format!("{}/{repo}.git", platform.base_url.trim_end_matches('/')))
+    Ok(format!(
+        "{}/{repo}.git",
+        platform.base_url.trim_end_matches('/')
+    ))
 }
 
 fn api_base(platform: &GitPlatform) -> String {
@@ -443,6 +463,7 @@ impl GitApiClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_pull_request(
         &self,
         platform: &GitPlatform,
@@ -480,7 +501,12 @@ impl GitApiClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|error| AppError::InvalidRequest(format!("调用 Git 平台失败：{}", sanitize(&error.to_string(), token))))?;
+            .map_err(|error| {
+                AppError::InvalidRequest(format!(
+                    "调用 Git 平台失败：{}",
+                    sanitize(&error.to_string(), token)
+                ))
+            })?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -489,8 +515,8 @@ impl GitApiClient {
                 sanitize(&text, token)
             )));
         }
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|_| AppError::Internal("Git 平台响应不是合法 JSON".to_string()))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| AppError::Internal("Git 平台响应不是合法 JSON".to_string()))?;
         if platform.kind == "gitlab" {
             Ok(PullRequestInfo {
                 url: json_str(&value, "web_url")?,
@@ -513,7 +539,10 @@ impl GitApiClient {
     ) -> Result<PullState, AppError> {
         let encoded = repo_path(&platform.kind, repo);
         let (path, url_key) = if platform.kind == "gitlab" {
-            (format!("/projects/{encoded}/merge_requests/{number}"), "web_url")
+            (
+                format!("/projects/{encoded}/merge_requests/{number}"),
+                "web_url",
+            )
         } else {
             (format!("/repos/{encoded}/pulls/{number}"), "html_url")
         };
@@ -521,7 +550,12 @@ impl GitApiClient {
             .request(reqwest::Method::GET, platform, token, &path)
             .send()
             .await
-            .map_err(|error| AppError::InvalidRequest(format!("调用 Git 平台失败：{}", sanitize(&error.to_string(), token))))?;
+            .map_err(|error| {
+                AppError::InvalidRequest(format!(
+                    "调用 Git 平台失败：{}",
+                    sanitize(&error.to_string(), token)
+                ))
+            })?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -530,15 +564,18 @@ impl GitApiClient {
                 sanitize(&text, token)
             )));
         }
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|_| AppError::Internal("Git 平台响应不是合法 JSON".to_string()))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| AppError::Internal("Git 平台响应不是合法 JSON".to_string()))?;
         let url = value
             .get(url_key)
             .and_then(|item| item.as_str())
             .unwrap_or("")
             .to_string();
         if platform.kind == "gitlab" {
-            let state = value.get("state").and_then(|item| item.as_str()).unwrap_or("");
+            let state = value
+                .get("state")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
             Ok(PullState {
                 merged: state == "merged",
                 closed_unmerged: state == "closed",
@@ -553,7 +590,10 @@ impl GitApiClient {
                     .get("merged_at")
                     .and_then(|item| item.as_str())
                     .is_some();
-            let state = value.get("state").and_then(|item| item.as_str()).unwrap_or("");
+            let state = value
+                .get("state")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
             Ok(PullState {
                 merged,
                 closed_unmerged: !merged && state == "closed",
@@ -586,7 +626,12 @@ impl GitApiClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|error| AppError::InvalidRequest(format!("调用 Git 平台失败：{}", sanitize(&error.to_string(), token))))?;
+            .map_err(|error| {
+                AppError::InvalidRequest(format!(
+                    "调用 Git 平台失败：{}",
+                    sanitize(&error.to_string(), token)
+                ))
+            })?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -690,7 +735,12 @@ mod tests {
     async fn crud_validates_inputs_and_never_returns_the_token() {
         let store = store().await;
         let created = store
-            .create(request("GitHub", "github", "https://github.com/", Some("ghp_secret_token")))
+            .create(request(
+                "GitHub",
+                "github",
+                "https://github.com/",
+                Some("ghp_secret_token"),
+            ))
             .await
             .unwrap();
         assert_eq!(created.base_url, "https://github.com");
@@ -734,10 +784,13 @@ mod tests {
         assert_eq!(updated.clone_protocol, "ssh");
         assert_eq!(updated.credential_hint, "ghp… 已保存");
 
-        let mut update_token = request("GitHub", "github", "https://github.com", Some("new_secret"));
+        let mut update_token =
+            request("GitHub", "github", "https://github.com", Some("new_secret"));
         update_token.credential = Some("new_secret".to_string());
         let updated = store.update(&created.id, update_token).await.unwrap();
-        assert!(!serde_json::to_string(&updated).unwrap().contains("new_secret"));
+        assert!(!serde_json::to_string(&updated)
+            .unwrap()
+            .contains("new_secret"));
         assert_eq!(updated.credential_hint, "new… 已保存");
 
         sqlx::query("INSERT INTO projects (id, name, environments, git_platform_id, created_at, updated_at) VALUES ('pr', 'P', '[\"work\"]', ?1, 1, 1)")
@@ -763,15 +816,28 @@ mod tests {
     async fn update_rejects_bad_values_and_conflicting_names() {
         let store = store().await;
         let first = store
-            .create(request("A", "github", "https://github.com", Some("token-a")))
+            .create(request(
+                "A",
+                "github",
+                "https://github.com",
+                Some("token-a"),
+            ))
             .await
             .unwrap();
         store
-            .create(request("B", "gitlab", "https://gitlab.com", Some("token-b")))
+            .create(request(
+                "B",
+                "gitlab",
+                "https://gitlab.com",
+                Some("token-b"),
+            ))
             .await
             .unwrap();
         assert!(store
-            .update(&first.id, request("B", "github", "https://github.com", None))
+            .update(
+                &first.id,
+                request("B", "github", "https://github.com", None)
+            )
             .await
             .unwrap_err()
             .to_string()
@@ -781,7 +847,10 @@ mod tests {
             .await
             .is_err());
         assert!(store
-            .update(&first.id, request(&"x".repeat(129), "github", "https://github.com", None))
+            .update(
+                &first.id,
+                request(&"x".repeat(129), "github", "https://github.com", None)
+            )
             .await
             .is_err());
         let mut bad_protocol = request("A", "github", "https://github.com", None);
@@ -792,11 +861,20 @@ mod tests {
     #[tokio::test]
     async fn clone_url_and_api_base_cover_github_gitlab_and_self_hosted() {
         let https = platform("github", "https://github.com", "https");
-        assert_eq!(clone_url(&https, "acme/foundry").unwrap(), "https://github.com/acme/foundry.git");
-        assert_eq!(clone_url(&https, "/acme/foundry.git/").unwrap(), "https://github.com/acme/foundry.git");
+        assert_eq!(
+            clone_url(&https, "acme/foundry").unwrap(),
+            "https://github.com/acme/foundry.git"
+        );
+        assert_eq!(
+            clone_url(&https, "/acme/foundry.git/").unwrap(),
+            "https://github.com/acme/foundry.git"
+        );
         assert!(clone_url(&https, " ").is_err());
         let ssh = platform("gitlab", "https://gitlab.example.com/group", "ssh");
-        assert_eq!(clone_url(&ssh, "group/app").unwrap(), "git@gitlab.example.com:group/app.git");
+        assert_eq!(
+            clone_url(&ssh, "group/app").unwrap(),
+            "git@gitlab.example.com:group/app.git"
+        );
         let broken = platform("github", "not-a-url", "ssh");
         assert!(clone_url(&broken, "a/b").is_err());
         assert_eq!(api_base(&https), "https://api.github.com");
@@ -814,7 +892,10 @@ mod tests {
     async fn github_client_creates_inspects_and_merges_pull_requests() {
         let client = GitApiClient::new();
         let platform = platform("github", "https://github.com", "https");
-        let (base, rx) = serve_once("200 OK", r#"{"html_url":"https://github.com/acme/foundry/pull/7","number":7}"#);
+        let (base, rx) = serve_once(
+            "200 OK",
+            r#"{"html_url":"https://github.com/acme/foundry/pull/7","number":7}"#,
+        );
         let mut p = platform.clone();
         p.base_url = base;
         let info = client
@@ -827,25 +908,46 @@ mod tests {
         assert!(request.contains("POST /api/v3/repos/acme/foundry/pulls"));
         assert!(request.contains("Bearer tok123"));
 
-        let (base, _rx) = serve_once("200 OK", r#"{"state":"closed","merged":false,"html_url":"u"}"#);
+        let (base, _rx) = serve_once(
+            "200 OK",
+            r#"{"state":"closed","merged":false,"html_url":"u"}"#,
+        );
         p.base_url = base;
-        let state = client.pull_request_merged(&p, "tok123", "acme/foundry", 7).await.unwrap();
+        let state = client
+            .pull_request_merged(&p, "tok123", "acme/foundry", 7)
+            .await
+            .unwrap();
         assert!(!state.merged && state.closed_unmerged);
         assert_eq!(state.url, "u");
 
-        let (base, _rx) = serve_once("200 OK", r#"{"state":"closed","merged":true,"html_url":"u"}"#);
+        let (base, _rx) = serve_once(
+            "200 OK",
+            r#"{"state":"closed","merged":true,"html_url":"u"}"#,
+        );
         p.base_url = base;
-        let state = client.pull_request_merged(&p, "tok123", "acme/foundry", 7).await.unwrap();
+        let state = client
+            .pull_request_merged(&p, "tok123", "acme/foundry", 7)
+            .await
+            .unwrap();
         assert!(state.merged && !state.closed_unmerged);
 
-        let (base, _rx) = serve_once("200 OK", r#"{"html_url":"u","merged_at":"2026-01-01T00:00:00Z"}"#);
+        let (base, _rx) = serve_once(
+            "200 OK",
+            r#"{"html_url":"u","merged_at":"2026-01-01T00:00:00Z"}"#,
+        );
         p.base_url = base;
-        let state = client.pull_request_merged(&p, "tok123", "acme/foundry", 7).await.unwrap();
+        let state = client
+            .pull_request_merged(&p, "tok123", "acme/foundry", 7)
+            .await
+            .unwrap();
         assert!(state.merged);
 
         let (base, _rx) = serve_once("200 OK", "{}");
         p.base_url = base;
-        client.merge_pull_request(&p, "tok123", "acme/foundry", 7).await.unwrap();
+        client
+            .merge_pull_request(&p, "tok123", "acme/foundry", 7)
+            .await
+            .unwrap();
 
         let (base, _rx) = serve_once("409 Conflict", r#"{"message":"bad tok123"}"#);
         p.base_url = base;
@@ -863,7 +965,10 @@ mod tests {
     async fn gitlab_client_and_error_paths_are_covered() {
         let client = GitApiClient::new();
         let mut p = platform("gitlab", "https://gitlab.example.com", "https");
-        let (base, rx) = serve_once("200 OK", r#"{"web_url":"https://gitlab.example.com/mr/3","iid":3}"#);
+        let (base, rx) = serve_once(
+            "200 OK",
+            r#"{"web_url":"https://gitlab.example.com/mr/3","iid":3}"#,
+        );
         p.base_url = base;
         let info = client
             .create_pull_request(&p, "gl-token", "group/app", "fd/a", "main", "T", "B")
@@ -876,22 +981,34 @@ mod tests {
 
         let (base, _rx) = serve_once("200 OK", r#"{"state":"merged","web_url":"u"}"#);
         p.base_url = base;
-        let state = client.pull_request_merged(&p, "gl-token", "group/app", 3).await.unwrap();
+        let state = client
+            .pull_request_merged(&p, "gl-token", "group/app", 3)
+            .await
+            .unwrap();
         assert!(state.merged && !state.closed_unmerged);
 
         let (base, _rx) = serve_once("200 OK", r#"{"state":"closed","web_url":"u"}"#);
         p.base_url = base;
-        let state = client.pull_request_merged(&p, "gl-token", "group/app", 3).await.unwrap();
+        let state = client
+            .pull_request_merged(&p, "gl-token", "group/app", 3)
+            .await
+            .unwrap();
         assert!(!state.merged && state.closed_unmerged);
 
         let (base, _rx) = serve_once("200 OK", r#"{"state":"opened"}"#);
         p.base_url = base;
-        let state = client.pull_request_merged(&p, "gl-token", "group/app", 3).await.unwrap();
+        let state = client
+            .pull_request_merged(&p, "gl-token", "group/app", 3)
+            .await
+            .unwrap();
         assert_eq!(state.url, "");
 
         let (base, _rx) = serve_once("200 OK", "{}");
         p.base_url = base;
-        client.merge_pull_request(&p, "gl-token", "group/app", 3).await.unwrap();
+        client
+            .merge_pull_request(&p, "gl-token", "group/app", 3)
+            .await
+            .unwrap();
 
         let (base, _rx) = serve_once("400 Bad Request", "nope");
         p.base_url = base;
@@ -907,20 +1024,32 @@ mod tests {
             .is_err());
         let (base, _rx) = serve_once("200 OK", "{}");
         p.base_url = base;
-        assert!(client.pull_request_merged(&p, "gl-token", "group/app", 3).await.is_ok());
+        assert!(client
+            .pull_request_merged(&p, "gl-token", "group/app", 3)
+            .await
+            .is_ok());
         let (base, _rx) = serve_once("200 OK", "not-json");
         p.base_url = base;
-        assert!(client.pull_request_merged(&p, "gl-token", "group/app", 3).await.is_err());
+        assert!(client
+            .pull_request_merged(&p, "gl-token", "group/app", 3)
+            .await
+            .is_err());
 
         let (base, _rx) = serve_once("500 Internal Server Error", "boom");
         p.base_url = base;
-        assert!(client.pull_request_merged(&p, "gl-token", "group/app", 3).await.is_err());
+        assert!(client
+            .pull_request_merged(&p, "gl-token", "group/app", 3)
+            .await
+            .is_err());
 
         let github = platform("github", "https://github.com", "https");
         let (base, _rx) = serve_once("200 OK", "{}");
         let mut g = github.clone();
         g.base_url = base;
-        assert!(client.create_pull_request(&g, "t", "a/b", "a", "b", "t", "d").await.is_err());
+        assert!(client
+            .create_pull_request(&g, "t", "a/b", "a", "b", "t", "d")
+            .await
+            .is_err());
         let (base, _rx) = serve_once("200 OK", r#"{"html_url":"u","number":1}"#);
         g.base_url = base;
         assert!(client.pull_request_merged(&g, "t", "a/b", 1).await.is_ok());
@@ -947,5 +1076,4 @@ mod tests {
         let pool = crate::db::open_in_memory().await.unwrap();
         assert!(get_git_platform_record(&pool, "missing").await.is_err());
     }
-
 }

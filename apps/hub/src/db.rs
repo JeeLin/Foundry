@@ -171,7 +171,10 @@ mod tests {
             "fd_transfer_to",
             "fd_merge_state",
         ] {
-            assert!(columns.iter().any(|c| c == expected), "missing column {expected}");
+            assert!(
+                columns.iter().any(|c| c == expected),
+                "missing column {expected}"
+            );
         }
         assert!(!columns.iter().any(|c| c == "tag"));
         for removed in ["tags", "project_tasks", "config_items"] {

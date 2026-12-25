@@ -116,10 +116,7 @@ fn validate_strategy(raw: &str) -> Result<String, AppError> {
     }
 }
 
-async fn validate_environments(
-    pool: &SqlitePool,
-    raw: &[String],
-) -> Result<Vec<String>, AppError> {
+async fn validate_environments(pool: &SqlitePool, raw: &[String]) -> Result<Vec<String>, AppError> {
     let mut out: Vec<String> = Vec::new();
     for env in raw {
         let trimmed = env.trim();
@@ -151,11 +148,10 @@ async fn validate_git(
     let platform_id = platform_id.trim();
     let repo = repo.trim();
     if !platform_id.is_empty() {
-        let exists: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM git_platforms WHERE id = ?1")
-                .bind(platform_id)
-                .fetch_optional(pool)
-                .await?;
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM git_platforms WHERE id = ?1")
+            .bind(platform_id)
+            .fetch_optional(pool)
+            .await?;
         if exists.is_none() {
             return Err(bad("Git 平台不存在"));
         }
@@ -310,10 +306,8 @@ impl ProjectStore {
         };
         let strategy = validate_strategy(&request.merge_strategy)?;
         let defaults = normalize_defaults(request.defaults.as_ref())?;
-        let defaults_json =
-            serde_json::to_string(&defaults).map_err(crate::api::internal_error)?;
-        let env_json =
-            serde_json::to_string(&environments).map_err(crate::api::internal_error)?;
+        let defaults_json = serde_json::to_string(&defaults).map_err(crate::api::internal_error)?;
+        let env_json = serde_json::to_string(&environments).map_err(crate::api::internal_error)?;
         let id = crate::auth::random_token();
         let now = crate::auth::unix_seconds();
         let mut tx = self.pool.begin().await?;
@@ -368,10 +362,8 @@ impl ProjectStore {
         };
         let strategy = validate_strategy(&request.merge_strategy)?;
         let defaults = normalize_defaults(request.defaults.as_ref())?;
-        let defaults_json =
-            serde_json::to_string(&defaults).map_err(crate::api::internal_error)?;
-        let env_json =
-            serde_json::to_string(&environments).map_err(crate::api::internal_error)?;
+        let defaults_json = serde_json::to_string(&defaults).map_err(crate::api::internal_error)?;
+        let env_json = serde_json::to_string(&environments).map_err(crate::api::internal_error)?;
         let now = crate::auth::unix_seconds();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -412,7 +404,14 @@ impl ProjectStore {
             .bind(now)
             .execute(&mut *tx)
             .await?;
-        record_audit(&mut tx, &current.name, "project.archive", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            &current.name,
+            "project.archive",
+            "页面",
+            OUTCOME_OK,
+        )
+        .await?;
         tx.commit().await?;
         self.get(id).await
     }
@@ -426,7 +425,14 @@ impl ProjectStore {
             .bind(now)
             .execute(&mut *tx)
             .await?;
-        record_audit(&mut tx, &current.name, "project.restore", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            &current.name,
+            "project.restore",
+            "页面",
+            OUTCOME_OK,
+        )
+        .await?;
         tx.commit().await?;
         self.get(id).await
     }
@@ -443,7 +449,9 @@ pub(crate) async fn require_active_project(
     Ok(project)
 }
 
-pub async fn list_projects(State(store): State<ProjectStore>) -> Result<Json<Vec<Project>>, AppError> {
+pub async fn list_projects(
+    State(store): State<ProjectStore>,
+) -> Result<Json<Vec<Project>>, AppError> {
     Ok(Json(store.list().await?))
 }
 
@@ -516,7 +524,10 @@ mod tests {
     #[tokio::test]
     async fn create_update_list_and_validate_projects() {
         let store = store().await;
-        let created = store.create(request(" Foundry ", &["work", "work", "lab"])).await.unwrap();
+        let created = store
+            .create(request(" Foundry ", &["work", "work", "lab"]))
+            .await
+            .unwrap();
         assert_eq!(created.name, "Foundry");
         assert_eq!(created.environments, vec!["work", "lab"]);
         assert_eq!(created.base_branch, "main");
@@ -526,7 +537,10 @@ mod tests {
 
         assert!(store.create(request("Foundry", &["work"])).await.is_err());
         assert!(store.create(request("", &["work"])).await.is_err());
-        assert!(store.create(request(&"x".repeat(129), &["work"])).await.is_err());
+        assert!(store
+            .create(request(&"x".repeat(129), &["work"]))
+            .await
+            .is_err());
         assert!(store.create(request("A", &[])).await.is_err());
         assert!(store.create(request("A", &[" "])).await.is_err());
         assert!(store.create(request("A", &["ghost"])).await.is_err());
@@ -576,16 +590,28 @@ mod tests {
         assert_eq!(updated.environments, vec!["lab"]);
         assert_eq!(updated.defaults.agent, "goose");
 
-        assert!(store.update(&created.id, request("Git project", &["work"])).await.is_err());
+        assert!(store
+            .update(&created.id, request("Git project", &["work"]))
+            .await
+            .is_err());
         assert!(store.get("missing").await.is_err());
-        assert!(store.update("missing", request("X", &["work"])).await.is_err());
+        assert!(store
+            .update("missing", request("X", &["work"]))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
     async fn defaults_validation_and_summary() {
         assert!(normalize_defaults(Some(&serde_json::json!("text"))).is_err());
-        assert_eq!(normalize_defaults(Some(&serde_json::Value::Null)).unwrap(), ProjectDefaults::default());
-        assert_eq!(normalize_defaults(None).unwrap(), ProjectDefaults::default());
+        assert_eq!(
+            normalize_defaults(Some(&serde_json::Value::Null)).unwrap(),
+            ProjectDefaults::default()
+        );
+        assert_eq!(
+            normalize_defaults(None).unwrap(),
+            ProjectDefaults::default()
+        );
         assert!(defaults_summary(&ProjectDefaults::default()).is_empty());
         let summary = defaults_summary(&ProjectDefaults {
             agent: "opencode".to_string(),
@@ -613,10 +639,27 @@ mod tests {
         let fetched = store.get(&created.id).await.unwrap();
         assert_eq!(fetched.running_count, 1);
 
-        let error = store.archive(&created.id, ArchiveRequest { confirm_running: false }).await.unwrap_err().to_string();
+        let error = store
+            .archive(
+                &created.id,
+                ArchiveRequest {
+                    confirm_running: false,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("1 个会话正在执行"));
 
-        let archived = store.archive(&created.id, ArchiveRequest { confirm_running: true }).await.unwrap();
+        let archived = store
+            .archive(
+                &created.id,
+                ArchiveRequest {
+                    confirm_running: true,
+                },
+            )
+            .await
+            .unwrap();
         assert!(archived.archived);
         let status: String = sqlx::query_scalar("SELECT status FROM chat_sessions WHERE id = 's1'")
             .fetch_one(&store.pool)
@@ -627,10 +670,20 @@ mod tests {
         let sessions = crate::events::list_sessions(&store.pool).await.unwrap();
         assert!(sessions.is_empty());
 
-        assert!(require_active_project(&store.pool, &created.id).await.is_err());
+        assert!(require_active_project(&store.pool, &created.id)
+            .await
+            .is_err());
         let restored = store.restore(&created.id).await.unwrap();
         assert!(!restored.archived);
-        assert!(require_active_project(&store.pool, &created.id).await.is_ok());
-        assert_eq!(crate::events::list_sessions(&store.pool).await.unwrap().len(), 2);
+        assert!(require_active_project(&store.pool, &created.id)
+            .await
+            .is_ok());
+        assert_eq!(
+            crate::events::list_sessions(&store.pool)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
