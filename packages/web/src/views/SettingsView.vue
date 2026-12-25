@@ -43,7 +43,7 @@ async function addPref() {
       </div>
       <div class="panel">
         <h2>会话默认</h2>
-        <p class="desc">默认权限是「需要批准」，并记住上次的 Agent（{{ settings.last_choices.agent || '—' }}）/ 模型（{{ settings.last_choices.model || '—' }}）/ 标签（{{ settings.last_choices.tag || '—' }}）/ 节点（{{ settings.last_choices.node || '自动' }}）。</p>
+        <p class="desc">默认权限是「需要批准」，并记住上次的 Agent（{{ settings.last_choices.agent || '—' }}）/ 模型（{{ settings.last_choices.model || '—' }}）/ 项目（{{ settings.last_choices.project || '—' }}）/ 节点（{{ settings.last_choices.node || '自动' }}）。</p>
       </div>
       <div class="panel">
         <h2>登录与节点</h2>

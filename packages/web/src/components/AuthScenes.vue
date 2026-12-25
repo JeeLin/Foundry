@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 
-const { scene, password, confirm, message, passwordVisible, submitLogin, submitSetup, guideOpen, guideDone, environments, runtimeNodes, providers, skills, tags } = injectApp()
+const { scene, password, confirm, message, passwordVisible, submitLogin, submitSetup, guideOpen, guideDone, environments, runtimeNodes, providers, skills } = injectApp()
 
 const guideStep = ref(0)
 const guideSteps = computed(() => [
@@ -11,8 +11,7 @@ const guideSteps = computed(() => [
   { index: 1, title: '接入节点', detail: '在节点页生成一次性准入令牌，fdnode 主动外联接入', action: '看令牌', test: 'guide-node', done: runtimeNodes.value.length > 0 },
   { index: 2, title: '配置模型提供商', detail: '凭据加密保存在 Hub，会话开始时下发给落点节点', action: '去配置', test: 'guide-provider', done: providers.value.length > 0 },
   { index: 3, title: '配置技能', detail: '技能随会话下发给 Agent，用来补充规则与做法', action: '去配置', test: 'guide-skill', done: skills.value.length > 0 },
-  { index: 4, title: '创建标签', detail: '标签决定会话落到哪个环境、哪些节点，并可带默认做法', action: '去创建', test: 'guide-tag', done: tags.value.length > 0 },
-  { index: 5, title: '登记资源 / MCP', detail: '给环境登记 SQL / SSH / MCP 资源，会话中可停靠打开并按需授权', action: '去登记', test: 'guide-resource', done: environments.value.some((env) => env.resources.length > 0) },
+  { index: 4, title: '登记资源 / MCP', detail: '给环境登记 SQL / SSH / MCP 资源，会话中可停靠打开并按需授权', action: '去登记', test: 'guide-resource', done: environments.value.some((env) => env.resources.length > 0) },
 ])
 const currentStep = computed(() => guideSteps.value[guideStep.value] ?? guideSteps.value[0])
 function nextGuideStep(): void {

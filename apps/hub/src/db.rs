@@ -143,14 +143,38 @@ mod tests {
             "sessions",
             "settings",
             "skills",
-            "tags",
+            "projects",
+            "git_platforms",
+            "session_steps",
         ] {
             assert!(
                 tables.iter().any(|name| name == expected),
                 "missing table {expected}"
             );
         }
-        for removed in ["projects", "project_tasks", "config_items"] {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('chat_sessions')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for expected in [
+            "project_id",
+            "work_dir",
+            "fd_flow",
+            "fd_step_current",
+            "fd_step_done",
+            "fd_step_total",
+            "base_commit",
+            "fd_work_branch",
+            "fd_node_id",
+            "fd_pr_url",
+            "fd_transfer_to",
+            "fd_merge_state",
+        ] {
+            assert!(columns.iter().any(|c| c == expected), "missing column {expected}");
+        }
+        assert!(!columns.iter().any(|c| c == "tag"));
+        for removed in ["tags", "project_tasks", "config_items"] {
             assert!(
                 !tables.iter().any(|name| name == removed),
                 "unexpected table {removed}"

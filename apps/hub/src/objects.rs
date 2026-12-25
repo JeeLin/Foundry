@@ -1,4 +1,4 @@
-//! Global objects and settings of the chat-first model: tags, model providers
+//! Global objects and settings of the chat-first model: model providers
 //! (with encrypted credentials), skills, user preferences, approval rules and
 //! Hub settings (default environment and remembered session choices).
 
@@ -9,7 +9,6 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
-const TAG_NAME_REQUIRED: &str = "标签名称不能为空";
 const PROVIDER_NAME_REQUIRED: &str = "提供商名称不能为空";
 const SKILL_NAME_REQUIRED: &str = "技能名称不能为空";
 const SKILL_BODY_REQUIRED: &str = "技能内容不能为空";
@@ -18,25 +17,6 @@ const RULE_ACTION_REQUIRED: &str = "批准规则的动作不能为空";
 
 fn bad(message: impl Into<String>) -> AppError {
     AppError::InvalidRequest(message.into())
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Tag {
-    pub name: String,
-    pub environments: Vec<String>,
-    pub node_selector: String,
-    pub defaults: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct TagRequest {
-    pub name: String,
-    #[serde(default)]
-    pub environments: Vec<String>,
-    #[serde(default)]
-    pub node_selector: String,
-    #[serde(default)]
-    pub defaults: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -122,7 +102,7 @@ pub struct LastSessionChoices {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
-    pub tag: String,
+    pub project: String,
     #[serde(default)]
     pub node: String,
 }
@@ -145,30 +125,6 @@ pub struct ObjectStore {
     cipher: CredentialCipher,
 }
 
-pub(crate) fn normalize_tag_name(raw: &str) -> String {
-    crate::preview::normalize_tag(raw).to_string()
-}
-
-async fn validate_tag_environments(
-    pool: &SqlitePool,
-    environments: &[String],
-) -> Result<Vec<String>, AppError> {
-    let mut envs: Vec<String> = Vec::new();
-    for env in environments {
-        let trimmed = env.trim();
-        if trimmed.is_empty() {
-            return Err(bad("标签的环境名称不能为空"));
-        }
-        if !crate::environments::EnvironmentState::exists(pool, trimmed).await? {
-            return Err(bad(format!("环境 {trimmed} 不存在")));
-        }
-        if !envs.contains(&trimmed.to_string()) {
-            envs.push(trimmed.to_string());
-        }
-    }
-    Ok(envs)
-}
-
 fn validate_plain_name(raw: &str, required: &'static str) -> Result<String, AppError> {
     let name = raw.trim();
     if name.is_empty() {
@@ -189,16 +145,6 @@ fn validate_models(models: &[String]) -> Vec<String> {
         }
     }
     out
-}
-
-pub(crate) fn tag_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Tag, AppError> {
-    let environments: String = row.get(1);
-    Ok(Tag {
-        name: row.get(0),
-        environments: serde_json::from_str(&environments).map_err(crate::api::internal_error)?,
-        node_selector: row.get(2),
-        defaults: row.get(3),
-    })
 }
 
 pub(crate) fn provider_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Provider, AppError> {
@@ -226,88 +172,6 @@ impl ObjectStore {
     #[cfg(test)]
     pub fn with_cipher(pool: SqlitePool, cipher: CredentialCipher) -> Self {
         Self { pool, cipher }
-    }
-
-    pub(crate) async fn list_tags(&self) -> Result<Vec<Tag>, AppError> {
-        list_tag_records(&self.pool).await
-    }
-
-    pub(crate) async fn create_tag(&self, request: TagRequest) -> Result<Tag, AppError> {
-        let name = normalize_tag_name(&request.name);
-        if name.is_empty() {
-            return Err(AppError::InvalidRequest(TAG_NAME_REQUIRED.to_string()));
-        }
-        if name.len() > 64 || name.contains(char::is_control) {
-            return Err(bad("标签名称过长或包含控制字符"));
-        }
-        let existing: Option<i64> = sqlx::query_scalar("SELECT 1 FROM tags WHERE name = ?1")
-            .bind(&name)
-            .fetch_optional(&self.pool)
-            .await?;
-        if existing.is_some() {
-            return Err(bad(format!("标签 {name} 已存在")));
-        }
-        let envs = validate_tag_environments(&self.pool, &request.environments).await?;
-        let body = serde_json::to_string(&envs).map_err(crate::api::internal_error)?;
-        sqlx::query("INSERT INTO tags (name, environments, node_selector, defaults) VALUES (?1, ?2, ?3, ?4)")
-            .bind(&name)
-            .bind(body)
-            .bind(request.node_selector.trim())
-            .bind(request.defaults.trim())
-            .execute(&self.pool)
-            .await?;
-        self.get_tag(&name).await
-    }
-
-    async fn get_tag(&self, name: &str) -> Result<Tag, AppError> {
-        let row = sqlx::query(
-            "SELECT name, environments, node_selector, defaults FROM tags WHERE name = ?1",
-        )
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.as_ref()
-            .map(tag_from_row)
-            .transpose()?
-            .ok_or_else(|| bad(format!("标签 {name} 不存在")))
-    }
-
-    pub(crate) async fn update_tag(
-        &self,
-        name: &str,
-        request: TagRequest,
-    ) -> Result<Tag, AppError> {
-        let normalized = normalize_tag_name(name);
-        let mut updated = self.get_tag(&normalized).await?;
-        let envs = validate_tag_environments(&self.pool, &request.environments).await?;
-        updated.environments = envs;
-        updated.node_selector = request.node_selector.trim().to_string();
-        updated.defaults = request.defaults.trim().to_string();
-        let body =
-            serde_json::to_string(&updated.environments).map_err(crate::api::internal_error)?;
-        sqlx::query(
-            "UPDATE tags SET environments = ?2, node_selector = ?3, defaults = ?4 WHERE name = ?1",
-        )
-        .bind(&normalized)
-        .bind(body)
-        .bind(&updated.node_selector)
-        .bind(&updated.defaults)
-        .execute(&self.pool)
-        .await?;
-        self.get_tag(&normalized).await
-    }
-
-    pub(crate) async fn delete_tag(&self, name: &str) -> Result<(), AppError> {
-        let normalized = normalize_tag_name(name);
-        let removed = sqlx::query("DELETE FROM tags WHERE name = ?1")
-            .bind(&normalized)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        if removed == 0 {
-            return Err(bad(format!("标签 {normalized} 不存在")));
-        }
-        Ok(())
     }
 
     pub(crate) async fn list_providers(&self) -> Result<Vec<Provider>, AppError> {
@@ -719,14 +583,6 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> Result<HubSettings, AppE
     })
 }
 
-pub(crate) async fn list_tag_records(pool: &SqlitePool) -> Result<Vec<Tag>, AppError> {
-    let rows =
-        sqlx::query("SELECT name, environments, node_selector, defaults FROM tags ORDER BY name")
-            .fetch_all(pool)
-            .await?;
-    rows.iter().map(tag_from_row).collect()
-}
-
 pub(crate) async fn list_provider_records(pool: &SqlitePool) -> Result<Vec<Provider>, AppError> {
     let rows = sqlx::query(
         "SELECT name, endpoint, default_model, models, credential_hint FROM providers ORDER BY name",
@@ -734,33 +590,6 @@ pub(crate) async fn list_provider_records(pool: &SqlitePool) -> Result<Vec<Provi
     .fetch_all(pool)
     .await?;
     rows.iter().map(provider_from_row).collect()
-}
-
-pub async fn list_tags(State(store): State<ObjectStore>) -> Result<Json<Vec<Tag>>, AppError> {
-    Ok(Json(store.list_tags().await?))
-}
-
-pub async fn create_tag(
-    State(store): State<ObjectStore>,
-    Json(request): Json<TagRequest>,
-) -> Result<Json<Tag>, AppError> {
-    Ok(Json(store.create_tag(request).await?))
-}
-
-pub async fn update_tag(
-    State(store): State<ObjectStore>,
-    Path(name): Path<String>,
-    Json(request): Json<TagRequest>,
-) -> Result<Json<Tag>, AppError> {
-    Ok(Json(store.update_tag(&name, request).await?))
-}
-
-pub async fn delete_tag(
-    State(store): State<ObjectStore>,
-    Path(name): Path<String>,
-) -> Result<Json<crate::api::OkResponse>, AppError> {
-    store.delete_tag(&name).await?;
-    Ok(Json(crate::api::OkResponse { ok: true }))
 }
 
 pub async fn list_providers(
@@ -907,126 +736,6 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn tag_crud_validates_names_uniqueness_and_environments() {
-        let store = store().await;
-        add_env(&store, "work").await;
-        add_env(&store, "lab").await;
-        let tag = store
-            .create_tag(TagRequest {
-                name: " #foundry ".to_string(),
-                environments: vec!["work".to_string(), "work".to_string()],
-                node_selector: "gpu".to_string(),
-                defaults: "opencode".to_string(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(tag.name, "foundry");
-        assert_eq!(tag.environments, vec!["work".to_string()]);
-        assert_eq!(store.list_tags().await.unwrap().len(), 1);
-
-        assert!(store
-            .create_tag(TagRequest {
-                name: "foundry".to_string(),
-                environments: Vec::new(),
-                node_selector: String::new(),
-                defaults: String::new(),
-            })
-            .await
-            .is_err());
-        assert!(store
-            .create_tag(TagRequest {
-                name: "#".to_string(),
-                environments: Vec::new(),
-                node_selector: String::new(),
-                defaults: String::new(),
-            })
-            .await
-            .is_err());
-        assert!(store
-            .update_tag(
-                "foundry",
-                TagRequest {
-                    name: "x".to_string(),
-                    environments: vec![" ".to_string()],
-                    node_selector: String::new(),
-                    defaults: String::new(),
-                },
-            )
-            .await
-            .is_err());
-        assert!(store
-            .create_tag(TagRequest {
-                name: "a".repeat(65),
-                environments: Vec::new(),
-                node_selector: String::new(),
-                defaults: String::new(),
-            })
-            .await
-            .is_err());
-        assert!(store
-            .create_tag(TagRequest {
-                name: "missing".to_string(),
-                environments: vec!["nope".to_string()],
-                node_selector: String::new(),
-                defaults: String::new(),
-            })
-            .await
-            .is_err());
-        assert!(store
-            .create_tag(TagRequest {
-                name: "empty-env".to_string(),
-                environments: vec!["".to_string()],
-                node_selector: String::new(),
-                defaults: String::new(),
-            })
-            .await
-            .is_err());
-
-        let updated = store
-            .update_tag(
-                "foundry",
-                TagRequest {
-                    name: "ignored".to_string(),
-                    environments: vec!["lab".to_string(), "lab".to_string()],
-                    node_selector: " arm ".to_string(),
-                    defaults: " goose ".to_string(),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(updated.environments, vec!["lab".to_string()]);
-        assert_eq!(updated.node_selector, "arm");
-        assert_eq!(updated.defaults, "goose");
-        assert!(store
-            .update_tag(
-                "missing",
-                TagRequest {
-                    name: "x".to_string(),
-                    environments: Vec::new(),
-                    node_selector: String::new(),
-                    defaults: String::new(),
-                },
-            )
-            .await
-            .is_err());
-        assert!(store
-            .update_tag(
-                "foundry",
-                TagRequest {
-                    name: "x".to_string(),
-                    environments: vec!["nope".to_string()],
-                    node_selector: String::new(),
-                    defaults: String::new(),
-                },
-            )
-            .await
-            .is_err());
-        assert!(store.delete_tag("missing").await.is_err());
-        store.delete_tag("#foundry").await.unwrap();
-        assert!(store.list_tags().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1425,15 +1134,12 @@ mod tests {
             })
             .await
             .unwrap();
-        store
-            .create_tag(TagRequest {
-                name: "t".to_string(),
-                environments: vec!["only".to_string()],
-                node_selector: String::new(),
-                defaults: String::new(),
-            })
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, name, environments, created_at, updated_at) VALUES ('p1', 'P', '[\"second\"]', 1, 1)",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
         assert!(store
             .update_settings(SettingsUpdateRequest {
                 default_environment: Some("missing".to_string()),
@@ -1460,7 +1166,6 @@ mod tests {
             reopened.settings().await.unwrap().default_environment,
             "second"
         );
-        assert_eq!(reopened.list_tags().await.unwrap().len(), 1);
         assert_eq!(
             reopened
                 .raw_provider_credential("P")
@@ -1484,11 +1189,6 @@ mod tests {
         let store = store().await;
         add_env(&store, "work").await;
         let app = Router::new()
-            .route("/api/tags", get(list_tags).post(create_tag))
-            .route(
-                "/api/tags/:name",
-                axum::routing::put(update_tag).delete(delete_tag),
-            )
             .route("/api/providers", get(list_providers).post(create_provider))
             .route(
                 "/api/providers/:name",
@@ -1543,28 +1243,6 @@ mod tests {
                 .unwrap();
             (status, String::from_utf8(bytes.to_vec()).unwrap())
         }
-
-        let (status, body) = call(
-            &app,
-            "POST",
-            "/api/tags",
-            Some(json!({"name":"#a","environments":["work"]})),
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(call(&app, "GET", "/api/tags", None).await.0, 200);
-        assert_eq!(
-            call(
-                &app,
-                "PUT",
-                "/api/tags/a",
-                Some(json!({"name":"a","environments":[],"node_selector":"","defaults":""}))
-            )
-            .await
-            .0,
-            200
-        );
-        assert_eq!(call(&app, "DELETE", "/api/tags/a", None).await.0, 200);
 
         let (status, body) = call(
             &app,

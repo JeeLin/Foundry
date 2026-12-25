@@ -361,12 +361,13 @@ impl EnvironmentState {
         .bind(&to)
         .execute(&mut *transaction)
         .await?;
-        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT rowid, environments FROM tags")
-            .fetch_all(&mut *transaction)
-            .await?;
-        for (rowid, raw) in rows {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, environments FROM projects")
+                .fetch_all(&mut *transaction)
+                .await?;
+        for (id, raw) in rows {
             let mut envs: Vec<String> = serde_json::from_str(&raw).map_err(|error| {
-                AppError::Internal(format!("invalid tag environments: {error}"))
+                AppError::Internal(format!("invalid project environments: {error}"))
             })?;
             let mut changed = false;
             for item in &mut envs {
@@ -377,9 +378,9 @@ impl EnvironmentState {
             }
             if changed {
                 let body = serde_json::Value::from(envs).to_string();
-                sqlx::query("UPDATE tags SET environments = ?1 WHERE rowid = ?2")
+                sqlx::query("UPDATE projects SET environments = ?1 WHERE id = ?2")
                     .bind(body)
-                    .bind(rowid)
+                    .bind(id)
                     .execute(&mut *transaction)
                     .await?;
             }
@@ -608,20 +609,26 @@ impl EnvironmentState {
         .bind(environment)
         .execute(&mut *transaction)
         .await?;
-        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT rowid, environments FROM tags")
-            .fetch_all(&mut *transaction)
-            .await?;
-        for (rowid, raw) in rows {
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id, name, environments FROM projects")
+                .fetch_all(&mut *transaction)
+                .await?;
+        for (id, name, raw) in rows {
             let mut envs: Vec<String> = serde_json::from_str(&raw).map_err(|error| {
-                AppError::Internal(format!("invalid tag environments: {error}"))
+                AppError::Internal(format!("invalid project environments: {error}"))
             })?;
             let before = envs.len();
             envs.retain(|item| item != environment);
             if envs.len() != before {
+                if envs.is_empty() {
+                    return Err(AppError::InvalidRequest(format!(
+                        "请先为项目 {name} 绑定其它环境"
+                    )));
+                }
                 let body = serde_json::Value::from(envs).to_string();
-                sqlx::query("UPDATE tags SET environments = ?1 WHERE rowid = ?2")
+                sqlx::query("UPDATE projects SET environments = ?1 WHERE id = ?2")
                     .bind(body)
-                    .bind(rowid)
+                    .bind(id)
                     .execute(&mut *transaction)
                     .await?;
             }
@@ -945,12 +952,12 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
-        sqlx::query(r#"INSERT INTO tags (name, environments) VALUES ('t1', '["新环境","其它"]'), ('t2', 'not-json'), ('t3', '["别的环境"]')"#)
+        sqlx::query(r#"INSERT INTO projects (id, name, environments, created_at, updated_at) VALUES ('p1', 't1', '["新环境","其它"]', 1, 1), ('p2', 't2', 'not-json', 1, 1), ('p3', 't3', '["别的环境"]', 1, 1)"#)
             .execute(&state.pool)
             .await
             .unwrap();
         assert!(state.rename("新环境", "改名后".to_string()).await.is_err());
-        sqlx::query("UPDATE tags SET environments = '[\"新环境\"]' WHERE name = 't2'")
+        sqlx::query("UPDATE projects SET environments = '[\"新环境\"]' WHERE id = 'p2'")
             .execute(&state.pool)
             .await
             .unwrap();
@@ -963,14 +970,14 @@ mod tests {
             vec!["devbox".to_string(), "devbox2".to_string()]
         );
         assert_eq!(main.agents, vec!["opencode".to_string()]);
-        let tag_envs: Vec<String> =
-            sqlx::query_scalar("SELECT environments FROM tags ORDER BY name")
+        let project_envs: Vec<String> =
+            sqlx::query_scalar("SELECT environments FROM projects ORDER BY id")
                 .fetch_all(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(tag_envs[0], "[\"改名后\",\"其它\"]");
-        assert_eq!(tag_envs[2], "[\"别的环境\"]");
-        sqlx::query("DELETE FROM tags")
+        assert_eq!(project_envs[0], "[\"改名后\",\"其它\"]");
+        assert_eq!(project_envs[2], "[\"别的环境\"]");
+        sqlx::query("DELETE FROM projects")
             .execute(&state.pool)
             .await
             .unwrap();
@@ -1018,7 +1025,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rename_and_delete_propagate_to_sessions_settings_and_tags() {
+    async fn rename_and_delete_propagate_to_sessions_settings_and_projects() {
         let state = state().await;
         state.create(create_request("work")).await.unwrap();
         state.create(create_request("lab")).await.unwrap();
@@ -1026,7 +1033,7 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO tags (name, environments) VALUES ('#gpu', '[\"work\",\"lab\"]')")
+        sqlx::query("INSERT INTO projects (id, name, environments, created_at, updated_at) VALUES ('p1', 'gpu', '[\"work\",\"lab\"]', 1, 1)")
             .execute(&state.pool)
             .await
             .unwrap();
@@ -1056,12 +1063,12 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(default, "main");
-        let tag_envs: String =
-            sqlx::query_scalar("SELECT environments FROM tags WHERE name = '#gpu'")
+        let project_envs: String =
+            sqlx::query_scalar("SELECT environments FROM projects WHERE id = 'p1'")
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(tag_envs, "[\"main\",\"lab\"]");
+        assert_eq!(project_envs, "[\"main\",\"lab\"]");
         assert_eq!(
             crate::objects::read_settings(&state.pool)
                 .await
@@ -1092,38 +1099,45 @@ mod tests {
                 .unwrap(),
             0
         );
-        let tag_envs: String =
-            sqlx::query_scalar("SELECT environments FROM tags WHERE name = '#gpu'")
+        let project_envs: String =
+            sqlx::query_scalar("SELECT environments FROM projects WHERE id = 'p1'")
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(tag_envs, "[\"lab\"]");
+        assert_eq!(project_envs, "[\"lab\"]");
         let settings = crate::objects::read_settings(&state.pool).await.unwrap();
         assert_eq!(settings.default_environment, "lab");
     }
 
     #[tokio::test]
-    async fn delete_rejects_corrupt_tag_environments_and_skips_tags_without_the_environment() {
+    async fn delete_rejects_corrupt_project_environments_and_sole_environment_binding() {
         let state = state().await;
         state.create(create_request("work")).await.unwrap();
         state.create(create_request("lab")).await.unwrap();
-        sqlx::query("INSERT INTO tags (name, environments) VALUES ('#keep', '[\"lab\"]')")
+        sqlx::query("INSERT INTO projects (id, name, environments, created_at, updated_at) VALUES ('kp', 'keep', '[\"lab\"]', 1, 1)")
             .execute(&state.pool)
             .await
             .unwrap();
         state.delete("work").await.unwrap();
-        let kept: String = sqlx::query_scalar("SELECT environments FROM tags WHERE name = '#keep'")
+        let kept: String = sqlx::query_scalar("SELECT environments FROM projects WHERE id = 'kp'")
             .fetch_one(&state.pool)
             .await
             .unwrap();
         assert_eq!(kept, "[\"lab\"]");
 
-        sqlx::query("INSERT INTO tags (name, environments) VALUES ('#broken', 'not-json')")
+        let error = state.delete("lab").await.unwrap_err().to_string();
+        assert!(error.contains("请先为项目 keep 绑定其它环境"), "{error}");
+        sqlx::query("DELETE FROM projects WHERE id = 'kp'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        sqlx::query("INSERT INTO projects (id, name, environments, created_at, updated_at) VALUES ('bp', 'broken', 'not-json', 1, 1)")
             .execute(&state.pool)
             .await
             .unwrap();
         let error = state.delete("lab").await.unwrap_err().to_string();
-        assert!(error.contains("invalid tag environments"), "{error}");
+        assert!(error.contains("invalid project environments"), "{error}");
     }
 
     #[tokio::test]

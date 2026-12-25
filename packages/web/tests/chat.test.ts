@@ -15,15 +15,15 @@ describe('chat landing and rail', () => {
 
   it('renders last choices as defaults and updates preview text on selection', async () => {
     const store = makeStore()
-    store.settings.last_choices = { agent: 'opencode', provider: 'Anthropic', model: 'claude-opus-4', tag: 'foundry', node: 'devbox' }
-    store.optionsOverride = { preview: { environment: 'work', node: 'devbox', candidates: ['devbox'], defaults: '技能 3 项', can_submit: true, reason: '' } }
+    store.settings.last_choices = { agent: 'opencode', provider: 'Anthropic', model: 'claude-opus-4', project: 'Foundry', node: 'devbox' }
+    store.optionsOverride = { preview: { environment: 'work', node: 'devbox', candidates: ['devbox'], defaults: '技能 3 项', project_id: 'p1', project_name: 'Foundry', git_repo: '', base_branch: 'main', branch_prefix: '', can_submit: true, reason: '' } }
     installHub({ store })
     const wrapper = await mountApp()
 
     expect(wrapper.get('h1').text()).toBe('要做什么？')
     expect(wrapper.get('[data-test="sel-agent-btn"]').text()).toContain('opencode')
     expect(wrapper.get('[data-test="sel-model-btn"]').text()).toContain('claude-opus-4')
-    expect(wrapper.get('[data-test="sel-tag-btn"]').text()).toContain('foundry')
+    expect(wrapper.get('[data-test="sel-project-btn"]').text()).toContain('Foundry')
     expect(wrapper.get('[data-test="sel-node-btn"]').text()).toContain('devbox')
     expect(wrapper.get('[data-test="preview"]').text()).toContain('work')
     expect(wrapper.get('[data-test="preview"]').text()).toContain('devbox（work）')
@@ -53,10 +53,10 @@ describe('chat landing and rail', () => {
     await clickTest(wrapper, '[data-test="opt-model-default"]')
     expect(wrapper.get('[data-test="sel-model-btn"]').text()).toContain('agent 默认')
 
-    // tag: clear to none, then reselect
-    await clickTest(wrapper, '[data-test="sel-tag-btn"]')
-    await clickTest(wrapper, '[data-test="opt-tag-"]')
-    expect(wrapper.get('[data-test="sel-tag-btn"]').text()).toContain('未选')
+    // project: clear to none, then reselect
+    await clickTest(wrapper, '[data-test="sel-project-btn"]')
+    await clickTest(wrapper, '[data-test="opt-project-"]')
+    expect(wrapper.get('[data-test="sel-project-btn"]').text()).toContain('无项目')
 
     // node auto
     await clickTest(wrapper, '[data-test="sel-node-btn"]')
@@ -68,16 +68,16 @@ describe('chat landing and rail', () => {
 
   it('shows rejection state and blocks send until plan is submittable', async () => {
     const store = makeStore()
-    store.optionsOverride = { preview: { environment: 'work', node: '', candidates: [], defaults: '', can_submit: false, reason: '标签 gpu 对应多个环境（work,lab），请选择落点环境' } }
+    store.optionsOverride = { preview: { environment: 'work', node: '', candidates: [], defaults: '', project_id: '', project_name: '', git_repo: '', base_branch: '', branch_prefix: '', can_submit: false, reason: '项目对应多个环境（work,lab），请选择落点环境' } }
     installHub({ store })
     const wrapper = await mountApp()
 
-    expect(wrapper.get('[data-test="preview"]').text()).toContain('无法提交：标签 gpu 对应多个环境')
+    expect(wrapper.get('[data-test="preview"]').text()).toContain('无法提交：项目对应多个环境')
     expect(wrapper.get('[data-test="send-prompt"]').attributes('disabled')).toBeDefined()
     await wrapper.get('[data-test="prompt-input"]').setValue('修复集群')
     await wrapper.get('[data-test="prompt-input"]').trigger('keydown', { key: 'Enter', shiftKey: false })
     await flushPromises()
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('标签 gpu')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('项目对应多个环境')
 
     // clicking disabled send button still calls handler? HTML disabled blocks click; invoke via removing attr is not needed since keyboard tested.
     wrapper.unmount()
@@ -114,7 +114,7 @@ describe('chat landing and rail', () => {
   it('shows toast on create failure and keeps chat open', async () => {
     installHub({
       intercept: (url, method) => {
-        if (url.pathname === '/api/sessions' && method === 'POST') return new Response(JSON.stringify({ error: '环境不在标签范围内' }), { status: 400, headers: { 'content-type': 'application/json' } })
+        if (url.pathname === '/api/sessions' && method === 'POST') return new Response(JSON.stringify({ error: '环境不在项目范围内' }), { status: 400, headers: { 'content-type': 'application/json' } })
         return undefined
       },
     })
@@ -123,7 +123,7 @@ describe('chat landing and rail', () => {
     await wrapper.get('[data-test="prompt-input"]').trigger('keydown', { key: 'Enter' })
     await flushPromises()
     expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('操作失败：环境不在标签范围内')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('操作失败：环境不在项目范围内')
     wrapper.unmount()
   })
 
@@ -144,9 +144,6 @@ describe('chat landing and rail', () => {
       expect(wrapper.find(`[data-test="rail-session-${id}"] .dot`).exists()).toBe(true)
     }
 
-    await clickTest(wrapper, '[data-test="rail-tags"]')
-    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
-    expect(wrapper.get('[data-scene="tags"]').classes()).toContain('is-active')
     await clickTest(wrapper, '[data-test="rail-environments"]')
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
     await clickTest(wrapper, '[data-test="rail-nodes"]')
@@ -225,9 +222,9 @@ describe('chat landing and rail', () => {
     expect(wrapper.find('[data-test="view-inbox"]').exists()).toBe(true)
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
     await flushPromises()
-    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
 
     // unknown chord, modifier keys, typing inside input ignored
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
@@ -235,14 +232,14 @@ describe('chat landing and rail', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }))
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }))
     await flushPromises()
-    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
     const input = document.createElement('input')
     document.body.appendChild(input)
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
     input.remove()
-    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
     wrapper.unmount()
   })
 })
@@ -258,10 +255,10 @@ describe('chat landing environment and mobile rail drawer', () => {
     vi.useRealTimers()
   })
 
-  it('lets the user pick a landing environment when tags span many environments', async () => {
+  it('lets the user pick a landing environment when projects span many environments', async () => {
     const { store, calls } = installHub()
     store.environments.push({ name: 'lab', purpose: '', admission: '一次性令牌', resources: [], next_resource_id: 1, nodes: [], agents: [] })
-    store.optionsOverride = { preview: { environment: 'lab', node: 'devbox', candidates: ['devbox'], defaults: '', can_submit: true, reason: '' } }
+    store.optionsOverride = { preview: { environment: 'lab', node: 'devbox', candidates: ['devbox'], defaults: '', project_id: '', project_name: '', git_repo: '', base_branch: '', branch_prefix: '', can_submit: true, reason: '' } }
     const wrapper = await mountApp()
 
     expect(wrapper.get('[data-test="sel-environment-btn"]').text()).toContain('自动')
@@ -292,8 +289,8 @@ describe('chat landing environment and mobile rail drawer', () => {
     await clickTest(wrapper, '[data-test="rail-mask"]')
     expect(wrapper.find('[data-test="rail-mask"]').exists()).toBe(false)
     await clickTest(wrapper, '[data-test="rail-toggle"]')
-    await clickTest(wrapper, '[data-test="rail-tags"]')
-    expect(wrapper.find('[data-test="view-tags"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-environments"]')
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="rail-mask"]').exists()).toBe(false)
     wrapper.unmount()
   })

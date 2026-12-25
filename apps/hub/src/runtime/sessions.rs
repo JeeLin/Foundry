@@ -10,7 +10,7 @@ use crate::api::{AppError, OkResponse};
 use crate::auth::{random_token, unix_seconds};
 use crate::commands::enqueue_command;
 use crate::history::record_audit;
-use crate::objects::{list_provider_records, list_tag_records, read_settings};
+use crate::objects::{list_provider_records, read_settings};
 use crate::preview;
 use crate::status::{COMMAND_PENDING, NODE_ONLINE, OUTCOME_OK, TASK_DONE};
 use acp::SessionSummary;
@@ -25,7 +25,7 @@ struct PlanBundle {
     ctx: preview::PlanContext,
     settings: crate::objects::HubSettings,
     runtime_nodes: Vec<NodeProjection>,
-    tags: Vec<crate::objects::Tag>,
+    projects: Vec<preview::ProjectChoice>,
     providers: Vec<crate::objects::Provider>,
 }
 
@@ -120,7 +120,7 @@ impl RuntimeState {
         let now = unix_seconds();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at) VALUES (?1, ?2, '', ?3, ?4, '', '', '', ?5, ?6, 0, ?7, ?8, ?8)",
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, created_at, updated_at) VALUES (?1, ?2, '', ?3, ?4, '', '', '', ?5, ?6, 0, ?7, ?8, ?8)",
         )
         .bind(&id)
         .bind(&title)
@@ -157,7 +157,7 @@ impl RuntimeState {
             agents,
             environments: ctx.environments.clone(),
             providers: bundle.providers,
-            tags: bundle.tags,
+            projects: bundle.projects,
             nodes: bundle.runtime_nodes,
             default_environment: bundle.settings.default_environment,
             last_choices: bundle.settings.last_choices,
@@ -176,20 +176,36 @@ impl RuntimeState {
                 .fetch_all(&self.pool)
                 .await?;
         let runtime_nodes = self.nodes().await?;
-        let tags = list_tag_records(&self.pool).await?;
+        let project_rows = sqlx::query(
+            "SELECT id, name, environments, defaults, git_repo, base_branch FROM projects WHERE archived = 0 ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut projects = Vec::new();
+        for row in project_rows {
+            let environments: Vec<String> = serde_json::from_str(&row.get::<String, _>(2))
+                .map_err(crate::api::internal_error)?;
+            let defaults: serde_json::Value = serde_json::from_str(&row.get::<String, _>(3))
+                .map_err(crate::api::internal_error)?;
+            let defaults_text = defaults
+                .get("text")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            projects.push(preview::ProjectChoice {
+                id: row.get(0),
+                name: row.get(1),
+                environments,
+                defaults_text,
+                git_repo: row.get(4),
+                base_branch: row.get(5),
+            });
+        }
         let providers = list_provider_records(&self.pool).await?;
         let ctx = preview::PlanContext {
             environments: environments.clone(),
             default_environment: settings.default_environment.clone(),
-            tags: tags
-                .iter()
-                .map(|tag| preview::TagChoice {
-                    name: tag.name.clone(),
-                    environments: tag.environments.clone(),
-                    node_selector: tag.node_selector.clone(),
-                    defaults: tag.defaults.clone(),
-                })
-                .collect(),
+            projects: projects.clone(),
             nodes: runtime_nodes
                 .iter()
                 .map(|node| preview::NodeChoice {
@@ -202,7 +218,6 @@ impl RuntimeState {
                         .filter(|probe| probe.status == PROBE_READY)
                         .map(|probe| probe.id.clone())
                         .collect(),
-                    tags: node.tags.clone(),
                 })
                 .collect(),
             providers: providers
@@ -218,7 +233,7 @@ impl RuntimeState {
             ctx,
             settings,
             runtime_nodes,
-            tags,
+            projects,
             providers,
         })
     }
@@ -232,7 +247,7 @@ impl RuntimeState {
             agent: request.agent.clone(),
             provider: request.provider.clone(),
             model: request.model.clone(),
-            tag: request.tag.clone(),
+            project: request.project_id.clone(),
             node: request.node.clone(),
             environment: request.environment.clone(),
         };
@@ -270,7 +285,7 @@ impl RuntimeState {
         let mut tx = self.pool.begin().await?;
         Self::require_node(&mut tx, &resolved.node).await?;
         sqlx::query(
-            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, tag, node, bypass, status, created_at, updated_at, work_dir) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, bypass, status, created_at, updated_at, work_dir) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
         )
         .bind(&id)
         .bind(&title)
@@ -279,7 +294,7 @@ impl RuntimeState {
         .bind(request.agent.trim())
         .bind(request.provider.trim())
         .bind(&model)
-        .bind(preview::normalize_tag(&request.tag))
+        .bind(&resolved.project_id)
         .bind(&resolved.node)
         .bind(request.bypass)
         .bind(COMMAND_PENDING)
@@ -300,7 +315,7 @@ impl RuntimeState {
             agent: request.agent.trim().to_string(),
             provider: request.provider.trim().to_string(),
             model,
-            tag: preview::normalize_tag(&request.tag).to_string(),
+            project: resolved.project_id.clone(),
             node: request.node.trim().to_string(),
         })
         .map_err(crate::api::internal_error)?;

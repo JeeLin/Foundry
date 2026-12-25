@@ -18,7 +18,6 @@ export type ViewName =
   | 'chat'
   | 'conversation'
   | 'inbox'
-  | 'tags'
   | 'environments'
   | 'resources'
   | 'workbench'
@@ -33,7 +32,6 @@ export const pageRoutes: Record<ViewName, string> = {
   chat: '新对话',
   conversation: '会话详情',
   inbox: '收件箱',
-  tags: '标签',
   environments: '环境',
   resources: '资源 / MCP',
   workbench: '资源工作台',
@@ -75,7 +73,6 @@ export function routeForCommand(command: string): ViewName | null {
     'g i': 'inbox',
     'g e': 'environments',
     'g n': 'nodes',
-    'g t': 'tags',
   }
   return map[command] ?? null
 }

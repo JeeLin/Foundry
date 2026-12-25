@@ -105,7 +105,7 @@ watch(() => panes.value.map((pane) => {
                     <div v-if="event.kind !== 'tool' && diffLines(event).length" class="diff">
                       <div v-for="(line, index) in diffLines(event)" :key="index" :class="line.cls">{{ line.text }}</div>
                     </div>
-                    <div v-if="event.kind === 'user'" class="sub">{{ sessionForPane(pane)?.tag ? `标签 #${sessionForPane(pane)?.tag}` : '无标签' }} · 环境 {{ sessionForPane(pane)?.environment }} · 节点 {{ sessionForPane(pane)?.node }}</div>
+                    <div v-if="event.kind === 'user'" class="sub">{{ sessionForPane(pane)?.project_id ? '项目会话' : '无项目' }} · 环境 {{ sessionForPane(pane)?.environment }} · 节点 {{ sessionForPane(pane)?.node }}</div>
                   </div>
                 </div>
                 <p v-if="eventsFor(tabSessionId(pane)).length === 0" class="hint" data-test="events-empty">还没有事件；Agent 的回复与工具调用会出现在这里。</p>

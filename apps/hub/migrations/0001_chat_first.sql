@@ -40,13 +40,24 @@ CREATE TABLE chat_sessions (
     agent TEXT NOT NULL DEFAULT '',
     model_provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
-    tag TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
     node TEXT NOT NULL DEFAULT '',
     agent_session_id TEXT NOT NULL DEFAULT '',
     bypass INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT '在跑',
+    work_dir TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    fd_flow TEXT NOT NULL DEFAULT '',
+    fd_step_current TEXT NOT NULL DEFAULT '',
+    fd_step_done INTEGER NOT NULL DEFAULT 0,
+    fd_step_total INTEGER NOT NULL DEFAULT 0,
+    base_commit TEXT NOT NULL DEFAULT '',
+    fd_work_branch TEXT NOT NULL DEFAULT '',
+    fd_node_id TEXT NOT NULL DEFAULT '',
+    fd_pr_url TEXT NOT NULL DEFAULT '',
+    fd_transfer_to TEXT NOT NULL DEFAULT '',
+    fd_merge_state TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE session_events (
@@ -62,11 +73,42 @@ CREATE TABLE session_events (
 
 CREATE INDEX session_events_session ON session_events (session_id, id);
 
-CREATE TABLE tags (
-    name TEXT PRIMARY KEY,
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
     environments TEXT NOT NULL DEFAULT '[]',
-    node_selector TEXT NOT NULL DEFAULT '',
-    defaults TEXT NOT NULL DEFAULT ''
+    git_platform_id TEXT NOT NULL DEFAULT '',
+    git_repo TEXT NOT NULL DEFAULT '',
+    base_branch TEXT NOT NULL DEFAULT 'main',
+    defaults TEXT NOT NULL DEFAULT '{}',
+    merge_strategy TEXT NOT NULL DEFAULT 'pr_manual',
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE git_platforms (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    base_url TEXT NOT NULL DEFAULT '',
+    credential_enc TEXT NOT NULL DEFAULT '',
+    credential_hint TEXT NOT NULL DEFAULT '',
+    clone_protocol TEXT NOT NULL DEFAULT 'https',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE session_steps (
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    fd_detail TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (session_id, seq)
 );
 
 CREATE TABLE providers (

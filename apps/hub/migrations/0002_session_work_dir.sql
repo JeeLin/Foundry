@@ -1,1 +1,0 @@
-ALTER TABLE chat_sessions ADD COLUMN work_dir TEXT NOT NULL DEFAULT '';

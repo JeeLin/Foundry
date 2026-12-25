@@ -9,7 +9,6 @@ import RailMenuToast from './components/RailMenuToast.vue'
 import ChatView from './views/ChatView.vue'
 import ConversationView from './views/ConversationView.vue'
 import InboxView from './views/InboxView.vue'
-import TagsView from './views/TagsView.vue'
 import EnvironmentsView from './views/EnvironmentsView.vue'
 import ResourcesView from './views/ResourcesView.vue'
 import WorkbenchView from './views/WorkbenchView.vue'
@@ -22,7 +21,7 @@ import SessionsView from './views/SessionsView.vue'
 
 export default defineComponent({
   name: 'App',
-  components: { AuthScenes, RailNav, CommandOverlay, AppDialogs, RailMenuToast, ChatView, ConversationView, InboxView, TagsView, EnvironmentsView, ResourcesView, WorkbenchView, NodesView, ProvidersView, SkillsView, SettingsView, AuditView, SessionsView },
+  components: { AuthScenes, RailNav, CommandOverlay, AppDialogs, RailMenuToast, ChatView, ConversationView, InboxView, EnvironmentsView, ResourcesView, WorkbenchView, NodesView, ProvidersView, SkillsView, SettingsView, AuditView, SessionsView },
   setup: useAppState,
 })
 </script>
@@ -47,7 +46,6 @@ export default defineComponent({
         <ChatView v-if="view === 'chat'" />
         <ConversationView v-else-if="view === 'conversation'" />
         <InboxView v-else-if="view === 'inbox'" />
-        <TagsView v-else-if="view === 'tags'" />
         <EnvironmentsView v-else-if="view === 'environments'" />
         <ResourcesView v-else-if="view === 'resources'" />
         <WorkbenchView v-else-if="view === 'workbench'" />

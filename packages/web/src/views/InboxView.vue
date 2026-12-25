@@ -3,8 +3,8 @@ import { injectApp } from '../app-context'
 
 const { inboxPending, inboxFailed, inboxDone, openSession, formatTimestamp, markAllRead } = injectApp()
 
-function cardMeta(session: { environment: string; tag: string; updated_at: number }): string {
-  return `${session.environment} · ${formatTimestamp(session.updated_at)} · ${session.tag ? `#${session.tag}` : '无标签'}`
+function cardMeta(session: { environment: string; project_id: string; updated_at: number }): string {
+  return `${session.environment} · ${formatTimestamp(session.updated_at)} · ${session.project_id ? '项目会话' : '无项目'}`
 }
 </script>
 

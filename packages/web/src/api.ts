@@ -57,13 +57,24 @@ export type ChatSession = {
   agent: string
   model_provider: string
   model: string
-  tag: string
+  project_id: string
   node: string
   agent_session_id: string
+  work_dir: string
   bypass: boolean
   status: string
   created_at: number
   updated_at: number
+  fd_flow: string
+  fd_step_current: string
+  fd_step_done: number
+  fd_step_total: number
+  base_commit: string
+  fd_work_branch: string
+  fd_node_id: string
+  fd_pr_url: string
+  fd_transfer_to: string
+  fd_merge_state: string
 }
 export type SessionEvent = {
   id: number
@@ -76,27 +87,53 @@ export type SessionEvent = {
   created_at: number
 }
 type CreatedSession = { session: ChatSession; event: SessionEvent }
-type SessionInput = { agent: string; provider: string; model: string; tag: string; node: string; environment: string }
+type SessionInput = { agent: string; provider: string; model: string; project: string; node: string; environment: string }
 type SessionPlan = {
   environment: string
   node: string
   candidates: string[]
   defaults: string
+  project_id: string
+  project_name: string
+  git_repo: string
+  base_branch: string
+  branch_prefix: string
   can_submit: boolean
   reason: string
 }
 export type Provider = { name: string; endpoint: string; default_model: string; models: string[]; credential_hint: string; has_credential: boolean }
-export type Tag = { name: string; environments: string[]; node_selector: string; defaults: string }
 export type Skill = { name: string; body: string }
+export type ProjectDefaults = { text?: string; agent?: string; provider?: string; model?: string; skills?: string[] }
+export type Project = {
+  id: string
+  name: string
+  environments: string[]
+  git_platform_id: string
+  git_repo: string
+  base_branch: string
+  defaults: ProjectDefaults
+  merge_strategy: string
+  archived: boolean
+  running_count?: number
+}
+export type ProjectInput = {
+  name: string
+  environments: string[]
+  git_platform_id?: string
+  git_repo?: string
+  base_branch?: string
+  defaults?: ProjectDefaults
+  merge_strategy?: string
+}
 export type Preference = { id: number; tag: string; text: string }
 export type ApprovalRule = { id: number; environment: string; action: string; condition: string; enabled: boolean }
-type LastSessionChoices = { agent: string; provider: string; model: string; tag: string; node: string }
+type LastSessionChoices = { agent: string; provider: string; model: string; project: string; node: string }
 export type HubSettings = { default_environment: string; last_choices: LastSessionChoices }
 export type SessionOptions = {
   agents: string[]
   environments: string[]
   providers: Provider[]
-  tags: Tag[]
+  projects: { id: string; name: string; environments: string[]; defaults_text: string; git_repo: string; base_branch: string }[]
   nodes: RuntimeNode[]
   default_environment: string
   last_choices: LastSessionChoices
@@ -109,7 +146,7 @@ type SessionCreateRequest = {
   message: string
   provider: string
   model: string
-  tag: string
+  project_id: string
   bypass: boolean
   environment: string
 }
@@ -227,7 +264,7 @@ export async function loadRuntimeData(): Promise<RuntimeData> {
 
 export function getSessionOptions(input: Partial<SessionInput> = {}): Promise<SessionOptions> {
   const query = new URLSearchParams()
-  for (const key of ['agent', 'provider', 'model', 'tag', 'node', 'environment'] as const) {
+  for (const key of ['agent', 'provider', 'model', 'project', 'node', 'environment'] as const) {
     const value = input[key]
     if (value && !(key === 'node' && value === '自动')) query.set(key, value)
   }
@@ -291,18 +328,32 @@ export function importSession(sessionId: string, node: string): Promise<ChatSess
   return jsonBody('POST', '/api/sessions/import', { session_id: sessionId, node })
 }
 
-export function listTags(): Promise<Tag[]> {
-  return request<Tag[]>('/api/tags')
+export function listProjects(): Promise<Project[]> {
+  return request<Project[]>('/api/projects')
 }
 
-export function saveTag(tag: Tag, previous?: string): Promise<Tag> {
-  return previous
-    ? jsonBody('PUT', `/api/tags/${segment(previous)}`, tag)
-    : jsonBody('POST', '/api/tags', tag)
+export function getProject(id: string): Promise<Project> {
+  return request<Project>(`/api/projects/${segment(id)}`)
 }
 
-export function deleteTag(name: string): Promise<unknown> {
-  return jsonBody('DELETE', `/api/tags/${segment(name)}`)
+export function createProject(input: ProjectInput): Promise<Project> {
+  return jsonBody('POST', '/api/projects', input)
+}
+
+export function updateProject(id: string, input: ProjectInput): Promise<Project> {
+  return jsonBody('PUT', `/api/projects/${segment(id)}`, input)
+}
+
+export function archiveProject(id: string, confirmRunning = false): Promise<Project> {
+  return jsonBody('POST', `/api/projects/${segment(id)}/archive`, { confirm_running: confirmRunning })
+}
+
+export function restoreProject(id: string): Promise<Project> {
+  return jsonBody('POST', `/api/projects/${segment(id)}/restore`, {})
+}
+
+export function completeSession(id: string): Promise<ChatSession> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/complete`, {}) as Promise<ChatSession>
 }
 
 export function listProviders(): Promise<Provider[]> {

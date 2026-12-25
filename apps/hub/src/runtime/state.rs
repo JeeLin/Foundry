@@ -126,7 +126,7 @@ pub struct SessionCreateRequest {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
-    pub tag: String,
+    pub project_id: String,
     #[serde(default)]
     pub bypass: bool,
     #[serde(default)]
@@ -186,7 +186,7 @@ pub struct SessionOptions {
     pub agents: Vec<String>,
     pub environments: Vec<String>,
     pub providers: Vec<crate::objects::Provider>,
-    pub tags: Vec<crate::objects::Tag>,
+    pub projects: Vec<preview::ProjectChoice>,
     pub nodes: Vec<NodeProjection>,
     pub default_environment: String,
     pub last_choices: crate::objects::LastSessionChoices,
@@ -1886,7 +1886,7 @@ mod session_start_tests {
                 message: "查一下慢查询".to_string(),
                 provider: "openrouter".to_string(),
                 model: "m2".to_string(),
-                tag: String::new(),
+                project_id: String::new(),
                 bypass: true,
                 ..Default::default()
             })
@@ -2086,7 +2086,7 @@ mod session_start_tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO tags (name, environments, node_selector, defaults) VALUES ('docs', '[\"主环境\"]', '', '{}')",
+            "INSERT INTO projects (id, name, environments, defaults, created_at, updated_at) VALUES ('docs', 'Docs', '[\"主环境\"]', '{\"text\":\"docs 默认做法\"}', 1, 1)",
         )
         .execute(&state.pool)
         .await
@@ -2096,7 +2096,7 @@ mod session_start_tests {
                 agent: "opencode".to_string(),
                 message: "看一下".to_string(),
                 provider: "openrouter".to_string(),
-                tag: "docs".to_string(),
+                project_id: "docs".to_string(),
                 ..Default::default()
             })
             .await
@@ -2152,8 +2152,8 @@ mod session_start_tests {
             .session_options(preview::SessionInput::default())
             .await
             .unwrap();
-        assert_eq!(options.tags.len(), 1);
-        assert_eq!(options.tags[0].name, "docs");
+        assert_eq!(options.projects.len(), 1);
+        assert_eq!(options.projects[0].name, "Docs");
         // The credential must not appear in anything the page, audit or
         // notification list shows after a refresh.
         let audit_log = serde_json::to_string(&state.audit().await.unwrap()).unwrap();

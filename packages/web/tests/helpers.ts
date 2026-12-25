@@ -18,7 +18,7 @@ import type {
   SessionEvent,
   SessionOptions,
   Skill,
-  Tag,
+  Project,
 } from '../src/api'
 
 export function json(body: unknown, status = 200): Response {
@@ -31,7 +31,7 @@ export type HubStore = {
   nodes: RuntimeNode[]
   sessions: ChatSession[]
   importable: ImportableSession[]
-  tags: Tag[]
+  projects: Project[]
   providers: Provider[]
   skills: Skill[]
   preferences: Preference[]
@@ -56,13 +56,24 @@ export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSessio
     agent: 'opencode',
     model_provider: 'Anthropic',
     model: 'claude-sonnet-4.5',
-    tag: 'foundry',
+    project_id: 'p1',
     node: 'devbox',
     agent_session_id: 'agent-s1',
+    work_dir: '',
     bypass: false,
     status: '在跑',
     created_at: 1_700_000_000,
     updated_at: 1_700_000_100,
+    fd_flow: '',
+    fd_step_current: '',
+    fd_step_done: 0,
+    fd_step_total: 0,
+    base_commit: '',
+    fd_work_branch: '',
+    fd_node_id: '',
+    fd_pr_url: '',
+    fd_transfer_to: '',
+    fd_merge_state: '',
     ...overrides,
   }
 }
@@ -84,7 +95,7 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     ],
     sessions: [],
     importable: [],
-    tags: [{ name: 'foundry', environments: ['work'], node_selector: 'linux', defaults: '技能 3 项' }],
+    projects: [{ id: 'p1', name: 'Foundry', environments: ['work'], git_platform_id: '', git_repo: '', base_branch: 'main', defaults: { text: '技能 3 项' }, merge_strategy: 'pr_manual', archived: false }],
     providers: [{ name: 'Anthropic', endpoint: 'https://api.anthropic.com', default_model: 'claude-sonnet-4.5', models: ['claude-sonnet-4.5', 'claude-opus-4'], credential_hint: 'sk-…', has_credential: true }],
     skills: [{ name: 'rust-review', body: '审 Rust' }],
     preferences: [{ id: 1, tag: 'bun', text: '用 bun 不用 npm' }],
@@ -94,7 +105,7 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     registry: [{ id: 'opencode', name: 'opencode', version: '1.0', authMethods: [] }],
     tokens: [],
     events: {},
-    settings: { default_environment: 'work', last_choices: { agent: '', provider: '', model: '', tag: '', node: '' } },
+    settings: { default_environment: 'work', last_choices: { agent: '', provider: '', model: '', project: '', node: '' } },
     ...overrides,
   }
 }
@@ -172,6 +183,11 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         node: 'devbox',
         candidates: ['devbox'],
         defaults: '',
+        project_id: '',
+        project_name: '',
+        git_repo: '',
+        base_branch: '',
+        branch_prefix: '',
         can_submit: true,
         reason: '',
       }
@@ -179,7 +195,7 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         agents: ['opencode'],
         environments: store.environments.map((env) => env.name),
         providers: store.providers,
-        tags: store.tags,
+        projects: store.projects.map((p) => ({ id: p.id, name: p.name, environments: p.environments, defaults_text: p.defaults.text ?? '', git_repo: p.git_repo, base_branch: p.base_branch })),
         nodes: store.nodes,
         default_environment: store.settings.default_environment,
         last_choices: store.settings.last_choices,
@@ -200,10 +216,10 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         agent: item.agent,
         model_provider: '',
         model: '',
-        tag: '',
+        project_id: '',
         node: item.node,
         agent_session_id: item.id,
-        status: '完成',
+        status: '待验收',
         updated_at: item.updated_at,
       })
       store.importable = store.importable.filter((row) => !(row.id === item.id && row.node === item.node))
@@ -220,7 +236,7 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         agent: String(body.agent ?? '') || 'opencode',
         model_provider: String(body.provider ?? ''),
         model: String(body.model ?? ''),
-        tag: String(body.tag ?? ''),
+        project_id: String(body.project_id ?? ''),
         environment: String(body.environment ?? 'work'),
         node: String(body.node ?? '') || 'devbox',
       })
@@ -290,18 +306,50 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       return json({ ok: true })
     }
 
-    if (path === '/api/tags' && method === 'GET') return json(store.tags)
-    if (path === '/api/tags' && method === 'POST') {
-      store.tags = [...store.tags, body as unknown as Tag]
-      return json(body)
+    if (path === '/api/projects' && method === 'GET') return json(store.projects)
+    if (path === '/api/projects' && method === 'POST') {
+      const project: Project = {
+        id: `p${store.projects.length + 1}`,
+        name: String(body.name ?? ''),
+        environments: Array.isArray(body.environments) ? body.environments.map(String) : [],
+        git_platform_id: String(body.git_platform_id ?? ''),
+        git_repo: String(body.git_repo ?? ''),
+        base_branch: String(body.base_branch ?? 'main'),
+        defaults: (body.defaults as Project['defaults']) ?? {},
+        merge_strategy: String(body.merge_strategy ?? 'pr_manual'),
+        archived: false,
+      }
+      store.projects = [...store.projects, project]
+      return json(project)
     }
-    if (parts[1] === 'tags' && parts.length === 3 && method === 'PUT') {
-      store.tags = store.tags.map((t) => (t.name === parts[2] ? { ...body, name: parts[2] } as Tag : t))
-      return json({ ...body, name: parts[2] })
+    if (parts[1] === 'projects' && parts.length === 3 && method === 'GET') {
+      const found = store.projects.find((p) => p.id === parts[2])
+      return found ? json(found) : json({ error: '项目不存在' }, 400)
     }
-    if (parts[1] === 'tags' && parts.length === 3 && method === 'DELETE') {
-      store.tags = store.tags.filter((t) => t.name !== parts[2])
-      return json({ ok: true })
+    if (parts[1] === 'projects' && parts.length === 3 && method === 'PUT') {
+      const found = store.projects.find((p) => p.id === parts[2])
+      if (!found) return json({ error: '项目不存在' }, 400)
+      const updated = { ...found, ...body, id: found.id } as Project
+      store.projects = store.projects.map((p) => (p.id === found.id ? updated : p))
+      return json(updated)
+    }
+    if (parts[1] === 'projects' && parts[3] === 'archive' && method === 'POST') {
+      const found = store.projects.find((p) => p.id === parts[2])
+      if (!found) return json({ error: '项目不存在' }, 400)
+      found.archived = true
+      return json(found)
+    }
+    if (parts[1] === 'projects' && parts[3] === 'restore' && method === 'POST') {
+      const found = store.projects.find((p) => p.id === parts[2])
+      if (!found) return json({ error: '项目不存在' }, 400)
+      found.archived = false
+      return json(found)
+    }
+    if (parts[1] === 'sessions' && parts[3] === 'complete' && method === 'POST') {
+      const found = store.sessions.find((s) => s.id === parts[2])
+      if (!found) return json({ error: '会话不存在' }, 400)
+      found.status = '已完成'
+      return json(found)
     }
 
     if (path === '/api/providers' && method === 'GET') return json(store.providers)

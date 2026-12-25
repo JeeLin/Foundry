@@ -65,7 +65,7 @@ describe('conversation detail', () => {
     await clickTest(wrapper, '[data-test="rail-session-s1"]')
     expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
     expect(wrapper.get('.conv-head .meta').text()).toContain('s1 · work · opencode')
-    expect(wrapper.get('.conv-head .meta').text()).toContain('标签 #foundry')
+    expect(wrapper.get('.conv-head .meta').text()).toContain('devbox')
     expect(wrapper.get('[data-test="events"]').text()).toContain('查一下慢查询')
     expect(wrapper.get('[data-test="events"]').text()).toContain('写好迁移脚本')
     expect(wrapper.get('.diff').text()).toContain('+ CREATE INDEX x;')
@@ -108,7 +108,7 @@ describe('conversation detail', () => {
 
   it('handles permission actions, dock tabs and follow-up prompts', async () => {
     const store = makeStore({
-      sessions: [sessionFixture({ status: '等你决定', tag: '' })],
+      sessions: [sessionFixture({ status: '等你决定', project_id: '' })],
       events: { s1: [ev(1, 'tool', '', { tool_name: '', tool_detail: 'in_progress' })] },
       permissions: {
         s1: { request_id: 'req-1', session_id: 's1', title: '运行 cargo test', tool_name: 'bash', options: ['allow_once', 'reject_once'], status: '待批准', decision: '', auto: false },
@@ -256,7 +256,7 @@ describe('permission hub integration failures', () => {
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-session-s1"]')
     expect(wrapper.get('[data-test="events"]').text()).toContain('开始')
-    await clickTest(wrapper, '[data-test="rail-tags"]')
+    await clickTest(wrapper, '[data-test="rail-environments"]')
     await vi.advanceTimersByTimeAsync(1500)
     await flushPromises()
     await clickTest(wrapper, '[data-test="rail-session-s1"]')

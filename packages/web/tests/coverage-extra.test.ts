@@ -13,13 +13,13 @@ describe('remaining UI coverage branches', () => {
     delete (navigator as unknown as Record<string, unknown>).clipboard
   })
 
-  it('covers brand, command search, tag/node pickers and send button click', async () => {
+  it('covers brand, command search, project/node pickers and send button click', async () => {
     installHub()
     const wrapper = await mountApp()
 
-    await clickTest(wrapper, '[data-test="sel-tag-btn"]')
-    await clickTest(wrapper, '[data-test="opt-tag-foundry"]')
-    expect(wrapper.get('[data-test="sel-tag-btn"]').text()).toContain('foundry')
+    await clickTest(wrapper, '[data-test="sel-project-btn"]')
+    await clickTest(wrapper, '[data-test="opt-project-Foundry"]')
+    expect(wrapper.get('[data-test="sel-project-btn"]').text()).toContain('Foundry')
 
     await clickTest(wrapper, '[data-test="sel-node-btn"]')
     await clickTest(wrapper, '[data-test="opt-node-devbox"]')
@@ -29,8 +29,8 @@ describe('remaining UI coverage branches', () => {
     expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
 
     await clickTest(wrapper, '[data-test="open-command-rail"]')
-    await wrapper.get('[data-test="command-input"]').setValue('标签')
-    expect(wrapper.get('[data-test="command-input"]').element).toHaveProperty('value', '标签')
+    await wrapper.get('[data-test="command-input"]').setValue('项目')
+    expect(wrapper.get('[data-test="command-input"]').element).toHaveProperty('value', '项目')
     // close command dialog via Escape
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await flushPromises()
@@ -106,7 +106,7 @@ describe('remaining UI coverage branches', () => {
     let rejectWith: unknown = { status: 401, message: '' }
     installHub({
       intercept: (url, method) => {
-        if (method === 'GET' && (url.pathname === '/api/tags' || url.pathname === '/api/providers' || url.pathname === '/api/skills' || url.pathname === '/api/preferences' || url.pathname === '/api/approval-rules')) {
+        if (method === 'GET' && (url.pathname === '/api/projects' || url.pathname === '/api/providers' || url.pathname === '/api/skills' || url.pathname === '/api/preferences' || url.pathname === '/api/approval-rules')) {
           return Promise.reject(rejectWith)
         }
         return undefined
@@ -120,7 +120,7 @@ describe('remaining UI coverage branches', () => {
     rejectWith = { status: 400, message: '直接原因' }
     installHub({
       intercept: (url, method) => {
-        if (method === 'GET' && url.pathname === '/api/tags') return Promise.reject(rejectWith)
+        if (method === 'GET' && url.pathname === '/api/projects') return Promise.reject(rejectWith)
         return undefined
       },
     })
@@ -145,7 +145,7 @@ describe('callback coverage', () => {
         preferences: [{ id: 1, tag: 'bun', text: '原文' }, { id: 2, tag: '提交', text: '英文' }],
       }),
       intercept: (url, method) => {
-        if (failRefresh && method === 'GET' && (url.pathname === '/api/tags' || url.pathname === '/api/providers' || url.pathname === '/api/skills' || url.pathname === '/api/preferences')) {
+        if (failRefresh && method === 'GET' && (url.pathname === '/api/projects' || url.pathname === '/api/providers' || url.pathname === '/api/skills' || url.pathname === '/api/preferences')) {
           return new Response('refresh fail', { status: 500 })
         }
         if (method === 'POST' && url.pathname === '/api/sessions') {
@@ -173,9 +173,7 @@ describe('callback coverage', () => {
 
     // refresh failure fallback keeps old list
     failRefresh = true
-    await clickTest(wrapper, '[data-test="rail-tags"]')
-    await wrapper.get('[data-test="tag-name-input"]').setValue('t2')
-    await clickTest(wrapper, '[data-test="tag-save"]')
+    await clickTest(wrapper, '[data-test="rail-environments"]')
     await clickTest(wrapper, '[data-test="rail-providers"]')
     await wrapper.get('[data-test="provider-name-input"]').setValue('p2')
     await clickTest(wrapper, '[data-test="provider-save"]')

@@ -43,20 +43,19 @@ const {
               <div class="note">凭据随会话下发给落点节点，不落 node 库</div>
             </div>
           </div>
-          <div class="sel" :class="{ open: openSel === 'tag' }" data-sel="tag">
-            <button type="button" data-test="sel-tag-btn" @click.stop="toggleSel('tag')"><span class="k">标签</span><b>{{ sel.tag || '未选' }}</b>▾</button>
-            <div class="menu" data-options="tag">
-              <button type="button" :class="{ on: sel.tag === '' }" data-test="opt-tag-" @click.stop="pick('tag', '')">不选（落默认环境 {{ sessionOptions?.default_environment || '—' }}）</button>
-              <button v-for="tag in sessionOptions?.tags ?? []" :key="tag.name" type="button" :class="{ on: sel.tag === tag.name }" :data-test="`opt-tag-${tag.name}`" @click.stop="pick('tag', tag.name)"># {{ tag.name }} <span class="hint">{{ tag.environments.join(' / ') || '无环境' }}<template v-if="tag.defaults"> · {{ tag.defaults }}</template></span></button>
-              <div class="note">标签名全局唯一；贴多个用逗号分隔取交集</div>
+          <div class="sel" :class="{ open: openSel === 'project' }" data-sel="project">
+            <button type="button" data-test="sel-project-btn" @click.stop="toggleSel('project')"><span class="k">项目</span><b>{{ sel.project || '无项目' }}</b>▾</button>
+            <div class="menu" data-options="project">
+              <button type="button" :class="{ on: sel.project === '' }" data-test="opt-project-" @click.stop="pick('project', '')">无项目（落默认环境 {{ sessionOptions?.default_environment || '—' }}）</button>
+              <button v-for="project in sessionOptions?.projects ?? []" :key="project.id" type="button" :class="{ on: sel.project === project.name }" :data-test="`opt-project-${project.name}`" @click.stop="pick('project', project.name)">{{ project.name }} <span class="hint">{{ project.environments.join(' / ') }}<template v-if="project.defaults_text"> · {{ project.defaults_text }}</template></span></button>
             </div>
           </div>
           <div v-if="sessionOptions && sessionOptions.environments.length > 1" class="sel" :class="{ open: openSel === 'environment' }" data-sel="environment">
             <button type="button" data-test="sel-environment-btn" @click.stop="toggleSel('environment')"><span class="k">落点</span><b>{{ sel.environment || '自动' }}</b>▾</button>
             <div class="menu" data-options="environment">
-              <button type="button" :class="{ on: !sel.environment }" data-test="opt-environment-auto" @click.stop="pick('environment', '')">自动（按标签）</button>
+              <button type="button" :class="{ on: !sel.environment }" data-test="opt-environment-auto" @click.stop="pick('environment', '')">自动</button>
               <button v-for="env in sessionOptions?.environments" :key="env" type="button" :class="{ on: sel.environment === env }" :data-test="`opt-environment-${env}`" @click.stop="pick('environment', env)">{{ env }}</button>
-              <div class="note">标签对应多个环境时，在这里选择会话落点</div>
+              <div class="note">项目对应多个环境时，在这里选择会话落点</div>
             </div>
           </div>
           <div class="sel" :class="{ open: openSel === 'node' }" data-sel="node">

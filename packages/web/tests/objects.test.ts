@@ -44,39 +44,6 @@ describe('object pages and inbox', () => {
     empty.unmount()
   })
 
-  it('manages tags: create, edit, toggle environments and delete', async () => {
-    const { store, calls } = installHub()
-    const wrapper = await mountApp()
-    await clickTest(wrapper, '[data-test="rail-tags"]')
-    expect(wrapper.findAll('[data-test="tag-row"]').length).toBe(1)
-    // foundry is bound to work and its linux selector matches the online devbox
-    expect(wrapper.get('[data-test="tag-hint-foundry"]').text()).toBe('1 个节点可接')
-
-    await clickTest(wrapper, '[data-test="tag-env-work"]')
-    await clickTest(wrapper, '[data-test="tag-env-work"]') // toggle twice
-    await clickTest(wrapper, '[data-test="tag-env-lab"]')
-    await wrapper.get('[data-test="tag-name-input"]').setValue('gpu')
-    await wrapper.get('[data-test="tag-selector-input"]').setValue('gpu')
-    await wrapper.get('[data-test="tag-defaults-input"]').setValue('技能 1 项')
-    await clickTest(wrapper, '[data-test="tag-save"]')
-    expect(store.tags.map((t) => t.name)).toContain('gpu')
-    await clickTest(wrapper, '[data-test="rail-new-chat"]')
-    expect(wrapper.find('[data-test="opt-tag-gpu"]').exists()).toBe(true)
-
-    await clickTest(wrapper, '[data-test="rail-tags"]')
-    await clickTest(wrapper, '[data-test="tag-edit-gpu"]')
-    expect((wrapper.get('[data-test="tag-name-input"]').element as HTMLInputElement).value).toBe('gpu')
-    await clickTest(wrapper, '[data-test="tag-new"]')
-    expect((wrapper.get('[data-test="tag-name-input"]').element as HTMLInputElement).value).toBe('')
-
-    await clickTest(wrapper, '[data-test="tag-del-gpu"]')
-    expect(store.tags.map((t) => t.name)).toEqual(['foundry'])
-    expect(calls.some((c) => c.method === 'DELETE' && c.url.startsWith('/api/tags/'))).toBe(true)
-    await clickTest(wrapper, '[data-test="rail-new-chat"]')
-    expect(wrapper.find('[data-test="opt-tag-gpu"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
   it('manages providers with write-only credentials', async () => {
     const { store } = installHub()
     const wrapper = await mountApp()
@@ -164,11 +131,9 @@ describe('object pages and inbox', () => {
   })
 
   it('renders empty preference rules and empty settings gracefully', async () => {
-    installHub({ store: makeStore({ preferences: [], approvalRules: [], providers: [], skills: [], tags: [] }) })
+    installHub({ store: makeStore({ preferences: [], approvalRules: [], providers: [], skills: [] }) })
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-settings"]')
-    await clickTest(wrapper, '[data-test="rail-tags"]')
-    expect(wrapper.get('[data-test="view-tags"]').text()).toContain('暂无标签')
     await clickTest(wrapper, '[data-test="rail-providers"]')
     expect(wrapper.get('[data-test="view-providers"]').text()).toContain('暂无模型提供商')
     await clickTest(wrapper, '[data-test="rail-skills"]')

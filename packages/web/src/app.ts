@@ -24,7 +24,7 @@ import {
   type SessionEvent,
   type SessionOptions,
   type Skill,
-  type Tag,
+  type Project,
   addRegistryBin,
   createEnvironment,
   createSession,
@@ -33,7 +33,6 @@ import {
   deletePreference,
   deleteProvider,
   deleteSkill,
-  deleteTag,
   getAuthState,
   addResource,
   grantSessionResource,
@@ -44,7 +43,7 @@ import {
   listPreferences,
   listProviders,
   listSkills,
-  listTags,
+  listProjects,
   loadRuntimeData,
   logout as apiLogout,
   postAuth,
@@ -59,7 +58,6 @@ import {
   savePreference,
   saveProvider,
   saveSkill,
-  saveTag,
   sessionEvents,
   updateSettings,
 } from './api'
@@ -90,7 +88,6 @@ export function useAppState() {
   const scene = ref<SceneName>('auth')
   const view = ref<ViewName>('chat')
   const objectNav: { scene: ViewName; label: string; ico: string }[] = [
-    { scene: 'tags', label: '标签', ico: '#' },
     { scene: 'environments', label: '环境', ico: 'E' },
     { scene: 'nodes', label: '节点', ico: 'N' },
     { scene: 'providers', label: '模型提供商', ico: 'M' },
@@ -119,16 +116,16 @@ export function useAppState() {
   const runtimeAudit = ref<AuditRecord[]>([])
   const environments = ref<Environment[]>([])
   const tokens = ref<AdmissionToken[]>([])
-  const settings = ref<HubSettings>({ default_environment: '', last_choices: { agent: '', provider: '', model: '', tag: '', node: '' } })
+  const settings = ref<HubSettings>({ default_environment: '', last_choices: { agent: '', provider: '', model: '', project: '', node: '' } })
   const sessionOptions = ref<SessionOptions | null>(null)
 
-  const tags = ref<Tag[]>([])
+  const projects = ref<Project[]>([])
   const providers = ref<Provider[]>([])
   const skills = ref<Skill[]>([])
   const preferences = ref<Preference[]>([])
   const approvalRules = ref<ApprovalRule[]>([])
 
-  const sel = reactive({ agent: '', provider: '', model: '', tag: '', node: '', environment: '' })
+  const sel = reactive({ agent: '', provider: '', model: '', project: '', node: '', environment: '' })
   const openSel = ref<string | null>(null)
   const prompt = ref('')
   const composeError = ref('')
@@ -222,7 +219,7 @@ export function useAppState() {
     if (last.agent) sel.agent = last.agent
     if (last.provider) sel.provider = last.provider
     if (last.model) sel.model = last.model
-    if (last.tag) sel.tag = last.tag
+    if (last.project) sel.project = last.project
     if (last.node) sel.node = last.node
   }
 
@@ -233,14 +230,14 @@ export function useAppState() {
   }
 
   async function loadObjects(): Promise<void> {
-    const [tagRows, providerRows, skillRows, prefRows, ruleRows] = await Promise.all([
-      listTags(),
+    const [projectRows, providerRows, skillRows, prefRows, ruleRows] = await Promise.all([
+      listProjects(),
       listProviders(),
       listSkills(),
       listPreferences(),
       listApprovalRules(),
     ])
-    tags.value = tagRows
+    projects.value = projectRows
     providers.value = providerRows
     skills.value = skillRows
     preferences.value = prefRows
@@ -366,14 +363,14 @@ export function useAppState() {
     openSel.value = openSel.value === kind ? null : kind
   }
 
-  async function pick(kind: 'agent' | 'model' | 'tag' | 'node' | 'environment', value: string, provider = ''): Promise<void> {
+  async function pick(kind: 'agent' | 'model' | 'project' | 'node' | 'environment', value: string, provider = ''): Promise<void> {
     openSel.value = null
     if (kind === 'agent') sel.agent = value
     if (kind === 'model') {
       sel.model = value
       sel.provider = provider
     }
-    if (kind === 'tag') sel.tag = value
+    if (kind === 'project') sel.project = value
     if (kind === 'node') sel.node = value
     if (kind === 'environment') sel.environment = value
     const result = await callApi(() => refreshOptions())
@@ -410,7 +407,7 @@ export function useAppState() {
       message: text,
       provider: sel.provider,
       model: sel.model,
-      tag: sel.tag,
+      project_id: projects.value.find((p) => p.name === sel.project)?.id ?? sel.project,
       bypass: false,
       environment: sel.environment || preview.value?.environment || '',
     }))
@@ -799,7 +796,7 @@ export function useAppState() {
 
   function sessionMetaFor(session: ChatSession | null): string {
     if (!session) return ''
-    return `${session.id} · ${session.environment} · ${session.agent} · ${session.model_provider} ${session.model} · ${session.node}${session.tag ? ` · 标签 #${session.tag}` : ''}`
+    return `${session.id} · ${session.environment} · ${session.agent} · ${session.model_provider} ${session.model} · ${session.node}`
   }
 
   function permVisibleFor(sessionId: string): boolean {
@@ -938,20 +935,6 @@ export function useAppState() {
     }
   }
 
-  async function saveTagAction(tag: Tag, previous?: string): Promise<boolean> {
-    if (await callApi(() => saveTag(tag, previous)) === API_FAILED) return false
-    await callApi(refreshObjectOptions)
-    toast('标签已保存')
-    return true
-  }
-
-  async function deleteTagAction(name: string): Promise<void> {
-    if (await callApi(() => deleteTag(name)) !== API_FAILED) {
-      await callApi(refreshObjectOptions)
-      toast('标签已删除')
-    }
-  }
-
   async function saveProviderAction(form: { name: string; endpoint: string; default_model: string; models: string[]; credential?: string }, previous?: string): Promise<boolean> {
     if (await callApi(() => saveProvider(form, previous)) === API_FAILED) return false
     await callApi(refreshObjectOptions)
@@ -1046,7 +1029,7 @@ export function useAppState() {
 
   function guideOpen(index: number): void {
     scene.value = 'app'
-    const pages: ViewName[] = ['environments', 'nodes', 'providers', 'skills', 'tags', 'resources']
+    const pages: ViewName[] = ['environments', 'nodes', 'providers', 'skills', 'resources']
     show(pages[index] ?? 'chat')
   }
 
@@ -1102,7 +1085,7 @@ export function useAppState() {
     tokens,
     settings,
     sessionOptions,
-    tags,
+    projects,
     providers,
     skills,
     preferences,
@@ -1189,8 +1172,6 @@ export function useAppState() {
     copyAdmission,
     markAllRead,
     setDefaultEnvironment,
-    saveTagAction,
-    deleteTagAction,
     saveProviderAction,
     deleteProviderAction,
     saveSkillAction,

@@ -15,19 +15,21 @@ pub struct SessionInput {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
-    pub tag: String,
+    pub project: String,
     #[serde(default)]
     pub node: String,
     #[serde(default)]
     pub environment: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct TagChoice {
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectChoice {
+    pub id: String,
     pub name: String,
     pub environments: Vec<String>,
-    pub node_selector: String,
-    pub defaults: String,
+    pub defaults_text: String,
+    pub git_repo: String,
+    pub base_branch: String,
 }
 
 #[derive(Clone, Debug)]
@@ -36,7 +38,6 @@ pub struct NodeChoice {
     pub environment: String,
     pub online: bool,
     pub agents: Vec<String>,
-    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +51,7 @@ pub struct ProviderChoice {
 pub struct PlanContext {
     pub environments: Vec<String>,
     pub default_environment: String,
-    pub tags: Vec<TagChoice>,
+    pub projects: Vec<ProjectChoice>,
     pub nodes: Vec<NodeChoice>,
     pub providers: Vec<ProviderChoice>,
 }
@@ -61,6 +62,11 @@ pub struct SessionPlan {
     pub node: String,
     pub candidates: Vec<String>,
     pub defaults: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub git_repo: String,
+    pub base_branch: String,
+    pub branch_prefix: String,
     pub can_submit: bool,
     pub reason: String,
 }
@@ -70,139 +76,111 @@ pub struct ResolvedPlan {
     pub environment: String,
     pub node: String,
     pub defaults: String,
-}
-
-pub fn normalize_tag(raw: &str) -> &str {
-    raw.trim().trim_start_matches('#').trim()
+    pub project_id: String,
+    pub project_name: String,
+    pub git_repo: String,
+    pub base_branch: String,
+    pub branch_prefix: String,
 }
 
 fn node_has_agent(node: &NodeChoice, agent: &str) -> bool {
     node.agents.iter().any(|id| id == agent)
 }
 
-fn node_matches_selector(node: &NodeChoice, selector: &str) -> bool {
-    selector.is_empty() || node.tags.iter().any(|tag| tag.contains(selector))
+pub fn project_slug(name: &str) -> String {
+    let slug: String = name
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed
+    }
 }
 
-fn tag_names(raw: &str) -> Vec<&str> {
-    raw.split([',', '，', ' ', '\t'])
-        .map(normalize_tag)
-        .filter(|name| !name.is_empty())
-        .collect()
-}
-
-/// Intersects the environment sets of every tag; a single tag is the common
-/// case, several tags narrow the landing environment to their intersection.
-#[derive(Clone)]
-struct TagRange {
-    names: Vec<String>,
-    environments: Vec<String>,
-    selector: String,
-    defaults: String,
-}
-
-fn tag_range(input: &SessionInput, ctx: &PlanContext) -> Result<Option<TagRange>, String> {
-    let names = tag_names(&input.tag);
-    if names.is_empty() {
+fn find_project<'a>(
+    input: &SessionInput,
+    ctx: &'a PlanContext,
+) -> Result<Option<&'a ProjectChoice>, String> {
+    let id = input.project.trim();
+    if id.is_empty() {
         return Ok(None);
     }
-    let mut found = Vec::new();
-    for name in &names {
-        let tag = ctx
-            .tags
-            .iter()
-            .find(|tag| tag.name == *name)
-            .ok_or_else(|| format!("标签 {name} 不存在"))?;
-        found.push((name.to_string(), tag));
-    }
-    let first = found.first().map(|(_, tag)| *tag);
-    let mut environments = first
-        .map(|tag| tag.environments.clone())
-        .unwrap_or_default();
-    for (_, tag) in found.iter().skip(1) {
-        environments.retain(|env| tag.environments.iter().any(|other| other == env));
-        if environments.is_empty() {
-            return Err(format!(
-                "标签 {} 的环境交集为空，提交会被拒绝",
-                names.join(" + ")
-            ));
-        }
-    }
-    if environments.is_empty() {
-        return Err(format!("标签 {} 没有可选环境", names.join(" + ")));
-    }
-    let selector = found
+    let project = ctx
+        .projects
         .iter()
-        .filter(|(_, tag)| !tag.node_selector.is_empty())
-        .map(|(_, tag)| tag.node_selector.clone())
-        .collect::<Vec<_>>()
-        .join(" + ");
-    Ok(Some(TagRange {
-        names: names.iter().map(|name| name.to_string()).collect(),
-        environments,
-        selector,
-        defaults: first.map(|tag| tag.defaults.clone()).unwrap_or_default(),
-    }))
-}
-
-fn selector_matches(node: &NodeChoice, selector: &str) -> bool {
-    selector.is_empty()
-        || selector
-            .split(" + ")
-            .all(|part| node_matches_selector(node, part))
+        .find(|project| project.id == id)
+        .ok_or_else(|| format!("项目 {id} 不存在"))?;
+    if project.environments.is_empty() {
+        return Err(format!("项目 {} 还没有绑定环境", project.name));
+    }
+    Ok(Some(project))
 }
 
 fn resolve_environment(
     input: &SessionInput,
     ctx: &PlanContext,
-    range: Option<TagRange>,
-) -> Result<(String, Option<TagRange>), String> {
-    if tag_names(&input.tag).is_empty() {
-        let chosen = input.environment.trim();
-        let environment = if chosen.is_empty() {
-            if ctx.default_environment.is_empty() {
-                if ctx.environments.len() > 1 {
-                    return Err("还没有设置默认环境，请先在设置里选择默认环境".to_string());
-                }
-                return Err("还没有环境，请先创建环境".to_string());
-            }
-            ctx.default_environment.clone()
-        } else {
-            chosen.to_string()
-        };
-        if !ctx.environments.iter().any(|env| env == &environment) {
-            return Err(format!("环境 {environment} 不存在"));
-        }
-        return Ok((environment, None));
-    }
-    let range = range.ok_or_else(|| "标签解析失败".to_string())?;
-    let tag_names_text = range.names.join(" + ");
+    project: Option<&ProjectChoice>,
+) -> Result<String, String> {
     let chosen = input.environment.trim();
+    let Some(project) = project else {
+        if !chosen.is_empty() {
+            if !ctx.environments.iter().any(|env| env == chosen) {
+                return Err(format!("环境 {chosen} 不存在"));
+            }
+            return Ok(chosen.to_string());
+        }
+        if ctx.default_environment.is_empty() {
+            if ctx.environments.len() > 1 {
+                return Err("还没有设置默认环境，请先在设置里选择默认环境".to_string());
+            }
+            return Err("还没有环境，请先创建环境".to_string());
+        }
+        if !ctx.environments.iter().any(|env| env == &ctx.default_environment) {
+            return Err(format!("默认环境 {} 不存在", ctx.default_environment));
+        }
+        return Ok(ctx.default_environment.clone());
+    };
     if !chosen.is_empty() {
-        if !range.environments.iter().any(|env| env == chosen) {
+        if !project.environments.iter().any(|env| env == chosen) {
             return Err(format!(
-                "环境 {chosen} 不在标签 {tag_names_text} 的范围（{}）内",
-                range.environments.join(" / ")
+                "环境 {chosen} 不在项目 {} 的环境范围（{}）内",
+                project.name,
+                project.environments.join(" / ")
             ));
         }
-        return Ok((chosen.to_string(), Some(range)));
+        return Ok(chosen.to_string());
     }
-    if range.environments.len() == 1 {
-        let only = range.environments.first().cloned().unwrap_or_default();
-        return Ok((only, Some(range)));
+    if project.environments.len() == 1 {
+        return project
+            .environments
+            .first()
+            .cloned()
+            .ok_or_else(|| format!("项目 {} 还没有绑定环境", project.name));
     }
-    // Auto landing is allowed when a tag spans environments: prefer the
-    // configured default when the tag includes it, otherwise the first match.
-    let picked = if range
+    let picked = if project
         .environments
         .iter()
         .any(|env| env == &ctx.default_environment)
     {
         ctx.default_environment.clone()
     } else {
-        range.environments.first().cloned().unwrap_or_default()
+        project
+            .environments
+            .first()
+            .cloned()
+            .ok_or_else(|| format!("项目 {} 还没有绑定环境", project.name))?
     };
-    Ok((picked, Some(range)))
+    Ok(picked)
 }
 
 fn validate_provider_model(input: &SessionInput, ctx: &PlanContext) -> Result<(), String> {
@@ -230,129 +208,97 @@ fn validate_provider_model(input: &SessionInput, ctx: &PlanContext) -> Result<()
     Ok(())
 }
 
-fn no_node_reason(
-    environment: &str,
-    tag: Option<&TagRange>,
-    ctx: &PlanContext,
-    agent: &str,
-    selector: &str,
-) -> String {
+fn no_node_reason(environment: &str, ctx: &PlanContext, agent: &str) -> String {
     let online_in_env: Vec<&NodeChoice> = ctx
         .nodes
         .iter()
         .filter(|node| node.environment == environment && node.online)
         .collect();
     if online_in_env.is_empty() {
-        return match tag {
-            Some(tag) => format!(
-                "标签 {}：环境 {environment} 当前没有在线节点，提交会被拒绝",
-                tag.names.join(" + ")
-            ),
-            None => format!("环境 {environment} 当前没有在线节点，提交会被拒绝"),
-        };
+        return format!("环境 {environment} 当前没有在线节点，提交会被拒绝");
     }
-    let Some(tag) = tag else {
-        return format!("环境 {environment} 在线节点上没有可用的 {agent}");
-    };
-    if !selector.is_empty()
-        && !online_in_env
-            .iter()
-            .any(|node| selector_matches(node, selector))
-    {
-        return format!(
-            "标签 {}：环境 {environment} 里没有满足条件 {} 的在线节点",
-            tag.names.join(" + "),
-            selector
-        );
-    }
-    format!(
-        "标签 {}：环境 {environment} 在线节点上没有可用的 {agent}",
-        tag.names.join(" + ")
-    )
+    format!("环境 {environment} 在线节点上没有可用的 {agent}")
 }
 
 /// Resolves a start-session request; the error string is the readable reason
 /// shown to the user and returned as a 4xx message.
 pub fn resolve(input: &SessionInput, ctx: &PlanContext) -> Result<ResolvedPlan, String> {
-    resolve_with_range(input, ctx, tag_range(input, ctx))
-}
-
-fn resolve_with_range(
-    input: &SessionInput,
-    ctx: &PlanContext,
-    range: Result<Option<TagRange>, String>,
-) -> Result<ResolvedPlan, String> {
     let agent = input.agent.trim();
     if agent.is_empty() {
         return Err("请选择 Agent".to_string());
     }
     validate_provider_model(input, ctx)?;
-    let (environment, tag) = resolve_environment(input, ctx, range?)?;
-    let selector = tag.as_ref().map(|tag| tag.selector.as_str()).unwrap_or("");
-    let defaults = tag
-        .as_ref()
-        .map(|tag| tag.defaults.clone())
-        .unwrap_or_default();
+    let project = find_project(input, ctx)?;
+    let environment = resolve_environment(input, ctx, project)?;
     let available: Vec<&NodeChoice> = ctx
         .nodes
         .iter()
         .filter(|node| {
-            node.environment == environment
-                && node.online
-                && node_has_agent(node, agent)
-                && selector_matches(node, selector)
+            node.environment == environment && node.online && node_has_agent(node, agent)
         })
         .collect();
     let requested = input.node.trim();
-    if requested.is_empty() || requested == NODE_AUTO {
-        let Some(first) = available.first() else {
-            return Err(no_node_reason(
-                &environment,
-                tag.as_ref(),
-                ctx,
-                agent,
-                selector,
-            ));
+    let node = if requested.is_empty() || requested == NODE_AUTO {
+        available
+            .first()
+            .map(|node| node.name.clone())
+            .ok_or_else(|| no_node_reason(&environment, ctx, agent))?
+    } else {
+        let Some(node) = ctx.nodes.iter().find(|node| node.name == requested) else {
+            return Err(format!("节点 {requested} 不存在"));
         };
-        return Ok(ResolvedPlan {
-            environment,
-            node: first.name.clone(),
-            defaults,
-        });
-    }
-    let Some(node) = ctx.nodes.iter().find(|node| node.name == requested) else {
-        return Err(format!("节点 {requested} 不存在"));
+        if node.environment != environment {
+            return Err(format!(
+                "手动指定的节点 {requested} 不在会话环境 {environment} 内，提交会被拒绝"
+            ));
+        }
+        if !node.online {
+            return Err(format!("节点 {requested} 当前离线"));
+        }
+        if !node_has_agent(node, agent) {
+            return Err(format!("节点 {requested} 没有可用的 {agent}"));
+        }
+        requested.to_string()
     };
-    if node.environment != environment {
-        return Err(format!(
-            "手动指定的节点 {requested} 不在会话环境 {environment} 内，提交会被拒绝"
-        ));
-    }
-    if !node.online {
-        return Err(format!("节点 {requested} 当前离线"));
-    }
-    if !selector_matches(node, selector) {
-        let tag_name = tag_names(&input.tag).join(" + ");
-        return Err(format!(
-            "节点 {requested} 不满足标签 {tag_name} 的节点条件 {selector}"
-        ));
-    }
-    if !node_has_agent(node, agent) {
-        return Err(format!("节点 {requested} 没有可用的 {agent}"));
-    }
+    let (project_id, project_name, git_repo, base_branch, branch_prefix, defaults) = match project
+    {
+        Some(project) => (
+            project.id.clone(),
+            project.name.clone(),
+            project.git_repo.clone(),
+            project.base_branch.clone(),
+            if project.git_repo.is_empty() {
+                String::new()
+            } else {
+                format!("fd/{}/", project_slug(&project.name))
+            },
+            project.defaults_text.clone(),
+        ),
+        None => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+    };
     Ok(ResolvedPlan {
         environment,
-        node: requested.to_string(),
+        node,
         defaults,
+        project_id,
+        project_name,
+        git_repo,
+        base_branch,
+        branch_prefix,
     })
 }
 
-fn candidate_names(environment: &str, selector: &str, ctx: &PlanContext) -> Vec<String> {
+fn candidate_names(environment: &str, ctx: &PlanContext) -> Vec<String> {
     ctx.nodes
         .iter()
-        .filter(|node| {
-            node.environment == environment && node.online && selector_matches(node, selector)
-        })
+        .filter(|node| node.environment == environment && node.online)
         .map(|node| node.name.clone())
         .collect()
 }
@@ -360,38 +306,43 @@ fn candidate_names(environment: &str, selector: &str, ctx: &PlanContext) -> Vec<
 /// Preview projection: never fails, so the page can show why submit is
 /// unavailable before sending.
 pub fn plan(input: &SessionInput, ctx: &PlanContext) -> SessionPlan {
-    let range_result = tag_range(input, ctx);
-    let range = range_result.as_ref().ok().and_then(Clone::clone);
-    let selector = range
-        .as_ref()
-        .map(|range| range.selector.clone())
-        .unwrap_or_default();
-    let defaults = range
-        .as_ref()
-        .map(|range| range.defaults.clone())
-        .unwrap_or_default();
-    let fallback_environment = if range_result.is_err() {
-        ctx.default_environment.clone()
-    } else {
-        match resolve_environment(input, ctx, range) {
-            Ok((environment, _)) => environment,
-            Err(_) => ctx.default_environment.clone(),
-        }
-    };
-    match resolve_with_range(input, ctx, range_result) {
+    let project = find_project(input, ctx).ok().flatten();
+    let fallback_environment = resolve_environment(input, ctx, project)
+        .or_else(|_| resolve_environment(input, ctx, None))
+        .unwrap_or_else(|_| ctx.default_environment.clone());
+    match resolve(input, ctx) {
         Ok(resolved) => SessionPlan {
-            candidates: candidate_names(&resolved.environment, &selector, ctx),
+            candidates: candidate_names(&resolved.environment, ctx),
             environment: resolved.environment,
             node: resolved.node,
             defaults: resolved.defaults,
+            project_id: resolved.project_id,
+            project_name: resolved.project_name,
+            git_repo: resolved.git_repo,
+            base_branch: resolved.base_branch,
+            branch_prefix: resolved.branch_prefix,
             can_submit: true,
             reason: String::new(),
         },
         Err(reason) => SessionPlan {
-            candidates: candidate_names(&fallback_environment, &selector, ctx),
+            candidates: candidate_names(&fallback_environment, ctx),
             environment: fallback_environment,
             node: String::new(),
-            defaults,
+            defaults: project
+                .map(|project| project.defaults_text.clone())
+                .unwrap_or_default(),
+            project_id: project.map(|project| project.id.clone()).unwrap_or_default(),
+            project_name: project.map(|project| project.name.clone()).unwrap_or_default(),
+            git_repo: project
+                .map(|project| project.git_repo.clone())
+                .unwrap_or_default(),
+            base_branch: project
+                .map(|project| project.base_branch.clone())
+                .unwrap_or_default(),
+            branch_prefix: project
+                .filter(|project| !project.git_repo.is_empty())
+                .map(|project| format!("fd/{}/", project_slug(&project.name)))
+                .unwrap_or_default(),
             can_submit: false,
             reason,
         },
@@ -402,28 +353,23 @@ pub fn plan(input: &SessionInput, ctx: &PlanContext) -> SessionPlan {
 mod tests {
     use super::*;
 
-    fn tag(name: &str, environments: &[&str], selector: &str) -> TagChoice {
-        TagChoice {
+    fn project(id: &str, name: &str, envs: &[&str], repo: &str) -> ProjectChoice {
+        ProjectChoice {
+            id: id.to_string(),
             name: name.to_string(),
-            environments: environments.iter().map(|env| env.to_string()).collect(),
-            node_selector: selector.to_string(),
-            defaults: format!("{name} 默认做法"),
+            environments: envs.iter().map(|env| env.to_string()).collect(),
+            defaults_text: format!("{name} 默认做法"),
+            git_repo: repo.to_string(),
+            base_branch: "main".to_string(),
         }
     }
 
-    fn node(
-        name: &str,
-        environment: &str,
-        online: bool,
-        agents: &[&str],
-        tags: &[&str],
-    ) -> NodeChoice {
+    fn node(name: &str, environment: &str, online: bool, agents: &[&str]) -> NodeChoice {
         NodeChoice {
             name: name.to_string(),
             environment: environment.to_string(),
             online,
             agents: agents.iter().map(|agent| agent.to_string()).collect(),
-            tags: tags.iter().map(|tag| tag.to_string()).collect(),
         }
     }
 
@@ -431,18 +377,17 @@ mod tests {
         PlanContext {
             environments: vec!["work".to_string(), "lab".to_string()],
             default_environment: "work".to_string(),
-            tags: vec![
-                tag("foundry", &["work", "lab"], "gpu"),
-                tag("lab-only", &["lab"], ""),
-                tag("gpu", &["work"], "gpu"),
-                tag("docs", &["work"], ""),
-                tag("empty", &[], ""),
+            projects: vec![
+                project("p1", "Foundry", &["work", "lab"], "acme/foundry"),
+                project("p2", "Docs", &["lab"], ""),
+                project("p3", "Broken", &[], ""),
             ],
             nodes: vec![
-                node("box", "work", true, &["opencode"], &["gpu"]),
-                node("devbox", "work", true, &["opencode"], &["gpu"]),
-                node("lab1", "lab", true, &["opencode"], &["gpu"]),
-                node("sleepy", "work", false, &["opencode"], &["gpu"]),
+                node("box", "work", true, &["opencode"]),
+                node("devbox", "work", true, &["opencode"]),
+                node("noagent", "work", true, &["goose"]),
+                node("lab1", "lab", true, &["opencode"]),
+                node("sleepy", "work", false, &["opencode"]),
             ],
             providers: vec![ProviderChoice {
                 name: "openrouter".to_string(),
@@ -452,22 +397,24 @@ mod tests {
         }
     }
 
-    fn input(agent: &str, tag: &str, node: &str, env: &str) -> SessionInput {
+    fn input(agent: &str, project: &str, node: &str, env: &str) -> SessionInput {
         SessionInput {
             agent: agent.to_string(),
             provider: String::new(),
             model: String::new(),
-            tag: tag.to_string(),
+            project: project.to_string(),
             node: node.to_string(),
             environment: env.to_string(),
         }
     }
 
     #[test]
-    fn without_tag_lands_in_default_environment_and_first_node() {
+    fn without_project_lands_in_default_environment_and_first_node() {
         let resolved = resolve(&input("opencode", "", "", ""), &context()).unwrap();
         assert_eq!(resolved.environment, "work");
         assert_eq!(resolved.node, "box");
+        assert_eq!(resolved.project_id, "");
+        assert_eq!(resolved.branch_prefix, "");
     }
 
     #[test]
@@ -477,206 +424,176 @@ mod tests {
     }
 
     #[test]
-    fn tag_single_environment_uses_tag_defaults_and_selector() {
-        let ctx = context();
-        let resolved = resolve(&input("opencode", "#gpu", "", ""), &ctx).unwrap();
+    fn project_filters_environments_and_prefills_git_defaults() {
+        let resolved = resolve(&input("opencode", "p1", "", ""), &context()).unwrap();
         assert_eq!(resolved.environment, "work");
-        assert_eq!(resolved.defaults, "gpu 默认做法");
-        assert_eq!(resolved.node, "box");
+        assert_eq!(resolved.project_id, "p1");
+        assert_eq!(resolved.project_name, "Foundry");
+        assert_eq!(resolved.git_repo, "acme/foundry");
+        assert_eq!(resolved.branch_prefix, "fd/foundry/");
+        assert_eq!(resolved.defaults, "Foundry 默认做法");
     }
 
     #[test]
-    fn tag_with_multiple_environments_auto_lands_on_default() {
-        let auto = resolve(&input("opencode", "foundry", "", ""), &context()).unwrap();
-        assert_eq!(auto.environment, "work");
-        let mut ctx = context();
-        ctx.default_environment = "elsewhere".to_string();
-        let fallback = resolve(&input("opencode", "foundry", "", ""), &ctx).unwrap();
-        assert_eq!(fallback.environment, "work");
-        let resolved = resolve(&input("opencode", "foundry", "", "lab"), &context()).unwrap();
+    fn single_environment_project_picks_that_environment() {
+        let resolved = resolve(&input("opencode", "p2", "", ""), &context()).unwrap();
         assert_eq!(resolved.environment, "lab");
-        assert_eq!(resolved.node, "lab1");
+        assert_eq!(resolved.branch_prefix, "");
     }
 
     #[test]
-    fn multiple_tags_intersect_and_empty_intersection_is_rejected() {
-        let ctx = context();
-        let resolved = resolve(&input("opencode", "foundry,gpu", "", ""), &ctx).unwrap();
-        assert_eq!(resolved.environment, "work");
-        let err = resolve(&input("opencode", "gpu,lab-only", "", ""), &ctx).unwrap_err();
-        assert_eq!(err, "标签 gpu + lab-only 的环境交集为空，提交会被拒绝");
-        let err = resolve(&input("opencode", "no-such,docs", "", ""), &ctx).unwrap_err();
-        assert_eq!(err, "标签 no-such 不存在");
-    }
-
-    #[test]
-    fn missing_tag_or_environment_is_readable() {
-        let ctx = context();
-        assert_eq!(
-            resolve(&input("opencode", "nope", "", ""), &ctx).unwrap_err(),
-            "标签 nope 不存在"
-        );
-        assert_eq!(
-            resolve(&input("opencode", "empty", "", ""), &ctx).unwrap_err(),
-            "标签 empty 没有可选环境"
-        );
-        assert_eq!(
-            resolve(&input("opencode", "lab-only", "", "work"), &ctx).unwrap_err(),
-            "环境 work 不在标签 lab-only 的范围（lab）内"
-        );
-    }
-
-    #[test]
-    fn explicit_environment_must_exist_and_default_must_be_set() {
-        let ctx = context();
-        assert_eq!(
-            resolve(&input("opencode", "", "", "ghost"), &ctx).unwrap_err(),
-            "环境 ghost 不存在"
-        );
+    fn project_without_default_environment_uses_first_environment() {
         let mut ctx = context();
-        ctx.default_environment.clear();
-        assert_eq!(
-            resolve(&input("opencode", "", "", ""), &ctx).unwrap_err(),
-            "还没有设置默认环境，请先在设置里选择默认环境"
-        );
-        ctx.environments.clear();
-        assert_eq!(
-            resolve(&input("opencode", "", "", ""), &ctx).unwrap_err(),
-            "还没有环境，请先创建环境"
-        );
+        ctx.default_environment = "nowhere".to_string();
+        let resolved = resolve(&input("opencode", "p1", "", ""), &ctx).unwrap();
+        assert_eq!(resolved.environment, "work");
     }
 
     #[test]
-    fn manual_node_must_be_in_environment_online_and_capable() {
-        let ctx = context();
+    fn explicit_environment_must_belong_to_project() {
+        let error = resolve(&input("opencode", "p2", "", "work"), &context()).unwrap_err();
+        assert!(error.contains("不在项目 Docs 的环境范围"));
+    }
+
+    #[test]
+    fn explicit_environment_must_exist_without_project() {
+        let error = resolve(&input("opencode", "", "", "ghost"), &context()).unwrap_err();
+        assert_eq!(error, "环境 ghost 不存在");
+    }
+
+    #[test]
+    fn missing_default_environment_is_reported() {
+        let mut ctx = context();
+        ctx.default_environment = String::new();
+        let error = resolve(&input("opencode", "", "", ""), &ctx).unwrap_err();
+        assert_eq!(error, "还没有设置默认环境，请先在设置里选择默认环境");
+    }
+
+    #[test]
+    fn no_environments_is_reported() {
+        let mut ctx = context();
+        ctx.environments.clear();
+        ctx.default_environment.clear();
+        let error = resolve(&input("opencode", "", "", ""), &ctx).unwrap_err();
+        assert_eq!(error, "还没有环境，请先创建环境");
+    }
+
+    #[test]
+    fn unavailable_default_environment_is_reported() {
+        let mut ctx = context();
+        ctx.default_environment = "ghost".to_string();
+        let error = resolve(&input("opencode", "", "", ""), &ctx).unwrap_err();
+        assert_eq!(error, "默认环境 ghost 不存在");
+    }
+
+    #[test]
+    fn unknown_project_is_reported() {
+        let error = resolve(&input("opencode", "nope", "", ""), &context()).unwrap_err();
+        assert_eq!(error, "项目 nope 不存在");
+    }
+
+    #[test]
+    fn project_without_environments_is_reported() {
+        let error = resolve(&input("opencode", "p3", "", ""), &context()).unwrap_err();
+        assert_eq!(error, "项目 Broken 还没有绑定环境");
+    }
+
+    #[test]
+    fn manual_node_must_exist_in_environment_be_online_and_have_agent() {
         assert_eq!(
-            resolve(&input("opencode", "", "ghost", ""), &ctx).unwrap_err(),
+            resolve(&input("opencode", "", "ghost", ""), &context()).unwrap_err(),
             "节点 ghost 不存在"
         );
         assert_eq!(
-            resolve(&input("opencode", "", "lab1", ""), &ctx).unwrap_err(),
+            resolve(&input("opencode", "", "lab1", ""), &context()).unwrap_err(),
             "手动指定的节点 lab1 不在会话环境 work 内，提交会被拒绝"
         );
         assert_eq!(
-            resolve(&input("opencode", "", "sleepy", ""), &ctx).unwrap_err(),
+            resolve(&input("opencode", "", "sleepy", ""), &context()).unwrap_err(),
             "节点 sleepy 当前离线"
         );
         assert_eq!(
-            resolve(&input("opencode", "", "devbox", ""), &ctx)
-                .unwrap()
-                .node,
-            "devbox"
+            resolve(&input("opencode", "", "noagent", ""), &context()).unwrap_err(),
+            "节点 noagent 没有可用的 opencode"
         );
-        assert_eq!(
-            resolve(&input("opencode", "foundry", "devbox", "work"), &ctx)
-                .unwrap()
-                .node,
-            "devbox"
-        );
-        assert_eq!(
-            resolve(&input("claude", "", "devbox", ""), &ctx).unwrap_err(),
-            "节点 devbox 没有可用的 claude"
-        );
+        let resolved = resolve(&input("opencode", "", "devbox", ""), &context()).unwrap();
+        assert_eq!(resolved.node, "devbox");
     }
 
     #[test]
-    fn node_selector_must_match_for_manual_node() {
-        let ctx = context();
-        let mut ctx = ctx;
-        ctx.tags.push(tag("workonly", &["work"], "arm64"));
-        assert_eq!(
-            resolve(&input("opencode", "workonly", "devbox", ""), &ctx).unwrap_err(),
-            "节点 devbox 不满足标签 workonly 的节点条件 arm64"
-        );
-    }
-
-    #[test]
-    fn no_available_node_has_readable_reason() {
-        let ctx = context();
-        assert_eq!(
-            resolve(&input("claude", "", "", ""), &ctx).unwrap_err(),
-            "环境 work 在线节点上没有可用的 claude"
-        );
-        assert_eq!(
-            resolve(&input("claude", "lab-only", "", ""), &ctx).unwrap_err(),
-            "标签 lab-only：环境 lab 在线节点上没有可用的 claude"
-        );
-        let mut ctx = context();
-        ctx.tags.push(tag("arm", &["work"], "arm64"));
-        assert_eq!(
-            resolve(&input("opencode", "arm", "", ""), &ctx).unwrap_err(),
-            "标签 arm：环境 work 里没有满足条件 arm64 的在线节点"
-        );
-        let mut ctx = context();
-        ctx.nodes.clear();
-        assert_eq!(
-            resolve(&input("opencode", "", "", ""), &ctx).unwrap_err(),
-            "环境 work 当前没有在线节点，提交会被拒绝"
-        );
-        assert_eq!(
-            resolve(&input("opencode", "gpu", "", ""), &ctx).unwrap_err(),
-            "标签 gpu：环境 work 当前没有在线节点，提交会被拒绝"
-        );
-    }
-
-    #[test]
-    fn provider_and_model_are_validated() {
-        let ctx = context();
-        let mut request = input("opencode", "", "", "");
-        request.model = "m1".to_string();
-        assert_eq!(
-            resolve(&request, &ctx).unwrap_err(),
-            "模型 m1 需要先选择提供商"
-        );
-        request.provider = "ghost".to_string();
-        assert_eq!(resolve(&request, &ctx).unwrap_err(), "提供商 ghost 不存在");
-        request.provider = "openrouter".to_string();
-        request.model = "unknown".to_string();
-        assert_eq!(
-            resolve(&request, &ctx).unwrap_err(),
-            "模型 unknown 不在提供商 openrouter 的模型列表里"
-        );
-        request.model = "m2".to_string();
-        assert!(resolve(&request, &ctx).is_ok());
-    }
-
-    #[test]
-    fn agent_is_required() {
+    fn missing_agent_and_provider_problem_are_reported() {
         assert_eq!(
             resolve(&input("", "", "", ""), &context()).unwrap_err(),
             "请选择 Agent"
         );
+        let mut with_model = input("opencode", "", "", "");
+        with_model.model = "m1".to_string();
+        assert_eq!(
+            resolve(&with_model, &context()).unwrap_err(),
+            "模型 m1 需要先选择提供商"
+        );
+        let mut with_provider = input("opencode", "", "", "");
+        with_provider.provider = "ghost".to_string();
+        assert_eq!(
+            resolve(&with_provider, &context()).unwrap_err(),
+            "提供商 ghost 不存在"
+        );
+        let mut with_unknown_model = input("opencode", "", "", "");
+        with_unknown_model.provider = "openrouter".to_string();
+        with_unknown_model.model = "m9".to_string();
+        assert_eq!(
+            resolve(&with_unknown_model, &context()).unwrap_err(),
+            "模型 m9 不在提供商 openrouter 的模型列表里"
+        );
+        let mut with_known_model = input("opencode", "", "", "");
+        with_known_model.provider = "openrouter".to_string();
+        with_known_model.model = "m2".to_string();
+        assert!(resolve(&with_known_model, &context()).is_ok());
     }
 
     #[test]
-    fn plan_preview_lists_candidates_and_reasons() {
-        let ctx = context();
-        let ready = plan(&input("opencode", "gpu", NODE_AUTO, ""), &ctx);
-        assert!(ready.can_submit);
-        assert_eq!(ready.environment, "work");
-        assert_eq!(ready.node, "box");
-        assert_eq!(ready.candidates, vec!["box", "devbox"]);
-        assert_eq!(ready.defaults, "gpu 默认做法");
+    fn no_online_node_reason_mentions_environment_or_agent() {
+        let mut ctx = context();
+        ctx.nodes.retain(|node| node.name == "sleepy");
+        let error = resolve(&input("opencode", "", "", ""), &ctx).unwrap_err();
+        assert_eq!(error, "环境 work 当前没有在线节点，提交会被拒绝");
+        let error = resolve(&input("missing", "", "", ""), &ctx).unwrap_err();
+        assert!(error.contains("当前没有在线节点"));
+        let error = resolve(&input("missing", "", "", ""), &context()).unwrap_err();
+        assert_eq!(error, "环境 work 在线节点上没有可用的 missing");
+    }
 
-        let blocked = plan(&input("opencode", "gpu,lab-only", "", ""), &ctx);
-        assert!(!blocked.can_submit);
-        assert_eq!(
-            blocked.reason,
-            "标签 gpu + lab-only 的环境交集为空，提交会被拒绝"
-        );
-        assert_eq!(blocked.environment, "work");
+    #[test]
+    fn plan_reports_candidates_and_reason_without_failing() {
+        let planned = plan(&input("opencode", "p1", "", ""), &context());
+        assert!(planned.can_submit);
+        assert_eq!(planned.candidates, vec!["box", "devbox", "noagent"]);
+        assert_eq!(planned.project_id, "p1");
+        assert_eq!(planned.branch_prefix, "fd/foundry/");
+        assert_eq!(planned.reason, "");
 
-        let rejected_environment = plan(&input("opencode", "gpu", "", "lab"), &ctx);
-        assert!(!rejected_environment.can_submit);
-        assert_eq!(
-            rejected_environment.reason,
-            "环境 lab 不在标签 gpu 的范围（work）内"
-        );
-        assert_eq!(rejected_environment.environment, "work");
+        let failed = plan(&input("opencode", "nope", "", ""), &context());
+        assert!(!failed.can_submit);
+        assert_eq!(failed.project_id, "");
+        assert_eq!(failed.environment, "work");
+        assert!(failed.reason.contains("项目 nope 不存在"));
+    }
 
-        let multiple = plan(&input("opencode", "foundry", "", ""), &ctx);
-        assert!(multiple.can_submit);
-        assert_eq!(multiple.environment, "work");
-        assert_eq!(multiple.candidates, vec!["box", "devbox"]);
+    #[test]
+    fn plan_keeps_project_details_when_other_checks_fail() {
+        let mut ctx = context();
+        ctx.nodes.clear();
+        let failed = plan(&input("opencode", "p2", "", ""), &ctx);
+        assert!(!failed.can_submit);
+        assert_eq!(failed.project_id, "p2");
+        assert_eq!(failed.git_repo, "");
+        assert_eq!(failed.branch_prefix, "");
+        assert_eq!(failed.environment, "lab");
+    }
+
+    #[test]
+    fn project_slug_falls_back_when_name_has_no_ascii_alnum() {
+        assert_eq!(project_slug("  !!! "), "project");
+        assert_eq!(project_slug("Foundry App!"), "foundry-app");
     }
 }

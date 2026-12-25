@@ -212,14 +212,6 @@ fn build_app(
         .with_state(runtime.clone());
     let object_router = Router::new()
         .route(
-            "/api/tags",
-            get(objects::list_tags).post(objects::create_tag),
-        )
-        .route(
-            "/api/tags/:name",
-            axum::routing::put(objects::update_tag).delete(objects::delete_tag),
-        )
-        .route(
             "/api/providers",
             get(objects::list_providers).post(objects::create_provider),
         )
@@ -1266,18 +1258,6 @@ mod object_route_tests {
         );
 
         for (method, path, body) in [
-            ("GET", "/api/tags", None),
-            (
-                "POST",
-                "/api/tags",
-                Some(r#"{"name":"infra","environments":["work"]}"#),
-            ),
-            (
-                "PUT",
-                "/api/tags/infra",
-                Some(r#"{"name":"infra","environments":[]}"#),
-            ),
-            ("DELETE", "/api/tags/infra", None),
             ("GET", "/api/providers", None),
             (
                 "POST",
@@ -1328,7 +1308,7 @@ mod object_route_tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/tags")
+                    .uri("/api/sessions")
                     .body(Body::empty())
                     .unwrap(),
             )

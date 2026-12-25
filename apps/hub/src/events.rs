@@ -11,7 +11,7 @@ pub struct ChatSession {
     pub agent: String,
     pub model_provider: String,
     pub model: String,
-    pub tag: String,
+    pub project_id: String,
     pub node: String,
     pub agent_session_id: String,
     /// Absolute working directory of this session on its node; empty until the node resolves it.
@@ -20,16 +20,26 @@ pub struct ChatSession {
     pub status: String,
     pub created_at: u64,
     pub updated_at: u64,
+    pub fd_flow: String,
+    pub fd_step_current: String,
+    pub fd_step_done: u64,
+    pub fd_step_total: u64,
+    pub base_commit: String,
+    pub fd_work_branch: String,
+    pub fd_node_id: String,
+    pub fd_pr_url: String,
+    pub fd_transfer_to: String,
+    pub fd_merge_state: String,
 }
 
 pub(crate) const SESSION_COLUMNS: &str =
-    "id, title, message, environment, agent, model_provider, model, tag, node, agent_session_id, bypass, status, created_at, updated_at, work_dir";
+    "id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, work_dir, created_at, updated_at, fd_flow, fd_step_current, fd_step_done, fd_step_total, base_commit, fd_work_branch, fd_node_id, fd_pr_url, fd_transfer_to, fd_merge_state";
 
 pub(crate) const SESSION_NOT_FOUND: &str = "会话不存在";
 
 pub(crate) async fn list_sessions(pool: &SqlitePool) -> Result<Vec<ChatSession>, AppError> {
     let rows = sqlx::query(&format!(
-        "SELECT {SESSION_COLUMNS} FROM chat_sessions ORDER BY updated_at DESC, created_at DESC, id"
+        "SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = chat_sessions.project_id AND p.archived = 1) ORDER BY updated_at DESC, created_at DESC, id"
     ))
     .fetch_all(pool)
     .await?;
@@ -76,14 +86,24 @@ pub(crate) fn session_from_row(row: sqlx::sqlite::SqliteRow) -> ChatSession {
         agent: row.get(4),
         model_provider: row.get(5),
         model: row.get(6),
-        tag: row.get(7),
+        project_id: row.get(7),
         node: row.get(8),
         agent_session_id: row.get(9),
         bypass: row.get::<i64, _>(10) != 0,
         status: row.get(11),
-        created_at: row.get::<i64, _>(12) as u64,
-        updated_at: row.get::<i64, _>(13) as u64,
-        work_dir: row.get(14),
+        work_dir: row.get(12),
+        created_at: row.get::<i64, _>(13) as u64,
+        updated_at: row.get::<i64, _>(14) as u64,
+        fd_flow: row.get(15),
+        fd_step_current: row.get(16),
+        fd_step_done: row.get::<i64, _>(17) as u64,
+        fd_step_total: row.get::<i64, _>(18) as u64,
+        base_commit: row.get(19),
+        fd_work_branch: row.get(20),
+        fd_node_id: row.get(21),
+        fd_pr_url: row.get(22),
+        fd_transfer_to: row.get(23),
+        fd_merge_state: row.get(24),
     }
 }
 
