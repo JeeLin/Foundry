@@ -29,6 +29,37 @@ struct PlanBundle {
     providers: Vec<crate::objects::Provider>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct GitCommandContext {
+    project_id: String,
+    git_url: String,
+    base_branch: String,
+    git_token: String,
+    git_kind: String,
+    project_slug: String,
+    work_branch: String,
+}
+
+fn project_slug(name: &str) -> String {
+    let slug: String = name
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "proj".to_string()
+    } else {
+        slug
+    }
+}
+
 impl RuntimeState {
     pub async fn sessions(&self) -> Result<Vec<crate::events::ChatSession>, AppError> {
         crate::events::list_sessions(&self.pool).await
@@ -226,6 +257,76 @@ impl RuntimeState {
         })
     }
 
+    async fn git_context(
+        &self,
+        project_id: &str,
+        session_id: &str,
+    ) -> Result<GitCommandContext, AppError> {
+        if project_id.trim().is_empty() {
+            return Ok(GitCommandContext::default());
+        }
+        let row = sqlx::query(
+            "SELECT name, git_platform_id, git_repo, base_branch FROM projects WHERE id = ?1",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(GitCommandContext::default());
+        };
+        let name: String = row.get(0);
+        let platform_id: String = row.get(1);
+        let repo: String = row.get(2);
+        let base_branch: String = row.get(3);
+        let slug = project_slug(&name);
+        let short: String = session_id.chars().take(8).collect();
+        let work_branch = format!("fd/{slug}/{short}");
+        let mut ctx = GitCommandContext {
+            project_id: project_id.to_string(),
+            project_slug: slug,
+            work_branch,
+            base_branch: base_branch.clone(),
+            ..GitCommandContext::default()
+        };
+        if platform_id.trim().is_empty() || repo.trim().is_empty() {
+            return Ok(ctx);
+        }
+        let platform_row = sqlx::query(
+            "SELECT id, name, kind, base_url, clone_protocol, credential_enc, credential_hint FROM git_platforms WHERE id = ?1",
+        )
+        .bind(&platform_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(platform_row) = platform_row else {
+            return Ok(ctx);
+        };
+        let record = crate::git_platforms::GitPlatformRecord {
+            id: platform_row.get(0),
+            name: platform_row.get(1),
+            kind: platform_row.get(2),
+            base_url: platform_row.get(3),
+            clone_protocol: platform_row.get(4),
+            credential_enc: platform_row.get(5),
+            credential_hint: platform_row.get(6),
+        };
+        let platform = crate::git_platforms::GitPlatform {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            kind: record.kind.clone(),
+            base_url: record.base_url.clone(),
+            clone_protocol: record.clone_protocol.clone(),
+            credential_hint: record.credential_hint.clone(),
+        };
+        ctx.git_url = crate::git_platforms::clone_url(&platform, &repo)?;
+        ctx.git_kind = record.kind.clone();
+        ctx.git_token = if record.clone_protocol == "https" {
+            crate::git_platforms::decrypt_git_token(self.cipher.as_ref(), &record)?
+        } else {
+            String::new()
+        };
+        Ok(ctx)
+    }
+
     pub async fn create_session(
         &self,
         request: SessionCreateRequest,
@@ -282,6 +383,7 @@ impl RuntimeState {
         } else {
             input.model.trim().to_string()
         };
+        let git_ctx = self.git_context(&resolved.project_id, &id).await?;
         let payload = self
             .start_session_payload(
                 &id,
@@ -294,13 +396,14 @@ impl RuntimeState {
                 request.bypass,
                 &request.work_dir,
                 "",
+                &git_ctx,
             )
             .await?;
         let payload_text = payload.to_string();
         let mut tx = self.pool.begin().await?;
         Self::require_node(&mut tx, &resolved.node).await?;
         sqlx::query(
-            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, bypass, status, created_at, updated_at, work_dir) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, bypass, status, created_at, updated_at, work_dir, fd_work_branch, fd_node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?9)",
         )
         .bind(&id)
         .bind(&title)
@@ -315,6 +418,7 @@ impl RuntimeState {
         .bind(TASK_RUNNING)
         .bind(now)
         .bind(request.work_dir.trim())
+        .bind(&git_ctx.work_branch)
         .execute(&mut *tx)
         .await?;
         let event = crate::events::insert_event(&mut tx, &id, "user", &request.message).await?;
@@ -359,6 +463,7 @@ impl RuntimeState {
         bypass: bool,
         work_dir: &str,
         agent_session_id: &str,
+        git_ctx: &GitCommandContext,
     ) -> Result<serde_json::Value, AppError> {
         let skills: Vec<SkillSettings> =
             sqlx::query_as::<_, (String, String)>("SELECT name, body FROM skills ORDER BY name")
@@ -414,6 +519,13 @@ impl RuntimeState {
             fd_agent_session_id: agent_session_id.to_string(),
             fd_work_dir: work_dir.to_string(),
             fd_bypass: bypass,
+            fd_project_id: git_ctx.project_id.clone(),
+            fd_git_url: git_ctx.git_url.clone(),
+            fd_base_branch: git_ctx.base_branch.clone(),
+            fd_git_token: git_ctx.git_token.clone(),
+            fd_git_kind: git_ctx.git_kind.clone(),
+            fd_project_slug: git_ctx.project_slug.clone(),
+            fd_work_branch: git_ctx.work_branch.clone(),
         };
         serde_json::to_value(command).map_err(crate::api::internal_error)
     }
@@ -633,6 +745,7 @@ impl RuntimeState {
                 } else {
                     request.fd_agent.trim().to_string()
                 };
+                let git_ctx = self.git_context(&session.project_id, &session.id).await?;
                 let payload = self
                     .start_session_payload(
                         &session.id,
@@ -645,6 +758,7 @@ impl RuntimeState {
                         session.bypass,
                         &session.work_dir,
                         &session.agent_session_id,
+                        &git_ctx,
                     )
                     .await?;
                 (session.id, node, payload)

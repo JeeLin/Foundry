@@ -605,7 +605,7 @@ impl RuntimeState {
             .await?;
             let payload = crate::commands::decrypt_payload(&payload, self.cipher.as_ref())?;
             Self::link_agent_session(&mut tx, &kind, &payload, result).await?;
-            Self::apply_command_result(&mut tx, &kind, &payload, result).await?;
+            Self::apply_command_result(&mut tx, &kind, &payload, result, &request.node_name).await?;
             record_audit(
                 &mut tx,
                 &request.node_name,
@@ -697,6 +697,7 @@ impl RuntimeState {
         kind: &str,
         payload: &str,
         result: &CommandResult,
+        node_name: &str,
     ) -> Result<(), AppError> {
         let payload_json: serde_json::Value =
             serde_json::from_str(payload).map_err(crate::api::internal_error)?;
@@ -736,13 +737,18 @@ impl RuntimeState {
             } else {
                 TASK_REVIEW
             };
-            sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2, work_dir = COALESCE(?4, work_dir) WHERE id = ?3")
-                .bind(status)
-                .bind(unix_seconds())
-                .bind(&hub_id)
-                .bind(&result.fd_work_dir)
-                .execute(&mut *connection)
-                .await?;
+            sqlx::query(
+                "UPDATE chat_sessions SET status = ?1, updated_at = ?2, work_dir = COALESCE(NULLIF(?4, ''), work_dir), base_commit = COALESCE(NULLIF(base_commit, ''), ?5), fd_work_branch = COALESCE(NULLIF(fd_work_branch, ''), ?6), fd_node_id = COALESCE(NULLIF(fd_node_id, ''), ?7) WHERE id = ?3",
+            )
+            .bind(status)
+            .bind(unix_seconds())
+            .bind(&hub_id)
+            .bind(result.fd_work_dir.clone().unwrap_or_default())
+            .bind(result.fd_base_commit.clone().unwrap_or_default())
+            .bind(result.fd_work_branch.clone().unwrap_or_default())
+            .bind(node_name)
+            .execute(&mut *connection)
+            .await?;
             notify(
                 connection,
                 status,
@@ -804,6 +810,28 @@ impl RuntimeState {
         for event in &request.events {
             if event.kind == "error" {
                 failed = true;
+            }
+            if event.tool_name == "fd.workdir" {
+                if let Ok(detail) =
+                    serde_json::from_str::<serde_json::Value>(&event.tool_detail)
+                {
+                    let text = |key: &str| {
+                        detail
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    sqlx::query(
+                        "UPDATE chat_sessions SET work_dir = COALESCE(NULLIF(?2, ''), work_dir), base_commit = COALESCE(NULLIF(base_commit, ''), ?3), fd_work_branch = COALESCE(NULLIF(?4, ''), fd_work_branch) WHERE id = ?1",
+                    )
+                    .bind(&session_id)
+                    .bind(text("work_dir"))
+                    .bind(text("base_commit"))
+                    .bind(text("work_branch"))
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
             crate::events::insert_event_full(
                 &mut tx,
@@ -1281,6 +1309,8 @@ mod tests {
                     detail: String::new(),
                     fd_agent_session_id: None,
                     fd_work_dir: None,
+                    fd_base_commit: None,
+                    fd_work_branch: None,
                 },
                 CommandResult {
                     id: delivered.commands[0].id,
@@ -1288,6 +1318,8 @@ mod tests {
                     detail: "applied".to_string(),
                     fd_agent_session_id: None,
                     fd_work_dir: None,
+                    fd_base_commit: None,
+                    fd_work_branch: None,
                 },
                 CommandResult {
                     id: delivered.commands[1].id,
@@ -1295,6 +1327,8 @@ mod tests {
                     detail: "unknown".to_string(),
                     fd_agent_session_id: None,
                     fd_work_dir: None,
+                    fd_base_commit: None,
+                    fd_work_branch: None,
                 },
             ],
         )
@@ -1313,6 +1347,8 @@ mod tests {
                 detail: "late duplicate".to_string(),
                 fd_agent_session_id: None,
                 fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
             }],
         )
         .await;
@@ -1340,6 +1376,8 @@ mod tests {
                     detail: "agent missing".to_string(),
                     fd_agent_session_id: None,
                     fd_work_dir: None,
+                    fd_base_commit: None,
+                    fd_work_branch: None,
                 })
                 .collect(),
         )
@@ -1366,6 +1404,8 @@ mod tests {
                     detail: "done".to_string(),
                     fd_agent_session_id: None,
                     fd_work_dir: None,
+                    fd_base_commit: None,
+                    fd_work_branch: None,
                 })
                 .collect(),
         )
@@ -2029,6 +2069,8 @@ mod session_start_tests {
                 detail: "会话 新会话 已启动：agent-s1".to_string(),
                 fd_agent_session_id: Some("agent-s1".to_string()),
                 fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
             }],
         )
         .await;
@@ -2297,6 +2339,8 @@ mod coverage_edges {
                 detail: "会话 新会话 已启动：agent-legacy".to_string(),
                 fd_agent_session_id: None,
                 fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
             }],
         )
         .await;
@@ -2326,6 +2370,8 @@ mod coverage_edges {
                 detail: String::new(),
                 fd_agent_session_id: Some("agent-x".to_string()),
                 fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
             }],
         )
         .await;
@@ -2366,6 +2412,8 @@ mod coverage_edges {
                 detail: "命令失败".to_string(),
                 fd_agent_session_id: None,
                 fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
             }],
         )
         .await;
@@ -2652,4 +2700,153 @@ mod coverage_edges {
         let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(payload["agent"], "opencode");
     }
+
+    #[tokio::test]
+    async fn git_task_prefills_branch_and_persists_locked_workspace() {
+        let state = joined_with_environment().await;
+        let cipher = crate::crypto::CredentialCipher::new(&[9u8; 32]).unwrap();
+        let state = state.with_cipher(cipher.clone());
+        ready_opencode(&state).await;
+        set_default_environment(&state, "准入环境").await;
+        let sealed = cipher.encrypt("git-secret").unwrap();
+        sqlx::query(
+            "INSERT INTO git_platforms (id, name, kind, base_url, credential_enc, credential_hint, clone_protocol, created_at, updated_at) VALUES ('gh', 'GitHub', 'github', 'https://github.com', ?1, 'ghp_…', 'https', 1, 1)",
+        )
+        .bind(&sealed)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, name, environments, git_platform_id, git_repo, base_branch, defaults, merge_strategy, created_at, updated_at) VALUES ('docs', 'Docs', '[\"准入环境\"]', 'gh', 'acme/docs', 'main', '{}', 'pr_manual', 1, 1)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "改文档".to_string(),
+                project_id: "docs".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(created.session.fd_work_branch.starts_with("fd/docs/"));
+        assert_eq!(created.session.fd_node_id, "devbox");
+        let stored: String = sqlx::query_scalar(
+            "SELECT payload FROM node_commands ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert!(!stored.contains("git-secret"));
+        let delivered = crate::commands::decrypt_payload(&stored, Some(&cipher)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&delivered).unwrap();
+        assert_eq!(payload["fd_git_url"], "https://github.com/acme/docs.git");
+        assert_eq!(payload["fd_git_token"], "git-secret");
+        assert_eq!(payload["fd_git_kind"], "github");
+        assert_eq!(payload["fd_base_branch"], "main");
+        assert_eq!(payload["fd_project_id"], "docs");
+        assert_eq!(payload["fd_project_slug"], "docs");
+
+        let command_id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let session_id = created.session.id.clone();
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: command_id,
+                        ok: true,
+                        detail: "已启动".to_string(),
+                        fd_agent_session_id: Some("agent-git".to_string()),
+                        fd_work_dir: Some("/work/worktrees/docs/x".to_string()),
+                        fd_base_commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+                        fd_work_branch: Some(created.session.fd_work_branch.clone()),
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let after = crate::events::fetch_session(&state.pool, &session_id)
+            .await
+            .unwrap();
+        assert_eq!(after.base_commit, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(after.work_dir, "/work/worktrees/docs/x");
+        assert_eq!(after.fd_node_id, "devbox");
+
+        // A later result must not overwrite the locked base commit.
+        state
+            .resume_session(SessionResumeRequest {
+                session_id: session_id.clone(),
+                fd_node: "devbox".to_string(),
+                fd_agent: "opencode".to_string(),
+                fd_message: "继续".to_string(),
+            })
+            .await
+            .unwrap();
+        let resume_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM node_commands WHERE kind = '恢复会话' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: resume_id,
+                        ok: true,
+                        detail: "已恢复".to_string(),
+                        fd_agent_session_id: Some("agent-git".to_string()),
+                        fd_work_dir: Some("/work/worktrees/docs/x".to_string()),
+                        fd_base_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+                        fd_work_branch: Some("fd/other".to_string()),
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let resumed = crate::events::fetch_session(&state.pool, &session_id)
+            .await
+            .unwrap();
+        assert_eq!(resumed.base_commit, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(resumed.fd_work_branch, created.session.fd_work_branch);
+
+        // A workdir event can fill the workspace before the turn finishes.
+        state
+            .report_events(
+                protocol::SessionEventReport {
+                    node_name: "devbox".to_string(),
+                    session_id: "agent-git".to_string(),
+                    events: vec![protocol::SessionEventInput {
+                        kind: "tool".to_string(),
+                        body: "工作区已准备".to_string(),
+                        tool_name: "fd.workdir".to_string(),
+                        tool_detail: serde_json::json!({
+                            "work_dir": "/work/worktrees/docs/y",
+                            "base_commit": "cccccccccccccccccccccccccccccccccccccccc",
+                            "work_branch": "fd/docs/zzzz"
+                        })
+                        .to_string(),
+                        fd_chat_session_id: String::new(),
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let evented = crate::events::fetch_session(&state.pool, &session_id)
+            .await
+            .unwrap();
+        assert_eq!(evented.work_dir, "/work/worktrees/docs/y");
+        assert_eq!(evented.base_commit, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    }
+
 }

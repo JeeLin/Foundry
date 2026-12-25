@@ -25,6 +25,19 @@ fn session_command_reads_the_hub_wire_payload() {
 }
 
 #[test]
+fn session_env_never_exposes_the_git_token() {
+    let config = test_config("http://hub", temp_dir("env-token"));
+    let mut request: SessionCommand =
+        serde_json::from_str(r#"{"session_id":"s1"}"#).unwrap();
+    request.fd_git_token = "super-secret".to_string();
+    request.fd_model = "qwen3".to_string();
+    let env = session_env(&request, &config.base).unwrap();
+    assert!(env.iter().all(|(key, value)| key != "FD_GIT_TOKEN"));
+    assert!(!env.iter().any(|(_, value)| value.contains("super-secret")));
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[test]
 fn parse_hub_url_removes_trailing_slash() {
     assert_eq!(parse_hub_url("http://hub:8080/"), "http://hub:8080");
 }
@@ -35,7 +48,7 @@ fn session_work_dir_honours_absolute_relative_default_and_file_errors() {
     let mut request: SessionCommand =
         serde_json::from_str(r#"{"session_id":"1234567890xyz"}"#).unwrap();
     let default_dir = session_work_dir(&request, &config).unwrap();
-    assert_eq!(default_dir, config.work_dir.join("1234567890xy"));
+    assert_eq!(default_dir, config.work_dir.join("default").join("1234567890xyz"));
 
     let absolute = temp_dir("abs-workdir").join("nested");
     request.fd_work_dir = absolute.to_string_lossy().to_string();
@@ -1566,6 +1579,8 @@ fn live_session(script: &std::path::Path, id: &str) -> LiveSession {
         },
         process: acp_client::AcpProcess::start(script).unwrap(),
         chat_id: String::new(),
+        base_commit: String::new(),
+        work_branch: String::new(),
     }
 }
 
@@ -3039,6 +3054,8 @@ async fn follow_up_on_an_exited_live_process_is_reported() {
         },
         process: live_process,
         chat_id: "hub-gone".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
     }];
     // The script exits at once; wait for it to actually go away so the exit
     // check cannot race the spawn.

@@ -1,5 +1,6 @@
 mod acp_client;
 mod session;
+mod workspace;
 
 #[cfg(test)]
 use protocol::{SessionCommand, COMMAND_PERMISSION_DECISION, NODE_PERMISSION_PATH};
@@ -707,6 +708,8 @@ pub async fn run(
                 ),
                 process,
                 chat_id: String::new(),
+                base_commit: String::new(),
+                work_branch: String::new(),
             }),
             Err(error) => tracing::warn!(%error, "resume failed; continuing without it"),
         }
@@ -787,6 +790,8 @@ pub async fn run(
                             detail: outcome.detail.clone(),
                             fd_agent_session_id: outcome.fd_agent_session_id.clone(),
                             fd_work_dir: outcome.fd_work_dir.clone(),
+                            fd_base_commit: outcome.fd_base_commit.clone(),
+                            fd_work_branch: outcome.fd_work_branch.clone(),
                         }],
                     };
                     let result_posted = match post_signed(

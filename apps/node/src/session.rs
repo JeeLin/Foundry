@@ -1,6 +1,6 @@
 use crate::{
-    acp_client, bin_for_entry, lock, post_signed, session_reply, Config, DecisionTable, Registry,
-    NODE_EVENTS_PATH,
+    acp_client, bin_for_entry, lock, post_signed, session_reply, workspace, Config, DecisionTable,
+    Registry, NODE_EVENTS_PATH,
 };
 use acp::SessionSummary;
 use identity::KeyPair;
@@ -111,17 +111,10 @@ pub(crate) fn session_work_dir(
     request: &SessionCommand,
     config: &Config,
 ) -> Result<PathBuf, String> {
-    let dir = if request.fd_work_dir.trim().is_empty() {
-        let short: String = request.session_id.chars().take(12).collect();
-        config.work_dir.join(short)
-    } else {
-        let requested = PathBuf::from(request.fd_work_dir.trim());
-        if requested.is_absolute() {
-            requested
-        } else {
-            config.work_dir.join(requested)
-        }
-    };
+    let dir = workspace::resolve_work_dir(request, config);
+    if !request.fd_git_url.trim().is_empty() {
+        return Ok(dir);
+    }
     if dir.exists() {
         if dir.is_dir() {
             return Ok(dir);
@@ -138,6 +131,8 @@ pub(crate) struct LiveSession {
     pub(crate) process: acp_client::AcpProcess,
     /// Hub chat session id whose turns run on this process, if started from a command.
     pub(crate) chat_id: String,
+    pub(crate) base_commit: String,
+    pub(crate) work_branch: String,
 }
 
 pub(crate) fn live_summaries(sessions: &[LiveSession]) -> Vec<SessionSummary> {
@@ -312,6 +307,8 @@ pub(crate) struct CommandOutcome {
     pub(crate) detail: String,
     pub(crate) fd_agent_session_id: Option<String>,
     pub(crate) fd_work_dir: Option<String>,
+    pub(crate) fd_base_commit: Option<String>,
+    pub(crate) fd_work_branch: Option<String>,
     pub(crate) events: Vec<SessionEventInput>,
 }
 
@@ -377,12 +374,16 @@ pub(crate) async fn execute_session_command(
                 let work_dir = live.summary.cwd.clone();
                 live.chat_id = hub_session_id.clone();
                 live.summary.fd_updated_at = Some(acp_client::now_unix_seconds());
+                let base_commit = live.base_commit.clone();
+                let work_branch = live.work_branch.clone();
                 sessions.push(live);
                 return Ok(CommandOutcome {
                     ok: true,
                     detail: format!("会话 {} 已恢复（复用进程）", agent_session),
                     fd_agent_session_id: Some(agent_session),
                     fd_work_dir: Some(work_dir),
+                    fd_base_commit: (!base_commit.is_empty()).then_some(base_commit),
+                    fd_work_branch: (!work_branch.is_empty()).then_some(work_branch),
                     events,
                 });
             }
@@ -392,13 +393,37 @@ pub(crate) async fn execute_session_command(
                     detail: format!("session command failed: {reason}"),
                     fd_agent_session_id: None,
                     fd_work_dir: None,
+                    fd_base_commit: None,
+                    fd_work_branch: None,
                     events: Vec::new(),
                 });
             }
         }
     }
 
-    let cwd_path = session_work_dir(&request, config)?;
+    let git = workspace::ProcessGitExec;
+    let prepared = workspace::prepare_workspace(&request, config, &git)?;
+    if !prepared.base_commit.is_empty() {
+        let detail = serde_json::json!({
+            "work_dir": prepared.cwd.to_string_lossy(),
+            "base_commit": prepared.base_commit.clone(),
+            "work_branch": prepared.work_branch.clone(),
+        })
+        .to_string();
+        let event = SessionEventInput {
+            kind: "tool".to_string(),
+            body: "工作区已准备".to_string(),
+            tool_name: "fd.workdir".to_string(),
+            tool_detail: detail,
+            fd_chat_session_id: hub_session_id.clone(),
+        };
+        if let Err(error) =
+            report_events(client, &config.hub, &config.name, key, "", &[event]).await
+        {
+            tracing::warn!(%error, "workdir report failed; continuing");
+        }
+    }
+    let cwd_path = prepared.cwd;
     let (bin, args, agent) = agent_bin(client, &config.hub, &request.agent, key).await?;
     let env = session_env(&request, &config.base)?;
     let process = acp_client::AcpProcess::start_with_env(&bin, &args, &env, &cwd_path)?;
@@ -449,10 +474,14 @@ pub(crate) async fn execute_session_command(
         Ok((process, agent_session, cwd, events)) => {
             let summary =
                 session_summary(&agent_session, &request.title, &cwd, config, Some(&agent));
+            let base_commit = prepared.base_commit.clone();
+            let work_branch = prepared.work_branch.clone();
             sessions.push(LiveSession {
                 summary: summary.clone(),
                 process,
                 chat_id: hub_session_id.clone(),
+                base_commit: base_commit.clone(),
+                work_branch: work_branch.clone(),
             });
             let verb = if resuming { "已恢复" } else { "已启动" };
             Ok(CommandOutcome {
@@ -463,6 +492,8 @@ pub(crate) async fn execute_session_command(
                     format!("会话 {} {verb}：{agent_session}", request.title)
                 },
                 fd_work_dir: Some(summary.cwd.clone()),
+                fd_base_commit: (!base_commit.is_empty()).then_some(base_commit),
+                fd_work_branch: (!work_branch.is_empty()).then_some(work_branch),
                 fd_agent_session_id: Some(agent_session),
                 events,
             })
@@ -472,6 +503,8 @@ pub(crate) async fn execute_session_command(
             detail: format!("session command failed: {reason}"),
             fd_agent_session_id: None,
             fd_work_dir: None,
+            fd_base_commit: None,
+            fd_work_branch: None,
             events: Vec::new(),
         }),
     }
@@ -704,6 +737,8 @@ pub(crate) async fn execute_command(
                 detail,
                 fd_agent_session_id: None,
                 fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
                 events: Vec::new(),
             }),
         ),
@@ -719,6 +754,8 @@ pub(crate) async fn execute_command(
             detail: format!("{context}: {error}"),
             fd_agent_session_id: None,
             fd_work_dir: None,
+            fd_base_commit: None,
+            fd_work_branch: None,
             events: Vec::new(),
         },
     }

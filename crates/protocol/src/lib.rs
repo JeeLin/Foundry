@@ -124,11 +124,26 @@ pub struct SessionCommand {
     pub fd_mcp_servers: Vec<McpServerSettings>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fd_agent_session_id: String,
-    /// Working directory on the node. Empty means `<FDNODE_WORK_DIR>/<session short id>`.
+    /// Working directory on the node. Empty means a path derived from the
+    /// project and session ids.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fd_work_dir: String,
     #[serde(default)]
     pub fd_bypass: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_project_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_git_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_base_branch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_git_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_git_kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_project_slug: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fd_work_branch: String,
 }
 
 /// One MCP server passed to the ACP agent through `session/new`. The Hub
@@ -207,6 +222,12 @@ pub struct CommandResult {
     /// Resolved working directory on the node, reported back to the Hub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fd_work_dir: Option<String>,
+    /// Commit the session worktree was branched from, reported on first start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_base_commit: Option<String>,
+    /// Branch created for the session worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_work_branch: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
