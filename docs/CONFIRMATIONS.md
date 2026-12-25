@@ -470,4 +470,8 @@
 - [x] `已定` **步骤上报通道 = ACP 原生 `plan` 通知**：node 收到 agent 的 `session/update` `plan` 后通过 node → Hub 签名通道上报 Hub，Hub 写入 `session_steps` 并更新会话行汇总字段；类型投影遵守「字段名照抄 ACP、枚举不重命名、自加字段 `fd_` 前缀」，不为具体 agent 写适配。支持 `plan` 的 agent 展示步骤清单；不支持的 agent 不显示步骤区（不强制、不伪造）。每次步骤变化在事件流追加一条 `tool` 事件（`tool_name = "fd.step"`，body 为可读阶段摘要），不改变 `user / agent / tool / warn / error` 五种事件标签约定。项目默认流程的阶段名称（如需求/开发/精简/审查/测试/验收）通过提示词约定写入 plan 条目的 `content`，Hub 只按上报投影，不解析 `.mdflow/` 文件。
 
 **H. 后续 TODO（不在 v0.1.9 强行展开）**
+- [x] `已定` **会话中途换模型 / 换 agent 不在 v0.1.9 范围，列为后续 TODO（2026-12-25 用户裁定）**：当前会话创建后 `agent` 固定（活进程复用原进程），模型通过进程环境变量 `FD_MODEL` / `FD_PROVIDER_*` 在 spawn 时下发。后续里程碑再实现：
+  - 中途换模型（非 `在跑` 状态）：优先读取 ACP `session/new` / `session/resume` 返回的 `models` / `configOptions` 并用标准 `session/set_model`（或 `session/set_config_option`）热切换，保留进程与上下文；不支持热切换时以新模型 env 重启进程并 `session/resume` 原 `agent_session_id`。
+  - 同节点中途换 agent：非 `在跑` 时结束旧进程、在同一固定 `work_dir` 起新 agent `session/new`，切回逻辑定为**统一摘要续接**（注入摘要 + 最近几轮上下文，不维护 `agent_session_id` 映射回退），事件流记录切换。
+  - 跨节点换 agent 仍按 §32 F 走「换节点新建会话」。
 - [x] `已定` **TODO 清单**：项目对会话落点环境的提交前硬约束（§32 A）；Git 平台 issue 同步（拉取 issue 为项目来源记录，点击「开始处理」即以该 issue 为初始上下文创建项目会话并开新 worktree）；面向 computer use 的节点能力标签与 S2 模型；无项目会话与非合并会话磁盘目录的手动清理入口。
