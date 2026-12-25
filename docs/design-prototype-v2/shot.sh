@@ -15,7 +15,7 @@ shot() {
 shot chat 01-chat.png
 shot conversation 02-conversation.png
 shot inbox 03-inbox.png
-shot tags 04-tags.png
+shot projects 04-projects.png
 shot environments 05-environments.png
 shot resources 06-resources.png
 shot nodes 07-nodes.png
@@ -25,3 +25,5 @@ shot settings 10-settings.png
 shot login 11-login.png
 shot setup 12-setup.png
 shot workbench 13-workbench.png
+shot project 14-project.png
+shot git-platforms 15-git-platforms.png

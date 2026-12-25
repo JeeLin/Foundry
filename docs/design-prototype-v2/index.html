@@ -26,7 +26,7 @@ kbd{font-family:var(--mono);font-size:10px;color:var(--muted);border:1px solid v
 .ico{width:var(--icon);height:var(--icon);flex:0 0 var(--icon);display:grid;place-items:center;font:600 10px/1 var(--mono);color:var(--muted);border:1px solid var(--border);border-radius:5px;background:var(--surface)}
 .proto-bar{display:flex;align-items:center;gap:10px;height:38px;padding:0 14px;background:var(--bg-sunken);border-bottom:1px dashed var(--border-strong);font-size:12px;color:var(--muted)}
 .proto-bar b{color:var(--text);letter-spacing:.04em}.proto-bar .tag{border:1px solid var(--accent);color:var(--accent-press);border-radius:999px;padding:1px 8px;font-size:11px}
-.proto-bar nav{display:flex;gap:6px;margin-left:auto;flex-wrap:wrap}.proto-bar nav button{border:1px solid var(--border);border-radius:999px;padding:3px 10px;color:var(--muted);background:var(--surface);font-size:11.5px;text-align:center}.proto-bar nav button.on{color:var(--accent-on);background:var(--accent);border-color:var(--accent)}
+.proto-bar nav{display:flex;gap:6px;margin-left:auto;flex-wrap:nowrap;overflow-x:auto;min-width:0;scrollbar-width:none}.proto-bar nav::-webkit-scrollbar{display:none}.proto-bar nav button{flex:0 0 auto;border:1px solid var(--border);border-radius:999px;padding:3px 10px;color:var(--muted);background:var(--surface);font-size:11.5px;text-align:center}.proto-bar nav button.on{color:var(--accent-on);background:var(--accent);border-color:var(--accent)}
 body.auth-mode .app{display:none}
 .auth-screen{display:none;min-height:calc(100vh - 38px);align-items:center;justify-content:center;padding:34px 20px;background:radial-gradient(900px 520px at 50% -160px,var(--accent-soft),transparent 70%),var(--bg)}
 .auth-screen.on{display:flex}
@@ -41,7 +41,7 @@ body.auth-mode .app{display:none}
 .auth-steps{display:flex;gap:8px;margin-bottom:20px}.auth-step{flex:1;border:1px solid var(--border);border-radius:999px;padding:5px 10px;text-align:center;color:var(--faint);font:10.5px var(--mono)}.auth-step.on{border-color:var(--accent);background:var(--accent-soft);color:var(--text)}
 .guide-list{display:flex;flex-direction:column;gap:8px;margin-bottom:16px}.guide-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--border-soft);border-radius:var(--radius-xs);background:var(--raised)}.guide-row .t{color:var(--text);font-size:12px}.guide-row .m{color:var(--faint);font:10.5px var(--mono)}
 .app{display:flex;height:calc(100vh - 38px);min-height:0}
-.rail{width:236px;flex:0 0 236px;display:flex;flex-direction:column;background:var(--bg-sunken);border-right:1px solid var(--border-soft);padding:14px 10px;gap:6px;overflow:hidden}
+.rail{width:232px;flex:0 0 232px;display:flex;flex-direction:column;background:var(--bg-sunken);border-right:1px solid var(--border-soft);padding:14px 10px;gap:6px;overflow:hidden}
 .brand{display:flex;align-items:center;gap:9px;padding:2px 8px 12px;font-weight:600;letter-spacing:.14em;color:var(--text);font-size:13px}.brand .mark{width:22px;height:22px;border-radius:6px;background:var(--accent);display:grid;place-items:center;color:var(--accent-on);font:700 12px var(--mono)}
 .rail-search{display:flex;align-items:center;gap:8px;width:100%;border:1px solid var(--border);background:var(--surface);border-radius:var(--radius-sm);padding:7px 10px;color:var(--muted);font-size:13px}.rail-search kbd{margin-left:auto}
 .rail nav{display:flex;flex-direction:column;gap:2px;margin-top:8px;min-height:0;flex:1;overflow:auto}
@@ -51,7 +51,33 @@ body.auth-mode .app{display:none}
 .nav-subtitle{font:10px var(--mono);color:var(--faint);padding:10px 8px 3px;letter-spacing:.06em}
 .sess-item{padding:6px 9px;border-radius:var(--radius-sm);color:var(--muted);font-size:12px;cursor:pointer;display:flex;align-items:center;gap:6px}.sess-item:hover{background:var(--raised);color:var(--text)}.sess-item.on{background:var(--accent-soft);color:var(--text)}.sess-item .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rail-foot{flex:0 0 auto;margin-top:auto;border-top:1px solid var(--border-soft);padding-top:8px;display:flex;flex-direction:column;gap:2px}
+.nav-subtitle-row{display:flex;align-items:center;gap:4px}
+.nav-subtitle-row .nav-subtitle{flex:1;padding-right:0}
+.subtitle-act{border:1px solid transparent;background:none;color:var(--muted);font-size:11px;border-radius:4px;padding:0 4px}
+.subtitle-act:hover{color:var(--text);border-color:var(--border)}
+.proj-item{position:relative;display:flex;align-items:center;gap:6px;padding:6px 9px;border-radius:var(--radius-sm);color:var(--muted);font-size:12px;cursor:pointer}
+.proj-item:hover{background:var(--raised);color:var(--text)}.proj-item.on{background:var(--accent-soft);color:var(--text)}
+.proj-item .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.proj-item .more{border:1px solid transparent;border-radius:4px;padding:0 4px;color:var(--faint);font:11px var(--mono)}
+.proj-item .more:hover{color:var(--text);border-color:var(--border)}
+.inline-menu{position:absolute;right:4px;top:100%;z-index:30;display:none;flex-direction:column;min-width:96px;background:var(--raised2);border:1px solid var(--border-strong);border-radius:6px;box-shadow:var(--shadow);padding:4px}
+.proj-item.open .inline-menu{display:flex}
+.inline-menu button{padding:5px 8px;border-radius:4px;font-size:11.5px;color:var(--body)}
+.inline-menu button:hover{background:var(--raised);color:var(--text)}
+.rail-details summary{font:10px var(--mono);color:var(--faint);padding:10px 8px 3px;letter-spacing:.06em;cursor:pointer;list-style:none}
+.rail-details summary::-webkit-details-marker{display:none}
+.rail-details summary:before{content:"▸ ";}
+.rail-details[open] summary:before{content:"▾ ";}
+.rail-details .sess-item{padding:6px 9px}
 .main{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.topbar{display:flex;align-items:center;gap:8px;height:42px;flex:0 0 42px;padding:0 14px;background:var(--bg-sunken);border-bottom:1px solid var(--border-soft)}
+.topbar .rail-toggle{display:none;border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;color:var(--body)}
+.topbar nav{display:flex;gap:4px;flex-wrap:nowrap;min-width:0;overflow-x:auto}
+.topbar nav button{border:1px solid transparent;border-radius:6px;padding:4px 9px;font-size:11.5px;color:var(--muted);white-space:nowrap}
+.topbar nav button:hover{background:var(--raised);color:var(--text)}
+.topbar nav button.on{background:var(--accent-soft);color:var(--text);border-color:var(--accent)}
+.topbar .mobile-only{display:none}
+.rail-mask{display:none}
 .view{display:none;flex:1;min-height:0;flex-direction:column;overflow:hidden}.view.on{display:flex}
 .page-head{display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid var(--border-soft)}.page-head h1{font-size:16px;color:var(--text);margin:0}.page-head .sub{font-size:11.5px;color:var(--muted)}
 .btn{border:1px solid var(--border);background:var(--surface);border-radius:var(--radius-xs);padding:6px 12px;font-size:12px;color:var(--body);text-align:center}.btn:hover{border-color:var(--border-strong);color:var(--text)}.btn-primary{background:var(--accent);border-color:var(--accent);color:var(--accent-on)}.btn-sm{padding:4px 9px;font-size:11px}.btn-ghost{border-color:transparent;background:none;color:var(--muted)}
@@ -133,6 +159,35 @@ body.has-dock .dock-off{display:flex}
 .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .card{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);padding:10px 12px;cursor:pointer}.card:hover{border-color:var(--border-strong)}.card .t{color:var(--text);font-size:12.5px}.card .m{font:10.5px var(--mono);color:var(--faint);margin-top:5px}
 .card.warn{border-left:3px solid var(--warning)}.card.fail{border-left:3px solid var(--danger)}.card.done{border-left:3px solid var(--success)}
+.notice-bar{display:flex;align-items:center;gap:8px;border:1px solid var(--warning);background:rgba(245,166,35,.07);border-radius:var(--radius-sm);padding:7px 10px;margin-bottom:12px;font-size:11.5px;color:var(--body)}
+.stat-cards{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.stat-card{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);padding:10px 12px;cursor:pointer;text-align:left}
+.stat-card:hover{border-color:var(--border-strong)}
+.stat-card.on{border-color:var(--accent);background:var(--accent-soft)}
+.stat-card .n{font:600 20px var(--mono);color:var(--text)}
+.stat-card .l{font-size:11px;color:var(--muted);margin-top:2px}
+.proj-status-filter{display:none;margin-bottom:10px}
+.proj-board{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;align-items:start}
+.proj-col{background:var(--surface);border:1px solid var(--border-soft);border-radius:var(--radius-sm);padding:10px;min-width:0}
+.proj-col h3{font-size:11.5px;color:var(--text);margin:0 0 8px;display:flex;align-items:center;gap:6px}
+.proj-col h3 .cnt{font:10px var(--mono);color:var(--faint)}
+.proj-card{border:1px solid var(--border);border-radius:var(--radius-xs);background:var(--raised);padding:8px;margin-bottom:8px;cursor:pointer}
+.proj-card:hover{border-color:var(--border-strong)}
+.proj-card .t{font-size:12px;color:var(--text)}
+.proj-card .m{font:10px/1.5 var(--mono);color:var(--faint);margin-top:4px;white-space:pre-wrap}
+.proj-col.hidden{display:none}
+@media(max-width:900px){
+  .rail{position:fixed;top:0;bottom:0;left:0;z-index:50;transform:translateX(-100%);transition:transform .15s}
+  body.rail-open .rail{transform:none;box-shadow:var(--shadow)}
+  body.rail-open .rail-mask{display:block;position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45)}
+  .topbar .rail-toggle{display:inline-flex}
+  .topbar nav{display:none}
+  .topbar .mobile-only{display:inline-flex}
+  .proj-board{grid-template-columns:1fr}
+  .proj-status-filter{display:block}
+  .stat-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .grid2{grid-template-columns:1fr}
+}
 .seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}.seg button{padding:4px 10px;font-size:11px;color:var(--muted)}.seg button.on{background:var(--accent-soft);color:var(--text)}
 .field label{display:block;font-size:11px;color:var(--muted);margin-bottom:4px}
 .field input,.field select,.field textarea{width:100%;background:var(--bg-sunken);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:6px 8px;font:inherit}
@@ -149,13 +204,15 @@ body.has-dock .dock-off{display:flex}
 </head>
 <body>
 <div class="proto-bar">
-  <b>FOUNDRY · 重新定位原型 v2</b><span class="tag">对话入口 · 标签 · 环境 · 随时接入节点</span>
+  <b>FOUNDRY · 重新定位原型 v2</b><span class="tag">对话入口 · 项目 · 环境 · 随时接入节点</span>
   <span>左侧为会话 + 二级入口；主区域为对话</span>
   <nav aria-label="场景">
     <button data-scene="chat" class="on">对话</button>
     <button data-scene="conversation">会话详情</button>
     <button data-scene="inbox">收件箱</button>
-    <button data-scene="tags">标签</button>
+    <button data-scene="projects">项目列表</button>
+    <button data-scene="project">项目看板</button>
+    <button data-scene="git-platforms">Git 平台</button>
     <button data-scene="environments">环境</button>
     <button data-scene="resources">资源</button>
     <button data-scene="workbench">资源工作台</button>
@@ -197,32 +254,90 @@ body.has-dock .dock-off{display:flex}
 <div class="app">
 <aside class="rail">
   <button class="brand" data-scene="chat"><span class="mark">F</span>FOUNDRY</button>
-  <button class="rail-search" data-scene="chat"><span class="ico">⌕</span><span>搜索会话 / 标签 / 节点</span><kbd>⌘K</kbd></button>
+  <button class="rail-search" data-scene="chat"><span class="ico">⌕</span><span>搜索会话 / 项目 / 节点</span><kbd>⌘K</kbd></button>
   <nav aria-label="主导航">
     <button class="nav-item is-active" data-scene="chat"><span class="ico">＋</span><span class="t">新对话</span></button>
-    <button class="nav-item" data-scene="inbox"><span class="ico">!</span><span class="t">收件箱</span><span class="badge" id="inbox-count">2</span></button>
-    <div class="nav-subtitle">会话</div>
+    <button class="nav-item" data-scene="inbox"><span class="ico">!</span><span class="t">收件箱</span><span class="badge" id="inbox-count">3</span></button>
+    <div class="nav-subtitle-row">
+      <button class="nav-subtitle" data-scene="projects" style="text-align:left">项目</button>
+      <button class="subtitle-act" data-scene="projects" title="新建项目">＋</button>
+    </div>
+    <div id="project-list">
+      <div class="proj-item on" data-project-row="foundry" data-scene="project">
+        <span class="dot dot-run"></span><span class="t">foundry</span><span class="badge" title="在跑">1</span>
+        <button class="more" data-menu-toggle="foundry" aria-label="项目操作">⋯</button>
+        <div class="inline-menu">
+          <button data-scene="project">打开</button>
+          <button data-scene="projects">编辑</button>
+          <button data-archive-project="foundry">归档</button>
+        </div>
+      </div>
+      <div class="proj-item" data-project-row="gpu-lab" data-scene="project">
+        <span class="dot dot-warn"></span><span class="t">gpu-lab</span><span class="badge" title="待处理">2</span>
+        <button class="more" data-menu-toggle="gpu-lab" aria-label="项目操作">⋯</button>
+        <div class="inline-menu">
+          <button data-scene="project">打开</button>
+          <button data-scene="projects">编辑</button>
+          <button data-archive-project="gpu-lab">归档</button>
+        </div>
+      </div>
+      <div class="proj-item" data-project-row="docs-site" data-scene="project">
+        <span class="dot dot-off"></span><span class="t">docs-site</span>
+        <button class="more" data-menu-toggle="docs-site" aria-label="项目操作">⋯</button>
+        <div class="inline-menu">
+          <button data-scene="project">打开</button>
+          <button data-scene="projects">编辑</button>
+          <button data-archive-project="docs-site">归档</button>
+        </div>
+      </div>
+    </div>
+    <div class="nav-subtitle-row">
+      <span class="nav-subtitle">会话</span>
+      <select class="subtitle-act" id="rail-project-filter" onchange="filterProtoSessions(this.value)" aria-label="按项目筛选会话">
+        <option value="">全部项目</option>
+        <option value="__none__">无项目</option>
+        <option value="foundry">foundry</option>
+        <option value="gpu-lab">gpu-lab</option>
+        <option value="docs-site">docs-site</option>
+      </select>
+    </div>
     <div id="session-list"></div>
-    <div class="nav-subtitle">对象</div>
-    <button class="nav-item" data-scene="tags"><span class="ico">#</span><span class="t">标签</span><span class="badge">4</span></button>
-    <button class="nav-item" data-scene="environments"><span class="ico">E</span><span class="t">环境</span><span class="badge">2</span></button>
-    <button class="nav-item" data-scene="nodes"><span class="ico">N</span><span class="t">节点</span><span class="badge">4</span></button>
-    <button class="nav-item" data-scene="providers"><span class="ico">M</span><span class="t">模型提供商</span><span class="badge">3</span></button>
-    <button class="nav-item" data-scene="skills"><span class="ico">S</span><span class="t">技能</span><span class="badge">5</span></button>
-    <button class="nav-item" data-scene="resources"><span class="ico">R</span><span class="t">资源 / MCP</span></button>
+    <details class="rail-details">
+      <summary>资源</summary>
+      <div class="sess-item" data-scene="resources"><span class="dot dot-on"></span><span class="t">staging-mysql</span><span class="hint">work</span></div>
+      <div class="sess-item" data-scene="resources"><span class="dot dot-on"></span><span class="t">devbox shell</span><span class="hint">work</span></div>
+      <div class="sess-item" data-scene="resources"><span class="dot dot-on"></span><span class="t">nas-s3</span><span class="hint">lab</span></div>
+    </details>
   </nav>
   <div class="rail-foot">
     <button class="nav-item" data-scene="settings"><span class="ico">G</span><span class="t">设置</span></button>
   </div>
 </aside>
+<div class="rail-mask" id="rail-mask"></div>
 
 <main class="main">
+  <header class="topbar">
+    <button class="rail-toggle" id="rail-toggle" aria-label="打开导航">☰</button>
+    <nav aria-label="对象">
+      <button data-scene="environments">环境</button>
+      <button data-scene="nodes">节点</button>
+      <button data-scene="resources">资源 / MCP</button>
+      <button data-scene="providers">模型提供商</button>
+      <button data-scene="skills">技能</button>
+      <button data-scene="git-platforms">Git 平台</button>
+    </nav>
+    <span class="sp"></span>
+    <button class="mobile-only btn btn-sm" data-scene="inbox">收件箱</button>
+    <button class="btn btn-ghost btn-sm" data-scene="chat" title="搜索会话 / 项目 / 节点">⌕ 搜索</button>
+    <button class="btn btn-ghost btn-sm" data-scene="settings">设置</button>
+  </header>
+
   <!-- chat landing -->
   <section class="view on" id="view-chat">
     <div class="compose">
       <div class="compose-inner">
         <h1>要做什么？</h1>
-        <p class="lead">选好 Agent、模型、标签就能开始；不选标签就落到默认环境「work」。各项默认记住上次选择。</p>
+        <p class="lead">选好 Agent、模型和项目（可选）就能开始；不选项目就落到默认环境「work」。各项默认记住上次选择。</p>
         <div class="composer">
           <textarea id="prompt">把 Foundry 的 session/prompt 通道做出来，先读 ACP 协议，再改 node 侧，最后跑门禁。</textarea>
           <div class="sel-row">
@@ -245,15 +360,14 @@ body.has-dock .dock-off{display:flex}
                 <button data-val="agent 默认" data-provider="">使用该 agent 的默认</button>
               </div>
             </div>
-            <div class="sel" data-sel="tag">
-              <button><span class="k">标签</span><b id="sel-tag">foundry</b>▾</button>
-              <div class="menu" data-options="tag">
-                <button data-val="" data-envs="default">不选（落默认环境 work）</button>
-                <button data-val="foundry" data-envs="work" class="on"># foundry <span class="hint">work · 默认做法 3 项</span></button>
-                <button data-val="gpu" data-envs="work,lab"># gpu <span class="hint">work / lab · 需 gpu</span></button>
-                <button data-val="company" data-envs="work"># company <span class="hint">work · 产物不出机器</span></button>
-                <button data-val="broken" data-envs=""># 只有 lab 的标签 <span class="hint">lab 没有在线节点</span></button>
-                <div class="note">标签名全局唯一；贴多个取交集</div>
+            <div class="sel" data-sel="project">
+              <button><span class="k">项目</span><b id="sel-project">foundry</b>▾</button>
+              <div class="menu" data-options="project">
+                <button data-val="" data-envs="work" data-repo="" data-base="" data-defaults="none">无项目 <span class="hint">落默认环境 work</span></button>
+                <button data-val="foundry" data-envs="work" data-repo="acme/foundry" data-base="main" data-defaults="opencode · Anthropic · 技能 3 项" class="on">foundry <span class="hint">work · acme/foundry · main · pr_manual</span></button>
+                <button data-val="gpu-lab" data-envs="work,lab" data-repo="acme/gpu-kernels" data-base="main" data-defaults="goose · Ollama · 技能 1 项">gpu-lab <span class="hint">work / lab · acme/gpu-kernels · local_merge</span></button>
+                <button data-val="docs-site" data-envs="work" data-repo="" data-base="" data-defaults="opencode · agent 默认">docs-site <span class="hint">work · 未绑定 Git 仓库</span></button>
+                <div class="note">项目可留空；选中后按项目环境过滤节点，并预填默认做法</div>
               </div>
             </div>
             <div class="sel" data-sel="node">
@@ -285,13 +399,29 @@ body.has-dock .dock-off{display:flex}
       <div class="conv-main">
         <div class="conv-head">
           <span class="title">修复 staging 慢查询</span>
-          <span class="meta">#12 · work · opencode · Anthropic claude-sonnet-4.5 · devbox · 标签 #foundry</span>
+          <span class="meta">#12 · opencode · Anthropic claude-sonnet-4.5</span>
+          <span class="chip accent">项目 foundry</span>
+          <span class="chip" title="base_commit 9f2c1ab · /var/lib/foundry/worktrees/foundry/12">分支 fd/session-12</span>
+          <span class="chip">节点 devbox</span>
           <span class="sp"></span>
           <span class="chip" id="perm-chip">权限：需要批准</span>
           <button class="switch" id="bypass" title="打开后 Hub 自动回复允许并记审计"><span class="knob"></span>bypass</button>
         </div>
+        <div class="conv-head" style="padding-top:6px;padding-bottom:6px">
+          <button class="btn btn-sm" data-scene="projects">同步主分支</button>
+          <button class="btn btn-sm" data-scene="projects">合入（pr_manual）</button>
+          <button class="btn btn-sm" data-scene="projects">标记完成</button>
+          <span class="sp"></span>
+          <button class="btn btn-ghost btn-sm" data-scene="chat">换项目 / 换节点 → 新建会话</button>
+        </div>
+        <div class="notice-bar" style="margin:10px 16px 0">
+          <span class="dot dot-warn"></span>
+          <span>已合并，但本地仍有 2 个未提交文件，工作目录未自动清理。</span>
+          <span class="sp"></span>
+          <button class="btn btn-sm" data-scene="projects">清理工作目录（丢弃本地改动）</button>
+        </div>
         <div class="steps" id="steps">
-          <div class="steps-head" id="steps-toggle"><span class="dot dot-run"></span><b>步骤清单</b><span class="mono" style="color:var(--muted)">2 / 4 步</span><span class="sp"></span><span class="hint">agent 自行维护 · 点开</span></div>
+          <div class="steps-head" id="steps-toggle"><span class="dot dot-run"></span><b>步骤清单</b><span class="mono" style="color:var(--muted)">2 / 4 步</span><span class="sp"></span><span class="hint">ACP plan 上报 · Hub DB</span></div>
           <div class="steps-list">
             <div class="step"><span class="st done">完成</span><span class="t">读取 orders 表的索引与慢日志</span><span class="tm">14:02:11 – 14:02:40</span></div>
             <div class="step"><span class="st done">完成</span><span class="t">确认缺索引的查询</span><span class="tm">14:02:41 – 14:03:05</span></div>
@@ -300,7 +430,7 @@ body.has-dock .dock-off{display:flex}
           </div>
         </div>
         <div class="events" id="events">
-          <div class="ev user"><span class="who">user</span><div class="body">orders 表查询最近很慢，帮我看一下并给出修复。<div class="sub">标签 #foundry · 提供商 Anthropic · 环境 work</div></div></div>
+          <div class="ev user"><span class="who">user</span><div class="body">orders 表查询最近很慢，帮我看一下并给出修复。<div class="sub">项目 foundry · 提供商 Anthropic · 环境 work</div></div></div>
           <div class="ev tool"><span class="who">tool</span><div class="body"><div class="toolcard"><div class="th">sql.query · staging-mysql · 已授权 <span style="float:right">展开 87 行 ▾</span></div><div class="tb">SELECT query, calls, total_time/1000 AS sec FROM pg_stat_statements ORDER BY sec DESC LIMIT 5;</div></div></div></div>
           <div class="ev agent"><span class="who">agent</span><div class="body">orders 表缺 (user_id, created_at) 复合索引，三个高频查询在做全表扫描。
 <p>已写好迁移脚本，需要写入 staging-mysql。</p>
@@ -322,7 +452,7 @@ body.has-dock .dock-off{display:flex}
           <textarea placeholder="继续输入… Enter 发送 · Shift+Enter 换行"></textarea>
           <div class="sel-row" style="margin-top:8px">
             <span class="chip">@ 引用资源</span><span class="chip">/ 命令</span><span class="sp"></span>
-            <span class="hint">换标签或换节点 → 新会话，带上旧记录</span>
+            <span class="hint">换项目或换节点 → 新建会话，带上旧记录</span>
           </div>
         </div>
       </div>
@@ -352,48 +482,121 @@ ok 148 passed</div>
 
   <!-- inbox -->
   <section class="view" id="view-inbox">
-    <div class="page-head"><h1>收件箱</h1><span class="sub">只有需要你处理的会话会出现在这里</span><span class="sp"></span><button class="btn btn-sm">全部标为已读</button></div>
+    <div class="page-head"><h1>收件箱</h1><span class="sub">只有需要你处理的会话会出现在这里</span><span class="sp"></span><select class="btn btn-sm" aria-label="按项目筛选" onchange="filterInboxCards(this.value)"><option value="">全部项目</option><option value="foundry">foundry</option><option value="gpu-lab">gpu-lab</option><option value="docs-site">docs-site</option></select><button class="btn btn-sm">全部标为已读</button></div>
     <div class="pad">
       <div class="panel"><div class="panel-head"><h2>等你决定</h2><span class="sp"></span><span class="chip warn">2</span></div>
         <div class="grid2" style="margin-top:10px">
-          <div class="card warn" data-scene="conversation"><div class="t">修复 staging 慢查询</div><div class="m">权限请求 · 写 staging-mysql · 14:03:20 · #foundry</div></div>
-          <div class="card warn"><div class="t">整理 Foundry 仓库</div><div class="m">plan 模式：4 步计划等你确认 · 13:41 · #foundry</div></div>
+          <div class="card warn" data-scene="conversation" data-project="foundry"><div class="t">修复 staging 慢查询</div><div class="m">权限请求 · 写 staging-mysql · 14:03:20 · foundry</div></div>
+          <div class="card warn" data-project="gpu-lab"><div class="t">整理 GPU 内核仓库</div><div class="m">plan 模式：4 步计划等你确认 · 13:41 · gpu-lab</div></div>
+        </div>
+      </div>
+      <div class="panel"><div class="panel-head"><h2>待验收</h2><span class="sp"></span><span class="chip">1</span></div>
+        <div class="grid2" style="margin-top:10px">
+          <div class="card" data-project="foundry"><div class="t">给 README 加接入示例</div><div class="m">turn 已结束 · 步骤 3 / 3 · 11:30 · foundry</div></div>
         </div>
       </div>
       <div class="panel"><div class="panel-head"><h2>失败</h2><span class="sp"></span><span class="chip bad">1</span></div>
         <div class="grid2" style="margin-top:10px">
-          <div class="card fail"><div class="t">升级依赖并跑全量门禁</div><div class="m">devbox 缺少 go 工具链 · 已停在 2 / 3 步 · 13:20 · #foundry</div></div>
-        </div>
-      </div>
-      <div class="panel"><div class="panel-head"><h2>已完成</h2><span class="sp"></span><span class="chip">今天 3</span></div>
-        <div class="grid2" style="margin-top:10px">
-          <div class="card done"><div class="t">这个 lockfile 的冲突怎么解</div><div class="m">问答 · 12:04 · #foundry</div></div>
-          <div class="card done"><div class="t">给 README 加接入示例</div><div class="m">diff 1 个文件 · 11:30 · 无标签</div></div>
+          <div class="card fail" data-project="gpu-lab"><div class="t">升级依赖并跑全量门禁</div><div class="m">devbox 缺少 go 工具链 · 已停在 2 / 3 步 · 13:20 · gpu-lab</div></div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- tags -->
-  <section class="view" id="view-tags">
-    <div class="page-head"><h1>标签</h1><span class="sub">全局唯一；写一组环境与节点条件；不贴标签也能开始</span><span class="sp"></span><button class="btn btn-sm">＋ 新建标签</button></div>
+  <!-- projects -->
+  <section class="view" id="view-projects">
+    <div class="page-head"><h1>项目</h1><span class="sub">组织会话、绑定多环境与 Git 仓库；项目只归档不删除</span><span class="sp"></span><label class="hint"><input type="checkbox" id="show-archived"> 显示已归档</label><button class="btn btn-sm">＋ 新建项目</button></div>
     <div class="pad">
-      <div class="panel"><div class="panel-head"><h2>全部标签</h2></div>
-        <div id="tag-rows">
-          <div class="tag-row"><span class="tag-name"># foundry</span><span class="chip accent">work</span><span class="chip">默认 opencode</span><span class="chip">技能 3</span><span class="sp"></span><span class="hint">3 个节点可接</span></div>
-          <div class="tag-row"><span class="tag-name"># gpu</span><span class="chip accent">work</span><span class="chip accent">lab</span><span class="chip">条件：gpu</span><span class="sp"></span><span class="hint">1 个节点可接</span></div>
-          <div class="tag-row"><span class="tag-name"># company</span><span class="chip accent">work</span><span class="chip">产物不出机器</span><span class="sp"></span><span class="hint">2 个节点可接</span></div>
-          <div class="tag-row"><span class="tag-name"># docs</span><span class="chip accent">lab</span><span class="sp"></span><span class="hint">0 个节点在线</span></div>
-        </div>
+      <div class="panel"><div class="panel-head"><h2>全部项目</h2></div>
+        <table class="tbl" style="margin-top:10px"><thead><tr><th>项目</th><th>环境</th><th>Git 仓库 / 基线</th><th>合入</th><th>会话</th><th></th></tr></thead><tbody>
+          <tr><td><b>foundry</b></td><td><span class="chip accent">work</span></td><td class="mono">acme/foundry · main</td><td>pr_manual</td><td><span class="chip">在跑 1</span> <span class="chip">待处理 1</span></td><td class="act"><button class="btn btn-sm btn-primary" data-scene="project">看板</button> <button class="btn btn-sm">编辑</button> <button class="btn btn-sm">归档</button></td></tr>
+          <tr><td><b>gpu-lab</b></td><td><span class="chip accent">work</span> <span class="chip accent">lab</span></td><td class="mono">acme/gpu-kernels · main</td><td>local_merge</td><td><span class="chip">待处理 2</span></td><td class="act"><button class="btn btn-sm btn-primary" data-scene="project">看板</button> <button class="btn btn-sm">编辑</button> <button class="btn btn-sm">归档</button></td></tr>
+          <tr><td><b>docs-site</b></td><td><span class="chip accent">work</span></td><td class="hint">未绑定 Git 仓库</td><td class="hint">不可合入</td><td><span class="chip">今日 2</span></td><td class="act"><button class="btn btn-sm btn-primary" data-scene="project">看板</button> <button class="btn btn-sm">编辑</button> <button class="btn btn-sm">归档</button></td></tr>
+          <tr class="archived-row" hidden><td><b>old-demo</b></td><td><span class="chip accent">lab</span></td><td class="mono">acme/old-demo · main</td><td>pr_manual</td><td class="hint">已归档</td><td class="act"><button class="btn btn-sm">恢复</button></td></tr>
+        </tbody></table>
       </div>
-      <div class="panel"><div class="panel-head"><h2>新建标签</h2></div>
+      <div class="panel"><div class="panel-head"><h2>新建 / 编辑项目</h2></div>
         <div class="grid2" style="margin-top:10px">
           <div class="field"><label>名称（全局唯一）</label><input value="infra"></div>
-          <div class="field"><label>可选环境（多选）</label><div class="chips" style="display:flex;gap:6px"><span class="chip accent">work</span><span class="chip">lab</span></div></div>
-          <div class="field"><label>节点条件（可选）</label><input placeholder="例如：gpu"></div>
-          <div class="field"><label>默认做法（可选）</label><input value="opencode · Anthropic · 技能：rust-review"></div>
+          <div class="field"><label>环境（多选，至少 1 个）</label><div style="display:flex;gap:6px"><span class="chip accent">work</span><span class="chip">lab</span></div></div>
+          <div class="field"><label>Git 平台 / 仓库</label><select><option>GitHub · acme/infra</option><option>未绑定 Git 仓库</option></select></div>
+          <div class="field"><label>基线分支</label><input value="main"></div>
+          <div class="field"><label>合入方式</label><select><option>pr_manual</option><option>pr_auto</option><option>local_merge</option></select></div>
+          <div class="field"><label>默认做法</label><input value="opencode · Anthropic · 技能：rust-review"></div>
         </div>
-        <div class="hint" style="margin-top:8px">默认做法只是建议，会话开始时可以改；不会强制。</div>
+        <div class="hint" style="margin-top:8px">默认做法只是建议，会话开始时可以改；归档前会提示在跑会话数。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- project board -->
+  <section class="view" id="view-project">
+    <div class="page-head">
+      <button class="btn btn-ghost btn-sm" data-scene="projects">← 全部项目</button>
+      <h1>foundry</h1>
+      <span class="chip accent">work</span>
+      <span class="chip mono">acme/foundry · main</span>
+      <span class="chip">合入 pr_manual</span>
+      <span class="sp"></span>
+      <button class="btn btn-sm">编辑</button>
+      <button class="btn btn-sm">归档</button>
+    </div>
+    <div class="pad">
+      <div class="stat-cards">
+        <button class="stat-card" data-board-filter="在跑"><div class="n">1</div><div class="l">在跑</div></button>
+        <button class="stat-card" data-board-filter="等你决定"><div class="n">1</div><div class="l">等你决定</div></button>
+        <button class="stat-card" data-board-filter="待验收"><div class="n">1</div><div class="l">待验收</div></button>
+        <button class="stat-card" data-board-filter="已完成"><div class="n">1</div><div class="l">已完成</div></button>
+        <button class="stat-card" data-board-filter="失败"><div class="n">1</div><div class="l">失败</div></button>
+      </div>
+      <div class="notice-bar"><span class="dot dot-warn"></span><span>会话失败：devbox 缺少 go 工具链（已停在 2 / 3 步）</span></div>
+      <select class="field proj-status-filter" id="project-status-select" aria-label="按状态筛选" onchange="setBoardFilter(this.value)">
+        <option value="">全部状态</option>
+        <option value="在跑">在跑</option>
+        <option value="等你决定">等你决定</option>
+        <option value="待验收">待验收</option>
+        <option value="已完成">已完成</option>
+        <option value="失败">失败</option>
+      </select>
+      <div class="proj-board" id="project-board">
+        <div class="proj-col" data-board-col="在跑"><h3><span class="dot dot-run"></span>在跑<span class="cnt">1</span></h3>
+          <div class="proj-card" data-scene="conversation"><div class="t">修复 staging 慢查询</div><div class="m">devbox · fd/session-12<br>2 / 4 步</div></div>
+        </div>
+        <div class="proj-col" data-board-col="等你决定"><h3><span class="dot dot-warn"></span>等你决定<span class="cnt">1</span></h3>
+          <div class="proj-card" data-scene="conversation"><div class="t">整理 Foundry 仓库</div><div class="m">devbox · fd/session-9<br>4 步计划等你确认</div></div>
+        </div>
+        <div class="proj-col" data-board-col="待验收"><h3><span class="dot"></span>待验收<span class="cnt">1</span></h3>
+          <div class="proj-card" data-scene="conversation"><div class="t">给 README 加接入示例</div><div class="m">build-runner · fd/session-11<br>3 / 3 步</div></div>
+        </div>
+        <div class="proj-col" data-board-col="已完成"><h3><span class="dot dot-on"></span>已完成<span class="cnt">1</span></h3>
+          <div class="proj-card" data-scene="conversation"><div class="t">这个 lockfile 的冲突怎么解</div><div class="m">devbox · 已合入</div></div>
+        </div>
+        <div class="proj-col" data-board-col="失败"><h3><span class="dot dot-err"></span>失败<span class="cnt">1</span></h3>
+          <div class="proj-card" data-scene="conversation"><div class="t">升级依赖并跑全量门禁</div><div class="m">devbox · fd/session-8<br>已停在 2 / 3 步</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- git platforms -->
+  <section class="view" id="view-git-platforms">
+    <div class="page-head"><h1>Git 平台</h1><span class="sub">GitHub / GitLab 实例与 Token；Token 加密存储，只回显掩码</span><span class="sp"></span><button class="btn btn-sm">＋ 新建 Git 平台</button></div>
+    <div class="pad">
+      <div class="panel"><div class="panel-head"><h2>全部平台</h2></div>
+        <table class="tbl" style="margin-top:10px"><thead><tr><th>名称</th><th>类型</th><th>Base URL</th><th>克隆协议</th><th>Token</th><th></th></tr></thead><tbody>
+          <tr><td>GitHub</td><td>github</td><td class="mono">https://api.github.com</td><td>https</td><td class="mono">ghp_…a91f</td><td class="act"><button class="btn btn-sm">编辑</button> <button class="btn btn-sm">删除</button></td></tr>
+          <tr><td>自建 GitLab</td><td>gitlab</td><td class="mono">https://gitlab.example.com</td><td>ssh</td><td class="mono">glpat-…7c20</td><td class="act"><button class="btn btn-sm">编辑</button> <button class="btn btn-sm">删除</button></td></tr>
+        </tbody></table>
+      </div>
+      <div class="panel"><div class="panel-head"><h2>新建 Git 平台</h2></div>
+        <div class="grid2" style="margin-top:10px">
+          <div class="field"><label>名称</label><input value="公司 GitLab"></div>
+          <div class="field"><label>类型</label><select><option>github</option><option>gitlab</option></select></div>
+          <div class="field"><label>Base URL</label><input value="https://gitlab.example.com"></div>
+          <div class="field"><label>克隆协议</label><select><option>https</option><option>ssh</option></select></div>
+          <div class="field"><label>Token（加密保存，不回显）</label><input type="password" placeholder="glpat-..."></div>
+        </div>
+        <div class="hint" style="margin-top:8px">平台用于建 PR/MR 与查询合并状态；Token 不进节点环境变量，不写 .git/config。</div>
       </div>
     </div>
   </section>
@@ -566,9 +769,9 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
     <div class="page-head"><h1>技能</h1><span class="sub">全局；会话开始时下发并注入 agent</span><span class="sp"></span><button class="btn btn-sm">＋ 新建技能</button></div>
     <div class="pad">
       <div class="panel"><table class="tbl"><thead><tr><th>技能</th><th>作用</th><th>使用</th></tr></thead><tbody>
-        <tr><td>rust-review</td><td>按仓库约定审 Rust 改动</td><td class="mono">#foundry 默认 · 最近 8 次</td></tr>
-        <tr><td>acp-debug</td><td>排查 ACP 握手与消息</td><td class="mono">#foundry 默认</td></tr>
-        <tr><td>release-notes</td><td>从提交生成发布说明</td><td class="mono">#foundry 默认</td></tr>
+        <tr><td>rust-review</td><td>按仓库约定审 Rust 改动</td><td class="mono">foundry 默认 · 最近 8 次</td></tr>
+        <tr><td>acp-debug</td><td>排查 ACP 握手与消息</td><td class="mono">foundry 默认</td></tr>
+        <tr><td>release-notes</td><td>从提交生成发布说明</td><td class="mono">foundry 默认</td></tr>
         <tr><td>sql-review</td><td>只读 SQL 评审</td><td class="mono">手动</td></tr>
       </tbody></table></div>
     </div>
@@ -578,13 +781,13 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
   <section class="view" id="view-settings">
     <div class="page-head"><h1>设置</h1></div>
     <div class="pad">
-      <div class="panel"><h2>默认环境</h2><p class="desc">不贴标签的新会话落在这里。只有一个环境时无需设置。</p><div class="field"><select><option>work</option><option>lab</option></select></div></div>
+      <div class="panel"><h2>默认环境</h2><p class="desc">没有项目的新会话落在这里。只有一个环境时无需设置。</p><div class="field"><select><option>work</option><option>lab</option></select></div></div>
       <div class="panel"><h2>用户偏好</h2><p class="desc">短句、可读、可编辑；会话开始时带上相关条目。</p>
         <div class="tag-row"><span class="chip accent">bun</span><span class="t" style="font-size:12px">前端命令用 bun，不用 npm run</span><span class="sp"></span><button class="btn btn-sm">编辑</button></div>
         <div class="tag-row"><span class="chip accent">提交</span><span class="t" style="font-size:12px">提交信息英文 ASCII；Co-Authored-By 保留</span><span class="sp"></span><button class="btn btn-sm">编辑</button></div>
         <div class="tag-row"><span class="chip accent">门禁</span><span class="t" style="font-size:12px">Rust 门禁走 mise exec --；不要裸跑 cargo</span><span class="sp"></span><button class="btn btn-sm">编辑</button></div>
       </div>
-      <div class="panel"><h2>会话默认</h2><p class="desc">默认权限是「需要批准」，并记住上次的 Agent / 模型 / 标签 / 节点。</p></div>
+      <div class="panel"><h2>会话默认</h2><p class="desc">默认权限是「需要批准」，并记住上次的 Agent / 模型 / 项目 / 节点。</p></div>
       <div class="panel"><h2>登录与节点</h2>
         <table class="tbl"><thead><tr><th>入口</th><th>方式</th></tr></thead><tbody>
           <tr><td>Web（本页）</td><td>管理密码 + cookie</td></tr>
@@ -603,22 +806,45 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
   var toastTimer=null;
   function toast(m){var el=$('toast');el.textContent=m;el.classList.add('on');clearTimeout(toastTimer);toastTimer=setTimeout(function(){el.classList.remove('on')},2200);}
 
-  var views={chat:'view-chat',conversation:'view-conversation',inbox:'view-inbox',tags:'view-tags',environments:'view-environments',resources:'view-resources',workbench:'view-workbench',nodes:'view-nodes',providers:'view-providers',skills:'view-skills',settings:'view-settings'};
+  var views={chat:'view-chat',conversation:'view-conversation',inbox:'view-inbox',projects:'view-projects',project:'view-project','git-platforms':'view-git-platforms',environments:'view-environments',resources:'view-resources',workbench:'view-workbench',nodes:'view-nodes',providers:'view-providers',skills:'view-skills',settings:'view-settings'};
   var authViews={login:'auth-login',setup:'auth-setup'};
   function show(name){
     var target=views[name]||authViews[name];if(!target)return;
     var isAuth=!!authViews[name];
     document.body.classList.toggle('auth-mode',isAuth);
+    document.body.classList.remove('rail-open');
     Object.keys(views).forEach(function(k){$(views[k]).classList.toggle('on',views[k]===target);});
     Object.keys(authViews).forEach(function(k){$(authViews[k]).classList.toggle('on',authViews[k]===target);});
     document.querySelectorAll('.proto-bar nav [data-scene]').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-scene')===name);});
-    document.querySelectorAll('.rail .nav-item').forEach(function(a){a.classList.toggle('is-active',a.getAttribute('data-scene')===name);});
+    document.querySelectorAll('.topbar nav [data-scene]').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-scene')===name);});
+    document.querySelectorAll('.rail [data-scene]').forEach(function(a){a.classList.toggle('is-active',a.getAttribute('data-scene')===name);});
     if(name==='conversation'){document.body.classList.add('has-dock');}else{document.body.classList.remove('has-dock');}
     try{history.replaceState(null,'','#/'+name);}catch(e){}
   }
+  window.show=show;
   document.addEventListener('click',function(ev){
     var wb=ev.target.closest('[data-wb]');
     if(wb){openWorkbench(wb.getAttribute('data-wb'));return;}
+    var menuToggle=ev.target.closest('[data-menu-toggle]');
+    if(menuToggle){
+      ev.stopPropagation();
+      var item=menuToggle.closest('.proj-item');
+      var wasOpen=item.classList.contains('open');
+      document.querySelectorAll('.proj-item.open').forEach(function(x){x.classList.remove('open');});
+      if(!wasOpen)item.classList.add('open');
+      return;
+    }
+    var archiveBtn=ev.target.closest('[data-archive-project]');
+    if(archiveBtn){
+      var row=archiveBtn.closest('.proj-item');
+      if(row)row.style.display='none';
+      toast('已归档项目：'+(row?row.getAttribute('data-project-row'):'')+'（只归档不删除）');
+      return;
+    }
+    var statCard=ev.target.closest('[data-board-filter]');
+    if(statCard){setBoardFilter(statCard.getAttribute('data-board-filter'));return;}
+    var boardCard=ev.target.closest('.proj-card');
+    if(boardCard){show('conversation');return;}
     var tab=ev.target.closest('.tabs .tab');
     if(tab){
       var list=tab.parentNode;
@@ -629,6 +855,9 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
     }
     var b=ev.target.closest('[data-scene]');
     if(b){show(b.getAttribute('data-scene'));return;}
+  });
+  document.addEventListener('click',function(ev){
+    if(!ev.target.closest('.proj-item'))document.querySelectorAll('.proj-item.open').forEach(function(x){x.classList.remove('open');});
   });
 
   /* resource workbench: opened from the resources list, no conversation involved */
@@ -650,27 +879,29 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
   if(wbRun){wbRun.addEventListener('click',function(){toast('执行层 mock：只读查询已返回 3 行');});}
 
   /* selectors on the landing composer */
-  var state={agent:'opencode',model:'claude · sonnet-4.5',provider:'Anthropic',tag:'foundry',tagEnvs:'work',node:'自动'};
+  var state={agent:'opencode',model:'claude · sonnet-4.5',provider:'Anthropic',project:'foundry',projectEnvs:'work',projectRepo:'acme/foundry',projectBase:'main',projectDefaults:'opencode · Anthropic · 技能 3 项',node:'自动'};
   var nodeEnvs={'自动':null,'devbox':'work','build-runner':'work','mac-mini':'lab'};
   function renderPreview(){
-    var envs = state.tag==='' ? ['work'] : state.tagEnvs.split(',');
+    var envs = state.project==='' ? ['work'] : state.projectEnvs.split(',');
     var envTxt = envs.join(' / ');
     var candidates = envs.map(function(e){return e==='work'?'devbox, build-runner':e==='lab'?'mac-mini':'—';}).join(' · ');
     var nodeTxt = state.node==='自动'?'自动（'+candidates+'）':state.node+'（'+nodeEnvs[state.node]+'）';
     var bad = state.node!=='自动' && envs.indexOf(nodeEnvs[state.node])<0;
-    if(state.tag==='broken'){bad=true;}
-    var html='<span>将落到</span><b style="color:var(--text)">'+(state.tag==='broken'?'—':envTxt)+'</b>'+
-      '<span>·</span><span>节点</span><b style="color:var(--text)">'+(state.tag==='broken'?'无':nodeTxt)+'</b>'+
+    var html='<span>将落到</span><b style="color:var(--text)">'+envTxt+'</b>'+
+      '<span>·</span><span>节点</span><b style="color:var(--text)">'+nodeTxt+'</b>'+
+      '<span>·</span><span>项目</span><b style="color:var(--text)">'+(state.project||'无项目')+'</b>'+
+      (state.projectRepo?'<span>·</span><span>仓库</span><b style="color:var(--text)">'+state.projectRepo+'</b>':'')+
+      (state.projectBase?'<span>·</span><span>基线</span><b style="color:var(--text)">'+state.projectBase+'</b>':'')+
+      (state.project?'<span>·</span><span>分支前缀</span><b style="color:var(--text)">fd/session-</b>':'')+
       '<span>·</span><span>agent</span><b style="color:var(--text)">'+state.agent+'</b>'+
       '<span>·</span><span>模型</span><b style="color:var(--text)">'+state.model+(state.provider?'（'+state.provider+'）':'')+'</b>';
-    if(state.tag==='foundry'){html+='<span>·</span><span>默认做法：技能 3 项（可改）</span>';}
-    if(bad){html+='<span class="bad">无法提交：标签或节点与环境不匹配</span>';}
+    if(state.projectDefaults&&state.projectDefaults!=='none'){html+='<span>·</span><span>默认做法：'+state.projectDefaults+'（可改）</span>';}
+    if(bad){html+='<span class="bad">无法提交：所选节点不在项目环境内</span>';}
     $('preview').innerHTML=html;
-    $('compose-err').textContent = state.tag==='broken'?'# 只有 lab 的标签：lab 当前没有在线节点，提交会被拒绝。':
-      (bad?'手动指定的节点不在会话环境内，提交会被拒绝。':'');
+    $('compose-err').textContent = bad?'手动指定的节点不在会话或项目环境内，提交会被拒绝。':'';
     $('sel-agent').textContent=state.agent;
     $('sel-model').textContent=state.model;
-    $('sel-tag').textContent=state.tag===''?'未选':state.tag;
+    $('sel-project').textContent=state.project===''?'无项目':state.project;
     $('sel-node').textContent=state.node;
   }
   document.querySelectorAll('.sel>button').forEach(function(btn){
@@ -691,7 +922,13 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
       opt.classList.add('on');
       if(kind==='agent')state.agent=opt.getAttribute('data-val');
       if(kind==='model'){state.model=opt.getAttribute('data-val');state.provider=opt.getAttribute('data-provider')||'';}
-      if(kind==='tag'){state.tag=opt.getAttribute('data-val');state.tagEnvs=opt.getAttribute('data-envs')||'';}
+      if(kind==='project'){
+        state.project=opt.getAttribute('data-val');
+        state.projectEnvs=opt.getAttribute('data-envs')||'';
+        state.projectRepo=opt.getAttribute('data-repo')||'';
+        state.projectBase=opt.getAttribute('data-base')||'';
+        state.projectDefaults=opt.getAttribute('data-defaults')||'none';
+      }
       if(kind==='node')state.node=opt.getAttribute('data-val');
       menu.parentNode.classList.remove('open');
       renderPreview();
@@ -699,29 +936,70 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
   });
   renderPreview();
 
-  var sessionTitles=['修复 staging 慢查询','整理 Foundry 仓库','升级依赖并跑全量门禁','这个 lockfile 的冲突怎么解','给 README 加接入示例'];
-  var sessionStates=[['dot-run','在跑'],['dot-warn','等你决定'],['dot-err','失败'],['dot-on','完成'],['dot-on','完成']];
+  var sessions=[
+    {title:'修复 staging 慢查询',project:'foundry',dot:'dot-run'},
+    {title:'整理 Foundry 仓库',project:'foundry',dot:'dot-warn'},
+    {title:'升级依赖并跑全量门禁',project:'gpu-lab',dot:'dot-err'},
+    {title:'这个 lockfile 的冲突怎么解',project:'',dot:'dot-on'},
+    {title:'给 README 加接入示例',project:'docs-site',dot:'dot-on'}
+  ];
   function renderSessions(){
     var list=$('session-list');list.innerHTML='';
-    sessionTitles.forEach(function(title,i){
-      var d=document.createElement('div');d.className='sess-item'+(i===0?' on':'');
-      d.innerHTML='<span class="dot '+sessionStates[i][0]+'"></span><span class="t"></span>';
-      d.querySelector('.t').textContent=title;
-      d.addEventListener('click',function(){show(i===0?'conversation':'conversation');});
+    sessions.forEach(function(s,i){
+      var d=document.createElement('div');
+      d.className='sess-item'+(i===0?' on':'');
+      d.setAttribute('data-project',s.project||'__none__');
+      d.innerHTML='<span class="dot '+s.dot+'"></span><span class="t"></span>';
+      d.querySelector('.t').textContent=s.title;
+      if(s.project){
+        var hint=document.createElement('span');hint.className='hint';hint.textContent=s.project;d.appendChild(hint);
+      }
+      d.addEventListener('click',function(){show('conversation');});
       list.appendChild(d);
     });
+    if(window.filterProtoSessions)filterProtoSessions($('rail-project-filter').value);
   }
   renderSessions();
+  window.filterProtoSessions=function(value){
+    document.querySelectorAll('#session-list .sess-item').forEach(function(el){
+      var project=el.getAttribute('data-project');
+      var showAll=!value;
+      var match=value==='__none__'?project==='__none__':project===value;
+      el.style.display=(showAll||match)?'':'none';
+    });
+  };
+  window.setBoardFilter=function(filter){
+    document.querySelectorAll('#project-board .proj-col').forEach(function(col){
+      col.classList.toggle('hidden',!!filter&&col.getAttribute('data-board-col')!==filter);
+    });
+    document.querySelectorAll('.stat-card').forEach(function(c){
+      c.classList.toggle('on',!!filter&&c.getAttribute('data-board-filter')===filter);
+    });
+    var sel=$('project-status-select');
+    if(sel)sel.value=filter||'';
+  };
+  window.filterInboxCards=function(value){
+    document.querySelectorAll('#view-inbox .card').forEach(function(card){
+      card.style.display=(!value||card.getAttribute('data-project')===value)?'':'none';
+    });
+  };
+  var showArchived=$('show-archived');
+  if(showArchived){showArchived.addEventListener('change',function(){
+    document.querySelectorAll('.archived-row').forEach(function(row){row.hidden=!showArchived.checked;});
+  });}
+  var railToggle=$('rail-toggle');
+  if(railToggle){railToggle.addEventListener('click',function(){document.body.classList.toggle('rail-open');});}
+  var railMask=$('rail-mask');
+  if(railMask){railMask.addEventListener('click',function(){document.body.classList.remove('rail-open');});}
 
   $('send').addEventListener('click',function(){
     var text=$('prompt').value.trim();
     if(!text){toast('先写要做的事');return;}
     if($('compose-err').textContent){toast($('compose-err').textContent);return;}
-    sessionTitles.unshift(text.length>24?text.slice(0,24)+'…':text);
-    sessionStates.unshift(['dot-run','在跑']);
+    sessions.unshift({title:text.length>24?text.slice(0,24)+'…':text,project:state.project,dot:'dot-run'});
     renderSessions();
-    $('inbox-count').textContent='2';
-    toast('已创建会话 · 落到 '+(state.tag===''?'work':state.tagEnvs.split(',')[0])+' · '+state.agent+' · '+state.model);
+    $('inbox-count').textContent='3';
+    toast('已创建会话 · 落到 '+(state.project===''?'work':state.projectEnvs.split(',')[0])+' · '+state.agent+' · '+state.model);
     show('conversation');
     var ev=document.createElement('div');ev.className='ev user';
     ev.innerHTML='<span class="who">user</span><div class="body"></div>';
