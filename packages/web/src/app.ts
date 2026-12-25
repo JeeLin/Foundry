@@ -36,6 +36,7 @@ import {
   deleteTag,
   getAuthState,
   addResource,
+  grantSessionResource,
   getSessionOptions,
   listApprovalRules,
   listPreferences,
@@ -97,6 +98,7 @@ export function useAppState() {
   const toastKind = ref<ToastKind>('info')
   const toastVisible = ref(false)
   let toastTimer: ReturnType<typeof setTimeout> | undefined
+  let activePoll: ReturnType<typeof setInterval> | undefined
 
   const runtimeNodes = ref<RuntimeNode[]>([])
   const sessions = ref<ChatSession[]>([])
@@ -125,12 +127,14 @@ export function useAppState() {
   const stepsClosed = ref(false)
   const draft = ref('')
   const dockOpen = ref(false)
+  const railOpen = ref(false)
   const dockTab = ref<'sql' | 'term'>('sql')
   const toolOpen = reactive<Record<number, boolean>>({})
   const permNote = ref('')
   const permRequest = ref<PermissionRequestView | null>(null)
   const environmentTab = ref('')
   const workbenchResource = ref<{ environment: string; resource: Resource } | null>(null)
+  const dockResource = ref<Resource | null>(null)
 
   function toast(text: string, kind: ToastKind = 'info'): void {
     message.value = text
@@ -194,6 +198,10 @@ export function useAppState() {
     skills.value = skillRows
     preferences.value = prefRows
     approvalRules.value = ruleRows
+  }
+
+  async function refreshObjectOptions(): Promise<void> {
+    await Promise.all([loadObjects(), refreshOptions()])
   }
 
   async function loadRuntime(): Promise<void> {
@@ -293,10 +301,13 @@ export function useAppState() {
 
   function show(value: ViewName): void {
     view.value = value
+    if (value !== 'conversation') stopPolling()
+    railOpen.value = false
     commandOpen.value = false
     openSel.value = null
     if (value !== 'conversation') dockOpen.value = false
     if (value === 'inbox') void refreshSessions()
+    if (value === 'chat') void callApi(() => refreshOptions())
   }
 
   function openCommand(): void {
@@ -308,7 +319,7 @@ export function useAppState() {
     openSel.value = openSel.value === kind ? null : kind
   }
 
-  async function pick(kind: 'agent' | 'model' | 'tag' | 'node', value: string, provider = ''): Promise<void> {
+  async function pick(kind: 'agent' | 'model' | 'tag' | 'node' | 'environment', value: string, provider = ''): Promise<void> {
     openSel.value = null
     if (kind === 'agent') sel.agent = value
     if (kind === 'model') {
@@ -317,6 +328,7 @@ export function useAppState() {
     }
     if (kind === 'tag') sel.tag = value
     if (kind === 'node') sel.node = value
+    if (kind === 'environment') sel.environment = value
     const result = await callApi(() => refreshOptions())
     if (result !== API_FAILED) composeError.value = sessionOptions.value?.preview.can_submit ? '' : (sessionOptions.value?.preview.reason ?? '')
   }
@@ -373,12 +385,6 @@ export function useAppState() {
     if (result !== API_FAILED) sessions.value = result
   }
 
-  async function loadPermission(sessionId: string): Promise<void> {
-    const current = await callApi(() => getPermission(sessionId))
-    if (current === API_FAILED) return
-    permRequest.value = current
-  }
-
   async function openSession(session: ChatSession): Promise<void> {
     activeSession.value = session
     permNote.value = ''
@@ -387,7 +393,8 @@ export function useAppState() {
     show('conversation')
     const rows = await callApi(() => sessionEvents(session.id))
     if (rows !== API_FAILED) events.value = rows
-    await loadPermission(session.id)
+    await refreshSessionState(session)
+    startPolling(session)
   }
 
 
@@ -460,25 +467,68 @@ export function useAppState() {
       const fresh = list.find((row) => row.id === session.id)
       if (fresh) session.status = fresh.status
     }
+    const current = await callApi(() => getPermission(session.id))
+    permRequest.value = current === API_FAILED ? null : current
+  }
+
+  function stopPolling(): void {
+    if (activePoll !== undefined) clearInterval(activePoll)
+    activePoll = undefined
+  }
+
+  function startPolling(session: ChatSession): void {
+    stopPolling()
+    activePoll = setInterval(() => {
+      if (view.value !== 'conversation' || activeSession.value?.id !== session.id) return stopPolling()
+      void refreshSessionState(session)
+    }, 1500)
+  }
+
+  function sessionResource(tab: 'sql' | 'term'): Resource | null {
+    const session = activeSession.value
+    if (!session) return null
+    const env = environments.value.find((item) => item.name === session.environment)
+    return env?.resources.find((item) => (tab === 'term' ? item.fd_kind === 'SSH' : item.mcp)) ?? null
+  }
+
+  function dockResourceGranted(): boolean {
+    const session = activeSession.value
+    const resource = dockResource.value
+    if (!session || !resource) return false
+    return resource.fd_session_grants.split(',').map((item) => item.trim()).includes(session.id)
   }
 
   function openDock(tab: 'sql' | 'term' = 'sql'): void {
     dockTab.value = tab
     dockOpen.value = true
+    dockResource.value = sessionResource(tab)
+  }
+
+  async function grantDockResource(): Promise<void> {
+    const session = activeSession.value
+    const resource = dockResource.value
+    if (!session || !resource) return
+    const updated = await callApi(() => grantSessionResource(session.id, resource.id))
+    if (updated === API_FAILED) return
+    dockResource.value = updated
+    environments.value = environments.value.map((env) => ({
+      ...env,
+      resources: env.resources.map((item) => (item.id === updated.id && env.name === session.environment ? updated : item)),
+    }))
+    toast(`资源 ${updated.name} 已授权本会话`)
   }
 
   const steps = computed(() => {
     const tools = events.value.filter((e) => e.kind === 'tool')
     return tools.map((event, index) => {
-      const done = event.tool_detail === 'completed' || event.tool_detail === 'done'
-      const next = tools[index + 1]
-      const end = done && next ? formatClock(next.created_at) : ''
+      const done = index < tools.length - 1 || event.tool_detail === 'completed' || event.tool_detail === 'done'
+      const end = done ? (index < tools.length - 1 ? formatClock(tools[index + 1].created_at) : formatClock(event.created_at)) : ''
       return {
         id: event.id,
         title: event.tool_name || event.body || '工具调用',
         state: done ? '完成' : '进行中',
         cls: done ? 'done' : 'run',
-        time: `${formatClock(event.created_at)} – ${end}`,
+        time: `${formatClock(event.created_at)}${end ? ` – ${end}` : ''}`,
       }
     })
   })
@@ -586,6 +636,7 @@ export function useAppState() {
   async function markAllRead(): Promise<void> {
     if (await callApi(() => readAllNotifications()) !== API_FAILED) {
       runtimeNotifications.value = runtimeNotifications.value.map((n) => ({ ...n, read: true }))
+      sessions.value = sessions.value.map((s) => (s.status === SESSION_PENDING_DECISION ? { ...s, status: SESSION_DONE } : s))
       toast('全部通知已标为已读')
     }
   }
@@ -600,42 +651,42 @@ export function useAppState() {
 
   async function saveTagAction(tag: Tag, previous?: string): Promise<boolean> {
     if (await callApi(() => saveTag(tag, previous)) === API_FAILED) return false
-    await callApi(() => loadObjects())
+    await callApi(refreshObjectOptions)
     toast('标签已保存')
     return true
   }
 
   async function deleteTagAction(name: string): Promise<void> {
     if (await callApi(() => deleteTag(name)) !== API_FAILED) {
-      tags.value = tags.value.filter((t) => t.name !== name)
+      await callApi(refreshObjectOptions)
       toast('标签已删除')
     }
   }
 
   async function saveProviderAction(form: { name: string; endpoint: string; default_model: string; models: string[]; credential?: string }, previous?: string): Promise<boolean> {
     if (await callApi(() => saveProvider(form, previous)) === API_FAILED) return false
-    await callApi(() => loadObjects())
+    await callApi(refreshObjectOptions)
     toast('提供商已保存，凭据只写不回显')
     return true
   }
 
   async function deleteProviderAction(name: string): Promise<void> {
     if (await callApi(() => deleteProvider(name)) !== API_FAILED) {
-      providers.value = providers.value.filter((p) => p.name !== name)
+      await callApi(refreshObjectOptions)
       toast('提供商已删除')
     }
   }
 
   async function saveSkillAction(skill: Skill, previous?: string): Promise<boolean> {
     if (await callApi(() => saveSkill(skill, previous)) === API_FAILED) return false
-    await callApi(() => loadObjects())
+    await callApi(refreshObjectOptions)
     toast('技能已保存')
     return true
   }
 
   async function deleteSkillAction(name: string): Promise<void> {
     if (await callApi(() => deleteSkill(name)) !== API_FAILED) {
-      skills.value = skills.value.filter((s) => s.name !== name)
+      await callApi(refreshObjectOptions)
       toast('技能已删除')
     }
   }
@@ -643,14 +694,14 @@ export function useAppState() {
   async function savePreferenceAction(tag: string, text: string, id?: number): Promise<boolean> {
     if (!text.trim()) return false
     if (await callApi(() => savePreference({ tag, text: text.trim() }, id)) === API_FAILED) return false
-    await callApi(() => loadObjects())
+    await callApi(refreshObjectOptions)
     toast('偏好已保存')
     return true
   }
 
   async function deletePreferenceAction(id: number): Promise<void> {
     if (await callApi(() => deletePreference(id)) !== API_FAILED) {
-      preferences.value = preferences.value.filter((p) => p.id !== id)
+      await callApi(refreshObjectOptions)
       toast('偏好已删除')
     }
   }
@@ -676,7 +727,12 @@ export function useAppState() {
     }
     if (!activeSession.value || activeSession.value.id !== session.id) await openSession(session)
     else show('conversation')
-    openDock(resource.fd_kind === 'SSH' ? 'term' : 'sql')
+    const tab = resource.fd_kind === 'SSH' ? 'term' : 'sql'
+    openDock(tab)
+    dockResource.value = resource
+    const granted = resource.fd_session_grants.split(',').map((item) => item.trim()).includes(session.id)
+    if (granted && resource.mcp) toast(`资源 ${resource.name} 已授权本会话`)
+    else toast(`资源 ${resource.name} 仅你可见；agent 不可用`, 'error')
   }
 
   async function removeResourceAction(envName: string, id: number): Promise<void> {
@@ -718,6 +774,7 @@ export function useAppState() {
   })
   onUnmounted(() => {
     document.removeEventListener('click', onDocumentClick)
+    stopPolling()
     if (toastTimer !== undefined) clearTimeout(toastTimer)
   })
   const bag = {
@@ -758,6 +815,10 @@ export function useAppState() {
     draft,
     dockOpen,
     dockTab,
+    dockResource,
+    dockResourceGranted,
+    grantDockResource,
+    railOpen,
     toolOpen,
     permNote,
     permRequest,

@@ -60,7 +60,10 @@ describe('object pages and inbox', () => {
     await wrapper.get('[data-test="tag-defaults-input"]').setValue('技能 1 项')
     await clickTest(wrapper, '[data-test="tag-save"]')
     expect(store.tags.map((t) => t.name)).toContain('gpu')
+    await clickTest(wrapper, '[data-test="rail-new-chat"]')
+    expect(wrapper.find('[data-test="opt-tag-gpu"]').exists()).toBe(true)
 
+    await clickTest(wrapper, '[data-test="rail-tags"]')
     await clickTest(wrapper, '[data-test="tag-edit-gpu"]')
     expect((wrapper.get('[data-test="tag-name-input"]').element as HTMLInputElement).value).toBe('gpu')
     await clickTest(wrapper, '[data-test="tag-new"]')
@@ -69,6 +72,8 @@ describe('object pages and inbox', () => {
     await clickTest(wrapper, '[data-test="tag-del-gpu"]')
     expect(store.tags.map((t) => t.name)).toEqual(['foundry'])
     expect(calls.some((c) => c.method === 'DELETE' && c.url.startsWith('/api/tags/'))).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-new-chat"]')
+    expect(wrapper.find('[data-test="opt-tag-gpu"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -87,6 +92,9 @@ describe('object pages and inbox', () => {
     await clickTest(wrapper, '[data-test="provider-save"]')
     const row = store.providers.find((p) => p.name === 'Ollama')
     expect(row?.models).toEqual(['qwen3', 'llama3'])
+    await clickTest(wrapper, '[data-test="rail-new-chat"]')
+    expect(wrapper.find('[data-test="opt-model-Ollama-qwen3"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-providers"]')
 
     await clickTest(wrapper, '[data-test="provider-edit-Ollama"]')
     await wrapper.get('[data-test="provider-credential-input"]').setValue('new-secret')
