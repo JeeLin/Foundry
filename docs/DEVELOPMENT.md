@@ -5,7 +5,7 @@
 ## 开发基线
 
 - 当前 `main` 已实现对话优先的 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`）：新对话、会话事件流、权限经 Hub 应答与 bypass、模型提供商 / 技能 / 偏好、环境作用域与资源工作台、Registry 在线缓存均已落地。
-- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前里程碑为 `v0.1.9`（2026-12-25 按 §32 重新规划）。
+- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前无进行中里程碑（`v0.1.9` 已完成，下一里程碑待规划）。
 - 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-v2/index.html`，操作路径真相源是 `docs/design-prototype-v2/README.md`；旧原型 `docs/design-prototype-final/` 已删除。v2 原型已按 `docs/CONFIRMATIONS.md` §32 更新，UI 子任务以更新后的 `index.html` 与 `README.md` 为比对基准。
 - 2026-12-24 §31 确认对话优先入口与环境 / 节点作用域；**2026-12-25 §32 重新拍板「项目回归、标签退役」**：项目按 `project_id` 归属会话（0 或 1 个），绑定多环境候选（至少 1 个）、可选 Git 平台仓库与合入方式、默认做法；只归档 / 恢复不删除；「任务」即项目会话，不恢复 `project_tasks` 表与静态任务抽屉；新增全局「Git 平台」对象；工作目录固定于 node `${FDNODE_WORK_DIR}` 并按需使用 `git worktree`；Foundry 托管会话的步骤状态以 Hub DB（ACP `plan` 上报）为唯一真相源，不读不写仓库 `.mdflow/` 文件。
 - **代码与 SQL 均不兼容旧版（未发布阶段，用户 2026-12-24 与 2026-12-25 两次裁定）**：schema 直接重写初始建表脚本，不保留迁移链 / `ALTER` 回填 / 兼容视图 / 双写；旧 `tags` 表、标签 API、标签前端视图与测试直接删除，不留弃用层或兼容开关。
@@ -195,7 +195,7 @@
   - v0.1.7 已有后端能力在前端有可见入口与反馈，真实 API 成功 / 失败路径可验证。
   - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%。
 
-### v0.1.9 对话入口、项目回归与 Git 工作区 🔄 当前
+### v0.1.9 对话入口、项目回归与 Git 工作区 ✅ 已完成
 - **核心功能**：在已实现的对话优先底座上按 `docs/CONFIRMATIONS.md` §32 完成「项目回归、标签退役」：项目绑定会话（`project_id`）与多环境候选、Git 仓库与合入方式、默认做法；全局新增 Git 平台对象；会话统一 5 态并落进左栏、收件箱与项目看板；node 提供固定工作目录与独立 `git worktree`（锁定 `base_commit`、节点粘性、合入后干净自动清理）；步骤进度改为 ACP `plan` 通知上报并持久化到 Hub DB。代码与 SQL 不兼容旧版，直接重建 schema、彻底删除标签实现，不保留任何兼容层。
 - **承接阶段**：`docs/CONFIRMATIONS.md` §32（全部 A–G 已确认项）；`docs/PRODUCT.md` §0–§12（v0.1.9 功能状态已标 `[已规划]`）。
 - **子任务预估**：8 个

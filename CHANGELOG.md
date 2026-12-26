@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-26
+
+### Added
+- Project model with session ownership (`project_id`), multi-environment candidates, optional Git repository, merge strategy and defaults, plus archive/restore.
+- Global Git platform objects (GitHub / GitLab) with encrypted tokens, masked hints and PR/MR create, state poll and merge APIs.
+- Unified five-state session status (running, awaiting decision, awaiting acceptance, completed, failed) and an inbox for decision, acceptance and failed sessions.
+- ACP `plan` step reporting projected into `session_steps` and session `fd_step_*` metadata.
+- Node fixed work directories, Git bare cache and per-session worktrees pinned to `base_commit`, HTTPS token header injection and post-merge cleanup.
+- Three merge strategies (`pr_manual`, `pr_auto`, `local_merge`), branch sync, handoff sessions and node-sticky resume.
+- Frontend projects page, Git platforms page, new chat project picker, inbox filters, conversation header chips and step panel.
+
+### Changed
+- Schema rebuilt in place: retired tags removed and `projects`, `git_platforms`, `session_steps` added without compatibility layers.
+- Frontend shell and prototype updated to section 32 (top bar Git platforms, left rail projects and sessions, mobile drawer).
+
+### Fixed
+- Closed 17 review findings across three rounds, including symlink containment, stuck merge state, coverage gaps and request field naming.
+- Rust and frontend line coverage kept at 100%.
+
 ## [0.1.8] - 2026-12-22
 
 ### Added
