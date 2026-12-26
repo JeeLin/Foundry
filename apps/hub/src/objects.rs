@@ -2,7 +2,7 @@
 //! (with encrypted credentials), skills, user preferences, approval rules and
 //! Hub settings (default environment and remembered session choices).
 
-use crate::api::AppError;
+use crate::api::{bad, AppError};
 use crate::crypto::{credential_hint, CredentialCipher};
 use axum::extract::{Path, State};
 use axum::Json;
@@ -14,10 +14,6 @@ const SKILL_NAME_REQUIRED: &str = "技能名称不能为空";
 const SKILL_BODY_REQUIRED: &str = "技能内容不能为空";
 const PREFERENCE_TEXT_REQUIRED: &str = "偏好内容不能为空";
 const RULE_ACTION_REQUIRED: &str = "批准规则的动作不能为空";
-
-fn bad(message: impl Into<String>) -> AppError {
-    AppError::InvalidRequest(message.into())
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Provider {

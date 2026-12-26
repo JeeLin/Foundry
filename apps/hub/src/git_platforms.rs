@@ -1,7 +1,7 @@
 //! Global Git platform objects (GitHub / GitLab instances with encrypted
 //! tokens) and the small REST client used to create, inspect and merge PR/MR.
 
-use crate::api::{AppError, OkResponse};
+use crate::api::{bad, AppError, OkResponse};
 use crate::crypto::{credential_hint, CredentialCipher};
 use crate::history::record_audit;
 use crate::status::OUTCOME_OK;
@@ -53,10 +53,6 @@ pub(crate) struct GitPlatformRecord {
 pub struct GitPlatformStore {
     pool: SqlitePool,
     cipher: CredentialCipher,
-}
-
-fn bad(message: impl Into<String>) -> AppError {
-    AppError::InvalidRequest(message.into())
 }
 
 fn normalize_base_url(raw: &str) -> Result<String, AppError> {
@@ -262,12 +258,11 @@ impl GitPlatformStore {
 
     pub(crate) async fn delete(&self, id: &str) -> Result<(), AppError> {
         let current = self.get(id).await?;
-        let used_by: Option<String> = sqlx::query_scalar(
-            "SELECT name FROM projects WHERE git_platform_id = ?1 AND archived = 0 LIMIT 1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let used_by: Option<String> =
+            sqlx::query_scalar("SELECT name FROM projects WHERE git_platform_id = ?1 LIMIT 1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
         if let Some(project) = used_by {
             return Err(bad(format!("Git 平台正被项目 {project} 使用")));
         }
@@ -381,13 +376,13 @@ fn repo_path(kind: &str, repo: &str) -> String {
     }
 }
 
-fn sanitize(body: &str, token: &str) -> String {
-    let trimmed: String = body.chars().take(500).collect();
-    if token.is_empty() {
-        trimmed
+pub(crate) fn sanitize(body: &str, token: &str) -> String {
+    let cleaned = if token.is_empty() {
+        body.to_string()
     } else {
-        trimmed.replace(token, "***")
-    }
+        body.replace(token, "***")
+    };
+    cleaned.chars().take(500).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -819,6 +814,16 @@ mod tests {
             .to_string()
             .contains("Git 平台正被项目 P 使用"));
         sqlx::query("UPDATE projects SET archived = 1")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store
+            .delete(&created.id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Git 平台正被项目 P 使用"));
+        sqlx::query("UPDATE projects SET git_platform_id = ''")
             .execute(&store.pool)
             .await
             .unwrap();

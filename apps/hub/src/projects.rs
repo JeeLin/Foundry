@@ -2,7 +2,7 @@
 //! candidate environments, optional Git repository / merge strategy and the
 //! defaults used when starting a session.
 
-use crate::api::AppError;
+use crate::api::{bad, AppError};
 use crate::history::record_audit;
 use crate::status::{OUTCOME_OK, TASK_FAILED, TASK_REVIEW, TASK_RUNNING};
 use axum::extract::{Path, State};
@@ -67,10 +67,6 @@ pub struct ProjectStore {
     pool: SqlitePool,
 }
 
-fn bad(message: impl Into<String>) -> AppError {
-    AppError::InvalidRequest(message.into())
-}
-
 fn normalize_defaults(value: Option<&serde_json::Value>) -> Result<ProjectDefaults, AppError> {
     let Some(value) = value else {
         return Ok(ProjectDefaults::default());
@@ -123,11 +119,7 @@ async fn validate_environments(pool: &SqlitePool, raw: &[String]) -> Result<Vec<
         if trimmed.is_empty() {
             return Err(bad("项目的环境名称不能为空"));
         }
-        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM environments WHERE name = ?1")
-            .bind(trimmed)
-            .fetch_optional(pool)
-            .await?;
-        if exists.is_none() {
+        if !crate::environments::EnvironmentState::exists(pool, trimmed).await? {
             return Err(bad(format!("环境 {trimmed} 不存在")));
         }
         if !out.iter().any(|item| item == trimmed) {

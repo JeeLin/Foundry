@@ -185,7 +185,7 @@ pub struct MergeRequest {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CleanupRequest {
     #[serde(default)]
-    pub force_cleanup: bool,
+    pub confirm_force: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -3860,7 +3860,7 @@ mod coverage_edges {
             .cleanup_worktree(
                 &id,
                 CleanupRequest {
-                    force_cleanup: true,
+                    confirm_force: true,
                 },
             )
             .await
@@ -4443,6 +4443,25 @@ mod coverage_edges {
                 .await
                 .unwrap();
         assert_eq!(commands_before, commands_after);
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, "已完成");
+        assert_eq!(session.fd_merge_state, "");
+        assert!(state
+            .session_events(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.body.contains("无需清理工作目录")));
+        // A merge with no work_dir must not block later cleanup forever.
+        let merged_again = state
+            .merge_session(&id, MergeRequest { strategy: None })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(merged_again.contains("尚未建立工作目录"));
+        assert!(!merged_again.contains("已有进行中的合入/清理操作"));
 
         sqlx::query("UPDATE chat_sessions SET status = '待验收', fd_merge_state = 'pr_open', fd_pr_url = 'http://example.invalid/pull/7', fd_node_id = '', node = 'devbox', work_dir = '/work/docs/sess' WHERE id = ?1")
             .bind(&id)

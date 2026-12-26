@@ -31,6 +31,11 @@ pub(crate) fn internal_error(error: impl std::fmt::Display) -> AppError {
     AppError::Internal(error.to_string())
 }
 
+/// Shorthand for a bad-request error shared by every Hub module.
+pub(crate) fn bad(message: impl Into<String>) -> AppError {
+    AppError::InvalidRequest(message.into())
+}
+
 impl From<sqlx::Error> for AppError {
     fn from(value: sqlx::Error) -> Self {
         AppError::Internal(value.to_string())

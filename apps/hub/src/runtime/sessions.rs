@@ -36,6 +36,42 @@ struct PlanBundle {
     providers: Vec<crate::objects::Provider>,
 }
 
+struct PollWork {
+    session_id: String,
+    title: String,
+    work_dir: String,
+    base_commit: String,
+    branch: String,
+    node: String,
+    fd_node_id: String,
+    project_id: String,
+    pr_url: String,
+    repo: String,
+    base_branch: String,
+    merge_strategy: String,
+    platform: crate::git_platforms::GitPlatform,
+    record: crate::git_platforms::GitPlatformRecord,
+}
+
+struct PullRequestWork {
+    session_id: String,
+    title: String,
+    branch: String,
+    repo: String,
+    base_branch: String,
+    merge_strategy: String,
+    platform: crate::git_platforms::GitPlatform,
+    record: crate::git_platforms::GitPlatformRecord,
+}
+
+struct HandoffTarget {
+    project_id: String,
+    environment: String,
+    node: String,
+    old_node: String,
+    project_name: String,
+}
+
 #[derive(Clone, Debug, Default)]
 struct GitCommandContext {
     project_id: String,
@@ -46,14 +82,6 @@ struct GitCommandContext {
     project_slug: String,
     work_branch: String,
     merge_strategy: String,
-}
-
-fn sanitize_token(text: &str, token: &str) -> String {
-    if token.is_empty() {
-        text.to_string()
-    } else {
-        text.replace(token, "***")
-    }
 }
 
 fn pull_number_from_url(url: &str) -> Option<u64> {
@@ -726,12 +754,11 @@ impl RuntimeState {
         Ok(OkResponse { ok: true })
     }
 
-    pub async fn handoff_session(
+    async fn validate_handoff_target(
         &self,
-        session_id: &str,
-        request: HandoffRequest,
-    ) -> Result<CreatedSession, AppError> {
-        let old = crate::events::fetch_session(&self.pool, session_id).await?;
+        old: &crate::events::ChatSession,
+        request: &HandoffRequest,
+    ) -> Result<HandoffTarget, AppError> {
         let project_id = request.project_id.trim().to_string();
         let environment = if request.environment.trim().is_empty() {
             old.environment.clone()
@@ -781,6 +808,23 @@ impl RuntimeState {
                 "节点 {node} 不属于环境 {environment}"
             )));
         }
+        Ok(HandoffTarget {
+            project_id,
+            environment,
+            node,
+            old_node,
+            project_name,
+        })
+    }
+
+    async fn handoff_prompt(
+        &self,
+        session_id: &str,
+        old: &crate::events::ChatSession,
+        old_node: &str,
+        new_base: &str,
+        message: &str,
+    ) -> Result<(String, String), AppError> {
         let mut event_rows = sqlx::query(
             "SELECT kind, body FROM session_events WHERE session_id = ?1 ORDER BY id DESC LIMIT 300",
         )
@@ -802,13 +846,6 @@ impl RuntimeState {
         let tail = |items: &[String], count: usize| -> Vec<String> {
             let start = items.len().saturating_sub(count);
             items.iter().skip(start).cloned().collect()
-        };
-        let new_id = random_token();
-        let git_ctx = self.git_context(&project_id, &new_id).await?;
-        let new_base = if git_ctx.base_branch.is_empty() {
-            "main".to_string()
-        } else {
-            git_ctx.base_branch.clone()
         };
         let short_old: String = session_id.chars().take(8).collect();
         let base_title = old
@@ -847,10 +884,35 @@ impl RuntimeState {
                 context.push_str(&format!("agent: {}\n", truncate_chars(&item, 500)));
             }
         }
-        if !request.message.trim().is_empty() {
-            context.push_str(&format!("【本次任务】\n{}\n", request.message.trim()));
+        if !message.trim().is_empty() {
+            context.push_str(&format!("【本次任务】\n{}\n", message.trim()));
         }
-        let context = truncate_chars(&context, 6000);
+        Ok((title, truncate_chars(&context, 6000)))
+    }
+
+    pub async fn handoff_session(
+        &self,
+        session_id: &str,
+        request: HandoffRequest,
+    ) -> Result<CreatedSession, AppError> {
+        let old = crate::events::fetch_session(&self.pool, session_id).await?;
+        let target = self.validate_handoff_target(&old, &request).await?;
+        let new_id = random_token();
+        let git_ctx = self.git_context(&target.project_id, &new_id).await?;
+        let new_base = if git_ctx.base_branch.is_empty() {
+            "main".to_string()
+        } else {
+            git_ctx.base_branch.clone()
+        };
+        let (title, context) = self
+            .handoff_prompt(
+                session_id,
+                &old,
+                &target.old_node,
+                &new_base,
+                &request.message,
+            )
+            .await?;
         let provider = list_provider_records(&self.pool)
             .await?
             .into_iter()
@@ -861,7 +923,7 @@ impl RuntimeState {
                 &title,
                 &old.agent,
                 &context,
-                &environment,
+                &target.environment,
                 &old.model,
                 provider.as_ref(),
                 old.bypass,
@@ -872,19 +934,19 @@ impl RuntimeState {
             .await?;
         let now = unix_seconds();
         let mut tx = self.pool.begin().await?;
-        Self::require_node(&mut tx, &node).await?;
+        Self::require_node(&mut tx, &target.node).await?;
         sqlx::query(
             "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, bypass, status, created_at, updated_at, work_dir, fd_work_branch, fd_node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, '', ?13, ?9)",
         )
         .bind(&new_id)
         .bind(&title)
         .bind(&context)
-        .bind(&environment)
+        .bind(&target.environment)
         .bind(&old.agent)
         .bind(&old.model_provider)
         .bind(&old.model)
-        .bind(&project_id)
-        .bind(&node)
+        .bind(&target.project_id)
+        .bind(&target.node)
         .bind(old.bypass)
         .bind(TASK_RUNNING)
         .bind(now)
@@ -894,7 +956,7 @@ impl RuntimeState {
         let event = crate::events::insert_event(&mut tx, &new_id, "user", &context).await?;
         enqueue_command(
             &mut tx,
-            &node,
+            &target.node,
             COMMAND_START_SESSION,
             &payload.to_string(),
             self.cipher.as_ref(),
@@ -911,7 +973,10 @@ impl RuntimeState {
             &mut tx,
             session_id,
             "tool",
-            &format!("已转交至会话 #{new_short}（项目 {project_name} / 节点 {node}）"),
+            &format!(
+                "已转交至会话 #{new_short}（项目 {} / 节点 {}）",
+                target.project_name, target.node
+            ),
             "fd.handoff",
             "",
         )
@@ -1211,7 +1276,7 @@ impl RuntimeState {
             fd_git_token: git_ctx.git_token.clone(),
             fd_git_kind: git_ctx.git_kind.clone(),
             fd_merge_strategy: git_ctx.merge_strategy.clone(),
-            fd_force_cleanup: request.force_cleanup,
+            fd_force_cleanup: request.confirm_force,
             fd_repo_key: String::new(),
         };
         let serialized = serde_json::to_string(&payload).map_err(crate::api::internal_error)?;
@@ -1274,122 +1339,143 @@ impl RuntimeState {
         .await?;
         let mut processed = 0;
         for row in rows {
-            let session_id: String = row.get(0);
-            let title: String = row.get(1);
-            let branch: String = row.get(2);
-            let repo: String = row.get(3);
-            let base_branch: String = row.get(4);
-            let merge_strategy: String = row.get(5);
-            let record = crate::git_platforms::GitPlatformRecord {
-                id: row.get(6),
-                name: row.get(7),
-                kind: row.get(8),
-                base_url: row.get(9),
-                clone_protocol: row.get(10),
-                credential_enc: row.get(11),
-                credential_hint: row.get(12),
+            let request = PullRequestWork {
+                session_id: row.get(0),
+                title: row.get(1),
+                branch: row.get(2),
+                repo: row.get(3),
+                base_branch: row.get(4),
+                merge_strategy: row.get(5),
+                platform: crate::git_platforms::GitPlatform {
+                    id: row.get(6),
+                    name: row.get(7),
+                    kind: row.get(8),
+                    base_url: row.get(9),
+                    clone_protocol: row.get(10),
+                    credential_hint: row.get(12),
+                },
+                record: crate::git_platforms::GitPlatformRecord {
+                    id: row.get(6),
+                    name: row.get(7),
+                    kind: row.get(8),
+                    base_url: row.get(9),
+                    clone_protocol: row.get(10),
+                    credential_enc: row.get(11),
+                    credential_hint: row.get(12),
+                },
             };
-            let platform = crate::git_platforms::GitPlatform {
-                id: record.id.clone(),
-                name: record.name.clone(),
-                kind: record.kind.clone(),
-                base_url: record.base_url.clone(),
-                clone_protocol: record.clone_protocol.clone(),
-                credential_hint: record.credential_hint.clone(),
-            };
-            let token = match crate::git_platforms::decrypt_git_token(self.cipher.as_ref(), &record)
-            {
-                Ok(token) => token,
-                Err(error) => {
-                    self.fail_merge(&session_id, &error.to_string()).await?;
-                    processed += 1;
-                    continue;
-                }
-            };
-            let client = crate::git_platforms::GitApiClient::new();
-            let pr_title = if title.trim().is_empty() {
-                branch.clone()
-            } else {
-                title.clone()
-            };
-            let body = format!("Foundry 会话 {session_id} 的改动：{branch} → {base_branch}");
-            match client
-                .create_pull_request(
-                    &platform,
-                    &token,
-                    &repo,
-                    &branch,
-                    &base_branch,
-                    &pr_title,
-                    &body,
-                )
-                .await
-            {
-                Ok(info) => {
-                    let changed = sqlx::query(
-                        "UPDATE chat_sessions SET fd_pr_url = ?1, fd_merge_state = ?2, updated_at = ?3 WHERE id = ?4 AND fd_pr_url = ''",
-                    )
-                    .bind(&info.url)
-                    .bind(MERGE_PR_OPEN)
-                    .bind(unix_seconds())
-                    .bind(&session_id)
-                    .execute(&self.pool)
-                    .await?
-                    .rows_affected();
-                    if changed == 0 {
-                        continue;
-                    }
-                    self.merge_event(
-                        &session_id,
-                        "tool",
-                        &format!("已创建 PR/MR：{}", info.url),
-                        &info.url,
-                    )
-                    .await?;
-                    if merge_strategy == "pr_auto" {
-                        match client
-                            .merge_pull_request(&platform, &token, &repo, info.number)
-                            .await
-                        {
-                            Ok(_) => {
-                                self.merge_event(
-                                    &session_id,
-                                    "tool",
-                                    "已发起自动合并，等待平台确认",
-                                    &info.url,
-                                )
-                                .await?;
-                            }
-                            Err(error) => {
-                                let text = sanitize_token(&error.to_string(), &token);
-                                self.merge_event(
-                                    &session_id,
-                                    "error",
-                                    &format!("自动合并失败：{text}"),
-                                    &info.url,
-                                )
-                                .await?;
-                                sqlx::query(
-                                    "UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                                )
-                                .bind(TASK_FAILED)
-                                .bind(unix_seconds())
-                                .bind(&session_id)
-                                .execute(&self.pool)
-                                .await?;
-                            }
-                        }
-                    }
-                    processed += 1;
-                }
-                Err(error) => {
-                    let text = sanitize_token(&error.to_string(), &token);
-                    self.fail_merge(&session_id, &text).await?;
-                    processed += 1;
-                }
+            if self.create_one_pull_request(request).await? {
+                processed += 1;
             }
         }
         Ok(processed)
+    }
+
+    async fn create_one_pull_request(&self, request: PullRequestWork) -> Result<bool, AppError> {
+        let session_id = request.session_id.clone();
+        let token =
+            match crate::git_platforms::decrypt_git_token(self.cipher.as_ref(), &request.record) {
+                Ok(token) => token,
+                Err(error) => {
+                    self.fail_merge(&session_id, &error.to_string()).await?;
+                    return Ok(true);
+                }
+            };
+        let client = crate::git_platforms::GitApiClient::new();
+        let pr_title = if request.title.trim().is_empty() {
+            request.branch.clone()
+        } else {
+            request.title.clone()
+        };
+        let body = format!(
+            "Foundry 会话 {session_id} 的改动：{} → {}",
+            request.branch, request.base_branch
+        );
+        match client
+            .create_pull_request(
+                &request.platform,
+                &token,
+                &request.repo,
+                &request.branch,
+                &request.base_branch,
+                &pr_title,
+                &body,
+            )
+            .await
+        {
+            Ok(info) => {
+                let changed = sqlx::query(
+                    "UPDATE chat_sessions SET fd_pr_url = ?1, fd_merge_state = ?2, updated_at = ?3 WHERE id = ?4 AND fd_pr_url = ''",
+                )
+                .bind(&info.url)
+                .bind(MERGE_PR_OPEN)
+                .bind(unix_seconds())
+                .bind(&session_id)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+                if changed == 0 {
+                    return Ok(false);
+                }
+                self.merge_event(
+                    &session_id,
+                    "tool",
+                    &format!("已创建 PR/MR：{}", info.url),
+                    &info.url,
+                )
+                .await?;
+                if request.merge_strategy == "pr_auto" {
+                    self.auto_merge_pull_request(&request, &token, &client, &info)
+                        .await?;
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                let text = crate::git_platforms::sanitize(&error.to_string(), &token);
+                self.fail_merge(&session_id, &text).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    async fn auto_merge_pull_request(
+        &self,
+        request: &PullRequestWork,
+        token: &str,
+        client: &crate::git_platforms::GitApiClient,
+        info: &crate::git_platforms::PullRequestInfo,
+    ) -> Result<(), AppError> {
+        match client
+            .merge_pull_request(&request.platform, token, &request.repo, info.number)
+            .await
+        {
+            Ok(_) => {
+                self.merge_event(
+                    &request.session_id,
+                    "tool",
+                    "已发起自动合并，等待平台确认",
+                    &info.url,
+                )
+                .await?;
+            }
+            Err(error) => {
+                let text = crate::git_platforms::sanitize(&error.to_string(), token);
+                self.merge_event(
+                    &request.session_id,
+                    "error",
+                    &format!("自动合并失败：{text}"),
+                    &info.url,
+                )
+                .await?;
+                sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3")
+                    .bind(TASK_FAILED)
+                    .bind(unix_seconds())
+                    .bind(&request.session_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn fail_merge(&self, session_id: &str, message: &str) -> Result<(), AppError> {
@@ -1415,126 +1501,151 @@ impl RuntimeState {
         .await?;
         let mut processed = 0;
         for row in rows {
-            let session_id: String = row.get(0);
-            let title: String = row.get(1);
-            let work_dir: String = row.get(2);
-            let base_commit: String = row.get(3);
-            let branch: String = row.get(4);
-            let node: String = row.get(5);
-            let fd_node_id: String = row.get(6);
-            let project_id: String = row.get(7);
-            let pr_url: String = row.get(8);
-            let repo: String = row.get(9);
-            let base_branch: String = row.get(10);
-            let merge_strategy: String = row.get(11);
-            let record = crate::git_platforms::GitPlatformRecord {
-                id: row.get(12),
-                name: row.get(13),
-                kind: row.get(14),
-                base_url: row.get(15),
-                clone_protocol: row.get(16),
-                credential_enc: row.get(17),
-                credential_hint: row.get(18),
+            let work = PollWork {
+                session_id: row.get(0),
+                title: row.get(1),
+                work_dir: row.get(2),
+                base_commit: row.get(3),
+                branch: row.get(4),
+                node: row.get(5),
+                fd_node_id: row.get(6),
+                project_id: row.get(7),
+                pr_url: row.get(8),
+                repo: row.get(9),
+                base_branch: row.get(10),
+                merge_strategy: row.get(11),
+                platform: crate::git_platforms::GitPlatform {
+                    id: row.get(12),
+                    name: row.get(13),
+                    kind: row.get(14),
+                    base_url: row.get(15),
+                    clone_protocol: row.get(16),
+                    credential_hint: row.get(18),
+                },
+                record: crate::git_platforms::GitPlatformRecord {
+                    id: row.get(12),
+                    name: row.get(13),
+                    kind: row.get(14),
+                    base_url: row.get(15),
+                    clone_protocol: row.get(16),
+                    credential_enc: row.get(17),
+                    credential_hint: row.get(18),
+                },
             };
-            let platform = crate::git_platforms::GitPlatform {
-                id: record.id.clone(),
-                name: record.name.clone(),
-                kind: record.kind.clone(),
-                base_url: record.base_url.clone(),
-                clone_protocol: record.clone_protocol.clone(),
-                credential_hint: record.credential_hint.clone(),
-            };
-            let Some(number) = pull_number_from_url(&pr_url) else {
-                tracing::warn!(%session_id, %pr_url, "cannot parse pull request number");
-                continue;
-            };
-            let token = match crate::git_platforms::decrypt_git_token(self.cipher.as_ref(), &record)
-            {
-                Ok(token) => token,
-                Err(error) => {
-                    tracing::warn!(%session_id, %error, "cannot decrypt git token for polling");
-                    continue;
-                }
-            };
-            let client = crate::git_platforms::GitApiClient::new();
-            let state = match client
-                .pull_request_merged(&platform, &token, &repo, number)
-                .await
-            {
-                Ok(state) => state,
-                Err(error) => {
-                    tracing::warn!(%session_id, error = %sanitize_token(&error.to_string(), &token), "pull request polling failed");
-                    continue;
-                }
-            };
-            if state.merged {
-                sqlx::query(
-                    "UPDATE chat_sessions SET status = ?1, fd_merge_state = ?2, updated_at = ?3 WHERE id = ?4",
-                )
-                .bind(TASK_DONE)
-                .bind(MERGE_CLEANING)
-                .bind(unix_seconds())
-                .bind(&session_id)
-                .execute(&self.pool)
-                .await?;
-                self.merge_event(
-                    &session_id,
-                    "tool",
-                    "PR/MR 已合并，正在清理工作目录",
-                    &pr_url,
-                )
-                .await?;
-                let node = if fd_node_id.trim().is_empty() {
-                    node
-                } else {
-                    fd_node_id
-                };
-                if !work_dir.trim().is_empty() {
-                    let git_url =
-                        crate::git_platforms::clone_url(&platform, &repo).unwrap_or_default();
-                    let payload = GitCommandPayload {
-                        session_id: session_id.clone(),
-                        title,
-                        fd_project_id: project_id,
-                        fd_work_dir: work_dir,
-                        fd_base_branch: base_branch,
-                        fd_work_branch: branch,
-                        fd_base_commit: base_commit,
-                        fd_git_url: git_url,
-                        fd_git_token: token,
-                        fd_git_kind: record.kind.clone(),
-                        fd_merge_strategy: merge_strategy,
-                        fd_force_cleanup: false,
-                        fd_repo_key: String::new(),
-                    };
-                    let serialized =
-                        serde_json::to_string(&payload).map_err(crate::api::internal_error)?;
-                    let mut tx = self.pool.begin().await?;
-                    enqueue_command(
-                        &mut tx,
-                        &node,
-                        COMMAND_WORKTREE_CLEANUP,
-                        &serialized,
-                        self.cipher.as_ref(),
-                    )
-                    .await?;
-                    tx.commit().await?;
-                }
-                processed += 1;
-            } else if state.closed_unmerged {
-                self.merge_event(&session_id, "warn", "PR/MR 已关闭但未合并", &pr_url)
-                    .await?;
-                sqlx::query(
-                    "UPDATE chat_sessions SET fd_merge_state = '', updated_at = ?1 WHERE id = ?2",
-                )
-                .bind(unix_seconds())
-                .bind(&session_id)
-                .execute(&self.pool)
-                .await?;
+            if self.poll_one_merged_pr(work).await? {
                 processed += 1;
             }
         }
         Ok(processed)
+    }
+
+    async fn poll_one_merged_pr(&self, work: PollWork) -> Result<bool, AppError> {
+        let Some(number) = pull_number_from_url(&work.pr_url) else {
+            tracing::warn!(session_id = %work.session_id, pr_url = %work.pr_url, "cannot parse pull request number");
+            return Ok(false);
+        };
+        let token = match crate::git_platforms::decrypt_git_token(
+            self.cipher.as_ref(),
+            &work.record,
+        ) {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::warn!(session_id = %work.session_id, %error, "cannot decrypt git token for polling");
+                return Ok(false);
+            }
+        };
+        let client = crate::git_platforms::GitApiClient::new();
+        let state = match client
+            .pull_request_merged(&work.platform, &token, &work.repo, number)
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                let error = crate::git_platforms::sanitize(&error.to_string(), &token);
+                tracing::warn!(session_id = %work.session_id, %error, "pull request polling failed");
+                return Ok(false);
+            }
+        };
+        if state.merged {
+            self.finish_merged_pr(work, &token).await?;
+            return Ok(true);
+        }
+        if state.closed_unmerged {
+            self.merge_event(
+                &work.session_id,
+                "warn",
+                "PR/MR 已关闭但未合并",
+                &work.pr_url,
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE chat_sessions SET fd_merge_state = '', updated_at = ?1 WHERE id = ?2",
+            )
+            .bind(unix_seconds())
+            .bind(&work.session_id)
+            .execute(&self.pool)
+            .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn finish_merged_pr(&self, work: PollWork, token: &str) -> Result<(), AppError> {
+        let node = if work.fd_node_id.trim().is_empty() {
+            work.node
+        } else {
+            work.fd_node_id
+        };
+        let cleaning = if work.work_dir.trim().is_empty() {
+            None
+        } else {
+            let git_url =
+                crate::git_platforms::clone_url(&work.platform, &work.repo).unwrap_or_default();
+            let payload = GitCommandPayload {
+                session_id: work.session_id.clone(),
+                title: work.title,
+                fd_project_id: work.project_id,
+                fd_work_dir: work.work_dir,
+                fd_base_branch: work.base_branch,
+                fd_work_branch: work.branch,
+                fd_base_commit: work.base_commit,
+                fd_git_url: git_url,
+                fd_git_token: token.to_string(),
+                fd_git_kind: work.record.kind.clone(),
+                fd_merge_strategy: work.merge_strategy,
+                fd_force_cleanup: false,
+                fd_repo_key: String::new(),
+            };
+            let serialized = serde_json::to_string(&payload).map_err(crate::api::internal_error)?;
+            let mut tx = self.pool.begin().await?;
+            enqueue_command(
+                &mut tx,
+                &node,
+                COMMAND_WORKTREE_CLEANUP,
+                &serialized,
+                self.cipher.as_ref(),
+            )
+            .await?;
+            tx.commit().await?;
+            Some(MERGE_CLEANING)
+        };
+        sqlx::query(
+            "UPDATE chat_sessions SET status = ?1, fd_merge_state = ?2, updated_at = ?3 WHERE id = ?4",
+        )
+        .bind(TASK_DONE)
+        .bind(cleaning.unwrap_or(""))
+        .bind(unix_seconds())
+        .bind(&work.session_id)
+        .execute(&self.pool)
+        .await?;
+        let message = if cleaning.is_some() {
+            "PR/MR 已合并，正在清理工作目录"
+        } else {
+            "PR/MR 已合并，无需清理工作目录"
+        };
+        self.merge_event(&work.session_id, "tool", message, &work.pr_url)
+            .await?;
+        Ok(())
     }
 
     pub async fn resume_session(
@@ -1779,8 +1890,6 @@ mod tests {
 
     #[test]
     fn pure_helpers_cover_empty_tokens_slugs_and_truncation() {
-        assert_eq!(sanitize_token("plain text", ""), "plain text");
-        assert_eq!(sanitize_token("token secret", "secret"), "token ***");
         assert_eq!(
             pull_number_from_url("https://github.com/a/b/pull/7/"),
             Some(7)
