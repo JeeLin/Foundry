@@ -91,8 +91,15 @@ fn short_session_id(session_id: &str) -> String {
     sanitize_component(&short, "session")
 }
 
+fn canonicalize_existing(path: &Path, label: &str) -> Result<PathBuf, String> {
+    std::fs::canonicalize(path)
+        .map_err(|error| format!("无法解析{label} {}: {error}", path.display()))
+}
+
 /// Ensures a directory is a real descendant of the node work root: no `..`
 /// escapes, not the root itself, and no symlink pointing outside the root.
+/// For a directory that does not exist yet, the nearest existing ancestor is
+/// canonicalized so a symlinked parent cannot redirect creation outside root.
 fn ensure_work_dir_within_root(dir: &Path, work_dir_root: &Path) -> Result<(), String> {
     let reject = || {
         format!(
@@ -111,18 +118,17 @@ fn ensure_work_dir_within_root(dir: &Path, work_dir_root: &Path) -> Result<(), S
     if relative.components().next().is_none() {
         return Err(reject());
     }
-    if dir.exists() {
-        let canonical_dir = std::fs::canonicalize(dir)
-            .map_err(|error| format!("无法解析工作目录 {}: {error}", dir.display()))?;
-        let root_text = work_dir_root.display();
-        let canonical_root = std::fs::canonicalize(work_dir_root)
-            .map_err(|error| format!("无法解析节点工作根目录 {root_text}: {error}"))?;
-        let canonical_relative = canonical_dir
-            .strip_prefix(&canonical_root)
-            .map_err(|_| reject())?;
-        if canonical_relative.components().next().is_none() {
-            return Err(reject());
-        }
+    let canonical_root = canonicalize_existing(work_dir_root, "节点工作根目录")?;
+    let existing = dir
+        .ancestors()
+        .find(|candidate| candidate.exists())
+        .unwrap_or(work_dir_root);
+    let canonical_existing = canonicalize_existing(existing, "工作目录")?;
+    let canonical_relative = canonical_existing
+        .strip_prefix(&canonical_root)
+        .map_err(|_| reject())?;
+    if dir.exists() && canonical_relative.components().next().is_none() {
+        return Err(reject());
     }
     Ok(())
 }
@@ -1651,6 +1657,39 @@ mod tests {
         let error = ensure_work_dir_within_root(&link, &root).unwrap_err();
         assert!(error.contains("不在节点工作根目录"));
         assert!(root.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_work_dir_rejects_nonexistent_children_under_an_escaping_symlink() {
+        let root = temp_root("symlink-child");
+        let outside = temp_root("symlink-child-outside");
+        let link = root.join("escape-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let target = link.join("newdir");
+        let error = ensure_work_dir_within_root(&target, &root).unwrap_err();
+        assert!(error.contains("不在节点工作根目录"));
+        assert!(!outside.join("newdir").exists());
+
+        let mut request = git_request("s1");
+        request.fd_project_id = String::new();
+        request.fd_git_url = String::new();
+        request.fd_work_dir = target.to_string_lossy().into_owned();
+        let cfg = config(&root);
+        assert!(prepare_workspace(&request, &cfg, &ProcessGitExec).is_err());
+        assert!(!outside.join("newdir").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn ensure_work_dir_rejects_an_unresolvable_work_root() {
+        let root = temp_root("missing-root");
+        let missing_root = root.join("missing-root");
+        let target = missing_root.join("child");
+        let error = ensure_work_dir_within_root(&target, &missing_root).unwrap_err();
+        assert!(error.contains("无法解析节点工作根目录"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

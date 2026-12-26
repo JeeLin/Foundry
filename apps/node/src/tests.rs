@@ -46,7 +46,9 @@ fn session_work_dir_honours_absolute_relative_default_and_file_errors() {
     let config = test_config("http://hub", temp_dir("workdir"));
     let mut request: SessionCommand =
         serde_json::from_str(r#"{"session_id":"1234567890xyz"}"#).unwrap();
-    let default_dir = session_work_dir(&request, &config).unwrap();
+    let default_dir = workspace::prepare_workspace(&request, &config, &workspace::ProcessGitExec)
+        .unwrap()
+        .cwd;
     assert_eq!(
         default_dir,
         config.work_dir.join("default").join("1234567890xyz")
@@ -54,37 +56,49 @@ fn session_work_dir_honours_absolute_relative_default_and_file_errors() {
 
     let absolute = config.work_dir.join("abs-workdir").join("nested");
     request.fd_work_dir = absolute.to_string_lossy().to_string();
-    assert_eq!(session_work_dir(&request, &config).unwrap(), absolute);
-    assert_eq!(session_work_dir(&request, &config).unwrap(), absolute);
+    assert_eq!(
+        workspace::prepare_workspace(&request, &config, &workspace::ProcessGitExec)
+            .unwrap()
+            .cwd,
+        absolute
+    );
 
     request.fd_work_dir = temp_dir("outside-workdir")
         .join("escape")
         .to_string_lossy()
         .to_string();
-    assert!(session_work_dir(&request, &config)
-        .unwrap_err()
-        .contains("不在节点工作根目录"));
+    assert!(
+        workspace::prepare_workspace(&request, &config, &workspace::ProcessGitExec)
+            .unwrap_err()
+            .contains("不在节点工作根目录")
+    );
 
     request.fd_work_dir = "relative/sub".to_string();
     assert_eq!(
-        session_work_dir(&request, &config).unwrap(),
+        workspace::prepare_workspace(&request, &config, &workspace::ProcessGitExec)
+            .unwrap()
+            .cwd,
         config.work_dir.join("relative/sub")
     );
 
     let blocked = config.work_dir.join("blocked");
     std::fs::write(&blocked, "not a directory").unwrap();
     request.fd_work_dir = "blocked".to_string();
-    assert!(session_work_dir(&request, &config)
-        .unwrap_err()
-        .contains("不是目录"));
+    assert!(
+        workspace::prepare_workspace(&request, &config, &workspace::ProcessGitExec)
+            .unwrap_err()
+            .contains("不是目录")
+    );
     request.fd_work_dir = "blocked/child".to_string();
-    assert!(session_work_dir(&request, &config)
-        .unwrap_err()
-        .contains("无法创建工作目录"));
+    assert!(
+        workspace::prepare_workspace(&request, &config, &workspace::ProcessGitExec)
+            .unwrap_err()
+            .contains("无法创建工作目录")
+    );
     request.fd_work_dir = String::new();
     request.fd_git_url = "https://example.invalid/a/b.git".to_string();
     assert_eq!(
-        session_work_dir(&request, &config).unwrap(),
+        workspace::resolve_work_dir(&request, &config).unwrap(),
         config.work_dir.join("default").join("1234567890xyz")
     );
     std::fs::remove_dir_all(config.base).unwrap();

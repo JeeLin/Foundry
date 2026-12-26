@@ -107,27 +107,6 @@ pub(crate) fn skill_file_name(name: &str) -> String {
     }
 }
 
-/// A started agent process plus the session row the Hub should see for it.
-#[cfg(test)]
-pub(crate) fn session_work_dir(
-    request: &SessionCommand,
-    config: &Config,
-) -> Result<PathBuf, String> {
-    let dir = workspace::resolve_work_dir(request, config)?;
-    if !request.fd_git_url.trim().is_empty() {
-        return Ok(dir);
-    }
-    if dir.exists() {
-        if dir.is_dir() {
-            return Ok(dir);
-        }
-        return Err(format!("工作目录 {} 不是目录", dir.display()));
-    }
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| format!("无法创建工作目录 {}: {error}", dir.display()))?;
-    Ok(dir)
-}
-
 pub(crate) struct LiveSession {
     pub(crate) summary: SessionSummary,
     pub(crate) process: acp_client::AcpProcess,
