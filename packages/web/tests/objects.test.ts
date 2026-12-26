@@ -427,7 +427,7 @@ describe('object pages and inbox', () => {
       'POST /api/sessions/p1/cleanup-worktree',
     ])
     expect(calls[10].body).toEqual({ strategy: 'pr_auto' })
-    expect(calls[11].body).toEqual({ force_cleanup: true })
+    expect(calls[11].body).toEqual({ confirm_force: true })
     expect(calls[4].body).toEqual({ confirm_running: true })
   })
 })

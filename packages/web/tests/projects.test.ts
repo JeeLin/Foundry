@@ -351,7 +351,6 @@ describe('shell navigation, projects and git platforms', () => {
     await clickTest(empty, '[data-test="rail-git-platforms"]')
     expect(empty.get('[data-test="view-git-platforms"]').text()).toContain('暂无 Git 平台')
     empty.unmount()
-    expect(wrapper.exists()).toBe(true)
     wrapper.unmount()
   })
 

@@ -638,12 +638,12 @@ describe('multi-pane workspace', () => {
 
     await clickTest(wrapper, '[data-test="cleanup-btn"]')
     await clickTest(wrapper, '[data-test="cleanup-clean-btn"]')
-    expect(calls.filter((c) => c.url === '/api/sessions/s1/cleanup-worktree').at(-1)?.body).toEqual({ force_cleanup: false })
+    expect(calls.filter((c) => c.url === '/api/sessions/s1/cleanup-worktree').at(-1)?.body).toEqual({ confirm_force: false })
     expect(wrapper.get('[data-test="toast"]').text()).toContain('已下发工作目录清理任务')
 
     await clickTest(wrapper, '[data-test="cleanup-btn"]')
     await clickTest(wrapper, '[data-test="cleanup-force-btn"]')
-    expect(calls.filter((c) => c.url === '/api/sessions/s1/cleanup-worktree').at(-1)?.body).toEqual({ force_cleanup: true })
+    expect(calls.filter((c) => c.url === '/api/sessions/s1/cleanup-worktree').at(-1)?.body).toEqual({ confirm_force: true })
     wrapper.unmount()
   })
 
