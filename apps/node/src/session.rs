@@ -113,7 +113,7 @@ pub(crate) fn session_work_dir(
     request: &SessionCommand,
     config: &Config,
 ) -> Result<PathBuf, String> {
-    let dir = workspace::resolve_work_dir(request, config);
+    let dir = workspace::resolve_work_dir(request, config)?;
     if !request.fd_git_url.trim().is_empty() {
         return Ok(dir);
     }

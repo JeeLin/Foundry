@@ -9,7 +9,7 @@ use crate::Config;
 use protocol::{GitCommandPayload, SessionCommand};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// Result of preparing a session workspace on the node.
@@ -91,20 +91,66 @@ fn short_session_id(session_id: &str) -> String {
     sanitize_component(&short, "session")
 }
 
+/// Ensures a directory is a real descendant of the node work root: no `..`
+/// escapes, not the root itself, and no symlink pointing outside the root.
+fn ensure_work_dir_within_root(dir: &Path, work_dir_root: &Path) -> Result<(), String> {
+    let reject = || {
+        format!(
+            "工作目录 {} 不在节点工作根目录 {} 下，拒绝使用",
+            dir.display(),
+            work_dir_root.display()
+        )
+    };
+    if dir
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return Err(reject());
+    }
+    let relative = dir.strip_prefix(work_dir_root).map_err(|_| reject())?;
+    if relative.components().next().is_none() {
+        return Err(reject());
+    }
+    if dir.exists() {
+        let canonical_dir = std::fs::canonicalize(dir)
+            .map_err(|error| format!("无法解析工作目录 {}: {error}", dir.display()))?;
+        let canonical_root = std::fs::canonicalize(work_dir_root).map_err(|error| {
+            format!(
+                "无法解析节点工作根目录 {}: {error}",
+                work_dir_root.display()
+            )
+        })?;
+        let canonical_relative = canonical_dir
+            .strip_prefix(&canonical_root)
+            .map_err(|_| reject())?;
+        if canonical_relative.components().next().is_none() {
+            return Err(reject());
+        }
+    }
+    Ok(())
+}
+
 /// Resolves the session working directory without touching the filesystem.
-/// An explicit work directory from Hub wins so resumes never move.
-pub(crate) fn resolve_work_dir(request: &SessionCommand, config: &Config) -> PathBuf {
+/// An explicit work directory from Hub wins so resumes never move, but it must
+/// stay inside the node work root.
+pub(crate) fn resolve_work_dir(
+    request: &SessionCommand,
+    config: &Config,
+) -> Result<PathBuf, String> {
     let explicit = request.fd_work_dir.trim();
     if !explicit.is_empty() {
         let requested = PathBuf::from(explicit);
-        if requested.is_absolute() {
-            return requested;
-        }
-        return config.work_dir.join(requested);
+        let dir = if requested.is_absolute() {
+            requested
+        } else {
+            config.work_dir.join(requested)
+        };
+        ensure_work_dir_within_root(&dir, &config.work_dir)?;
+        return Ok(dir);
     }
     let session = sanitize_component(&request.session_id, "session");
     let project = sanitize_component(request.fd_project_id.trim(), "proj");
-    if request.fd_project_id.trim().is_empty() {
+    let dir = if request.fd_project_id.trim().is_empty() {
         config.work_dir.join("default").join(session)
     } else if request.fd_git_url.trim().is_empty() {
         config.work_dir.join("projects").join(project).join(session)
@@ -114,7 +160,8 @@ pub(crate) fn resolve_work_dir(request: &SessionCommand, config: &Config) -> Pat
             .join("worktrees")
             .join(project)
             .join(session)
-    }
+    };
+    Ok(dir)
 }
 
 /// Ensures a plain (non-git) working directory exists.
@@ -255,7 +302,7 @@ fn ensure_git_worktree(
     } else {
         request.fd_work_branch.trim().to_string()
     };
-    let cwd = resolve_work_dir(request, config);
+    let cwd = resolve_work_dir(request, config)?;
     if cwd.join(".git").exists() {
         return Ok(ResolvedWorkspace {
             cwd,
@@ -331,7 +378,7 @@ pub(crate) fn prepare_workspace(
     if !request.fd_git_url.trim().is_empty() {
         return ensure_git_worktree(request, config, git);
     }
-    let cwd = resolve_work_dir(request, config);
+    let cwd = resolve_work_dir(request, config)?;
     ensure_plain_dir(&cwd)?;
     Ok(ResolvedWorkspace {
         cwd,
@@ -738,12 +785,13 @@ pub(crate) fn cleanup_worktree(
         return Err("会话没有工作目录，无法清理".to_string());
     }
     let dir = PathBuf::from(work_dir);
-    if dir.strip_prefix(work_dir_root).is_err() {
-        return Err(format!(
-            "工作目录 {work_dir} 不在节点工作根目录 {} 下，拒绝清理",
-            work_dir_root.display()
-        ));
-    }
+    ensure_work_dir_within_root(&dir, work_dir_root)
+        .map_err(|_| {
+            format!(
+                "工作目录 {work_dir} 不在节点工作根目录 {} 下，拒绝清理",
+                work_dir_root.display()
+            )
+        })?;
     if !dir.exists() {
         return Ok("removed:工作目录已不存在".to_string());
     }
@@ -955,20 +1003,24 @@ mod tests {
         let mut request = git_request("../evil");
         request.fd_project_id = String::new();
         request.fd_git_url = String::new();
-        let plain = resolve_work_dir(&request, &cfg);
+        let plain = resolve_work_dir(&request, &cfg).unwrap();
         assert!(plain.starts_with(root.join("default")));
         assert!(!plain.to_string_lossy().contains(".."));
         request.fd_project_id = "p/1".to_string();
-        let project = resolve_work_dir(&request, &cfg);
+        let project = resolve_work_dir(&request, &cfg).unwrap();
         assert!(project.starts_with(root.join("projects").join("p_1")));
         request.fd_git_url = "https://example.invalid/a/b.git".to_string();
-        let worktree = resolve_work_dir(&request, &cfg);
+        let worktree = resolve_work_dir(&request, &cfg).unwrap();
         assert!(worktree.starts_with(root.join("worktrees").join("p_1")));
+        let inside = root.join("worktrees").join("p_1").join("kept");
+        request.fd_work_dir = inside.to_string_lossy().into_owned();
+        assert_eq!(resolve_work_dir(&request, &cfg).unwrap(), inside);
+        request.fd_work_dir = root.join("../outside").to_string_lossy().into_owned();
+        assert!(resolve_work_dir(&request, &cfg).is_err());
+        request.fd_work_dir = root.to_string_lossy().into_owned();
+        assert!(resolve_work_dir(&request, &cfg).is_err());
         request.fd_work_dir = "/tmp/explicit-dir".to_string();
-        assert_eq!(
-            resolve_work_dir(&request, &cfg),
-            PathBuf::from("/tmp/explicit-dir")
-        );
+        assert!(resolve_work_dir(&request, &cfg).is_err());
     }
 
     #[test]
@@ -1034,7 +1086,7 @@ mod tests {
         let root = temp_root("reuse");
         let cfg = config(&root);
         let request = git_request("abcdefgh12345678");
-        let cwd = resolve_work_dir(&request, &cfg);
+        let cwd = resolve_work_dir(&request, &cfg).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(cwd.join(".git")).unwrap();
         let git = FakeGit::new("0123456789abcdef0123456789abcdef01234567");
@@ -1539,6 +1591,21 @@ mod tests {
         let error = cleanup_worktree(&outside, false, &cfg.work_dir, &ProcessGitExec).unwrap_err();
         assert!(error.contains("不在节点工作根目录"));
 
+        let mut at_root = payload.clone();
+        at_root.fd_work_dir = cfg.work_dir.to_string_lossy().into_owned();
+        let error = cleanup_worktree(&at_root, false, &cfg.work_dir, &ProcessGitExec).unwrap_err();
+        assert!(error.contains("不在节点工作根目录"));
+
+        let mut escaping = payload.clone();
+        escaping.fd_work_dir = cfg
+            .work_dir
+            .join("..")
+            .join("escape")
+            .to_string_lossy()
+            .into_owned();
+        let error = cleanup_worktree(&escaping, false, &cfg.work_dir, &ProcessGitExec).unwrap_err();
+        assert!(error.contains("不在节点工作根目录"));
+
         let plain = cfg.work_dir.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         let mut plain_payload = payload.clone();
@@ -1562,6 +1629,21 @@ mod tests {
         let mut file_payload = payload.clone();
         file_payload.fd_work_dir = file.to_string_lossy().into_owned();
         assert!(cleanup_worktree(&file_payload, false, &cfg.work_dir, &ProcessGitExec).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_worktree_rejects_symlinks_that_escape_the_root() {
+        let root = temp_root("cleanup-symlink");
+        let outside = temp_root("cleanup-symlink-outside");
+        std::fs::write(outside.join("keep.txt"), "x").unwrap();
+        let link = root.join("escape-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let mut payload = sync_payload();
+        payload.fd_work_dir = link.to_string_lossy().into_owned();
+        let error = cleanup_worktree(&payload, true, &root, &ProcessGitExec).unwrap_err();
+        assert!(error.contains("不在节点工作根目录"));
+        assert!(outside.join("keep.txt").exists());
     }
 
     #[test]
@@ -1916,7 +1998,7 @@ mod tests {
         let root = temp_root("git-cwd-file");
         let cfg = config(&root);
         let request = git_request("s3");
-        let cwd = resolve_work_dir(&request, &cfg);
+        let cwd = resolve_work_dir(&request, &cfg).unwrap();
         std::fs::create_dir_all(cwd.parent().unwrap()).unwrap();
         std::fs::write(&cwd, "x").unwrap();
         assert!(prepare_workspace(&request, &cfg, &FakeGit::new(sha))
@@ -1926,7 +2008,7 @@ mod tests {
         let root = temp_root("git-cwd-nonempty");
         let cfg = config(&root);
         let request = git_request("s4");
-        let cwd = resolve_work_dir(&request, &cfg);
+        let cwd = resolve_work_dir(&request, &cfg).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("keep.txt"), "x").unwrap();
         assert!(prepare_workspace(&request, &cfg, &FakeGit::new(sha))
@@ -1937,7 +2019,7 @@ mod tests {
         let root = temp_root("git-cwd-empty");
         let cfg = config(&root);
         let request = git_request("empty-cwd");
-        let cwd = resolve_work_dir(&request, &cfg);
+        let cwd = resolve_work_dir(&request, &cfg).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
         let resolved = prepare_workspace(&request, &cfg, &FakeGit::new(sha)).unwrap();
         assert_eq!(resolved.cwd, cwd);
