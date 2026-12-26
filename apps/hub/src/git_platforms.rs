@@ -64,12 +64,6 @@ fn normalize_base_url(raw: &str) -> Result<String, AppError> {
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err(bad("base_url 必须以 http:// 或 https:// 开头"));
     }
-    if trimmed.len() <= "https://".len() && !trimmed.contains("://") {
-        return Err(bad("base_url 必须以 http:// 或 https:// 开头"));
-    }
-    if trimmed.split("://").nth(1).unwrap_or("").is_empty() {
-        return Err(bad("base_url 缺少主机名"));
-    }
     Ok(trimmed.to_string())
 }
 
@@ -429,19 +423,11 @@ pub(crate) struct GitApiClient {
     client: reqwest::Client,
 }
 
-impl Default for GitApiClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl GitApiClient {
     pub(crate) fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+        Self {
+            client: reqwest::Client::new(),
+        }
     }
 
     fn request(
@@ -452,7 +438,10 @@ impl GitApiClient {
         path: &str,
     ) -> reqwest::RequestBuilder {
         let url = format!("{}{path}", api_base(platform));
-        let builder = self.client.request(method, url);
+        let builder = self
+            .client
+            .request(method, url)
+            .timeout(Duration::from_secs(15));
         if platform.kind == "gitlab" {
             builder.header("PRIVATE-TOKEN", token)
         } else {
@@ -710,6 +699,13 @@ mod tests {
         }
     }
 
+    fn unreachable_base() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}")
+    }
+
     fn serve_once(status: &str, body: &str) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -758,6 +754,24 @@ mod tests {
             .contains("已存在"));
         assert!(store
             .create(request("", "github", "https://github.com", Some("x")))
+            .await
+            .is_err());
+        assert!(store
+            .create(request(
+                &"x".repeat(129),
+                "github",
+                "https://github.com",
+                Some("x")
+            ))
+            .await
+            .is_err());
+        assert!(store
+            .create(request(
+                "bad\u{7}name",
+                "github",
+                "https://github.com",
+                Some("x")
+            ))
             .await
             .is_err());
         assert!(store
@@ -1053,6 +1067,43 @@ mod tests {
         let (base, _rx) = serve_once("200 OK", r#"{"html_url":"u","number":1}"#);
         g.base_url = base;
         assert!(client.pull_request_merged(&g, "t", "a/b", 1).await.is_ok());
+
+        // Numeric PR fields are required when present in the response schema.
+        let (base, _rx) = serve_once("200 OK", r#"{"web_url":"u"}"#);
+        p.base_url = base;
+        assert!(client
+            .create_pull_request(&p, "t", "group/app", "a", "b", "t", "d")
+            .await
+            .is_err());
+        let (base, _rx) = serve_once("200 OK", r#"{"html_url":"u"}"#);
+        g.base_url = base;
+        assert!(client
+            .create_pull_request(&g, "t", "a/b", "a", "b", "t", "d")
+            .await
+            .is_err());
+
+        // Transport failures surface a readable error without leaking the token.
+        let dead = unreachable_base();
+        p.base_url = dead.clone();
+        let error = client
+            .create_pull_request(&p, "tok-leak", "a/b", "a", "b", "t", "d")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("调用 Git 平台失败"));
+        assert!(!error.contains("tok-leak"));
+        let error = client
+            .pull_request_merged(&p, "tok-leak", "a/b", 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("调用 Git 平台失败"));
+        let error = client
+            .merge_pull_request(&p, "tok-leak", "a/b", 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("调用 Git 平台失败"));
     }
 
     #[tokio::test]

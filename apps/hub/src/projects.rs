@@ -585,10 +585,29 @@ mod tests {
 
         let mut update = request("Renamed", &["lab"]);
         update.defaults = Some(serde_json::json!({"agent": "goose"}));
+        update.base_branch = "develop".to_string();
+        update.merge_strategy = "local_merge".to_string();
         let updated = store.update(&created.id, update).await.unwrap();
         assert_eq!(updated.name, "Renamed");
         assert_eq!(updated.environments, vec!["lab"]);
         assert_eq!(updated.defaults.agent, "goose");
+        assert_eq!(updated.base_branch, "develop");
+        assert_eq!(updated.merge_strategy, "local_merge");
+
+        let plain = store
+            .update(&created.id, request("Renamed", &["lab"]))
+            .await
+            .unwrap();
+        assert_eq!(plain.base_branch, "main");
+
+        assert!(store
+            .update(&created.id, request("", &["work"]))
+            .await
+            .is_err());
+        assert!(store
+            .update(&created.id, request(&"x".repeat(129), &["work"]))
+            .await
+            .is_err());
 
         assert!(store
             .update(&created.id, request("Git project", &["work"]))

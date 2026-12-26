@@ -1271,6 +1271,102 @@ mod tests {
     fn parse_bind_rejects_bad_address() {
         assert!(parse_bind("not-an-address").is_err());
     }
+
+    #[tokio::test]
+    async fn project_and_git_platform_routes_cover_crud() {
+        let (app, cookie) = authenticated_app().await;
+        let (status, platform): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            "/api/git-platforms",
+            &cookie,
+            Some(r#"{"name":"GitHub","kind":"github","base_url":"https://github.com","credential":"ghp_secret","clone_protocol":"https"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!platform.to_string().contains("ghp_secret"));
+        let platform_id = platform["id"].as_str().unwrap().to_string();
+
+        let (status, platforms): (u16, serde_json::Value) =
+            send_json(&app, "GET", "/api/git-platforms", &cookie, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(platforms.as_array().map(Vec::len), Some(1));
+
+        let (status, updated): (u16, serde_json::Value) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/git-platforms/{platform_id}"),
+            &cookie,
+            Some(r#"{"name":"GitHub","kind":"github","base_url":"https://github.com","clone_protocol":"ssh"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(updated["clone_protocol"], "ssh");
+
+        let (status, project): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            "/api/projects",
+            &cookie,
+            Some(r#"{"name":"Docs","environments":["主环境"],"base_branch":"main","merge_strategy":"pr_manual"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let project_id = project["id"].as_str().unwrap().to_string();
+
+        let (status, fetched): (u16, serde_json::Value) = send_json(
+            &app,
+            "GET",
+            &format!("/api/projects/{project_id}"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(fetched["name"], "Docs");
+
+        let (status, _): (u16, serde_json::Value) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/projects/{project_id}"),
+            &cookie,
+            Some(r#"{"name":"Docs2","environments":["主环境"],"base_branch":"develop","merge_strategy":"local_merge"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let (status, archived): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/archive"),
+            &cookie,
+            Some(r#"{"confirm_running":false}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(archived["archived"], true);
+
+        let (status, restored): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/restore"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(restored["archived"], false);
+
+        let (status, _): (u16, serde_json::Value) = send_json(
+            &app,
+            "DELETE",
+            &format!("/api/git-platforms/{platform_id}"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
 }
 
 #[cfg(test)]

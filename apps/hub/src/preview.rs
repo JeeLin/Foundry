@@ -164,27 +164,18 @@ fn resolve_environment(
         }
         return Ok(chosen.to_string());
     }
+    let first = project.environments.first().cloned().unwrap_or_default();
     if project.environments.len() == 1 {
-        return project
-            .environments
-            .first()
-            .cloned()
-            .ok_or_else(|| format!("项目 {} 还没有绑定环境", project.name));
+        return Ok(first.clone());
     }
-    let picked = if project
+    if project
         .environments
         .iter()
         .any(|env| env == &ctx.default_environment)
     {
-        ctx.default_environment.clone()
-    } else {
-        project
-            .environments
-            .first()
-            .cloned()
-            .ok_or_else(|| format!("项目 {} 还没有绑定环境", project.name))?
-    };
-    Ok(picked)
+        return Ok(ctx.default_environment.clone());
+    }
+    Ok(first.clone())
 }
 
 fn validate_provider_model(input: &SessionInput, ctx: &PlanContext) -> Result<(), String> {
@@ -454,6 +445,30 @@ mod tests {
         ctx.default_environment = "nowhere".to_string();
         let resolved = resolve(&input("opencode", "p1", "", ""), &ctx).unwrap();
         assert_eq!(resolved.environment, "work");
+    }
+
+    #[test]
+    fn explicit_environment_inside_the_project_is_used() {
+        let resolved = resolve(&input("opencode", "p1", "", "lab"), &context()).unwrap();
+        assert_eq!(resolved.environment, "lab");
+        assert_eq!(resolved.node, "lab1");
+    }
+
+    #[test]
+    fn plan_falls_back_to_default_environment_when_both_resolutions_fail() {
+        let failed = plan(&input("opencode", "p1", "", "ghost"), &context());
+        assert!(!failed.can_submit);
+        assert_eq!(failed.environment, "work");
+        assert_eq!(failed.project_id, "p1");
+    }
+
+    #[test]
+    fn plan_keeps_branch_prefix_when_a_git_project_fails_resolution() {
+        let mut ctx = context();
+        ctx.nodes.clear();
+        let failed = plan(&input("opencode", "p1", "", ""), &ctx);
+        assert!(!failed.can_submit);
+        assert_eq!(failed.branch_prefix, "fd/foundry/");
     }
 
     #[test]

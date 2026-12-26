@@ -390,9 +390,7 @@ impl AcpProcess {
                     .and_then(|params| params.get("update"))
                     .or_else(|| value.get("params"));
                 if let Some(update) = update {
-                    if acp::parse_plan_entries(update).is_some() {
-                        on_plan(update);
-                    }
+                    on_plan(update);
                     if let Some(event) = acp::project_update(update) {
                         on_event(event);
                     }
@@ -416,9 +414,9 @@ impl AcpProcess {
         self.session_prompt_with_plan(session_id, prompt, on_event, on_request, &mut |_| {})
     }
 
-    /// Sends `session/prompt` and also forwards every raw ACP `plan` update to
-    /// `on_plan` so the caller can report the step snapshot while the turn
-    /// is still running.
+    /// Sends `session/prompt` and also forwards every raw ACP session update
+    /// to `on_plan` so the caller can report plan snapshots while the turn is
+    /// still running.
     pub fn session_prompt_with_plan(
         &mut self,
         session_id: &str,
@@ -1149,16 +1147,10 @@ while read line; do :; done
         );
         let process = AcpProcess::start(&path).unwrap();
         let root_pid = process.child.id();
-        let mut grandchild = None;
-        for _ in 0..200 {
-            let kids = descendant_pids(Path::new("/proc"), root_pid);
-            if kids.len() >= 2 {
-                grandchild = kids.iter().copied().max();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let grandchild = grandchild.expect("detached grandchild process was spawned");
+        std::thread::sleep(Duration::from_millis(200));
+        let kids = descendant_pids(Path::new("/proc"), root_pid);
+        assert!(kids.len() >= 2, "detached grandchild process was spawned");
+        let grandchild = kids.iter().copied().max().unwrap();
         let stat_path = format!("/proc/{grandchild}/stat");
         let stopped = |path: &str| {
             std::fs::read_to_string(path)
@@ -1343,8 +1335,9 @@ done
             )
             .unwrap();
         assert!(response.error.is_none());
-        assert_eq!(plans.len(), 1);
+        assert_eq!(plans.len(), 2);
         assert_eq!(plans[0]["entries"][0]["content"], "分析");
+        assert_eq!(plans[1]["sessionUpdate"], "agent_message_chunk");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].body, "ok");
         drop(process);

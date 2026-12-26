@@ -276,7 +276,8 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .proj-card { border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--raised); padding: 8px; margin-bottom: 8px; cursor: pointer }
 .proj-card:hover { border-color: var(--border-strong) }
 .proj-card .t { font-size: 12px; color: var(--text) }
-.proj-card .m { font: 10px/1.5 var(--mono); color: var(--faint); margin-top: 4px; white-space: pre-wrap }
+.proj-card .m { font: 10px/1.5 var(--mono); color: var(--faint); margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere }
+.rail-toggle { display: none; position: absolute; left: 10px; top: 10px; z-index: 30; width: 32px; height: 32px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); place-items: center; font-size: 15px }
 @media (max-width: 900px) {
   .topbar-inbox-mobile { display: inline-flex }
   .topbar-search-text, .topbar-search kbd { display: none }
@@ -296,5 +297,4 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
   .ws-panes.single, .ws-panes.multi { grid-template-columns: 1fr; }
   .grid2 { grid-template-columns: 1fr }
 }
-.rail-toggle { display: none; position: absolute; left: 10px; top: 10px; z-index: 30; width: 32px; height: 32px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); place-items: center; font-size: 15px }
 .main { position: relative }

@@ -32,26 +32,34 @@ pub(crate) struct ProcessGitExec;
 
 impl GitExec for ProcessGitExec {
     fn run(&self, args: &[String], envs: &[(String, String)]) -> Result<String, String> {
-        let mut command = Command::new("git");
-        command.args(args).env("GIT_TERMINAL_PROMPT", "0");
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        let output = command
-            .output()
-            .map_err(|error| format!("无法执行 git: {error}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            return Err(format!(
-                "git {} 失败: {}{}",
-                args.join(" "),
-                stderr.trim(),
-                stdout.trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        run_git_process("git", args, envs)
     }
+}
+
+fn run_git_process(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+) -> Result<String, String> {
+    let mut command = Command::new(program);
+    command.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("无法执行 {program}: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "{program} {} 失败: {}{}",
+            args.join(" "),
+            stderr.trim(),
+            stdout.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn sanitize_component(raw: &str, fallback: &str) -> String {
@@ -175,16 +183,12 @@ fn ensure_git_worktree(
     let token = request.fd_git_token.trim();
     let clean_url = request.fd_git_url.trim();
     let project_slug = sanitize_component(request.fd_project_slug.trim(), "proj");
-    let bare = config
-        .work_dir
-        .join("repos")
-        .join(format!("{}.git", repo_key(&project_slug, clean_url)));
+    let bare_parent = config.work_dir.join("repos");
+    let bare = bare_parent.join(format!("{}.git", repo_key(&project_slug, clean_url)));
     let auth = git_auth_args(token);
     if !bare.exists() {
-        if let Some(parent) = bare.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("无法创建仓库缓存目录 {}: {error}", parent.display()))?;
-        }
+        std::fs::create_dir_all(&bare_parent)
+            .map_err(|error| format!("无法创建仓库缓存目录 {}: {error}", bare_parent.display()))?;
         let mut args = auth.clone();
         args.extend([
             "clone".to_string(),
@@ -271,10 +275,9 @@ fn ensure_git_worktree(
             ));
         }
     }
-    if let Some(parent) = cwd.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("无法创建工作目录父级 {}: {error}", parent.display()))?;
-    }
+    let cwd_parent = cwd.parent().unwrap_or(&cwd);
+    std::fs::create_dir_all(cwd_parent)
+        .map_err(|error| format!("无法创建工作目录父级 {}: {error}", cwd_parent.display()))?;
     let cwd_text = cwd.to_string_lossy().into_owned();
     let branch_exists = git_open(
         git,
@@ -1052,6 +1055,12 @@ mod tests {
         let error = prepare_workspace(&git_request("abcdefgh12345678"), &cfg, &git).unwrap_err();
         assert!(!error.contains("super-secret"));
         assert!(error.contains("***"));
+
+        let mut later = FakeGit::new("0123456789abcdef0123456789abcdef01234567");
+        later.fail_on = Some("worktree".to_string());
+        let error = prepare_workspace(&git_request("abcdefgh87654321"), &cfg, &later).unwrap_err();
+        assert!(error.contains("***"));
+        assert!(!error.contains("super-secret"));
     }
 
     #[test]
@@ -1558,10 +1567,7 @@ mod tests {
     #[test]
     fn push_and_merge_reject_early_input_errors() {
         let root = temp_root("push-errors");
-        let ok = FnGit {
-            f: |_: &[String]| Ok(String::new()),
-            calls: Mutex::new(Vec::new()),
-        };
+        let ok = FakeGit::new("0123456789abcdef0123456789abcdef01234567");
         let mut payload = sync_payload();
         payload.fd_work_dir = String::new();
         assert!(push_branch(&payload, &ok)
@@ -1815,6 +1821,9 @@ mod tests {
                 if has(args, "status") {
                     return Err("status failed".to_string());
                 }
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
                 Ok(String::new())
             },
             calls: Mutex::new(Vec::new()),
@@ -1822,13 +1831,14 @@ mod tests {
         assert!(cleanup_worktree(&payload, false, &root, &status_fail)
             .unwrap_err()
             .contains("status failed"));
+        payload.fd_work_branch = String::new();
+        let forced = cleanup_worktree(&payload, true, &root, &status_fail).unwrap();
+        assert_eq!(forced, "removed:工作目录已清理");
 
+        payload.fd_work_branch = "fd/x".to_string();
         payload.fd_base_branch = String::new();
         let rev_list_fail = FnGit {
             f: |args: &[String]| {
-                if has(args, "--git-common-dir") {
-                    return Ok(bare_text.clone());
-                }
                 if has(args, "rev-list") {
                     return Err("rev-list failed".to_string());
                 }
@@ -1855,5 +1865,204 @@ mod tests {
         let detail = cleanup_worktree(&payload, true, &root, &branch_fail).unwrap();
         assert!(detail.starts_with("removed:"));
         assert!(detail.contains("删除失败"));
+    }
+
+    #[test]
+    fn process_git_exec_reports_a_missing_binary() {
+        let error = run_git_process("fd-missing-git-binary-xyz", &[], &[]).unwrap_err();
+        assert!(error.contains("无法执行"));
+    }
+
+    #[test]
+    fn prepare_plain_dir_reports_file_and_creation_errors() {
+        let root = temp_root("plain-errors");
+        let cfg = config(&root);
+        let mut request = git_request("s1");
+        request.fd_project_id = String::new();
+        request.fd_git_url = String::new();
+        let file = root.join("plain-file");
+        std::fs::write(&file, "x").unwrap();
+        request.fd_work_dir = file.to_string_lossy().into_owned();
+        let git = FakeGit::new("0123456789abcdef0123456789abcdef01234567");
+        assert!(prepare_workspace(&request, &cfg, &git)
+            .unwrap_err()
+            .contains("不是目录"));
+        request.fd_work_dir = file.join("child").to_string_lossy().into_owned();
+        assert!(prepare_workspace(&request, &cfg, &git)
+            .unwrap_err()
+            .contains("无法创建工作目录"));
+    }
+
+    #[test]
+    fn git_worktree_reports_cache_cwd_and_parent_errors() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+
+        let root = temp_root("git-cache-error");
+        let cfg = config(&root);
+        std::fs::write(root.join("repos"), "x").unwrap();
+        assert!(
+            prepare_workspace(&git_request("s1"), &cfg, &FakeGit::new(sha))
+                .unwrap_err()
+                .contains("无法创建仓库缓存目录")
+        );
+
+        let root = temp_root("git-sha-error");
+        let cfg = config(&root);
+        let mut request = git_request("s2");
+        request.fd_base_branch = String::new();
+        let error = prepare_workspace(&request, &cfg, &FakeGit::new("not-a-sha")).unwrap_err();
+        assert!(error.contains("origin/main"));
+
+        let root = temp_root("git-cwd-file");
+        let cfg = config(&root);
+        let request = git_request("s3");
+        let cwd = resolve_work_dir(&request, &cfg);
+        std::fs::create_dir_all(cwd.parent().unwrap()).unwrap();
+        std::fs::write(&cwd, "x").unwrap();
+        assert!(prepare_workspace(&request, &cfg, &FakeGit::new(sha))
+            .unwrap_err()
+            .contains("无法读取工作目录"));
+
+        let root = temp_root("git-cwd-nonempty");
+        let cfg = config(&root);
+        let request = git_request("s4");
+        let cwd = resolve_work_dir(&request, &cfg);
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("keep.txt"), "x").unwrap();
+        assert!(prepare_workspace(&request, &cfg, &FakeGit::new(sha))
+            .unwrap_err()
+            .contains("已存在且不是 git worktree"));
+
+        // An existing empty directory is accepted and turned into a worktree.
+        let root = temp_root("git-cwd-empty");
+        let cfg = config(&root);
+        let request = git_request("empty-cwd");
+        let cwd = resolve_work_dir(&request, &cfg);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let resolved = prepare_workspace(&request, &cfg, &FakeGit::new(sha)).unwrap();
+        assert_eq!(resolved.cwd, cwd);
+
+        let root = temp_root("git-parent-error");
+        let cfg = config(&root);
+        std::fs::write(root.join("worktrees"), "x").unwrap();
+        let request = git_request("s5");
+        assert!(prepare_workspace(&request, &cfg, &FakeGit::new(sha))
+            .unwrap_err()
+            .contains("无法创建工作目录父级"));
+    }
+
+    #[test]
+    fn git_worktree_adds_remote_and_uses_existing_branch() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let root = temp_root("git-remote-add");
+        let cfg = config(&root);
+        let mut request = git_request("s1");
+        request.fd_work_branch = "custom/branch".to_string();
+        let git = FnGit {
+            f: |args: &[String]| {
+                if has(args, "set-url") {
+                    return Err("no origin".to_string());
+                }
+                if has(args, "rev-parse") {
+                    return Ok("0123456789abcdef0123456789abcdef01234567".to_string());
+                }
+                if has(args, "show-ref") {
+                    return Err("not found".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let resolved = prepare_workspace(&request, &cfg, &git).unwrap();
+        assert_eq!(resolved.work_branch, "custom/branch");
+        let calls = git.calls.lock().unwrap();
+        assert!(calls.iter().any(|args| has(args, "set-url")));
+        assert!(calls
+            .iter()
+            .any(|args| has(args, "remote") && has(args, "add")));
+        drop(calls);
+
+        let root = temp_root("git-branch-exists");
+        let cfg = config(&root);
+        let git = FnGit {
+            f: |args: &[String]| {
+                if has(args, "rev-parse") {
+                    return Ok("0123456789abcdef0123456789abcdef01234567".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let resolved = prepare_workspace(&git_request("s2"), &cfg, &git).unwrap();
+        assert_eq!(resolved.work_branch, "fd/Foundry/s2");
+        let calls = git.calls.lock().unwrap();
+        let add = calls.iter().find(|args| has(args, "worktree")).unwrap();
+        assert!(!add.iter().any(|arg| arg == "-b"));
+        assert!(add.iter().any(|arg| arg == "fd/Foundry/s2"));
+        assert!(sha.len() == resolved.base_commit.len());
+    }
+
+    #[test]
+    fn sync_branch_covers_input_fallbacks_and_abort_failure() {
+        let git = FakeGit::new("0123456789abcdef0123456789abcdef01234567");
+        let mut payload = sync_payload();
+        payload.fd_work_dir = String::new();
+        assert!(sync_branch(&payload, &git)
+            .unwrap_err()
+            .contains("没有工作目录"));
+        payload.fd_work_dir = "/definitely/missing/workdir".to_string();
+        assert!(sync_branch(&payload, &git).unwrap_err().contains("不存在"));
+
+        let root = temp_root("sync-edges");
+        payload.fd_work_dir = root.to_string_lossy().into_owned();
+        payload.fd_base_branch = String::new();
+        let conflict = FnGit {
+            f: |args: &[String]| {
+                if has(args, "status") {
+                    return Ok(String::new());
+                }
+                if has(args, "--diff-filter=U") {
+                    return Ok(String::new());
+                }
+                if has(args, "rebase") && has(args, "--abort") {
+                    return Err("abort broke".to_string());
+                }
+                if has(args, "rebase") {
+                    return Err("CONFLICT".to_string());
+                }
+                if has(args, "rev-parse") {
+                    return Ok("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let error = sync_branch(&payload, &conflict).unwrap_err();
+        assert!(error.contains("中止变基失败"));
+        assert!(error.contains("（未知）"));
+    }
+
+    #[test]
+    fn cleanup_worktree_handles_empty_branch_without_force() {
+        let root = temp_root("cleanup-empty-branch");
+        let work = root.join("work");
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        let bare_text = bare.to_string_lossy().into_owned();
+        let mut payload = sync_payload();
+        payload.fd_work_dir = work.to_string_lossy().into_owned();
+        payload.fd_work_branch = String::new();
+        let git = FnGit {
+            f: |args: &[String]| {
+                if has(args, "--git-common-dir") {
+                    return Ok(bare_text.clone());
+                }
+                Ok(String::new())
+            },
+            calls: Mutex::new(Vec::new()),
+        };
+        let detail = cleanup_worktree(&payload, false, &root, &git).unwrap();
+        assert_eq!(detail, "removed:工作目录已清理");
     }
 }

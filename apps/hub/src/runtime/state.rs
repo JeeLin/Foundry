@@ -3693,8 +3693,18 @@ mod coverage_edges {
             .contains("标记完成"));
 
         // Default strategy pr_manual enqueues a push.
+        sqlx::query("UPDATE chat_sessions SET fd_node_id = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let merged = state
             .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET fd_node_id = 'devbox' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
             .await
             .unwrap();
         assert_eq!(merged.fd_merge_state, "pushing");
@@ -4453,5 +4463,697 @@ mod coverage_edges {
                 .unwrap();
         assert_eq!(node, "devbox");
         assert_eq!(kind, protocol::COMMAND_WORKTREE_CLEANUP);
+    }
+    #[tokio::test]
+    async fn command_results_handle_pending_permissions_and_previous_failures() {
+        let state = joined().await;
+        ready_opencode(&state).await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "m".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id.clone();
+        sqlx::query(
+            "INSERT INTO permission_requests (request_id, node_name, session_id, title, tool_name, options, status, decision, created_at, updated_at) VALUES ('r1', 'devbox', ?1, 't', 'bash', '[]', '待批准', '', 1, 1)",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let mut connection = state.pool.acquire().await.unwrap();
+        enqueue_command(
+            &mut connection,
+            "devbox",
+            protocol::COMMAND_START_SESSION,
+            &serde_json::json!({ "session_id": id }).to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        drop(connection);
+        let command: i64 =
+            sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        report(
+            &state,
+            vec![CommandResult {
+                id: command,
+                ok: true,
+                detail: "ok".to_string(),
+                fd_agent_session_id: None,
+                fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
+            }],
+        )
+        .await;
+        let status: String = sqlx::query_scalar("SELECT status FROM chat_sessions WHERE id = ?1")
+            .bind(&id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "等你决定");
+
+        sqlx::query("DELETE FROM permission_requests WHERE session_id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET status = '失败' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut connection = state.pool.acquire().await.unwrap();
+        enqueue_command(
+            &mut connection,
+            "devbox",
+            protocol::COMMAND_START_SESSION,
+            &serde_json::json!({ "session_id": id }).to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        drop(connection);
+        let command: i64 =
+            sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        report(
+            &state,
+            vec![CommandResult {
+                id: command,
+                ok: true,
+                detail: "ok".to_string(),
+                fd_agent_session_id: None,
+                fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
+            }],
+        )
+        .await;
+        let status: String = sqlx::query_scalar("SELECT status FROM chat_sessions WHERE id = ?1")
+            .bind(&id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "失败");
+    }
+
+    #[tokio::test]
+    async fn command_reports_tolerate_git_transition_errors() {
+        let (state, _cipher) = git_test_state().await;
+        sqlx::query("DROP TABLE git_platforms")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let response = state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: Vec::new(),
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        assert!(response.ok);
+    }
+
+    #[tokio::test]
+    async fn reported_workdir_events_persist_workspace_metadata() {
+        let state = joined().await;
+        ready_opencode(&state).await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "m".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id;
+        state
+            .report_events(
+                protocol::SessionEventReport {
+                    node_name: "devbox".to_string(),
+                    session_id: "unknown".to_string(),
+                    events: vec![protocol::SessionEventInput {
+                        kind: "tool".to_string(),
+                        body: "工作区已准备".to_string(),
+                        tool_name: "fd.workdir".to_string(),
+                        tool_detail:
+                            r#"{"work_dir":"/tmp/wd","base_commit":"abc123","work_branch":"fd/x"}"#
+                                .to_string(),
+                        fd_chat_session_id: id.clone(),
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let session = crate::events::fetch_session(&state.pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(session.work_dir, "/tmp/wd");
+        assert_eq!(session.base_commit, "abc123");
+        assert_eq!(session.fd_work_branch, "fd/x");
+    }
+
+    #[tokio::test]
+    async fn handoff_validates_targets_and_builds_context_fallbacks() {
+        let (state, _cipher) = git_test_state().await;
+        sqlx::query(
+            "INSERT INTO nodes (fingerprint, name, last_seen, environment) VALUES ('fp2', 'other', ?1, '准入环境')",
+        )
+        .bind(crate::auth::unix_seconds())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO providers (name, endpoint, default_model, models) VALUES ('openrouter', 'https://x', 'm1', '[\"m1\"]')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "开始".to_string(),
+                project_id: "docs".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let old_id = created.session.id.clone();
+        sqlx::query("UPDATE chat_sessions SET model_provider = 'openrouter', fd_node_id = '', fd_work_branch = '', work_dir = '', base_commit = '' WHERE id = ?1")
+            .bind(&old_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO session_events (session_id, kind, body, created_at) VALUES (?1, 'user', '旧问题', 1), (?1, 'agent', '旧回答', 2)",
+        )
+        .bind(&old_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let handoff = state
+            .handoff_session(
+                &old_id,
+                HandoffRequest {
+                    project_id: String::new(),
+                    node: "other".to_string(),
+                    environment: String::new(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(handoff.session.title.contains("续自"));
+        assert_eq!(handoff.session.node, "other");
+
+        let with_message = state
+            .handoff_session(
+                &old_id,
+                HandoffRequest {
+                    project_id: "docs".to_string(),
+                    node: "other".to_string(),
+                    environment: String::new(),
+                    message: "继续处理".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_message.session.project_id, "docs");
+
+        let empty_node = state
+            .handoff_session(
+                &old_id,
+                HandoffRequest {
+                    project_id: String::new(),
+                    node: " ".to_string(),
+                    environment: String::new(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(empty_node.contains("目标节点不能为空"));
+
+        let missing_node = state
+            .handoff_session(
+                &old_id,
+                HandoffRequest {
+                    project_id: String::new(),
+                    node: "ghost".to_string(),
+                    environment: String::new(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(missing_node.contains("节点 ghost 不存在"));
+
+        sqlx::query(
+            "INSERT INTO nodes (fingerprint, name, last_seen, environment) VALUES ('fp3', 'sleepy', 1, '准入环境'), ('fp4', 'labnode', ?1, 'lab')",
+        )
+        .bind(crate::auth::unix_seconds())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let offline = state
+            .handoff_session(
+                &old_id,
+                HandoffRequest {
+                    project_id: String::new(),
+                    node: "sleepy".to_string(),
+                    environment: String::new(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(offline.contains("当前离线"));
+        let wrong_env = state
+            .handoff_session(
+                &old_id,
+                HandoffRequest {
+                    project_id: String::new(),
+                    node: "labnode".to_string(),
+                    environment: "准入环境".to_string(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(wrong_env.contains("不属于环境"));
+    }
+
+    #[tokio::test]
+    async fn session_creation_and_resume_cover_defaults_missing_project_and_ssh_context() {
+        let (state, _cipher) = git_test_state().await;
+        sqlx::query("UPDATE projects SET defaults = '{\"agent\":\"opencode\"}' WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let created = state
+            .create_session(SessionCreateRequest {
+                project_id: "docs".to_string(),
+                message: "m".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.session.agent, "opencode");
+        let id = created.session.id.clone();
+        sqlx::query("UPDATE chat_sessions SET project_id = 'ghost' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state
+            .resume_session(SessionResumeRequest {
+                session_id: id.clone(),
+                fd_node: String::new(),
+                fd_agent: String::new(),
+                fd_message: "继续".to_string(),
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET project_id = 'docs' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE git_platforms SET clone_protocol = 'ssh' WHERE id = 'gh'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state
+            .resume_session(SessionResumeRequest {
+                session_id: id,
+                fd_node: String::new(),
+                fd_agent: String::new(),
+                fd_message: "再继续".to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_branch_rejects_missing_workdirs_nodes_and_platforms() {
+        let (state, _cipher) = git_test_state().await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "m".to_string(),
+                project_id: "docs".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id;
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state
+            .sync_session_branch(&id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("还没有工作目录"));
+        sqlx::query("UPDATE chat_sessions SET work_dir = '/tmp/wd', fd_node_id = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state.sync_session_branch(&id).await.unwrap();
+        sqlx::query("UPDATE chat_sessions SET fd_node_id = 'ghost' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state
+            .sync_session_branch(&id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("节点 ghost 不存在"));
+        sqlx::query("UPDATE chat_sessions SET fd_node_id = 'devbox' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE nodes SET last_seen = 1 WHERE name = 'devbox'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state
+            .sync_session_branch(&id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("当前离线"));
+        sqlx::query("UPDATE nodes SET last_seen = ?1 WHERE name = 'devbox'")
+            .bind(crate::auth::unix_seconds())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE projects SET git_repo = '' WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state
+            .sync_session_branch(&id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("不能同步主分支"));
+        sqlx::query("UPDATE projects SET git_repo = 'acme/docs', git_platform_id = 'missing' WHERE id = 'docs'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state
+            .sync_session_branch(&id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("不能同步主分支"));
+    }
+
+    #[tokio::test]
+    async fn merge_rejects_deleted_project_rows() {
+        let (state, _cipher) = git_test_state().await;
+        let id = merge_ready_session(&state, "docs", "待验收").await;
+        sqlx::query("UPDATE chat_sessions SET project_id = 'ghost' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state
+            .merge_session(&id, MergeRequest::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("项目不存在，不能合入"));
+    }
+
+    #[tokio::test]
+    async fn resume_falls_back_to_node_column_and_reports_missing_nodes() {
+        let (state, _cipher) = git_test_state().await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "m".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id;
+        sqlx::query("UPDATE chat_sessions SET fd_node_id = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state
+            .resume_session(SessionResumeRequest {
+                session_id: id.clone(),
+                fd_node: String::new(),
+                fd_agent: String::new(),
+                fd_message: "继续".to_string(),
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET node = 'ghost', fd_node_id = 'ghost' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state
+            .resume_session(SessionResumeRequest {
+                session_id: id,
+                fd_node: String::new(),
+                fd_agent: String::new(),
+                fd_message: "继续".to_string(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("节点 ghost 不存在"));
+    }
+
+    #[tokio::test]
+    async fn plan_report_falls_back_to_agent_id_and_fills_direct_completion() {
+        let state = joined().await;
+        ready_opencode(&state).await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "m".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id;
+        sqlx::query("UPDATE chat_sessions SET agent_session_id = 'agent-x' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state
+            .report_plan(
+                protocol::PlanReportRequest {
+                    node_name: "devbox".to_string(),
+                    session_id: "agent-x".to_string(),
+                    fd_chat_session_id: String::new(),
+                    entries: vec![protocol::PlanReportEntry {
+                        content: "直接完成".to_string(),
+                        status: "completed".to_string(),
+                        priority: String::new(),
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let steps = state.session_steps(&id).await.unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].status, "completed");
+        assert!(steps[0].started_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn handoff_without_prior_events_skips_conversation_summary() {
+        let (state, _cipher) = git_test_state().await;
+        sqlx::query(
+            "INSERT INTO nodes (fingerprint, name, last_seen, environment) VALUES ('fp9', 'other', ?1, '准入环境')",
+        )
+        .bind(crate::auth::unix_seconds())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat_sessions (id, title, environment, status, node, created_at, updated_at) VALUES ('quiet', '安静会话', '准入环境', '待验收', 'devbox', 1, 1)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let handoff = state
+            .handoff_session(
+                "quiet",
+                HandoffRequest {
+                    project_id: String::new(),
+                    node: "other".to_string(),
+                    environment: String::new(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(handoff.session.title.contains("续自"));
+    }
+
+    #[tokio::test]
+    async fn git_sync_result_without_session_id_is_ignored_and_workdir_bad_json_is_skipped() {
+        let state = joined().await;
+        ready_opencode(&state).await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "m".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id;
+        let mut connection = state.pool.acquire().await.unwrap();
+        enqueue_command(
+            &mut connection,
+            "devbox",
+            protocol::COMMAND_GIT_SYNC,
+            &serde_json::json!({ "session_id": id }).to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        drop(connection);
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
+        let sync_id = delivered
+            .commands
+            .iter()
+            .find(|command| command.kind == protocol::COMMAND_GIT_SYNC)
+            .unwrap()
+            .id;
+        report(
+            &state,
+            vec![CommandResult {
+                id: sync_id,
+                ok: false,
+                detail: "同步失败".to_string(),
+                fd_agent_session_id: None,
+                fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
+            }],
+        )
+        .await;
+        let mut connection = state.pool.acquire().await.unwrap();
+        enqueue_command(
+            &mut connection,
+            "devbox",
+            protocol::COMMAND_GIT_SYNC,
+            "{}",
+            None,
+        )
+        .await
+        .unwrap();
+        drop(connection);
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
+        let empty_id = delivered
+            .commands
+            .iter()
+            .find(|command| command.kind == protocol::COMMAND_GIT_SYNC)
+            .unwrap()
+            .id;
+        report(
+            &state,
+            vec![CommandResult {
+                id: empty_id,
+                ok: true,
+                detail: "无会话".to_string(),
+                fd_agent_session_id: None,
+                fd_work_dir: None,
+                fd_base_commit: None,
+                fd_work_branch: None,
+            }],
+        )
+        .await;
+        state
+            .report_events(
+                protocol::SessionEventReport {
+                    node_name: "devbox".to_string(),
+                    session_id: "unknown".to_string(),
+                    events: vec![protocol::SessionEventInput {
+                        kind: "tool".to_string(),
+                        body: "坏元数据".to_string(),
+                        tool_name: "fd.workdir".to_string(),
+                        tool_detail: "not-json".to_string(),
+                        fd_chat_session_id: id,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mark_session_done_validates_and_completes() {
+        let (state, _cipher) = git_test_state().await;
+        assert!(state.mark_session_done("missing").await.is_err());
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "m".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id;
+        sqlx::query("UPDATE chat_sessions SET status = '在跑' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state.mark_session_done(&id).await.unwrap_err().to_string();
+        assert!(error.contains("正在执行"));
+        sqlx::query("UPDATE chat_sessions SET status = '等你决定' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state.mark_session_done(&id).await.unwrap_err().to_string();
+        assert!(error.contains("权限请求"));
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let done = state.mark_session_done(&id).await.unwrap();
+        assert_eq!(done.status, "已完成");
     }
 }

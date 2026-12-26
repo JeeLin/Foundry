@@ -42,6 +42,8 @@ mod route_tests {
             .route("/api/sessions/:id/events", get(session_events))
             .route("/api/sessions/:id/steps", get(session_steps))
             .route("/api/sessions/:id/complete", post(complete_session))
+            .route("/api/sessions/:id/handoff", post(handoff_session))
+            .route("/api/sessions/:id/sync-branch", post(sync_session_branch))
             .route("/api/sessions/:id/merge", post(merge_session))
             .route("/api/sessions/:id/cleanup-worktree", post(cleanup_worktree))
             .route("/api/sessions/:id/permission", get(session_permission))
@@ -656,6 +658,17 @@ mod route_tests {
         assert_eq!(merge.status(), 400);
         let cleanup = post_body(&router, "/api/sessions/missing/cleanup-worktree", "{}").await;
         assert_eq!(cleanup.status(), 400);
+        let complete = post_body(&router, "/api/sessions/missing/complete", "{}").await;
+        assert_eq!(complete.status(), 400);
+        let sync = post_body(&router, "/api/sessions/missing/sync-branch", "{}").await;
+        assert_eq!(sync.status(), 400);
+        let handoff = post_body(
+            &router,
+            "/api/sessions/missing/handoff",
+            r#"{"project_id":"","environment":"主环境","node":"devbox"}"#,
+        )
+        .await;
+        assert_eq!(handoff.status(), 400);
     }
 
     #[tokio::test]

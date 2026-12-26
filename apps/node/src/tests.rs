@@ -73,6 +73,12 @@ fn session_work_dir_honours_absolute_relative_default_and_file_errors() {
     assert!(session_work_dir(&request, &config)
         .unwrap_err()
         .contains("无法创建工作目录"));
+    request.fd_work_dir = String::new();
+    request.fd_git_url = "https://example.invalid/a/b.git".to_string();
+    assert_eq!(
+        session_work_dir(&request, &config).unwrap(),
+        config.work_dir.join("default").join("1234567890xyz")
+    );
     std::fs::remove_dir_all(config.base).unwrap();
 }
 
@@ -3393,4 +3399,229 @@ async fn git_merge_and_cleanup_commands_are_dispatched() {
     assert!(outcome.detail.starts_with("removed:"));
     assert!(!plain.exists());
     std::fs::remove_dir_all(config.base).unwrap();
+}
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Foundry",
+            "-c",
+            "user.email=foundry@localhost",
+        ])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {:?} failed", args);
+}
+
+fn git_origin(root: &Path) -> PathBuf {
+    let origin = root.join("origin.git");
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git_in(root, &["init", "--bare", origin.to_string_lossy().as_ref()]);
+    git_in(&seed, &["init"]);
+    git_in(&seed, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::write(seed.join("README.md"), "seed").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "seed"]);
+    git_in(
+        &seed,
+        &["remote", "add", "origin", origin.to_string_lossy().as_ref()],
+    );
+    git_in(&seed, &["push", "origin", "main"]);
+    origin
+}
+
+fn agent_with_plan_script() -> PathBuf {
+    node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"plan-1\"}}" ;;
+    *'"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionUpdate":"plan","entries":[{"content":"分析","status":"in_progress"}]}}'
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#,
+    )
+}
+
+#[tokio::test]
+async fn session_prompt_reports_plan_updates_to_hub() {
+    let script = agent_with_plan_script();
+    let plan_calls = Arc::new(AtomicUsize::new(0));
+    let counter = plan_calls.clone();
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json("agent", &script.to_string_lossy())])
+                .to_string(),
+        ),
+        protocol::NODE_PLAN_PATH => {
+            if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                StubReply::ok("{}")
+            } else {
+                StubReply::error(500, "plan failed")
+            }
+        }
+        _ => StubReply::ok("{}"),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("plan-callback"));
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    for _ in 0..2 {
+        let mut sessions = Vec::new();
+        let start = NodeCommand {
+            id: 1,
+            kind: COMMAND_START_SESSION.to_string(),
+            payload: serde_json::json!({
+                "session_id": "c1",
+                "title": "t",
+                "agent": "agent",
+                "fd_message": "做点事"
+            })
+            .to_string(),
+        };
+        let outcome = execute_command(
+            &start,
+            &config,
+            &client,
+            &key,
+            &mut sessions,
+            &Default::default(),
+        )
+        .await;
+        assert!(outcome.ok, "{}", outcome.detail);
+    }
+    assert_eq!(plan_calls.load(Ordering::Relaxed), 2);
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn git_session_reports_workdir_and_survives_events_failure() {
+    let script = agent_script("{}");
+    let root = temp_dir("git-events");
+    let origin = git_origin(&root);
+    let event_calls = Arc::new(AtomicUsize::new(0));
+    let counter = event_calls.clone();
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json("agent", &script.to_string_lossy())])
+                .to_string(),
+        ),
+        NODE_EVENTS_PATH => {
+            if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                StubReply::ok("{}")
+            } else {
+                StubReply::error(500, "events failed")
+            }
+        }
+        _ => StubReply::ok("{}"),
+    })
+    .await;
+    let node_root = root.join("node");
+    std::fs::create_dir_all(&node_root).unwrap();
+    let config = test_config(&hub, node_root);
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([2u8; 32]);
+    for session_id in ["hub-1", "hub-2"] {
+        let mut sessions = Vec::new();
+        let start = NodeCommand {
+            id: 1,
+            kind: COMMAND_START_SESSION.to_string(),
+            payload: serde_json::json!({
+                "session_id": session_id,
+                "title": "t",
+                "agent": "agent",
+                "fd_message": "",
+                "fd_git_url": origin.to_string_lossy(),
+                "fd_base_branch": "main",
+                "fd_project_slug": "p"
+            })
+            .to_string(),
+        };
+        let outcome = execute_command(
+            &start,
+            &config,
+            &client,
+            &key,
+            &mut sessions,
+            &Default::default(),
+        )
+        .await;
+        assert!(outcome.ok, "{}", outcome.detail);
+    }
+    assert_eq!(event_calls.load(Ordering::Relaxed), 2);
+    std::fs::remove_dir_all(config.base).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn git_command_dispatchers_succeed_on_a_real_repository() {
+    let (hub, _calls) = stub_hub(|_, _| StubReply::ok("{}")).await;
+    let config = test_config(&hub, temp_dir("git-dispatch"));
+    let root = temp_dir("git-dispatch-repo");
+    let origin = git_origin(&root);
+    let work = root.join("work");
+    git_in(
+        &root,
+        &[
+            "clone",
+            origin.to_string_lossy().as_ref(),
+            work.to_string_lossy().as_ref(),
+        ],
+    );
+    git_in(&work, &["checkout", "-b", "fd/x"]);
+    std::fs::write(work.join("change.txt"), "x").unwrap();
+    git_in(&work, &["add", "."]);
+    git_in(&work, &["commit", "-m", "change"]);
+    let payload = protocol::GitCommandPayload {
+        session_id: "sess1234".to_string(),
+        title: "t".to_string(),
+        fd_project_id: String::new(),
+        fd_work_dir: work.to_string_lossy().into_owned(),
+        fd_base_branch: "main".to_string(),
+        fd_work_branch: "fd/x".to_string(),
+        fd_base_commit: String::new(),
+        fd_git_url: origin.to_string_lossy().into_owned(),
+        fd_git_token: String::new(),
+        fd_git_kind: "github".to_string(),
+        fd_merge_strategy: String::new(),
+        fd_force_cleanup: false,
+        fd_repo_key: String::new(),
+    };
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([7u8; 32]);
+    let mut sessions = Vec::new();
+    for (id, kind, needle) in [
+        (1, protocol::COMMAND_GIT_SYNC, "已同步主分支"),
+        (2, protocol::COMMAND_GIT_PUSH_BRANCH, "已推送分支"),
+        (3, protocol::COMMAND_GIT_LOCAL_MERGE, "已本地合并"),
+    ] {
+        let command = NodeCommand {
+            id,
+            kind: kind.to_string(),
+            payload: serde_json::to_string(&payload).unwrap(),
+        };
+        let outcome = execute_command(
+            &command,
+            &config,
+            &client,
+            &key,
+            &mut sessions,
+            &Default::default(),
+        )
+        .await;
+        assert!(outcome.ok, "{} {}", kind, outcome.detail);
+        assert!(outcome.detail.contains(needle), "{}", outcome.detail);
+    }
+    std::fs::remove_dir_all(config.base).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

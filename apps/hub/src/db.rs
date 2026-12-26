@@ -177,10 +177,34 @@ mod tests {
             );
         }
         assert!(!columns.iter().any(|c| c == "tag"));
-        for removed in ["tags", "project_tasks", "config_items"] {
+        let allowed = [
+            "admission_tokens",
+            "approval_rules",
+            "audit",
+            "chat_sessions",
+            "environments",
+            "git_platforms",
+            "manual_bins",
+            "node_commands",
+            "nodes",
+            "notifications",
+            "permission_requests",
+            "preferences",
+            "projects",
+            "providers",
+            "registry_entries",
+            "resources",
+            "runtime_meta",
+            "session_events",
+            "session_steps",
+            "sessions",
+            "settings",
+            "skills",
+        ];
+        for table in &tables {
             assert!(
-                !tables.iter().any(|name| name == removed),
-                "unexpected table {removed}"
+                allowed.iter().any(|name| name == table),
+                "unexpected table {table}"
             );
         }
         let applied: i64 =

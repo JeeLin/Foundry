@@ -821,7 +821,7 @@ impl RuntimeState {
         }
         let tail = |items: &[String], count: usize| -> Vec<String> {
             let start = items.len().saturating_sub(count);
-            items[start..].to_vec()
+            items.iter().skip(start).cloned().collect()
         };
         let new_id = random_token();
         let git_ctx = self.git_context(&project_id, &new_id).await?;
@@ -1791,4 +1791,24 @@ async fn find_session_for_resume(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(crate::events::session_from_row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_helpers_cover_empty_tokens_slugs_and_truncation() {
+        assert_eq!(sanitize_token("plain text", ""), "plain text");
+        assert_eq!(sanitize_token("token secret", "secret"), "token ***");
+        assert_eq!(
+            pull_number_from_url("https://github.com/a/b/pull/7/"),
+            Some(7)
+        );
+        assert_eq!(pull_number_from_url("https://github.com/a/b"), None);
+        assert_eq!(project_slug("A B!"), "a-b");
+        assert_eq!(project_slug("!!!"), "proj");
+        assert_eq!(truncate_chars("短文本", 10), "短文本");
+        assert_eq!(truncate_chars("一二三四五", 2), "一二…");
+    }
 }
