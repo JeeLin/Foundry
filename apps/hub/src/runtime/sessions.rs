@@ -63,26 +63,6 @@ fn pull_number_from_url(url: &str) -> Option<u64> {
         .and_then(|segment| segment.parse::<u64>().ok())
 }
 
-fn project_slug(name: &str) -> String {
-    let slug: String = name
-        .trim()
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let slug = slug.trim_matches('-').to_string();
-    if slug.is_empty() {
-        "proj".to_string()
-    } else {
-        slug
-    }
-}
-
 impl RuntimeState {
     pub async fn sessions(&self) -> Result<Vec<crate::events::ChatSession>, AppError> {
         crate::events::list_sessions(&self.pool).await
@@ -302,7 +282,7 @@ impl RuntimeState {
         let repo: String = row.get(2);
         let base_branch: String = row.get(3);
         let merge_strategy: String = row.get(4);
-        let slug = project_slug(&name);
+        let slug = preview::project_slug(&name);
         let short: String = session_id.chars().take(8).collect();
         let work_branch = format!("fd/{slug}/{short}");
         let mut ctx = GitCommandContext {
@@ -1806,8 +1786,8 @@ mod tests {
             Some(7)
         );
         assert_eq!(pull_number_from_url("https://github.com/a/b"), None);
-        assert_eq!(project_slug("A B!"), "a-b");
-        assert_eq!(project_slug("!!!"), "proj");
+        assert_eq!(preview::project_slug("A B!"), "a-b");
+        assert_eq!(preview::project_slug("!!!"), "project");
         assert_eq!(truncate_chars("短文本", 10), "短文本");
         assert_eq!(truncate_chars("一二三四五", 2), "一二…");
     }
