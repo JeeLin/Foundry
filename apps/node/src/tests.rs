@@ -52,10 +52,18 @@ fn session_work_dir_honours_absolute_relative_default_and_file_errors() {
         config.work_dir.join("default").join("1234567890xyz")
     );
 
-    let absolute = temp_dir("abs-workdir").join("nested");
+    let absolute = config.work_dir.join("abs-workdir").join("nested");
     request.fd_work_dir = absolute.to_string_lossy().to_string();
     assert_eq!(session_work_dir(&request, &config).unwrap(), absolute);
     assert_eq!(session_work_dir(&request, &config).unwrap(), absolute);
+
+    request.fd_work_dir = temp_dir("outside-workdir")
+        .join("escape")
+        .to_string_lossy()
+        .to_string();
+    assert!(session_work_dir(&request, &config)
+        .unwrap_err()
+        .contains("不在节点工作根目录"));
 
     request.fd_work_dir = "relative/sub".to_string();
     assert_eq!(

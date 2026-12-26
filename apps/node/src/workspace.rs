@@ -114,12 +114,9 @@ fn ensure_work_dir_within_root(dir: &Path, work_dir_root: &Path) -> Result<(), S
     if dir.exists() {
         let canonical_dir = std::fs::canonicalize(dir)
             .map_err(|error| format!("无法解析工作目录 {}: {error}", dir.display()))?;
-        let canonical_root = std::fs::canonicalize(work_dir_root).map_err(|error| {
-            format!(
-                "无法解析节点工作根目录 {}: {error}",
-                work_dir_root.display()
-            )
-        })?;
+        let root_text = work_dir_root.display();
+        let canonical_root = std::fs::canonicalize(work_dir_root)
+            .map_err(|error| format!("无法解析节点工作根目录 {root_text}: {error}"))?;
         let canonical_relative = canonical_dir
             .strip_prefix(&canonical_root)
             .map_err(|_| reject())?;
@@ -785,13 +782,12 @@ pub(crate) fn cleanup_worktree(
         return Err("会话没有工作目录，无法清理".to_string());
     }
     let dir = PathBuf::from(work_dir);
-    ensure_work_dir_within_root(&dir, work_dir_root)
-        .map_err(|_| {
-            format!(
-                "工作目录 {work_dir} 不在节点工作根目录 {} 下，拒绝清理",
-                work_dir_root.display()
-            )
-        })?;
+    ensure_work_dir_within_root(&dir, work_dir_root).map_err(|_| {
+        format!(
+            "工作目录 {work_dir} 不在节点工作根目录 {} 下，拒绝清理",
+            work_dir_root.display()
+        )
+    })?;
     if !dir.exists() {
         return Ok("removed:工作目录已不存在".to_string());
     }
@@ -1644,6 +1640,18 @@ mod tests {
         let error = cleanup_worktree(&payload, true, &root, &ProcessGitExec).unwrap_err();
         assert!(error.contains("不在节点工作根目录"));
         assert!(outside.join("keep.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_work_dir_rejects_a_symlink_that_resolves_to_the_root_itself() {
+        let root = temp_root("root-self-link");
+        let link = root.join("self-link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let error = ensure_work_dir_within_root(&link, &root).unwrap_err();
+        assert!(error.contains("不在节点工作根目录"));
+        assert!(root.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

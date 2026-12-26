@@ -1791,4 +1791,32 @@ mod tests {
         assert_eq!(truncate_chars("短文本", 10), "短文本");
         assert_eq!(truncate_chars("一二三四五", 2), "一二…");
     }
+
+    #[tokio::test]
+    async fn git_context_branch_uses_the_shared_non_ascii_project_fallback() {
+        let pool = crate::db::open_in_memory().await.unwrap();
+        sqlx::query("INSERT INTO environments (name) VALUES ('work')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let project = crate::projects::ProjectStore::new(pool.clone())
+            .create(crate::projects::ProjectRequest {
+                name: "项目甲".to_string(),
+                environments: vec!["work".to_string()],
+                git_platform_id: String::new(),
+                git_repo: String::new(),
+                base_branch: String::new(),
+                defaults: None,
+                merge_strategy: String::new(),
+            })
+            .await
+            .unwrap();
+        let state = crate::runtime::state::RuntimeState::from_pool(pool);
+        let ctx = state
+            .git_context(&project.id, "abcd1234efgh")
+            .await
+            .unwrap();
+        assert_eq!(ctx.project_slug, "project");
+        assert_eq!(ctx.work_branch, "fd/project/abcd1234");
+    }
 }
