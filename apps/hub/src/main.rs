@@ -348,9 +348,28 @@ fn parse_bind(value: &str) -> Result<SocketAddr, AppError> {
         .map_err(|error| AppError::Internal(error.to_string()))
 }
 
+fn wants_version<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter().any(|arg| {
+        let arg = arg.as_ref();
+        arg == std::ffi::OsStr::new("--version") || arg == std::ffi::OsStr::new("-V")
+    })
+}
+
+fn version_text() -> String {
+    format!("fdhub {}", env!("CARGO_PKG_VERSION"))
+}
+
 #[tokio::main]
 #[cfg(not(test))]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if wants_version(std::env::args_os().skip(1)) {
+        println!("{}", version_text());
+        return Ok(());
+    }
     let _log = logging::init("hub", &AppState::default_data_dir())?;
     let bind_value = std::env::var("FDHUB_BIND")
         .unwrap_or_else(|_| format!("0.0.0.0:{}", protocol::DEFAULT_HUB_PORT));
@@ -1278,6 +1297,16 @@ mod tests {
     #[test]
     fn parse_bind_rejects_bad_address() {
         assert!(parse_bind("not-an-address").is_err());
+    }
+
+    #[test]
+    fn version_flag_is_recognized() {
+        assert!(wants_version(["--version"]));
+        assert!(wants_version(["-V"]));
+        assert!(!wants_version(["--help"]));
+        assert!(!wants_version(Vec::<String>::new()));
+        assert!(version_text().starts_with("fdhub "));
+        assert!(version_text().contains(env!("CARGO_PKG_VERSION")));
     }
 
     #[tokio::test]

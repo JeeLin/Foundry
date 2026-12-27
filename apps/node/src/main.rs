@@ -858,9 +858,28 @@ pub async fn run(
     }
 }
 
+fn wants_version<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter().any(|arg| {
+        let arg = arg.as_ref();
+        arg == std::ffi::OsStr::new("--version") || arg == std::ffi::OsStr::new("-V")
+    })
+}
+
+fn version_text() -> String {
+    format!("fdnode {}", env!("CARGO_PKG_VERSION"))
+}
+
 #[tokio::main]
 #[cfg(not(test))]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if wants_version(std::env::args_os().skip(1)) {
+        println!("{}", version_text());
+        return Ok(());
+    }
     let config = Config::from_env()?;
     let _log = logging::init("node", &config.base)?;
     run(config, async {

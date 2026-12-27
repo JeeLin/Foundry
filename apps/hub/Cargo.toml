@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 build = "build.rs"
 
+[[bin]]
+name = "fdhub"
+path = "src/main.rs"
+
 [dependencies]
 acp.workspace = true
 axum.workspace = true

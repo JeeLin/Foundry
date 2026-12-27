@@ -1,4 +1,4 @@
-# Foundry toolchain and task registry. Gate tasks mirror .github/workflows/ci.yml.
+# Foundry toolchain and task registry. Gate tasks mirror .github/workflows/release.yml.
 
 [settings.status]
 show_env = false
@@ -46,7 +46,7 @@ run = "cd packages/web && bun run build"
 
 [tasks.ci]
 description = "Full gate suite; every gate is recorded individually"
-depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-test", "web-cov", "web-build"]
+depends = ["lint", "fmt", "test-doc", "cov-gate", "check", "web-check", "web-cov", "web-build"]
 
 [tasks.dev-hub]
 description = "Rust hub watch; bind from FDHUB_BIND (default 0.0.0.0:8080)"

@@ -5,6 +5,16 @@ use std::sync::{Arc, Mutex};
 
 static SCRIPT_ID: AtomicUsize = AtomicUsize::new(0);
 
+#[test]
+fn version_flag_is_recognized() {
+    assert!(wants_version(["--version"]));
+    assert!(wants_version(["-V"]));
+    assert!(!wants_version(["--help"]));
+    assert!(!wants_version(Vec::<String>::new()));
+    assert!(version_text().starts_with("fdnode "));
+    assert!(version_text().contains(env!("CARGO_PKG_VERSION")));
+}
+
 /// The Hub writes these payloads as `json!` while the node reads them, so
 /// the field names are the shared contract and must stay unchanged.
 #[test]

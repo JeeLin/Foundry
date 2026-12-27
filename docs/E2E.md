@@ -31,7 +31,7 @@
 
 ```bash
 cd /tmp/opencode/walk
-FDHUB_BIND=127.0.0.1:8081 FDHUB_DATA_DIR=/tmp/opencode/walk/data /path/to/foundry-hub
+FDHUB_BIND=127.0.0.1:8081 FDHUB_DATA_DIR=/tmp/opencode/walk/data /path/to/fdhub
 cd /root/workspace/Foundry/packages/web
 VITE_PORT=3003 FDHUB_PROXY_TARGET=http://127.0.0.1:8081 bun run dev
 ```
