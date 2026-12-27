@@ -1889,6 +1889,14 @@ impl RuntimeState {
         request: SessionResumeRequest,
     ) -> Result<OkResponse, AppError> {
         let session = find_session_for_resume(&self.pool, &request.session_id).await?;
+        if let Some(session) = session.as_ref() {
+            if !session.fd_switch_state.trim().is_empty() {
+                return Err(AppError::InvalidRequest(format!(
+                    "会话正在{}，请稍后再试",
+                    session.fd_switch_state
+                )));
+            }
+        }
         let (hub_id, node, payload) = match session {
             Some(session) => {
                 // Node stickiness: a session always runs on the node that
@@ -2056,6 +2064,12 @@ impl RuntimeState {
         session_id: &str,
     ) -> Result<crate::events::ChatSession, AppError> {
         let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        if !session.fd_switch_state.trim().is_empty() {
+            return Err(AppError::InvalidRequest(format!(
+                "会话正在{}，请稍后再试",
+                session.fd_switch_state
+            )));
+        }
         if session.status == TASK_RUNNING {
             return Err(AppError::InvalidRequest(
                 "会话正在执行，请等本轮结束后再标记完成".to_string(),

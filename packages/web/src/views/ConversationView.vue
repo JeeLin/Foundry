@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { injectApp } from '../app-context'
 import AppDialog from '../components/AppDialog.vue'
-import { NODE_ONLINE, SESSION_DONE, SESSION_PENDING_DECISION, SESSION_RUNNING } from '../model'
+import { NODE_ONLINE, PROBE_READY, SESSION_DONE, SESSION_PENDING_DECISION, SESSION_RUNNING } from '../model'
 import type { ChatSession } from '../api'
 
 const {
@@ -90,7 +90,7 @@ const switchModelChoices = computed(() => {
 const switchAgentOptions = computed(() => {
   const session = sessions.value.find((item) => item.id === switchAgentSourceId.value)
   const node = runtimeNodes.value.find((item) => item.name === session?.node)
-  return (node?.agents ?? []).filter((agent) => agent.status === '能用').map((agent) => agent.id)
+  return (node?.agents ?? []).filter((agent) => agent.status === PROBE_READY).map((agent) => agent.id)
 })
 
 const handoffEnvironmentOptions = computed(() => {
@@ -120,7 +120,11 @@ function mergeDisabled(session: ChatSession | null): boolean {
 }
 
 function completeDisabled(session: ChatSession | null): boolean {
-  return !session || session.status === SESSION_DONE || session.status === SESSION_RUNNING
+  return !session || session.status === SESSION_DONE || session.status === SESSION_RUNNING || Boolean(session.fd_switch_state)
+}
+
+function sendDisabled(session: ChatSession | null): boolean {
+  return nodeOfflineFor(session) || Boolean(session?.fd_switch_state)
 }
 
 function onMergeStrategyChange(sessionId: string, event: Event): void {
@@ -351,7 +355,7 @@ watch(() => panes.value.map((pane) => {
                 </div>
                 <div class="sel-row">
                   <span class="sp"></span>
-                  <button type="button" class="btn btn-primary btn-sm" data-test="send-draft" :disabled="nodeOfflineFor(sessionForPane(pane))" @click.stop="sendFollowUpFor(pane.id)">发送</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-test="send-draft" :disabled="sendDisabled(sessionForPane(pane))" @click.stop="sendFollowUpFor(pane.id)">发送</button>
                 </div>
               </div>
             </div>

@@ -5296,6 +5296,18 @@ mod coverage_edges {
             .unwrap();
         let error = state.mark_session_done(&id).await.unwrap_err().to_string();
         assert!(error.contains("权限请求"));
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', fd_switch_state = '切换模型' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let error = state.mark_session_done(&id).await.unwrap_err().to_string();
+        assert!(error.contains("正在切换模型"), "{error}");
+        sqlx::query("UPDATE chat_sessions SET fd_switch_state = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
             .bind(&id)
             .execute(&state.pool)
@@ -5378,6 +5390,17 @@ mod coverage_edges {
                 .unwrap();
         assert_eq!(state_value, "切换模型");
         assert_eq!(model, "m1");
+        let blocked_resume = state
+            .resume_session(SessionResumeRequest {
+                session_id: session_id.clone(),
+                fd_node: "devbox".to_string(),
+                fd_agent: "opencode".to_string(),
+                fd_message: "继续".to_string(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(blocked_resume.contains("正在切换模型"), "{blocked_resume}");
         let busy = state
             .switch_model(
                 &session_id,

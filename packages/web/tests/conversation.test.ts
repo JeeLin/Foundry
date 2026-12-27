@@ -760,6 +760,8 @@ describe('session model and agent switching', () => {
     expect(wrapper.get('.conv-head .meta').text()).toContain('claude-opus-4')
     expect(wrapper.get('[data-test="conv-switch-chip"]').text()).toContain('切换模型中')
     expect(wrapper.get('[data-test="switch-model-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-test="send-draft"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-test="complete-session"]').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 
@@ -814,11 +816,21 @@ describe('session model and agent switching', () => {
       sessions: [sessionFixture({ status: '在跑' })],
     })
     installHub({ store: running })
-    const wrapper = await mountApp()
-    await clickTest(wrapper, '[data-test="rail-session-s1"]')
-    expect(wrapper.get('[data-test="switch-model-btn"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-test="switch-agent-btn"]').attributes('disabled')).toBeDefined()
-    wrapper.unmount()
+    const runningWrapper = await mountApp()
+    await clickTest(runningWrapper, '[data-test="rail-session-s1"]')
+    expect(runningWrapper.get('[data-test="switch-model-btn"]').attributes('disabled')).toBeDefined()
+    expect(runningWrapper.get('[data-test="switch-agent-btn"]').attributes('disabled')).toBeDefined()
+    runningWrapper.unmount()
+    const offline = makeStore({
+      nodes,
+      sessions: [sessionFixture({ status: '待验收', node: 'mac-mini' })],
+    })
+    installHub({ store: offline })
+    const offlineWrapper = await mountApp()
+    await clickTest(offlineWrapper, '[data-test="rail-session-s1"]')
+    expect(offlineWrapper.get('[data-test="switch-model-btn"]').attributes('disabled')).toBeDefined()
+    expect(offlineWrapper.get('[data-test="switch-agent-btn"]').attributes('disabled')).toBeDefined()
+    offlineWrapper.unmount()
   })
 
   it('reports switch failures without changing the session', async () => {
