@@ -20,7 +20,7 @@ jobs:
   gate-static:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
@@ -40,7 +40,7 @@ jobs:
   gate-web:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -58,7 +58,7 @@ jobs:
   gate-coverage:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -72,13 +72,21 @@ jobs:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2
+        with:
+          # cov-gate builds in its own target dir, so caching target/ here only
+          # slows the job down; the cargo registry cache is what helps.
+          cache-targets: false
       - name: cov-gate
+        env:
+          # Line coverage needs only line tables; skipping full DWARF cuts
+          # instrumented compile and link time without changing the report.
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: bash scripts/cov-gate.sh
 
   build-image-artifacts:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
