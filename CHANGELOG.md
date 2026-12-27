@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-27
+
+### Added
+- Session model switching via ACP `session/set_model` / `session/set_config_option` with process-preserving hot switch and restart-plus-resume fallback.
+- Same-node agent switching with a fixed work directory, unified summary handoff and reset of previous step projection.
+- Hub switch APIs, `fd_switch_state` concurrency guard, and frontend switch buttons, dialogs and status chip.
+- v2 prototype scenes, screenshots and docs for switching models and agents.
+
+### Fixed
+- Blocked resume, completion and UI send / complete actions while a session switch is in progress.
+- Reused `PROBE_READY` instead of a hardcoded agent status string.
+
 ## [0.1.9] - 2026-12-26
 
 ### Added
