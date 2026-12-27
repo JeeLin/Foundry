@@ -4,7 +4,7 @@
 use super::state::{
     AuditRecord, AuditRow, CleanupRequest, CreatedSession, HandoffRequest, ImportSessionRequest,
     ImportableSession, MergeRequest, NodeProjection, NotificationRecord, NotificationRow,
-    RuntimeState, SessionCreateRequest, SessionOptions, SessionResumeRequest,
+    RuntimeState, SessionCreateRequest, SessionOptions, SessionResumeRequest, SwitchModelRequest,
 };
 use crate::api::{AppError, OkResponse};
 use crate::auth::{random_token, unix_seconds};
@@ -20,8 +20,8 @@ use acp::SessionSummary;
 use protocol::{
     GitCommandPayload, McpServerSettings, PlanReportEntry, PlanReportRequest, ProviderSettings,
     SessionCommand, SkillSettings, COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH,
-    COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION, COMMAND_WORKTREE_CLEANUP,
-    PROBE_READY,
+    COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION, COMMAND_SWITCH_MODEL,
+    COMMAND_WORKTREE_CLEANUP, PROBE_READY,
 };
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -1646,6 +1646,110 @@ impl RuntimeState {
         self.merge_event(&work.session_id, "tool", message, &work.pr_url)
             .await?;
         Ok(())
+    }
+
+    pub async fn switch_model(
+        &self,
+        session_id: &str,
+        request: SwitchModelRequest,
+    ) -> Result<OkResponse, AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        if session.status == TASK_RUNNING {
+            return Err(AppError::InvalidRequest(
+                "会话正在运行，不能切换模型".to_string(),
+            ));
+        }
+        if !session.fd_switch_state.trim().is_empty() {
+            return Err(AppError::InvalidRequest(format!(
+                "会话正在{}，请稍后再试",
+                session.fd_switch_state
+            )));
+        }
+        let node = if session.fd_node_id.trim().is_empty() {
+            session.node.clone()
+        } else {
+            session.fd_node_id.clone()
+        };
+        let last_seen: Option<i64> =
+            sqlx::query_scalar("SELECT last_seen FROM nodes WHERE name = ?1")
+                .bind(&node)
+                .fetch_optional(&self.pool)
+                .await?;
+        match last_seen {
+            None => return Err(AppError::InvalidRequest(format!("节点 {node} 不存在"))),
+            Some(seen) if !super::state::online(seen as u64, unix_seconds() as u64) => {
+                return Err(AppError::InvalidRequest(format!("节点 {node} 当前离线")));
+            }
+            Some(_) => {}
+        }
+        let provider_name = if request.provider.trim().is_empty() {
+            session.model_provider.clone()
+        } else {
+            request.provider.trim().to_string()
+        };
+        let provider = list_provider_records(&self.pool)
+            .await?
+            .into_iter()
+            .find(|provider| provider.name == provider_name);
+        if !provider_name.is_empty() && provider.is_none() {
+            return Err(AppError::InvalidRequest(format!(
+                "模型提供商 {provider_name} 不存在"
+            )));
+        }
+        let model = if request.model.trim().is_empty() {
+            provider
+                .as_ref()
+                .map(|provider| provider.default_model.clone())
+                .unwrap_or_default()
+        } else {
+            request.model.trim().to_string()
+        };
+        if model.is_empty() {
+            return Err(AppError::InvalidRequest("请选择模型".to_string()));
+        }
+        let git_ctx = self.git_context(&session.project_id, &session.id).await?;
+        let payload = self
+            .start_session_payload(
+                &session.id,
+                &session.title,
+                &session.agent,
+                "",
+                &session.environment,
+                &model,
+                provider.as_ref(),
+                session.bypass,
+                &session.work_dir,
+                &session.agent_session_id,
+                &git_ctx,
+            )
+            .await?;
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &node).await?;
+        sqlx::query(
+            "UPDATE chat_sessions SET fd_switch_state = '切换模型', updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(unix_seconds())
+        .bind(&session.id)
+        .execute(&mut *tx)
+        .await?;
+        enqueue_command(
+            &mut tx,
+            &node,
+            COMMAND_SWITCH_MODEL,
+            &payload.to_string(),
+            self.cipher.as_ref(),
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            &session.id,
+            "session.switch_model",
+            "页面",
+            OUTCOME_OK,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(OkResponse { ok: true })
     }
 
     pub async fn resume_session(

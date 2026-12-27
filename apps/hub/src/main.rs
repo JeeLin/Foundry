@@ -213,6 +213,10 @@ fn build_app(
         )
         .route("/api/sessions/:id/handoff", post(runtime::handoff_session))
         .route(
+            "/api/sessions/:id/switch-model",
+            post(runtime::switch_session_model),
+        )
+        .route(
             "/api/sessions/:id/sync-branch",
             post(runtime::sync_session_branch),
         )

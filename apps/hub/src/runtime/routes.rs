@@ -308,6 +308,14 @@ pub async fn resume_session(
     Ok(Json(state.resume_session(request).await?))
 }
 
+pub async fn switch_session_model(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<SwitchModelRequest>,
+) -> Result<Json<OkResponse>, AppError> {
+    Ok(Json(state.switch_model(&id, request).await?))
+}
+
 pub async fn notifications(
     State(state): State<RuntimeState>,
 ) -> Result<Json<Vec<NotificationRecord>>, AppError> {

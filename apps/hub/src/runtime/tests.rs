@@ -43,6 +43,7 @@ mod route_tests {
             .route("/api/sessions/:id/steps", get(session_steps))
             .route("/api/sessions/:id/complete", post(complete_session))
             .route("/api/sessions/:id/handoff", post(handoff_session))
+            .route("/api/sessions/:id/switch-model", post(switch_session_model))
             .route("/api/sessions/:id/sync-branch", post(sync_session_branch))
             .route("/api/sessions/:id/merge", post(merge_session))
             .route("/api/sessions/:id/cleanup-worktree", post(cleanup_worktree))
@@ -953,5 +954,51 @@ mod route_tests {
                 .status(),
             200
         );
+    }
+
+    #[tokio::test]
+    async fn session_switch_model_route_validates_and_queues() {
+        let (runtime, router) = app().await;
+        let key = key();
+        join_node(&router, &runtime, &key).await;
+        sqlx::query(
+            "INSERT INTO providers (name, endpoint, default_model, models, credential_hint) VALUES ('openrouter', 'https://example.invalid', 'm1', '[\"m1\",\"m2\"]', '')",
+        )
+        .execute(runtime.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, node, status, created_at, updated_at, fd_node_id) VALUES ('s1', 't', '', '主环境', 'opencode', 'openrouter', 'm1', 'devbox', '待验收', 1, 1, 'devbox')",
+        )
+        .execute(runtime.pool())
+        .await
+        .unwrap();
+        let ok = post_body(
+            &router,
+            "/api/sessions/s1/switch-model",
+            r#"{"model":"m2","provider":"openrouter"}"#,
+        )
+        .await;
+        assert_eq!(ok.status(), 200);
+        let switch_state: String =
+            sqlx::query_scalar("SELECT fd_switch_state FROM chat_sessions WHERE id = 's1'")
+                .fetch_one(runtime.pool())
+                .await
+                .unwrap();
+        assert_eq!(switch_state, "切换模型");
+        let busy = post_body(
+            &router,
+            "/api/sessions/s1/switch-model",
+            r#"{"model":"m2"}"#,
+        )
+        .await;
+        assert_eq!(busy.status(), 400);
+        let missing = post_body(
+            &router,
+            "/api/sessions/nope/switch-model",
+            r#"{"model":"m2"}"#,
+        )
+        .await;
+        assert_eq!(missing.status(), 400);
     }
 }

@@ -163,6 +163,14 @@ pub struct SessionResumeRequest {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SwitchModelRequest {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub provider: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HandoffRequest {
     /// Empty means the new session has no project.
     #[serde(default)]
@@ -691,7 +699,11 @@ impl RuntimeState {
         payload: &str,
         result: &CommandResult,
     ) -> Result<(), AppError> {
-        if !result.ok || (kind != COMMAND_START_SESSION && kind != COMMAND_RESUME_SESSION) {
+        if !result.ok
+            || (kind != COMMAND_START_SESSION
+                && kind != COMMAND_RESUME_SESSION
+                && kind != protocol::COMMAND_SWITCH_MODEL)
+        {
             return Ok(());
         }
         let payload_json: serde_json::Value =
@@ -801,6 +813,61 @@ impl RuntimeState {
                 None,
             )
             .await?;
+        } else if kind == protocol::COMMAND_SWITCH_MODEL {
+            let hub_id = text("session_id");
+            if !hub_id.is_empty() {
+                let now = unix_seconds();
+                if result.ok {
+                    let model = text("fd_model");
+                    let provider = payload_json
+                        .get("fd_provider")
+                        .and_then(|provider| provider.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    sqlx::query(
+                        "UPDATE chat_sessions SET model = ?1, model_provider = ?2, fd_switch_state = '', updated_at = ?3 WHERE id = ?4",
+                    )
+                    .bind(&model)
+                    .bind(&provider)
+                    .bind(now)
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                    let detail = if provider.is_empty() {
+                        format!("已切换模型：{model}")
+                    } else {
+                        format!("已切换模型：{provider} / {model}")
+                    };
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "tool",
+                        &detail,
+                        "fd.model",
+                        "",
+                    )
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE chat_sessions SET status = ?1, fd_switch_state = '', updated_at = ?2 WHERE id = ?3",
+                    )
+                    .bind(TASK_FAILED)
+                    .bind(now)
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "error",
+                        &result.detail,
+                        "fd.model",
+                        "",
+                    )
+                    .await?;
+                }
+            }
         } else if kind == protocol::COMMAND_GIT_SYNC {
             let hub_id = text("session_id");
             if !hub_id.is_empty() {
@@ -5174,5 +5241,190 @@ mod coverage_edges {
             .unwrap();
         let done = state.mark_session_done(&id).await.unwrap();
         assert_eq!(done.status, "已完成");
+    }
+
+    #[tokio::test]
+    async fn switch_model_validates_needs_provider_and_reports_events() {
+        let state = joined_with_environment().await;
+        ready_opencode(&state).await;
+        set_default_environment(&state, "准入环境").await;
+        sqlx::query(
+            "INSERT INTO providers (name, endpoint, default_model, models, credential_hint) VALUES ('openrouter', 'https://example.invalid', 'm1', '[\"m1\",\"m2\"]', '')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let created = state
+            .create_session(SessionCreateRequest {
+                title: "换模型".to_string(),
+                node: "devbox".to_string(),
+                agent: "opencode".to_string(),
+                provider: "openrouter".to_string(),
+                model: "m1".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let session_id = created.session.id.clone();
+        let running = state
+            .switch_model(
+                &session_id,
+                SwitchModelRequest {
+                    model: "m2".to_string(),
+                    provider: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(running.contains("正在运行"), "{running}");
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&session_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let missing_provider = state
+            .switch_model(
+                &session_id,
+                SwitchModelRequest {
+                    model: "m2".to_string(),
+                    provider: "nope".to_string(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_provider.contains("提供商 nope"),
+            "{missing_provider}"
+        );
+        state
+            .switch_model(
+                &session_id,
+                SwitchModelRequest {
+                    model: String::new(),
+                    provider: "openrouter".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        let (state_value, model): (String, String) =
+            sqlx::query_as("SELECT fd_switch_state, model FROM chat_sessions WHERE id = ?1")
+                .bind(&session_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(state_value, "切换模型");
+        assert_eq!(model, "m1");
+        let busy = state
+            .switch_model(
+                &session_id,
+                SwitchModelRequest {
+                    model: "m2".to_string(),
+                    provider: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(busy.contains("正在切换模型"), "{busy}");
+        let (command_id, kind): (i64, String) =
+            sqlx::query_as("SELECT id, kind FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(kind, protocol::COMMAND_SWITCH_MODEL);
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: command_id,
+                        ok: true,
+                        detail: "模型已切换（重启恢复）：m1".to_string(),
+                        fd_agent_session_id: Some("agent-s1".to_string()),
+                        fd_work_dir: None,
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let (switch_state, model): (String, String) =
+            sqlx::query_as("SELECT fd_switch_state, model FROM chat_sessions WHERE id = ?1")
+                .bind(&session_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(switch_state, "");
+        assert_eq!(model, "m1");
+        let events: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, body FROM session_events WHERE session_id = ?1 ORDER BY id",
+        )
+        .bind(&session_id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert!(events
+            .iter()
+            .any(|(kind, body)| kind == "tool" && body.contains("已切换模型：openrouter / m1")));
+        // A failed switch marks the session failed and records the error.
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&session_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state
+            .switch_model(
+                &session_id,
+                SwitchModelRequest {
+                    model: "m2".to_string(),
+                    provider: "openrouter".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        let failed_command: (i64, String) =
+            sqlx::query_as("SELECT id, kind FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(failed_command.1, protocol::COMMAND_SWITCH_MODEL);
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: failed_command.0,
+                        ok: false,
+                        detail: "agent rejected the model switch".to_string(),
+                        fd_agent_session_id: None,
+                        fd_work_dir: None,
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let (status, switch_state): (String, String) =
+            sqlx::query_as("SELECT status, fd_switch_state FROM chat_sessions WHERE id = ?1")
+                .bind(&session_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "失败");
+        assert_eq!(switch_state, "");
+        let error: String = sqlx::query_scalar(
+            "SELECT body FROM session_events WHERE session_id = ?1 AND kind = 'error' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&session_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(error, "agent rejected the model switch");
     }
 }

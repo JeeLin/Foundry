@@ -57,7 +57,8 @@ CREATE TABLE chat_sessions (
     fd_node_id TEXT NOT NULL DEFAULT '',
     fd_pr_url TEXT NOT NULL DEFAULT '',
     fd_transfer_to TEXT NOT NULL DEFAULT '',
-    fd_merge_state TEXT NOT NULL DEFAULT ''
+    fd_merge_state TEXT NOT NULL DEFAULT '',
+    fd_switch_state TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE session_events (

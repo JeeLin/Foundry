@@ -30,10 +30,11 @@ pub struct ChatSession {
     pub fd_pr_url: String,
     pub fd_transfer_to: String,
     pub fd_merge_state: String,
+    pub fd_switch_state: String,
 }
 
 pub(crate) const SESSION_COLUMNS: &str =
-    "id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, work_dir, created_at, updated_at, fd_flow, fd_step_current, fd_step_done, fd_step_total, base_commit, fd_work_branch, fd_node_id, fd_pr_url, fd_transfer_to, fd_merge_state";
+    "id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, work_dir, created_at, updated_at, fd_flow, fd_step_current, fd_step_done, fd_step_total, base_commit, fd_work_branch, fd_node_id, fd_pr_url, fd_transfer_to, fd_merge_state, fd_switch_state";
 
 pub(crate) const SESSION_NOT_FOUND: &str = "会话不存在";
 
@@ -118,6 +119,7 @@ pub(crate) fn session_from_row(row: sqlx::sqlite::SqliteRow) -> ChatSession {
         fd_pr_url: row.get(22),
         fd_transfer_to: row.get(23),
         fd_merge_state: row.get(24),
+        fd_switch_state: row.get(25),
     }
 }
 
