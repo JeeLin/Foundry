@@ -398,6 +398,19 @@ pub(crate) struct PullState {
     pub url: String,
 }
 
+/// One open issue projected from a Git platform. GitHub and GitLab responses
+/// are normalized into this single shape so the rest of the Hub stays
+/// platform-agnostic.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GitIssue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub labels: Vec<String>,
+    pub url: String,
+}
+
 fn json_u64(value: &serde_json::Value, key: &str) -> Result<u64, AppError> {
     value
         .get(key)
@@ -411,6 +424,33 @@ fn json_str(value: &serde_json::Value, key: &str) -> Result<String, AppError> {
         .and_then(|item| item.as_str())
         .map(str::to_string)
         .ok_or_else(|| AppError::Internal(format!("Git 平台响应缺少 {key}")))
+}
+
+fn json_text(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn issue_labels(value: &serde_json::Value) -> Vec<String> {
+    value
+        .get("labels")
+        .and_then(|item| item.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    serde_json::Value::String(name) => Some(name.clone()),
+                    other => other
+                        .get("name")
+                        .and_then(|name| name.as_str())
+                        .map(str::to_string),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -445,6 +485,78 @@ impl GitApiClient {
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "foundry-hub")
         }
+    }
+
+    pub(crate) async fn list_issues(
+        &self,
+        platform: &GitPlatform,
+        token: &str,
+        repo: &str,
+    ) -> Result<Vec<GitIssue>, AppError> {
+        let encoded = repo_path(&platform.kind, repo);
+        let path = if platform.kind == "gitlab" {
+            format!("/projects/{encoded}/issues?state=opened&per_page=50")
+        } else {
+            format!("/repos/{encoded}/issues?state=open&per_page=50")
+        };
+        let response = self
+            .request(reqwest::Method::GET, platform, token, &path)
+            .send()
+            .await
+            .map_err(|error| {
+                AppError::InvalidRequest(format!(
+                    "拉取 issue 失败：{}",
+                    sanitize(&error.to_string(), token)
+                ))
+            })?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(AppError::InvalidRequest(format!(
+                "拉取 issue 失败 ({status}): {}",
+                sanitize(&text, token)
+            )));
+        }
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| AppError::Internal("Git 平台响应不是合法 JSON".to_string()))?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| AppError::Internal("Git 平台 issue 响应不是数组".to_string()))?;
+        let mut issues = Vec::new();
+        for item in items {
+            if platform.kind == "github" && item.get("pull_request").is_some() {
+                continue;
+            }
+            let number_key = if platform.kind == "gitlab" {
+                "iid"
+            } else {
+                "number"
+            };
+            let url_key = if platform.kind == "gitlab" {
+                "web_url"
+            } else {
+                "html_url"
+            };
+            let state = if platform.kind == "gitlab" {
+                let raw = json_text(item, "state");
+                if raw == "opened" {
+                    "open".to_string()
+                } else {
+                    raw
+                }
+            } else {
+                json_text(item, "state")
+            };
+            issues.push(GitIssue {
+                number: json_u64(item, number_key)?,
+                title: json_str(item, "title")?,
+                body: json_text(item, if platform.kind == "gitlab" { "description" } else { "body" }),
+                state,
+                labels: issue_labels(item),
+                url: json_str(item, url_key)?,
+            });
+        }
+        Ok(issues)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1109,6 +1221,164 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("调用 Git 平台失败"));
+    }
+
+    #[tokio::test]
+    async fn list_issues_projects_github_and_gitlab_responses() {
+        let client = GitApiClient::new();
+        let github = platform("github", "https://github.com", "https");
+        let body = r#"[
+            {"number":3,"title":"Fix bug","body":"details","state":"open","labels":[{"name":"bug"}],"html_url":"https://github.com/acme/docs/issues/3"},
+            {"number":4,"title":"PR","html_url":"https://github.com/acme/docs/pull/4","pull_request":{}},
+            {"number":5,"title":"No body","state":"open","labels":[],"html_url":"https://github.com/acme/docs/issues/5"}
+        ]"#;
+        let (base, rx) = serve_once("200 OK", body);
+        let mut g = github.clone();
+        g.base_url = base;
+        let issues = client
+            .list_issues(&g, "gh-token", "acme/docs")
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].number, 3);
+        assert_eq!(issues[0].title, "Fix bug");
+        assert_eq!(issues[0].body, "details");
+        assert_eq!(issues[0].state, "open");
+        assert_eq!(issues[0].labels, vec!["bug".to_string()]);
+        assert_eq!(issues[0].url, "https://github.com/acme/docs/issues/3");
+        assert_eq!(issues[1].body, "");
+        let request = rx.recv().unwrap().to_lowercase();
+        assert!(
+            request.starts_with("get /api/v3/repos/acme/docs/issues?state=open&per_page=50 "),
+            "{request}"
+        );
+        assert!(request.contains("authorization: bearer gh-token"), "{request}");
+        assert!(request.contains("accept: application/vnd.github+json"), "{request}");
+
+        let gl = platform("gitlab", "https://gitlab.com", "https");
+        let body = r#"[
+            {"iid":7,"title":"GL issue","description":"desc","state":"opened","labels":["bug",{"name":"ui"}],"web_url":"https://gitlab.com/g/a/-/issues/7"},
+            {"iid":8,"title":"Closed","description":"","state":"closed","labels":[],"web_url":"https://gitlab.com/g/a/-/issues/8"}
+        ]"#;
+        let (base, rx) = serve_once("200 OK", body);
+        let mut glp = gl.clone();
+        glp.base_url = base;
+        let issues = client
+            .list_issues(&glp, "gl-token", "group/app")
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].number, 7);
+        assert_eq!(issues[0].body, "desc");
+        assert_eq!(issues[0].state, "open");
+        assert_eq!(issues[0].labels, vec!["bug".to_string(), "ui".to_string()]);
+        assert_eq!(issues[1].state, "closed");
+        let request = rx.recv().unwrap().to_lowercase();
+        assert!(
+            request.starts_with(
+                "get /api/v4/projects/group%2fapp/issues?state=opened&per_page=50 "
+            ),
+            "{request}"
+        );
+        assert!(request.contains("private-token: gl-token"), "{request}");
+
+        let (base, _rx) = serve_once("200 OK", "[]");
+        g.base_url = base;
+        assert!(client
+            .list_issues(&g, "gh-token", "acme/docs")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_issues_surfaces_readable_errors_without_leaking_tokens() {
+        let client = GitApiClient::new();
+        let mut github = platform("github", "https://github.com", "https");
+        let mut gitlab = platform("gitlab", "https://gitlab.com", "https");
+
+        let (base, _rx) = serve_once("401 Unauthorized", "bad tok-leak");
+        github.base_url = base;
+        let error = client
+            .list_issues(&github, "tok-leak", "acme/docs")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("拉取 issue 失败"));
+        assert!(!error.contains("tok-leak"));
+
+        let (base, _rx) = serve_once("200 OK", "not-json");
+        github.base_url = base;
+        assert!(client
+            .list_issues(&github, "t", "acme/docs")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("不是合法 JSON"));
+
+        let (base, _rx) = serve_once("200 OK", "{}");
+        github.base_url = base;
+        assert!(client
+            .list_issues(&github, "t", "acme/docs")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("不是数组"));
+
+        let (base, _rx) = serve_once("200 OK", r#"[{"title":"t","html_url":"u"}]"#);
+        github.base_url = base;
+        assert!(client
+            .list_issues(&github, "t", "acme/docs")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("缺少 number"));
+
+        let (base, _rx) = serve_once("200 OK", r#"[{"number":1,"title":"t"}]"#);
+        github.base_url = base;
+        assert!(client
+            .list_issues(&github, "t", "acme/docs")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("缺少 html_url"));
+
+        let (base, _rx) = serve_once("200 OK", r#"[{"number":1,"html_url":"u"}]"#);
+        github.base_url = base;
+        assert!(client
+            .list_issues(&github, "t", "acme/docs")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("缺少 title"));
+
+        let (base, _rx) = serve_once("200 OK", r#"[{"iid":1,"title":"t","web_url":"u"}]"#);
+        gitlab.base_url = base;
+        assert_eq!(
+            client
+                .list_issues(&gitlab, "t", "g/a")
+                .await
+                .unwrap()[0]
+                .state,
+            ""
+        );
+
+        let dead = unreachable_base();
+        github.base_url = dead.clone();
+        let error = client
+            .list_issues(&github, "tok-leak", "acme/docs")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("拉取 issue 失败"));
+        assert!(!error.contains("tok-leak"));
+        gitlab.base_url = dead;
+        assert!(client
+            .list_issues(&gitlab, "tok-leak", "g/a")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("拉取 issue 失败"));
     }
 
     #[tokio::test]
