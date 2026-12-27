@@ -250,6 +250,15 @@
   - `release` 产出 4 个干净名二进制 + `install.sh` + `SHA256SUMS` 共 6 个附件，Release body 来自 `CHANGELOG.md` 当前版本段，并用 REST 断言 `prerelease` 与 `releases/latest`。
   - `scripts/check.sh` 覆盖 C1/C2/C4/C7–C11，负向自测能逐项拒绝违规；`mise run ci` 全部通过，Rust 与前端行覆盖率保持 100%。
 
+## 发布流程
+
+- 远端唯一 workflow 是 `.github/workflows/release.yml`：`push.tags: ['v*']` 或手动 `workflow_dispatch`（输入已存在的 tag）触发；PR 与 main 推送不触发。所有 checkout 共用 workflow 级 `RELEASE_TAG`（`github.event.inputs.tag || github.ref_name`）。
+- 门禁在产线内执行，步骤名逐项映射 `mise.toml [tasks.ci].depends`：`gate-static`（check / fmt / lint / test-doc）、`gate-web`（web-check / web-cov / web-build，产出唯一 `web-dist`）、`gate-coverage`（复用 `web-dist`，`bash scripts/cov-gate.sh` 100% 行覆盖）。CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise。
+- 门禁全绿后：`build-frontend` 校验 `web-dist`；`build-binaries` 在 `ubuntu-24.04` / `ubuntu-24.04-arm` 原生构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 静态非 PIE 的 `fdhub` / `fdnode`（显式 `--features foundry-hub/embed-web`）；`build-image` 推送 `ghcr.io/<lowercase owner>/fdhub:<tag>`（稳定版追加 `:latest`，支持 `linux/amd64,linux/arm64`）。
+- `release` 生成 6 个附件（`fdhub` / `fdnode` × `linux-amd64` / `linux-arm64`、`install.sh`、`SHA256SUMS`），生成后执行 `sha256sum -c SHA256SUMS`；Release body 从 `CHANGELOG.md` 当前版本段抽取，并用 REST 断言 `prerelease` 与 `releases/latest`。
+- 本地日常守卫仍是 `mise run ci`，逐项记录命令 / 阈值 / 实际值；`scripts/check.sh` 额外守卫 C7（发布流水线策略）、C8（Rust 组件）、C9（`gh --json` 字段真实性）、C10（前端单点构建与目标策略）、C11（硬阻断）及负向自测。
+- 范围裁剪：不做 Windows / macOS 桌面构建与真机测试；不做 Hub 托管 node 二进制下载（`GET /api/node-binary`）；`install.sh` 只安装并校验 `fdnode`，不实现 `fdnode join` 或系统服务注册。
+
 ## 体验改进候选（待用户核对）
 
 2026-12-24 夜间推进 v0.1.8 时记录，**未落地**，已逐条核对代码：

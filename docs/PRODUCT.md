@@ -212,9 +212,16 @@ v0.1.10 新增 / 改造功能：
 - `[x]` 同节点换 agent（非 `在跑`）：结束旧进程，在同一固定 `work_dir` 以新 agent `session/new`，统一摘要续接，清空旧 `session_steps` 与 `fd_step_*`；跨节点仍走「换节点新建会话」
 - `[x]` 切换期间通过 `fd_switch_state` 阻止并发操作，前端按钮在 `在跑` / 切换中 / 节点离线时禁用
 
+v0.1.11 新增 / 改造功能：
+
+- `[x]` 唯一 tag 触发的 `.github/workflows/release.yml`：`gate-static` / `gate-web` / `gate-coverage` 产线内门禁、前端单点构建、下游全部依赖门禁
+- `[x]` Linux musl 双架构（amd64 / arm64）静态非 PIE 的 `fdhub` / `fdnode`，支持 `--version`；`packages/web/bun.lock` 入库
+- `[x]` GHCR 多架构 Hub 镜像（`linux/amd64,linux/arm64`，owner 小写化，稳定版追加 `:latest`）
+- `[x]` GitHub Release 6 个附件（4 个干净名二进制 + `install.sh` + `SHA256SUMS`）与 `install.sh` 安装脚本
+- `[x]` `scripts/check.sh` C7–C11 发布策略门禁与负向自测
+
 待规划（`[待规划]`，后续里程碑候选）：
 
-- `[已规划]` CI 与发布流水线：唯一 tag 触发 `.github/workflows/release.yml`、Linux musl 双架构二进制、GHCR 多架构 Hub 镜像、GitHub Release（`install.sh` + `SHA256SUMS`）、`scripts/check.sh` C7–C11
 - `[待规划]` 项目落点环境提交前硬约束（§32 TODO）
 - `[待规划]` Git 平台 issue 同步（拉取 issue、从 issue 一键创建项目会话与 worktree）
 - `[待规划]` 节点 computer use 能力模型与 S2 电脑能力边界
