@@ -5,7 +5,7 @@
 ## 开发基线
 
 - 当前 `main` 已实现对话优先的 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`）：新对话、会话事件流、权限经 Hub 应答与 bypass、模型提供商 / 技能 / 偏好、环境作用域与资源工作台、Registry 在线缓存均已落地。
-- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前无进行中里程碑（v0.1.11 已完成，下一里程碑待规划）。
+- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前进行中里程碑：`v0.1.12` Git 平台 issue 同步。
 - 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-v2/index.html`，操作路径真相源是 `docs/design-prototype-v2/README.md`；旧原型 `docs/design-prototype-final/` 已删除。v2 原型已按 `docs/CONFIRMATIONS.md` §32 更新，UI 子任务以更新后的 `index.html` 与 `README.md` 为比对基准。
 - 2026-12-24 §31 确认对话优先入口与环境 / 节点作用域；**2026-12-25 §32 重新拍板「项目回归、标签退役」**：项目按 `project_id` 归属会话（0 或 1 个），绑定多环境候选（至少 1 个）、可选 Git 平台仓库与合入方式、默认做法；只归档 / 恢复不删除；「任务」即项目会话，不恢复 `project_tasks` 表与静态任务抽屉；新增全局「Git 平台」对象；工作目录固定于 node `${FDNODE_WORK_DIR}` 并按需使用 `git worktree`；Foundry 托管会话的步骤状态以 Hub DB（ACP `plan` 上报）为唯一真相源，不读不写仓库 `.mdflow/` 文件。
 - **代码与 SQL 均不兼容旧版（未发布阶段，用户 2026-12-24 与 2026-12-25 两次裁定）**：schema 直接重写初始建表脚本，不保留迁移链 / `ALTER` 回填 / 兼容视图 / 双写；旧 `tags` 表、标签 API、标签前端视图与测试直接删除，不留弃用层或兼容开关。
@@ -250,6 +250,22 @@
   - `build-image` 推送 `linux/amd64,linux/arm64` 的 `ghcr.io/<lowercase owner>/fdhub:<tag>`（稳定版追加 `:latest`）。
   - `release` 产出 4 个干净名二进制 + `install.sh` + `SHA256SUMS` 共 6 个附件，Release body 来自 `CHANGELOG.md` 当前版本段，并用 REST 断言 `prerelease` 与 `releases/latest`。
   - `scripts/check.sh` 覆盖 C1/C2/C4/C7–C11，负向自测能逐项拒绝违规；`mise run ci` 全部通过，Rust 与前端行覆盖率保持 100%。
+
+### v0.1.12 Git 平台 issue 同步 🔄 当前
+- **核心功能**：项目绑定 Git 平台与仓库后，在项目页拉取并展示平台的 open issue；点击「开始处理」即以该 issue 为初始上下文创建项目会话与独立 worktree，会话记录关联的 issue 编号与链接，GitHub / GitLab 共用同一套内部投影。
+- **承接阶段**：`docs/PRODUCT.md` §10「Git 平台 issue 同步」；复用 v0.1.9 的 Git 平台对象（Hub 加密 Token）、项目仓库绑定与 node worktree 创建链路，及 v0.1.10 的会话启动流程。
+- **子任务预估**：6 个（GitHub / GitLab issue 列表 API 与字段投影、Hub 拉取与缓存 / 持久化及可读错误、从 issue 创建项目会话并携带初始上下文、会话与 issue 关联展示、项目页 issue 列表与「开始处理」前端交互及 v2 原型更新、全量测试 / 覆盖率 / 文档同步）。
+- **依赖**：v0.1.9 项目与 Git 工作区、v0.1.10 会话启动流程、v0.1.11 发布流水线（门禁与版本基线）。
+- **版本类型**：minor
+- **版本号**：v0.1.12
+- **缺陷池 bug**：0 个（`docs/BUGS.md` 当前为空）
+- **待确认项**：issue 拉取的分页 / 刷新策略与缓存时长；issue 列表是否只显示 open；从 issue 创建会话时的初始提示词模板与分支命名规则；是否需要本地持久化 issue 快照（规划默认：项目页实时拉取 + fresh worktree，会话保留 issue 元数据；设计核对时确认）。
+- **不在范围**：GitHub / GitLab 之外的平台；issue 新建 / 编辑 / 关闭 / 评论回写；PR / MR 与 issue 的双向状态同步；但保留 GitHub / GitLab 现有 PR / MR 能力不变。
+- **完成判据**：
+  - 项目页可拉取并展示绑定的 GitHub / GitLab 仓库 open issue（标题、编号、状态、标签、链接），拉取失败给出可读原因且不破坏页面。
+  - 点击「开始处理」创建归属该项目的会话：携带 issue 上下文启动 agent，node 在项目 worktree 机制下创建独立工作目录，会话详情显示关联 issue 的编号与链接。
+  - 不引入逐 agent 适配；不读取或写入 agent 私有数据；不影响无项目会话与既有 PR / MR 合入流程。
+  - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%，`mise run ci` 逐项记录。
 
 ## 发布流程
 
