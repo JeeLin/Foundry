@@ -190,6 +190,13 @@ jobs:
       - name: 装 cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
+      # 全量插桩 + 链接峰值需要充足空闲磁盘；runner 默认镜像里的 .NET / GHC /
+      # Android 体积大，先清掉。旧产线同一步已验证有效。
+      - name: 腾磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h /
+
       - name: 装工具链版本缓存（cargo 编译产物按 Cargo.lock 键控）
         uses: Swatinem/rust-cache@v2
         with:
@@ -382,7 +389,7 @@ jobs:
   # 3. Hub 镜像：摄入 Linux musl 的 fdhub，推送到 GHCR（linux/amd64 + linux/arm64）
   # ---------------------------------------------------------------------------
   build-image:
-    needs: [build-binaries]
+    needs: [gate-static, gate-coverage, gate-web, build-binaries]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -507,6 +514,7 @@ jobs:
           # 排序：sha256sum 的顺序依赖文件系统，不同 runner 上不稳定。
           sha256sum $(ls | sort) > SHA256SUMS
           cat SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: 断言附件清单与写死的白名单完全一致
         run: |
