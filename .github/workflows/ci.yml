@@ -4,11 +4,16 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   gate-static:
@@ -31,47 +36,6 @@ jobs:
       - name: test-doc
         run: bash scripts/test-doc.sh
 
-  gate-coverage:
-    runs-on: ubuntu-24.04
-    needs: [gate-web]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: packages/web/dist
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          components: llvm-tools-preview
-      - uses: taiki-e/install-action@cargo-llvm-cov
-      - uses: Swatinem/rust-cache@v2
-      - name: cov-gate
-        run: bash scripts/cov-gate.sh
-
-  build-image-artifacts:
-    runs-on: ubuntu-24.04
-    needs: [gate-web]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: packages/web/dist
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@v2
-      - name: build fdhub
-        run: FD_WEB_DIST_DIR=packages/web/dist cargo build --release -p foundry-hub --features embed-web
-      - name: collect dist
-        run: mkdir -p dist && cp target/release/foundry-hub dist/fdhub
-      - uses: actions/upload-artifact@v4
-        with:
-          name: docker-dist
-          path: dist/
-          if-no-files-found: error
-
   gate-web:
     runs-on: ubuntu-24.04
     steps:
@@ -86,13 +50,51 @@ jobs:
       - working-directory: packages/web
         run: bun run lint
       - working-directory: packages/web
-        run: bun run test
-      - working-directory: packages/web
         run: bun run test:coverage
       - working-directory: packages/web
         run: bun run build
+
+  gate-coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - working-directory: packages/web
+        run: bun install --frozen-lockfile
+      - working-directory: packages/web
+        run: bun run build
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+      - name: cov-gate
+        run: bash scripts/cov-gate.sh
+
+  build-image-artifacts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - working-directory: packages/web
+        run: bun install --frozen-lockfile
+      - working-directory: packages/web
+        run: bun run build
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: build fdhub
+        run: FD_WEB_DIST_DIR=packages/web/dist cargo build --release -p foundry-hub --features embed-web
+      - name: collect dist
+        run: mkdir -p dist && cp target/release/foundry-hub dist/fdhub
       - uses: actions/upload-artifact@v4
         with:
-          name: web-dist
-          path: packages/web/dist
+          name: docker-dist
+          path: dist/
           if-no-files-found: error
