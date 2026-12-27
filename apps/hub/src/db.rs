@@ -170,6 +170,9 @@ mod tests {
             "fd_pr_url",
             "fd_transfer_to",
             "fd_merge_state",
+            "fd_issue_number",
+            "fd_issue_url",
+            "fd_issue_title",
         ] {
             assert!(
                 columns.iter().any(|c| c == expected),
@@ -190,6 +193,7 @@ mod tests {
             "notifications",
             "permission_requests",
             "preferences",
+            "project_issues",
             "projects",
             "providers",
             "registry_entries",

@@ -220,10 +220,16 @@ v0.1.11 新增 / 改造功能：
 - `[x]` GitHub Release 6 个附件（4 个干净名二进制 + `install.sh` + `SHA256SUMS`）与 `install.sh` 安装脚本
 - `[x]` `scripts/check.sh` C7–C11 发布策略门禁与负向自测
 
+v0.1.12 新增 / 改造功能：
+
+- `[x]` GitHub / GitLab open issue 拉取与统一投影（过滤 PR、错误脱敏），`GET /api/projects/:id/issues` 落库 `project_issues` 快照
+- `[x]` `POST /api/sessions` 支持 `issue_number`：注入 issue 上下文消息与标题，保存会话 `fd_issue_*` 元数据并复用项目 worktree
+- `[x]` 项目页 Issues 面板（刷新 / 空态 / 错误提示 / 「开始处理」）；对话页 issue chip 与项目看板 issue 编号
+- `[x]` 窄屏隐藏桌面快捷键提示；自托管 HTTP 复制接入命令回退到选区复制
+
 待规划（`[待规划]`，后续里程碑候选）：
 
 - `[待规划]` 项目落点环境提交前硬约束（§32 TODO）
-- `[已规划]` Git 平台 issue 同步（拉取 issue、从 issue 一键创建项目会话与 worktree）
 - `[待规划]` 节点 computer use 能力模型与 S2 电脑能力边界
 - `[待规划]` agent 执行产物：默认大产物留在节点、Hub 保存摘要与引用；后续支持产物回传 / 上传与鉴权下载
 - `[待规划]` 用户往会话上传文件 / 附件作为对话输入（用户 2026-12-25 确认后续支持）

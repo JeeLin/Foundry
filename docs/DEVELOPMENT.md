@@ -251,7 +251,7 @@
   - `release` 产出 4 个干净名二进制 + `install.sh` + `SHA256SUMS` 共 6 个附件，Release body 来自 `CHANGELOG.md` 当前版本段，并用 REST 断言 `prerelease` 与 `releases/latest`。
   - `scripts/check.sh` 覆盖 C1/C2/C4/C7–C11，负向自测能逐项拒绝违规；`mise run ci` 全部通过，Rust 与前端行覆盖率保持 100%。
 
-### v0.1.12 Git 平台 issue 同步 🔄 当前
+### v0.1.12 Git 平台 issue 同步 ✅ 已完成
 - **核心功能**：项目绑定 Git 平台与仓库后，在项目页拉取并展示平台的 open issue；点击「开始处理」即以该 issue 为初始上下文创建项目会话与独立 worktree，会话记录关联的 issue 编号与链接，GitHub / GitLab 共用同一套内部投影。
 - **承接阶段**：`docs/PRODUCT.md` §10「Git 平台 issue 同步」；复用 v0.1.9 的 Git 平台对象（Hub 加密 Token）、项目仓库绑定与 node worktree 创建链路，及 v0.1.10 的会话启动流程。
 - **子任务预估**：6 个（GitHub / GitLab issue 列表 API 与字段投影、Hub 拉取与缓存 / 持久化及可读错误、从 issue 创建项目会话并携带初始上下文、会话与 issue 关联展示、项目页 issue 列表与「开始处理」前端交互及 v2 原型更新、全量测试 / 覆盖率 / 文档同步）。
@@ -266,6 +266,7 @@
   - 点击「开始处理」创建归属该项目的会话：携带 issue 上下文启动 agent，node 在项目 worktree 机制下创建独立工作目录，会话详情显示关联 issue 的编号与链接。
   - 不引入逐 agent 适配；不读取或写入 agent 私有数据；不影响无项目会话与既有 PR / MR 合入流程。
   - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%，`mise run ci` 逐项记录。
+- **完成情况**：Git 平台 issue 列表与统一投影、`GET /api/projects/:id/issues` 快照端点、`issue_number` 创建会话与 `fd_issue_*` 元数据、项目页 Issues 面板与「开始处理」、对话页 issue chip 与看板编号、v2 原型 / E2E / 文档同步均已完成；顺手修复用户反馈的手机端快捷键提示与 HTTP 复制接入命令两个问题。
 
 ## 发布流程
 

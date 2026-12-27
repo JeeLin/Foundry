@@ -535,11 +535,7 @@ impl RuntimeState {
             .map(|issue| issue.title.clone())
             .unwrap_or_else(|| request.display_title());
         let (issue_number, issue_url, issue_title) = match issue.as_ref() {
-            Some(issue) => (
-                issue.number,
-                issue.url.clone(),
-                issue.issue_title.clone(),
-            ),
+            Some(issue) => (issue.number, issue.url.clone(), issue.issue_title.clone()),
             None => (0, String::new(), String::new()),
         };
         let now = unix_seconds();

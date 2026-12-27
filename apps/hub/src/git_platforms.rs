@@ -550,7 +550,14 @@ impl GitApiClient {
             issues.push(GitIssue {
                 number: json_u64(item, number_key)?,
                 title: json_str(item, "title")?,
-                body: json_text(item, if platform.kind == "gitlab" { "description" } else { "body" }),
+                body: json_text(
+                    item,
+                    if platform.kind == "gitlab" {
+                        "description"
+                    } else {
+                        "body"
+                    },
+                ),
                 state,
                 labels: issue_labels(item),
                 url: json_str(item, url_key)?,
@@ -1252,8 +1259,14 @@ mod tests {
             request.starts_with("get /api/v3/repos/acme/docs/issues?state=open&per_page=50 "),
             "{request}"
         );
-        assert!(request.contains("authorization: bearer gh-token"), "{request}");
-        assert!(request.contains("accept: application/vnd.github+json"), "{request}");
+        assert!(
+            request.contains("authorization: bearer gh-token"),
+            "{request}"
+        );
+        assert!(
+            request.contains("accept: application/vnd.github+json"),
+            "{request}"
+        );
 
         let gl = platform("gitlab", "https://gitlab.com", "https");
         let body = r#"[
@@ -1275,9 +1288,8 @@ mod tests {
         assert_eq!(issues[1].state, "closed");
         let request = rx.recv().unwrap().to_lowercase();
         assert!(
-            request.starts_with(
-                "get /api/v4/projects/group%2fapp/issues?state=opened&per_page=50 "
-            ),
+            request
+                .starts_with("get /api/v4/projects/group%2fapp/issues?state=opened&per_page=50 "),
             "{request}"
         );
         assert!(request.contains("private-token: gl-token"), "{request}");
@@ -1355,11 +1367,7 @@ mod tests {
         let (base, _rx) = serve_once("200 OK", r#"[{"iid":1,"title":"t","web_url":"u"}]"#);
         gitlab.base_url = base;
         assert_eq!(
-            client
-                .list_issues(&gitlab, "t", "g/a")
-                .await
-                .unwrap()[0]
-                .state,
+            client.list_issues(&gitlab, "t", "g/a").await.unwrap()[0].state,
             ""
         );
 
