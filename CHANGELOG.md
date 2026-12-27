@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-27
+
+### Added
+- Single tag-triggered `.github/workflows/release.yml` with in-pipeline gates (`gate-static`, `gate-web`, `gate-coverage`), single frontend build, Linux musl static binaries for amd64/arm64, multi-arch GHCR Hub image, and GitHub Release with `install.sh` and `SHA256SUMS`.
+- `fdhub` / `fdnode` `--version` support; Hub binary renamed to `fdhub`; `packages/web/bun.lock` committed.
+- `install.sh` for verified Linux `fdnode` installation and README release/deployment docs.
+- `scripts/check.sh` C7-C11 release pipeline policy gates with 28 negative self-tests.
+
+### Changed
+- `mise run ci` dependency list mirrors the release workflow gates and drops the duplicate `web-test` entry.
+- Dockerfile supports `TARGETARCH` and OCI version labels for multi-arch builds.
+
 ## [0.1.10] - 2026-12-27
 
 ### Added
