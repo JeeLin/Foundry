@@ -403,6 +403,7 @@ body.has-dock .dock-off{display:flex}
           <span class="chip accent">项目 foundry</span>
           <span class="chip" title="base_commit 9f2c1ab · /var/lib/foundry/worktrees/foundry/12">分支 fd/session-12</span>
           <span class="chip">节点 devbox</span>
+          <span class="chip warn">切换中…</span>
           <span class="sp"></span>
           <span class="chip" id="perm-chip">权限：需要批准</span>
           <button class="switch" id="bypass" title="打开后 Hub 自动回复允许并记审计"><span class="knob"></span>bypass</button>
@@ -410,6 +411,8 @@ body.has-dock .dock-off{display:flex}
         <div class="conv-head" style="padding-top:6px;padding-bottom:6px">
           <button class="btn btn-sm" data-scene="projects">同步主分支</button>
           <button class="btn btn-sm" data-scene="projects">合入（pr_manual）</button>
+          <button class="btn btn-sm" data-scene="switch-model">换模型</button>
+          <button class="btn btn-sm" data-scene="switch-agent">换 Agent</button>
           <button class="btn btn-sm" data-scene="projects">标记完成</button>
           <span class="sp"></span>
           <button class="btn btn-ghost btn-sm" data-scene="chat">换项目 / 换节点 → 新建会话</button>
@@ -477,6 +480,32 @@ ok 148 passed</div>
           </div>
         </div>
       </aside>
+    </div>
+  </section>
+
+  <!-- switch model dialog scene -->
+  <section class="view" id="view-switch-model">
+    <div class="pad">
+      <div class="panel" style="max-width:520px;margin:40px auto">
+        <div class="panel-head"><h2>切换模型</h2><span class="sp"></span><button class="btn btn-ghost btn-sm" data-scene="conversation">关闭</button></div>
+        <p class="desc">当前状态非「在跑」时可用；优先走 ACP 热切换并保留进程与上下文，不支持时以新模型重启并恢复原 agent 会话。</p>
+        <div class="field"><label>模型提供商</label><select><option>Anthropic</option><option>OpenAI</option></select></div>
+        <div class="field" style="margin-top:10px"><label>模型</label><select><option>claude-sonnet-4.5</option><option>claude-opus-4</option></select></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px"><button class="btn btn-ghost btn-sm" data-scene="conversation">取消</button><button class="btn btn-primary btn-sm" data-scene="conversation">切换模型</button></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- switch agent dialog scene -->
+  <section class="view" id="view-switch-agent">
+    <div class="pad">
+      <div class="panel" style="max-width:520px;margin:40px auto">
+        <div class="panel-head"><h2>切换 agent</h2><span class="sp"></span><button class="btn btn-ghost btn-sm" data-scene="conversation">关闭</button></div>
+        <p class="desc">非「在跑」时可用：结束旧进程，在同一节点与固定工作目录启动新 agent，并用摘要与最近几轮上下文续接；跨节点仍走「换节点新建会话」。</p>
+        <div class="field"><label>目标 agent</label><select><option>opencode</option><option>amp</option></select></div>
+        <div class="field" style="margin-top:10px"><label>补充说明</label><textarea rows="3" placeholder="告诉新 agent 接下来要做什么（可选）"></textarea></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px"><button class="btn btn-ghost btn-sm" data-scene="conversation">取消</button><button class="btn btn-primary btn-sm" data-scene="conversation">切换 agent</button></div>
+      </div>
     </div>
   </section>
 
@@ -806,7 +835,7 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
   var toastTimer=null;
   function toast(m){var el=$('toast');el.textContent=m;el.classList.add('on');clearTimeout(toastTimer);toastTimer=setTimeout(function(){el.classList.remove('on')},2200);}
 
-  var views={chat:'view-chat',conversation:'view-conversation',inbox:'view-inbox',projects:'view-projects',project:'view-project','git-platforms':'view-git-platforms',environments:'view-environments',resources:'view-resources',workbench:'view-workbench',nodes:'view-nodes',providers:'view-providers',skills:'view-skills',settings:'view-settings'};
+  var views={chat:'view-chat',conversation:'view-conversation','switch-model':'view-switch-model','switch-agent':'view-switch-agent',inbox:'view-inbox',projects:'view-projects',project:'view-project','git-platforms':'view-git-platforms',environments:'view-environments',resources:'view-resources',workbench:'view-workbench',nodes:'view-nodes',providers:'view-providers',skills:'view-skills',settings:'view-settings'};
   var authViews={login:'auth-login',setup:'auth-setup'};
   function show(name){
     var target=views[name]||authViews[name];if(!target)return;

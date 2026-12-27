@@ -14,6 +14,8 @@ shot() {
 }
 shot chat 01-chat.png
 shot conversation 02-conversation.png
+shot switch-model 16-switch-model.png
+shot switch-agent 17-switch-agent.png
 shot inbox 03-inbox.png
 shot projects 04-projects.png
 shot environments 05-environments.png

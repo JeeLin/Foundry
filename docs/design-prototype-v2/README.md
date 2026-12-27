@@ -39,8 +39,10 @@
 
 ### 2. 会话详情 `#/conversation`
 
-- 头部：标题、会话号、agent、模型、项目 chip、分支 chip（title 含 `base_commit` 与 `work_dir`）、节点 chip、权限 chip、bypass 开关。
-- 操作行：同步主分支、合入（带本次方式）、标记完成、换项目 / 换节点新建会话。
+- 头部：标题、会话号、agent、模型、项目 chip、分支 chip（title 含 `base_commit` 与 `work_dir`）、节点 chip、切换中 chip、权限 chip、bypass 开关。
+- 操作行：同步主分支、合入（带本次方式）、换模型、换 Agent、标记完成、换项目 / 换节点新建会话；`在跑` 或切换中时禁用切换入口。
+- 切换模型弹窗 `#/switch-model`：选择提供商与模型；优先 ACP 热切换，不支持时重启并恢复原 agent 会话。
+- 切换 agent 弹窗 `#/switch-agent`：同节点可用 agent + 补充说明；摘要续接并清空旧步骤投影。
 - 离线 / 残留提示条：已合并但工作目录有残留时提示并可二次确认清理。
 - 步骤清单：来自 ACP `plan` 上报并写入 Hub DB（`session_steps`），`2 / 4 步`、真实起止时间。
 - 事件流：`user / agent / tool / warn / error` 单列；tool 卡片可展开；agent 回复可带 diff。
