@@ -349,13 +349,13 @@ watch(() => panes.value.map((pane) => {
                 <div class="auto">{{ permNoteFor(tabSessionId(pane)) || '已开启 bypass：Hub 自动回复允许，事件流记「自动放行」，审计照写。' }}</div>
               </div>
               <div class="compose-foot">
-                <textarea :value="sessionViews[tabSessionId(pane)]?.draft ?? ''" placeholder="继续输入… Enter 发送 · Shift+Enter 换行" data-test="draft-input" @input="onDraftInput(pane.id, $event)" @keydown="onDraftKeyFor(pane.id, $event)"></textarea>
+                <textarea :value="sessionViews[tabSessionId(pane)]?.draft ?? ''" placeholder="继续输入…" data-test="draft-input" @input="onDraftInput(pane.id, $event)" @keydown="onDraftKeyFor(pane.id, $event)"></textarea>
                 <div class="sel-row">
                   <span class="chip">@ 引用资源</span><span class="chip">/ 命令</span><span class="sp"></span>
                   <span class="hint">换项目或换节点 → 新建会话，带上旧记录</span>
                 </div>
                 <div class="sel-row">
-                  <span class="sp"></span>
+                  <span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
                   <button type="button" class="btn btn-primary btn-sm" data-test="send-draft" :disabled="sendDisabled(sessionForPane(pane))" @click.stop="sendFollowUpFor(pane.id)">发送</button>
                 </div>
               </div>

@@ -90,7 +90,7 @@ const showEnvironment = computed(() => environmentCandidates.value.length > 1)
         </div>
         <div class="err" data-test="compose-err">{{ composeError }}</div>
         <div class="composer-foot">
-          <span class="hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
+          <span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
           <button class="btn btn-primary btn-sm" type="button" data-test="send-prompt" :disabled="!canSend" @click="submitPrompt">发送</button>
         </div>
       </div>

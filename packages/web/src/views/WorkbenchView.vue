@@ -31,7 +31,7 @@ const mcpLabel = computed(() => (resource.value?.mcp ? 'MCP：' + mode.value : '
     </div>
     <div class="pad">
       <div v-if="pane === 'sql'" class="panel" data-test="workbench-pane-sql">
-        <div class="tag-row"><span class="chip">环境 {{ environment }}</span><span class="chip">SQL · {{ address }}</span><span class="chip">{{ mcpLabel }}</span><span class="sp"></span><button type="button" class="btn btn-primary btn-sm">运行 ⌘↵</button></div>
+        <div class="tag-row"><span class="chip">环境 {{ environment }}</span><span class="chip">SQL · {{ address }}</span><span class="chip">{{ mcpLabel }}</span><span class="sp"></span><button type="button" class="btn btn-primary btn-sm">运行<span class="shortcut-hint"> ⌘↵</span></button></div>
         <div class="sql-editor">SELECT id, user_id, created_at FROM orders WHERE user_id = 1041 ORDER BY created_at DESC LIMIT 20;</div>
         <table class="tbl"><thead><tr><th>id</th><th>user_id</th><th>created_at</th></tr></thead><tbody><tr><td class="mono">88231</td><td class="mono">1041</td><td class="mono">2026-12-24 13:50</td></tr><tr><td class="mono">88104</td><td class="mono">1041</td><td class="mono">2026-12-24 11:22</td></tr></tbody></table>
         <p class="hint">只读模式：执行层拒绝写 SQL 与多语句。（mock）</p>

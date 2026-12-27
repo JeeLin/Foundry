@@ -46,11 +46,20 @@ describe('remaining UI coverage branches', () => {
     expect(() => mount(Orphan)).toThrow('Foundry app context is not available')
   })
 
-  it('covers clipboard success and failure paths and dialog close button', async () => {
+  it('covers clipboard success and fallback paths and dialog close button', async () => {
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText: vi.fn(async () => undefined) } })
     expect(await copyText('hello')).toBe(true)
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText: vi.fn(async () => Promise.reject(new Error('denied'))) } })
+    const originalExec = document.execCommand
+    const exec = vi.fn(() => true)
+    Object.defineProperty(document, 'execCommand', { value: exec, configurable: true })
+    expect(await copyText('hello')).toBe(true)
+    expect(exec).toHaveBeenCalledWith('copy')
+    exec.mockReturnValueOnce(false)
     expect(await copyText('hello')).toBe(false)
+    Object.defineProperty(document, 'execCommand', { value: () => { throw new Error('nope') }, configurable: true })
+    expect(await copyText('hello')).toBe(false)
+    Object.defineProperty(document, 'execCommand', { value: originalExec, configurable: true })
 
     installHub()
     const wrapper = await mountApp()

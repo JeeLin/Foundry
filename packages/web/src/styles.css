@@ -280,7 +280,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .rail-toggle { display: none; position: absolute; left: 10px; top: 10px; z-index: 30; width: 32px; height: 32px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); place-items: center; font-size: 15px }
 @media (max-width: 900px) {
   .topbar-inbox-mobile { display: inline-flex }
-  .topbar-search-text, .topbar-search kbd { display: none }
+  .topbar-search-text, .topbar-search kbd, .shortcut-hint { display: none }
   .proj-board { grid-template-columns: 1fr }
   .proj-status-filter { display: block }
   .stat-cards { grid-template-columns: repeat(2, minmax(0, 1fr)) }

@@ -44,6 +44,7 @@ body.auth-mode .app{display:none}
 .rail{width:232px;flex:0 0 232px;display:flex;flex-direction:column;background:var(--bg-sunken);border-right:1px solid var(--border-soft);padding:14px 10px;gap:6px;overflow:hidden}
 .brand{display:flex;align-items:center;gap:9px;padding:2px 8px 12px;font-weight:600;letter-spacing:.14em;color:var(--text);font-size:13px}.brand .mark{width:22px;height:22px;border-radius:6px;background:var(--accent);display:grid;place-items:center;color:var(--accent-on);font:700 12px var(--mono)}
 .rail-search{display:flex;align-items:center;gap:8px;width:100%;border:1px solid var(--border);background:var(--surface);border-radius:var(--radius-sm);padding:7px 10px;color:var(--muted);font-size:13px}.rail-search kbd{margin-left:auto}
+.shortcut-hint{display:inline}
 .rail nav{display:flex;flex-direction:column;gap:2px;margin-top:8px;min-height:0;flex:1;overflow:auto}
 .nav-item{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:var(--radius-sm);color:var(--muted);font-size:13.5px;cursor:pointer}.nav-item:hover{background:var(--raised);color:var(--text)}.nav-item.is-active{background:var(--accent-soft);color:var(--text)}
 .nav-item .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -190,6 +191,7 @@ body.has-dock .dock-off{display:flex}
   .topbar .rail-toggle{display:inline-flex}
   .topbar nav{display:none}
   .topbar .mobile-only{display:inline-flex}
+  .shortcut-hint, .rail-search kbd{display:none}
   .proj-board{grid-template-columns:1fr}
   .proj-status-filter{display:block}
   .stat-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -390,7 +392,7 @@ body.has-dock .dock-off{display:flex}
           <div class="preview" id="preview"></div>
           <div class="err" id="compose-err"></div>
           <div class="composer-foot">
-            <span class="hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
+            <span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
             <button class="btn btn-sm" data-scene="conversation">看一个会话样例</button>
             <button class="btn btn-primary btn-sm" id="send">发送</button>
           </div>
@@ -460,7 +462,7 @@ body.has-dock .dock-off{display:flex}
           <div class="auto">已开启 bypass：Hub 已自动回复允许，事件流记「自动放行」，审计照写。</div>
         </div>
         <div class="compose-foot">
-          <textarea placeholder="继续输入… Enter 发送 · Shift+Enter 换行"></textarea>
+          <textarea placeholder="继续输入…"></textarea><span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span>
           <div class="sel-row" style="margin-top:8px">
             <span class="chip">@ 引用资源</span><span class="chip">/ 命令</span><span class="sp"></span>
             <span class="hint">换项目或换节点 → 新建会话，带上旧记录</span>
@@ -739,7 +741,7 @@ ok 148 passed</div>
       <div class="wb-pane" data-wb-pane="sql">
         <div class="wb-bar">
           <span class="chip">环境 work</span><span class="chip">SQL · 10.0.4.12:3306</span><span class="chip">MCP：只读 · 可直接用</span>
-          <span class="sp"></span><button class="btn btn-primary btn-sm" id="wb-run">运行 ⌘↵</button>
+          <span class="sp"></span><button class="btn btn-primary btn-sm" id="wb-run">运行<span class="shortcut-hint"> ⌘↵</span></button>
         </div>
         <div class="sql-editor wb-editor">SELECT id, user_id, created_at FROM orders WHERE user_id = 1041 ORDER BY created_at DESC LIMIT 20;</div>
         <div class="sql-result"><table class="tbl"><thead><tr><th>id</th><th>user_id</th><th>created_at</th></tr></thead><tbody><tr><td class="mono">88231</td><td class="mono">1041</td><td class="mono">2026-12-24 13:50</td></tr><tr><td class="mono">88104</td><td class="mono">1041</td><td class="mono">2026-12-24 11:22</td></tr><tr><td class="mono">87890</td><td class="mono">1041</td><td class="mono">2026-12-23 19:08</td></tr></tbody></table>
