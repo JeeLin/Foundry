@@ -5491,8 +5491,121 @@ mod coverage_edges {
     }
 
     #[tokio::test]
+    async fn switch_model_without_provider_reports_plain_model_and_requires_one() {
+        let state = joined_with_environment().await;
+        ready_opencode(&state).await;
+        set_default_environment(&state, "准入环境").await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                title: "无提供商换模型".to_string(),
+                node: "devbox".to_string(),
+                agent: "opencode".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let session_id = created.session.id.clone();
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&session_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let missing_model = state
+            .switch_model(
+                &session_id,
+                SwitchModelRequest {
+                    model: String::new(),
+                    provider: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(missing_model.contains("请选择模型"), "{missing_model}");
+        state
+            .switch_model(
+                &session_id,
+                SwitchModelRequest {
+                    model: "m3".to_string(),
+                    provider: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let (command_id, _): (i64, String) =
+            sqlx::query_as("SELECT id, kind FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: command_id,
+                        ok: true,
+                        detail: "模型已切换：m3".to_string(),
+                        fd_agent_session_id: Some("agent-s3".to_string()),
+                        fd_work_dir: None,
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let body: String = sqlx::query_scalar(
+            "SELECT body FROM session_events WHERE session_id = ?1 AND kind = 'tool' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&session_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(body, "已切换模型：m3");
+        // A malformed report with no session id is ignored rather than touching
+        // an unrelated row.
+        for kind in [
+            protocol::COMMAND_SWITCH_MODEL,
+            protocol::COMMAND_SWITCH_AGENT,
+        ] {
+            let inserted = sqlx::query(
+                "INSERT INTO node_commands (node_name, kind, payload, status, created_at, updated_at) VALUES ('devbox', ?1, '{}', '待下发', 1, 1)",
+            )
+            .bind(kind)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+            state
+                .report_commands(
+                    CommandResultRequest {
+                        node_name: "devbox".to_string(),
+                        results: vec![CommandResult {
+                            id: inserted.last_insert_rowid(),
+                            ok: true,
+                            detail: "ignored".to_string(),
+                            fd_agent_session_id: None,
+                            fd_work_dir: None,
+                            fd_base_commit: None,
+                            fd_work_branch: None,
+                        }],
+                    },
+                    "fp",
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn switch_agent_builds_summary_resets_steps_and_requires_available_agent() {
         let state = joined_with_environment().await;
+        sqlx::query(
+            "INSERT INTO providers (name, endpoint, default_model, models, credential_hint) VALUES ('openrouter', 'https://example.invalid', 'm1', '[\"m1\"]', '')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
         state
             .report_agents(
                 protocol::AgentReportRequest {

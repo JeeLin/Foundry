@@ -222,7 +222,7 @@
   - 支持 ACP `plan` 的 agent 上报步骤后在会话详情与看板卡片看到真实步骤状态、起止时间与 `3 / 6` 步数进度；统一 5 态状态流转正确，收件箱包含 `等你决定` / `待验收` / `失败` 且支持按项目筛选。
   - 1440×900 与 390×844 下顶栏 / 左栏 / 项目页 / Git 平台页 / 新对话 / 会话详情与更新后的 `docs/design-prototype-v2/` 一致，目标元素真实可见；全部质量门禁通过，Rust 与前端行覆盖率保持 100%，`mise run ci` 逐项记录。
 
-### v0.1.10 会话中途换模型与同节点换 agent 🔄 当前
+### v0.1.10 会话中途换模型与同节点换 agent ✅ 已完成
 - **核心功能**：在非 `在跑` 状态下允许会话中途切换模型（优先 ACP `session/set_model` / `session/set_config_option` 热切换并保留进程与上下文，不支持时以新模型 env 重启进程并 `session/resume` 原 `agent_session_id`）与同节点切换 agent（结束旧进程、在同一固定 `work_dir` 以新 agent `session/new`，统一摘要续接）；跨节点仍走「换节点新建会话」。
 - **承接阶段**：`docs/CONFIRMATIONS.md` §31（2026-12-25 用户裁定会话中途换模型 / 同节点换 agent 列为后续 TODO 及实现方向）。
 - **子任务预估**：8 个（ACP 模型能力读取与切换调用、Hub 模型切换 API 与状态校验、node 热切换与重启回退、同节点换 agent 与摘要续接、worktree 复用与步骤重置、前端模型选择器与换 agent 对话框、v2 原型与 README 更新、全量回归与文档同步）。
@@ -231,6 +231,7 @@
 - **版本号**：v0.1.10
 - **缺陷池 bug**：0 个（`docs/BUGS.md` 当前为空）
 - **不在范围**：跨节点换 agent（仍按「换节点新建会话」）、运行中自动排队 / 中断切换、agent 私有上下文导入、自动模型路由与成本估算、S2 电脑能力边界。
+- **完成情况**：8 个子任务全部完成；协议 / node / Hub / 前端 / v2 原型 / 文档同步落地；`mise run fmt`、`lint`、`cargo test --workspace`、`test-doc`、`check`、`cov-gate`、`web-check`、`web-test`、`web-cov`、`web-build` 全部通过，Rust 与前端行覆盖率保持 100%。
 
 ## 体验改进候选（待用户核对）
 

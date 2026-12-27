@@ -20,4 +20,5 @@
 - 「任务」即绑定项目的会话（`project_id`），不另建 `project_tasks` 表；项目只归档 / 恢复，不物理删除。
 - 每个会话工作目录在 node 上固定：无项目为 `${FDNODE_WORK_DIR}/default/<session_id>/`；项目 Git 会话为独立 `git worktree`（`${FDNODE_WORK_DIR}/worktrees/<project_id>/<session_id>/`），基于创建时锁定的 `base_commit` 与独立分支 `fd/...`。
 - 续跑 / resume 固定发往首次执行节点（节点粘性）；节点离线时提示并支持「换节点新建会话」，不静默漂移。
+- 非「在跑」状态允许会话中途换模型与同节点换 agent：换模型优先 ACP `session/set_model` / `session/set_config_option` 热切换并保留进程与上下文，不支持时以新模型 env 重启并 `session/resume` 原 `agent_session_id`；换 agent 结束旧进程后在同一固定 `work_dir` 以新 agent `session/new`，注入摘要与最近几轮上下文续接，成功后清空旧 `session_steps` 与 `fd_step_*`；跨节点仍走「换节点新建会话」。切换期间通过 `fd_switch_state` 阻止并发切换。
 - 合入方式按项目 `merge_strategy`（`pr_manual` / `pr_auto` / `local_merge`）执行；仅在已合并且 worktree 干净、无未推送 commit 时自动 `git worktree remove`。Git Token 不落 `.git/config`、不进 agent 环境变量、不出现在日志与审计明文里。

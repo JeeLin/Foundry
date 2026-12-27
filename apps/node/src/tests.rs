@@ -3812,7 +3812,7 @@ done
         chat_id: "hub-s1".to_string(),
         base_commit: String::new(),
         work_branch: String::new(),
-        models: vec!["m1".to_string()],
+        models: Vec::new(),
         model_option_id: None,
     }];
     let command = NodeCommand {
@@ -3898,7 +3898,7 @@ done
             fd_updated_at: None,
         },
         process: acp_client::AcpProcess::start(&old_agent).unwrap(),
-        chat_id: "hub-s1".to_string(),
+        chat_id: "other-hub".to_string(),
         base_commit: String::new(),
         work_branch: String::new(),
         models: Vec::new(),
@@ -3940,4 +3940,807 @@ done
     assert!(prompt.contains("SUMMARY-CONTEXT"), "{prompt}");
     std::fs::remove_dir_all(config.base).unwrap();
     std::fs::remove_dir_all(log_dir).unwrap();
+}
+
+#[tokio::test]
+async fn session_model_meta_handles_partial_entries_and_missing_results() {
+    let partial = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"partial-s1\",\"models\":{\"availableModels\":[{\"modelId\":\"m1\"},{}]},\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"options\":[{\"value\":\"m2\"},{}]},{\"id\":\"temperature\",\"category\":\"other\"},{\"id\":\"\",\"category\":\"model\",\"options\":[]}]}}" ;;
+  esac
+done
+"#,
+    );
+    let null_resume = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub({
+        let partial = partial.to_string_lossy().to_string();
+        let null_resume = null_resume.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(
+                serde_json::json!([
+                    registry_entry_json("partial", &partial),
+                    registry_entry_json("nullresume", &null_resume)
+                ])
+                .to_string(),
+            ),
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("model-meta"));
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let mut sessions = Vec::new();
+    let start = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_START_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-partial",
+            "title": "partial",
+            "agent": "partial"
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert_eq!(sessions[0].models, vec!["m1", "m2"]);
+    assert_eq!(sessions[0].model_option_id.as_deref(), Some("model"));
+    sessions.clear();
+    let work_dir = config.work_dir.join("resume-null");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let resume = NodeCommand {
+        id: 2,
+        kind: protocol::COMMAND_RESUME_SESSION.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-null",
+            "agent": "nullresume",
+            "fd_agent_session_id": "agent-null",
+            "fd_work_dir": work_dir.to_string_lossy()
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &resume,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(sessions[0].models.is_empty());
+    assert_eq!(sessions[0].summary.id, "agent-null");
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn hot_switch_uses_model_config_option_when_set_model_fails() {
+    let agent = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"no set_model\"}}" ;;
+    *'"session/set_config_option"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#,
+    );
+    let config = test_config("http://127.0.0.1:1", temp_dir("switch-model-config"));
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "agent-s1".to_string(),
+            title: "t".to_string(),
+            cwd: "/tmp".to_string(),
+            fd_node: None,
+            fd_agent: None,
+            fd_updated_at: None,
+        },
+        process: acp_client::AcpProcess::start(&agent).unwrap(),
+        chat_id: "hub-s1".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: Vec::new(),
+        model_option_id: Some("model".to_string()),
+    }];
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let command = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "fd_model": "m2"
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("模型已切换"), "{}", outcome.detail);
+    assert_eq!(sessions.len(), 1);
+    assert!(!sessions[0].process.has_exited());
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn hot_switch_falls_back_when_config_option_rejects_with_empty_message() {
+    let agent = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"set model broke\"}}" ;;
+    *'"session/set_config_option"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"$FD_MODEL\"}}" ;;
+    *'"session/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agent-s1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\"}]}}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub({
+        let agent = agent.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => {
+                StubReply::ok(serde_json::json!([registry_entry_json("amp", &agent)]).to_string())
+            }
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("switch-model-empty-config-error"));
+    let work_dir = config.work_dir.join("sess");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "agent-s1".to_string(),
+            title: "t".to_string(),
+            cwd: work_dir.to_string_lossy().to_string(),
+            fd_node: None,
+            fd_agent: Some("amp".to_string()),
+            fd_updated_at: None,
+        },
+        process: acp_client::AcpProcess::start(&agent).unwrap(),
+        chat_id: "hub-s1".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: Vec::new(),
+        model_option_id: Some("model".to_string()),
+    }];
+    let command = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "title": "t",
+            "agent": "amp",
+            "fd_model": "m2",
+            "fd_agent_session_id": "agent-s1",
+            "fd_work_dir": work_dir.to_string_lossy()
+        })
+        .to_string(),
+    };
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("重启恢复"), "{}", outcome.detail);
+    let second = NodeCommand {
+        id: 2,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "title": "t",
+            "agent": "amp",
+            "fd_model": "m3",
+            "fd_agent_session_id": "agent-s1",
+            "fd_work_dir": work_dir.to_string_lossy()
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &second,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("重启恢复"), "{}", outcome.detail);
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn hot_switch_handles_transport_failures_during_model_and_config_calls() {
+    let dies_on_set = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/set_model"'*) exit 0 ;;
+    *'"session/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agent-s1\"}}" ;;
+  esac
+done
+"#,
+    );
+    let dies_on_config = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"no set_model\"}}" ;;
+    *'"session/set_config_option"'*) exit 0 ;;
+    *'"session/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agent-s2\"}}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub({
+        let dies_on_set = dies_on_set.to_string_lossy().to_string();
+        let dies_on_config = dies_on_config.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(
+                serde_json::json!([
+                    registry_entry_json("dies-set", &dies_on_set),
+                    registry_entry_json("dies-config", &dies_on_config)
+                ])
+                .to_string(),
+            ),
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("switch-model-transport"));
+    let work_dir = config.work_dir.join("sess");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    for (id, agent_name, option_id) in [
+        (1, "dies-set", None),
+        (2, "dies-config", Some("model".to_string())),
+    ] {
+        let mut sessions = vec![LiveSession {
+            summary: SessionSummary {
+                id: format!("agent-{id}"),
+                title: "t".to_string(),
+                cwd: work_dir.to_string_lossy().to_string(),
+                fd_node: None,
+                fd_agent: Some(agent_name.to_string()),
+                fd_updated_at: None,
+            },
+            process: acp_client::AcpProcess::start(&if agent_name == "dies-set" {
+                dies_on_set.clone()
+            } else {
+                dies_on_config.clone()
+            })
+            .unwrap(),
+            chat_id: "hub-s1".to_string(),
+            base_commit: String::new(),
+            work_branch: String::new(),
+            models: Vec::new(),
+            model_option_id: option_id,
+        }];
+        let command = NodeCommand {
+            id,
+            kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+            payload: serde_json::json!({
+                "session_id": "hub-s1",
+                "title": "t",
+                "agent": agent_name,
+                "fd_model": "m2",
+                "fd_agent_session_id": format!("agent-{id}"),
+                "fd_work_dir": work_dir.to_string_lossy()
+            })
+            .to_string(),
+        };
+        let outcome = execute_command(
+            &command,
+            &config,
+            &client,
+            &key,
+            &mut sessions,
+            &Default::default(),
+        )
+        .await;
+        assert!(outcome.ok, "{}", outcome.detail);
+        assert!(outcome.detail.contains("重启恢复"), "{}", outcome.detail);
+    }
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn switch_model_uses_live_work_dir_and_session_id_when_payload_omits_them() {
+    let agent = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"no hot switch\"}}" ;;
+    *'"session/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agent-s1\"}}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub({
+        let agent = agent.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => {
+                StubReply::ok(serde_json::json!([registry_entry_json("amp", &agent)]).to_string())
+            }
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("switch-model-live-ids"));
+    let work_dir = config.work_dir.join("sess");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "agent-s1".to_string(),
+            title: "t".to_string(),
+            cwd: work_dir.to_string_lossy().to_string(),
+            fd_node: None,
+            fd_agent: Some("amp".to_string()),
+            fd_updated_at: None,
+        },
+        process: acp_client::AcpProcess::start(&agent).unwrap(),
+        chat_id: "hub-s1".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: Vec::new(),
+        model_option_id: None,
+    }];
+    let command = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "title": "t",
+            "agent": "amp",
+            "fd_model": "m2"
+        })
+        .to_string(),
+    };
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("重启恢复"), "{}", outcome.detail);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].summary.cwd, work_dir.to_string_lossy());
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn switch_model_falls_back_when_exited_or_missing_ids() {
+    let dead = node_script("#!/bin/sh\nexit 0\n");
+    let live = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agent-s1\"}}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub({
+        let dead = dead.to_string_lossy().to_string();
+        let live = live.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(
+                serde_json::json!([
+                    registry_entry_json("dead", &dead),
+                    registry_entry_json("live", &live)
+                ])
+                .to_string(),
+            ),
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("switch-model-dead"));
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let mut process = acp_client::AcpProcess::start(&dead).unwrap();
+    assert!(wait_until_exited(&mut process, 100).await);
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "dead-s1".to_string(),
+            title: "t".to_string(),
+            cwd: config.work_dir.join("sess").to_string_lossy().to_string(),
+            fd_node: None,
+            fd_agent: Some("dead".to_string()),
+            fd_updated_at: None,
+        },
+        process,
+        chat_id: "hub-s1".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: Vec::new(),
+        model_option_id: None,
+    }];
+    let command = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "title": "t",
+            "agent": "live",
+            "fd_model": "m2"
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert!(
+        outcome.detail.contains("cannot resume"),
+        "{}",
+        outcome.detail
+    );
+    sessions.clear();
+    let missing = NodeCommand {
+        id: 2,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-missing",
+            "agent": "live",
+            "fd_model": "m2"
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &missing,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert!(
+        outcome.detail.contains("agent process is not live"),
+        "{}",
+        outcome.detail
+    );
+    let process = acp_client::AcpProcess::start(&live).unwrap();
+    let mut rejected = vec![LiveSession {
+        summary: SessionSummary {
+            id: "agent-s1".to_string(),
+            title: "t".to_string(),
+            cwd: config.work_dir.join("sess").to_string_lossy().to_string(),
+            fd_node: None,
+            fd_agent: Some("live".to_string()),
+            fd_updated_at: None,
+        },
+        process,
+        chat_id: "hub-offered".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: vec!["m1".to_string()],
+        model_option_id: None,
+    }];
+    let not_offered = NodeCommand {
+        id: 30,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-offered",
+            "title": "t",
+            "agent": "live",
+            "fd_model": "m2",
+            "fd_agent_session_id": "agent-s1",
+            "fd_work_dir": config.work_dir.join("sess").to_string_lossy()
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &not_offered,
+        &config,
+        &client,
+        &key,
+        &mut rejected,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("重启恢复"), "{}", outcome.detail);
+    let empty_model = NodeCommand {
+        id: 3,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({ "session_id": "hub-s1" }).to_string(),
+    };
+    let outcome = execute_command(
+        &empty_model,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert!(
+        outcome.detail.contains("requires fd_model"),
+        "{}",
+        outcome.detail
+    );
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn switch_model_fallback_failure_keeps_unsupported_model_reason() {
+    let agent = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"\"}}" ;;
+    *'"session/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"cannot resume\"}}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub({
+        let agent = agent.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => {
+                StubReply::ok(serde_json::json!([registry_entry_json("amp", &agent)]).to_string())
+            }
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("switch-model-unsupported"));
+    let work_dir = config.work_dir.join("sess");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "agent-s1".to_string(),
+            title: "t".to_string(),
+            cwd: work_dir.to_string_lossy().to_string(),
+            fd_node: None,
+            fd_agent: Some("amp".to_string()),
+            fd_updated_at: None,
+        },
+        process: acp_client::AcpProcess::start(&agent).unwrap(),
+        chat_id: "hub-s1".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: Vec::new(),
+        model_option_id: None,
+    }];
+    let command = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "title": "t",
+            "agent": "amp",
+            "fd_model": "m2",
+            "fd_agent_session_id": "agent-s1",
+            "fd_work_dir": work_dir.to_string_lossy()
+        })
+        .to_string(),
+    };
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert!(
+        outcome
+            .detail
+            .contains("session/resume failed: cannot resume"),
+        "{}",
+        outcome.detail
+    );
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn switch_agent_command_validates_inputs_and_starts_without_a_live_session() {
+    let agent = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"new-s1\"}}" ;;
+  esac
+done
+"#,
+    );
+    let broken = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"cannot create\"}}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub({
+        let agent = agent.to_string_lossy().to_string();
+        let broken = broken.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(
+                serde_json::json!([
+                    registry_entry_json("amp", &agent),
+                    registry_entry_json("broken", &broken)
+                ])
+                .to_string(),
+            ),
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("switch-agent-inputs"));
+    let work_dir = config.work_dir.join("sess");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let mut sessions = Vec::new();
+    for (id, agent_name, work, needle) in [
+        (
+            1,
+            "",
+            work_dir.to_string_lossy().to_string(),
+            "requires agent",
+        ),
+        (2, "amp", String::new(), "requires fd_work_dir"),
+    ] {
+        let command = NodeCommand {
+            id,
+            kind: protocol::COMMAND_SWITCH_AGENT.to_string(),
+            payload: serde_json::json!({
+                "session_id": "hub-s1",
+                "agent": agent_name,
+                "fd_work_dir": work
+            })
+            .to_string(),
+        };
+        let outcome = execute_command(
+            &command,
+            &config,
+            &client,
+            &key,
+            &mut sessions,
+            &Default::default(),
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(outcome.detail.contains(needle), "{}", outcome.detail);
+    }
+    let command = NodeCommand {
+        id: 3,
+        kind: protocol::COMMAND_SWITCH_AGENT.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-new",
+            "title": "t",
+            "agent": "amp",
+            "fd_message": "",
+            "fd_work_dir": work_dir.to_string_lossy()
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].summary.id, "new-s1");
+    sessions.clear();
+    let broken = NodeCommand {
+        id: 4,
+        kind: protocol::COMMAND_SWITCH_AGENT.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-broken",
+            "title": "t",
+            "agent": "broken",
+            "fd_message": "",
+            "fd_work_dir": work_dir.to_string_lossy()
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &broken,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert!(
+        outcome.detail.contains("cannot create"),
+        "{}",
+        outcome.detail
+    );
+    std::fs::remove_dir_all(config.base).unwrap();
 }

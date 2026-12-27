@@ -161,7 +161,6 @@ Foundry 是个人自托管的 agent 调度台：节点随时接入，用户打�
 
 以下已由用户确认留作后续或继续观察，不在当前版本强行定案/展开：
 - 项目对会话落点环境的提交前硬约束（§32 TODO）。
-- 会话中途更换模型（走 ACP `models` / `configOptions` / `session/set_model`，不支持热切换则重启并 `session/resume`）与同节点中途更换 agent（同一固定 `work_dir` 新 `session/new` + 统一摘要续接；非 `在跑` 时允许）——用户 2026-12-25 裁定不放进 v0.1.9。
 - Git 平台 issue 同步（拉取 issue → 「开始处理」创建项目会话并开新 worktree）。
 - 面向 computer use 的节点能力模型与 S2 电脑能力边界（项目不设 `node_selector`）。
 - 无项目会话与未合并会话本地工作目录的手动清理入口细化。
@@ -207,10 +206,15 @@ v0.1.9（2026-12-25 按 §32 重新规划）新增 / 改造功能：
 - `[x]` 会话页展示所属项目 / 分支、合入按钮与方式选择、同步主分支、标记完成；项目页看板点击直达会话详情
 - `[x]` 全部标签页面、路由、表与字段彻底下线；1440×900 与 390×844 视觉与交互核对；Rust 与前端 100% 行覆盖率门禁
 
+v0.1.10 新增 / 改造功能：
+
+- `[x]` 会话中途换模型（非 `在跑`）：优先读取 ACP `models` / `configOptions` 并用 `session/set_model` / `session/set_config_option` 热切换；不支持时以新模型 env 重启并 `session/resume` 原 `agent_session_id`，事件流记录成功或失败
+- `[x]` 同节点换 agent（非 `在跑`）：结束旧进程，在同一固定 `work_dir` 以新 agent `session/new`，统一摘要续接，清空旧 `session_steps` 与 `fd_step_*`；跨节点仍走「换节点新建会话」
+- `[x]` 切换期间通过 `fd_switch_state` 阻止并发操作，前端按钮在 `在跑` / 切换中 / 节点离线时禁用
+
 待规划（`[待规划]`，后续里程碑候选）：
 
 - `[待规划]` 项目落点环境提交前硬约束（§32 TODO）
-- `[已规划]` 会话中途换模型（ACP 标准模型切换 + 重启 resume 兜底）与同节点换 agent（同会话同 worktree、统一摘要续接）
 - `[待规划]` Git 平台 issue 同步（拉取 issue、从 issue 一键创建项目会话与 worktree）
 - `[待规划]` 节点 computer use 能力模型与 S2 电脑能力边界
 - `[待规划]` agent 执行产物：默认大产物留在节点、Hub 保存摘要与引用；后续支持产物回传 / 上传与鉴权下载
