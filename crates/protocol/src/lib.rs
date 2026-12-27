@@ -5,6 +5,8 @@ pub const SESSION_LIST: &str = "session/list";
 pub const SESSION_NEW: &str = "session/new";
 pub const SESSION_RESUME: &str = "session/resume";
 pub const SESSION_PROMPT: &str = "session/prompt";
+pub const SESSION_SET_MODEL: &str = "session/set_model";
+pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
 pub const DEFAULT_INITIALIZE_TIMEOUT_MS: u64 = 2000;
 
 /// ACP protocol version implemented by this client.
@@ -36,6 +38,8 @@ pub const COMMAND_GIT_SYNC: &str = "git_sync";
 pub const COMMAND_GIT_PUSH_BRANCH: &str = "git_push_branch";
 pub const COMMAND_GIT_LOCAL_MERGE: &str = "git_local_merge";
 pub const COMMAND_WORKTREE_CLEANUP: &str = "worktree_cleanup";
+pub const COMMAND_SWITCH_MODEL: &str = "switch_model";
+pub const COMMAND_SWITCH_AGENT: &str = "switch_agent";
 
 pub const DECISION_APPROVE_ONCE: &str = "approve_once";
 pub const DECISION_ALLOW_SESSION: &str = "allow_session";

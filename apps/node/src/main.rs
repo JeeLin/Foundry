@@ -710,6 +710,8 @@ pub async fn run(
                 chat_id: String::new(),
                 base_commit: String::new(),
                 work_branch: String::new(),
+                models: Vec::new(),
+                model_option_id: None,
             }),
             Err(error) => tracing::warn!(%error, "resume failed; continuing without it"),
         }

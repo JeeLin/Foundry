@@ -2,6 +2,7 @@ use acp::{AcpEvent, AgentProbe, RegistryEntry, SessionSummary};
 use protocol::{
     McpServerSettings, DEFAULT_INITIALIZE_TIMEOUT_MS, INITIALIZE, PROBE_FAILED, PROBE_NOT_FOUND,
     PROBE_READY, PROTOCOL_VERSION, SESSION_LIST, SESSION_NEW, SESSION_PROMPT, SESSION_RESUME,
+    SESSION_SET_CONFIG_OPTION, SESSION_SET_MODEL,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -272,6 +273,31 @@ impl AcpProcess {
         self.ensure_initialized()?;
         let params = serde_json::json!({ "sessionId": session_id, "cwd": cwd });
         self.call(SESSION_RESUME, Some(params))
+    }
+
+    pub fn session_set_model(
+        &mut self,
+        session_id: &str,
+        model_id: &str,
+    ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
+        self.ensure_initialized()?;
+        let params = serde_json::json!({ "sessionId": session_id, "modelId": model_id });
+        self.call(SESSION_SET_MODEL, Some(params))
+    }
+
+    pub fn session_set_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
+        self.ensure_initialized()?;
+        let params = serde_json::json!({
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+        });
+        self.call(SESSION_SET_CONFIG_OPTION, Some(params))
     }
 
     /// One request/response round trip, parsed into its RPC envelope. A
@@ -873,6 +899,40 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         assert!(process.session_list("/tmp").unwrap().is_empty());
         // A second request on the same process still works.
         assert!(process.session_list("/tmp").unwrap().is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn session_set_model_and_config_option_use_acp_methods() {
+        let log = std::env::temp_dir().join(format!(
+            "fdnode-session-set-model-{}.log",
+            std::process::id()
+        ));
+        let log_text = log.display().to_string();
+        let path = looping_agent(&format!(
+            "{INIT_OK}\n    *'\"session/set_model\"'*) printf '%s\\n' \"$line\" >> \"{log_text}\"; printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{}}}}\" ;;\n    *'\"session/set_config_option\"'*) printf '%s\\n' \"$line\" >> \"{log_text}\"; printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{}}}}\" ;;"
+        ));
+        let mut process = AcpProcess::start(&path).unwrap();
+        assert!(process
+            .session_set_model("s1", "m2")
+            .unwrap()
+            .error
+            .is_none());
+        assert!(process
+            .session_set_config_option("s1", "model", "m3")
+            .unwrap()
+            .error
+            .is_none());
+        let requests = std::fs::read_to_string(&log).unwrap();
+        assert!(requests.contains("\"session/set_model\""), "{requests}");
+        assert!(requests.contains("\"modelId\":\"m2\""), "{requests}");
+        assert!(
+            requests.contains("\"session/set_config_option\""),
+            "{requests}"
+        );
+        assert!(requests.contains("\"configId\":\"model\""), "{requests}");
+        assert!(requests.contains("\"value\":\"m3\""), "{requests}");
+        std::fs::remove_file(log).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 

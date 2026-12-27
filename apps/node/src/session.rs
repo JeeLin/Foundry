@@ -8,7 +8,8 @@ use protocol::{
     GitCommandPayload, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
     COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH, COMMAND_GIT_SYNC,
     COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
-    COMMAND_WORKTREE_CLEANUP, NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
+    COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, NODE_PERMISSION_PATH, NODE_PLAN_PATH,
+    SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -114,6 +115,10 @@ pub(crate) struct LiveSession {
     pub(crate) chat_id: String,
     pub(crate) base_commit: String,
     pub(crate) work_branch: String,
+    /// Models advertised by the agent in `session/new` / `session/resume`.
+    pub(crate) models: Vec<String>,
+    /// `configOptions` id of the model selector when the agent exposes one.
+    pub(crate) model_option_id: Option<String>,
 }
 
 pub(crate) fn live_summaries(sessions: &[LiveSession]) -> Vec<SessionSummary> {
@@ -340,17 +345,28 @@ pub(crate) async fn execute_session_command(
         let ctx = prompt_context(client, config, key, decisions);
         let message = request.fd_message.clone();
         let live_cwd = live.summary.cwd.clone();
+        let live_models = live.models.clone();
+        let live_model_option_id = live.model_option_id.clone();
         let result = run_prompt_blocking(
             live.process,
             message,
             hub_session_id.clone(),
             ctx,
-            move |_process| Ok((agent_session_hint, live_cwd)),
+            move |_process| {
+                Ok(SessionSetup {
+                    agent_session: agent_session_hint,
+                    cwd: live_cwd,
+                    models: live_models,
+                    model_option_id: live_model_option_id,
+                })
+            },
         )
         .await;
         match result {
-            Ok((process, _, _, events)) => {
+            Ok((process, setup, events)) => {
                 live.process = process;
+                live.models = setup.models;
+                live.model_option_id = setup.model_option_id;
                 let agent_session = live.summary.id.clone();
                 let work_dir = live.summary.cwd.clone();
                 live.chat_id = hub_session_id.clone();
@@ -446,13 +462,21 @@ pub(crate) async fn execute_session_command(
                     .ok_or_else(|| "session/new did not return a sessionId".to_string())?
                     .to_string()
             };
-            Ok((agent_session, setup_cwd))
+            let (models, model_option_id) = session_model_meta(&response);
+            Ok(SessionSetup {
+                agent_session,
+                cwd: setup_cwd,
+                models,
+                model_option_id,
+            })
         },
     )
     .await;
 
     match result {
-        Ok((process, agent_session, cwd, events)) => {
+        Ok((process, setup, events)) => {
+            let agent_session = setup.agent_session;
+            let cwd = setup.cwd;
             let summary =
                 session_summary(&agent_session, &request.title, &cwd, config, Some(&agent));
             let base_commit = prepared.base_commit.clone();
@@ -463,6 +487,8 @@ pub(crate) async fn execute_session_command(
                 chat_id: hub_session_id.clone(),
                 base_commit: base_commit.clone(),
                 work_branch: work_branch.clone(),
+                models: setup.models,
+                model_option_id: setup.model_option_id,
             });
             let verb = if resuming { "已恢复" } else { "已启动" };
             Ok(CommandOutcome {
@@ -506,31 +532,117 @@ fn prompt_context(
     }
 }
 
+struct SessionSetup {
+    agent_session: String,
+    cwd: String,
+    models: Vec<String>,
+    model_option_id: Option<String>,
+}
+
+fn session_model_meta(response: &acp_client::RpcResponse) -> (Vec<String>, Option<String>) {
+    let Some(result) = response.result.as_ref() else {
+        return (Vec::new(), None);
+    };
+    let mut models = Vec::new();
+    if let Some(available) = result
+        .get("models")
+        .and_then(|models| models.get("availableModels"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in available {
+            if let Some(id) = item.get("modelId").and_then(serde_json::Value::as_str) {
+                models.push(id.to_string());
+            }
+        }
+    }
+    let mut model_option_id = None;
+    if let Some(options) = result
+        .get("configOptions")
+        .and_then(serde_json::Value::as_array)
+    {
+        for option in options {
+            let id = option
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let category = option
+                .get("category")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let is_model = category == "model" || id.eq_ignore_ascii_case("model");
+            if !is_model {
+                continue;
+            }
+            if !id.is_empty() {
+                model_option_id = Some(id.to_string());
+            }
+            if let Some(choices) = option.get("options").and_then(serde_json::Value::as_array) {
+                for choice in choices {
+                    if let Some(value) = choice.get("value").and_then(serde_json::Value::as_str) {
+                        models.push(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    (models, model_option_id)
+}
+
+fn hot_switch_model(live: &mut LiveSession, model: &str) -> Result<(), String> {
+    if !live.models.is_empty() && !live.models.iter().any(|item| item == model) {
+        return Err(format!("model {model} is not offered by the agent"));
+    }
+    let first_error = match live.process.session_set_model(&live.summary.id, model) {
+        Ok(response) => match response.error {
+            None => return Ok(()),
+            Some(error) => error.message,
+        },
+        Err(error) => error.to_string(),
+    };
+    if let Some(config_id) = live.model_option_id.clone() {
+        match live
+            .process
+            .session_set_config_option(&live.summary.id, &config_id, model)
+        {
+            Ok(response) => match response.error {
+                None => return Ok(()),
+                Some(error) => {
+                    return Err(if error.message.is_empty() {
+                        first_error
+                    } else {
+                        error.message
+                    });
+                }
+            },
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err(if first_error.is_empty() {
+        "agent does not support model switching".to_string()
+    } else {
+        first_error
+    })
+}
+
 async fn run_prompt_blocking<Setup>(
     mut process: acp_client::AcpProcess,
     message: String,
     hub_session_id: String,
     ctx: PromptContext,
     setup: Setup,
-) -> Result<
-    (
-        acp_client::AcpProcess,
-        String,
-        String,
-        Vec<SessionEventInput>,
-    ),
-    String,
->
+) -> Result<(acp_client::AcpProcess, SessionSetup, Vec<SessionEventInput>), String>
 where
-    Setup: FnOnce(&mut acp_client::AcpProcess) -> Result<(String, String), String> + Send + 'static,
+    Setup: FnOnce(&mut acp_client::AcpProcess) -> Result<SessionSetup, String> + Send + 'static,
 {
     let blocking = tokio::task::spawn_blocking(move || {
-        let (agent_session, cwd) = setup(&mut process)?;
+        let setup = setup(&mut process)?;
         let mut events = Vec::new();
         if !message.is_empty() {
             let (outcome, mut prompt_events) = prompt_session(
                 &mut process,
-                &agent_session,
+                &setup.agent_session,
                 &message,
                 &hub_session_id,
                 &ctx,
@@ -538,7 +650,7 @@ where
             outcome?;
             events.append(&mut prompt_events);
         }
-        Ok((process, agent_session, cwd, events))
+        Ok((process, setup, events))
     })
     .await;
     blocking.map_err(|error| format!("session task failed: {error}"))?
@@ -737,6 +849,54 @@ pub(crate) fn deny_pick(options: &[String], kinds: &[(String, String)]) -> Strin
 }
 
 /// Execute one Hub command on this node. A failure is reported back rather
+async fn execute_switch_model_command(
+    payload: &str,
+    _config: &Config,
+    _client: &reqwest::Client,
+    _key: &KeyPair,
+    sessions: &mut Vec<LiveSession>,
+    _decisions: &DecisionTable,
+) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
+    let request: SessionCommand = serde_json::from_str(payload)?;
+    if request.fd_model.trim().is_empty() {
+        return Err("switch_model requires fd_model".into());
+    }
+    let Some(index) = sessions
+        .iter()
+        .position(|item| item.chat_id == request.session_id)
+    else {
+        return Err("hot switch failed: agent process for this session is not live".into());
+    };
+    let mut live = sessions.remove(index);
+    if live.process.has_exited() {
+        sessions.push(live);
+        return Err("hot switch failed: agent process for this session has exited".into());
+    }
+    match hot_switch_model(&mut live, &request.fd_model) {
+        Ok(()) => {
+            let agent_session = live.summary.id.clone();
+            let work_dir = live.summary.cwd.clone();
+            live.summary.fd_updated_at = Some(acp_client::now_unix_seconds());
+            let base_commit = live.base_commit.clone();
+            let work_branch = live.work_branch.clone();
+            sessions.push(live);
+            Ok(CommandOutcome {
+                ok: true,
+                detail: format!("模型已切换：{}", request.fd_model),
+                fd_agent_session_id: Some(agent_session),
+                fd_work_dir: Some(work_dir),
+                fd_base_commit: (!base_commit.is_empty()).then_some(base_commit),
+                fd_work_branch: (!work_branch.is_empty()).then_some(work_branch),
+                events: Vec::new(),
+            })
+        }
+        Err(reason) => {
+            sessions.push(live);
+            Err(format!("hot switch failed: {reason}").into())
+        }
+    }
+}
+
 /// than aborting the node: the Hub shows what went wrong to the user.
 pub(crate) async fn execute_command(
     command: &NodeCommand,
@@ -755,6 +915,18 @@ pub(crate) async fn execute_command(
             execute_session_command(
                 &command.payload,
                 command.kind == COMMAND_RESUME_SESSION,
+                config,
+                client,
+                key,
+                sessions,
+                decisions,
+            )
+            .await,
+        ),
+        COMMAND_SWITCH_MODEL => (
+            "switch model failed",
+            execute_switch_model_command(
+                &command.payload,
                 config,
                 client,
                 key,

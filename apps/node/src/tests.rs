@@ -1611,6 +1611,8 @@ fn live_session(script: &std::path::Path, id: &str) -> LiveSession {
         chat_id: String::new(),
         base_commit: String::new(),
         work_branch: String::new(),
+        models: Vec::new(),
+        model_option_id: None,
     }
 }
 
@@ -3086,6 +3088,8 @@ async fn follow_up_on_an_exited_live_process_is_reported() {
         chat_id: "hub-gone".to_string(),
         base_commit: String::new(),
         work_branch: String::new(),
+        models: Vec::new(),
+        model_option_id: None,
     }];
     // The script exits at once; wait for it to actually go away so the exit
     // check cannot race the spawn.
@@ -3646,4 +3650,118 @@ async fn git_command_dispatchers_succeed_on_a_real_repository() {
     }
     std::fs::remove_dir_all(config.base).unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn switch_model_reuses_live_process_and_skips_prompt() {
+    let prompt_log = temp_dir("switch-model-prompt").join("prompted");
+    let prompt_text = prompt_log.display().to_string();
+    let agent = node_script(&format!(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}" ;;
+    *'"session/prompt"'*) printf 'prompted' > "{prompt_text}"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}" ;;
+  esac
+done
+"#
+    ));
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "agent-s1".to_string(),
+            title: "t".to_string(),
+            cwd: "/tmp".to_string(),
+            fd_node: None,
+            fd_agent: None,
+            fd_updated_at: None,
+        },
+        process: acp_client::AcpProcess::start(&agent).unwrap(),
+        chat_id: "hub-s1".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: vec!["m1".to_string(), "m2".to_string()],
+        model_option_id: None,
+    }];
+    let config = test_config("http://127.0.0.1:1", temp_dir("switch-model"));
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let command = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "fd_model": "m2"
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("m2"), "{}", outcome.detail);
+    assert_eq!(sessions.len(), 1);
+    assert!(!prompt_log.exists(), "switching the model must not prompt");
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn session_new_captures_advertised_models_and_config_option() {
+    let agent = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"new-s1\",\"models\":{\"availableModels\":[{\"modelId\":\"m1\"},{\"modelId\":\"m2\"}]},\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"options\":[{\"value\":\"m2\"},{\"value\":\"m3\"}]}]}}" ;;
+    *'"session/prompt"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#,
+    );
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json("amp", &agent.to_string_lossy())]).to_string(),
+        ),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("capture-models"));
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let start = NodeCommand {
+        id: 1,
+        kind: "启动会话".to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "title": "t",
+            "agent": "amp",
+            "fd_message": "开始",
+            "fd_model": "m1"
+        })
+        .to_string(),
+    };
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let outcome = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].models, vec!["m1", "m2", "m3"]);
+    assert_eq!(sessions[0].model_option_id.as_deref(), Some("model"));
+    std::fs::remove_dir_all(config.base).unwrap();
 }
