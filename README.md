@@ -3,6 +3,52 @@
 Foundry 是个人自托管的 agent 调度台：节点主动外联接入后，打开页面就是对话；选择 agent、模型提供商、模型和项目（可选）即可开始，agent 在节点固定工作目录中执行，结果回到 Hub，并统一处理权限确认、步骤进度、Git 合入、通知与审计。
 主轴是**对话**；全局对象包括 Git 平台、模型提供商、技能与用户偏好；项目绑定会话（0 或 1 个）并指定环境候选、Git 仓库、合入方式与默认做法；节点 / 资源 MCP / 批准规则属于环境。旧的 `develop` 与 `agent/*` 分支仅作参考；旧实现与旧文档不继承。非 `在跑` 状态可在会话中途换模型（ACP 热切换或重启恢复）或同节点换 agent（同工作目录、摘要续接）。
 
+## 本地开发与构建
+
+工具链由 `mise.toml` 固定（Node 24、Bun、Rust 1.100.1）。本地门禁必须走 `mise`：
+
+```bash
+mise run ci        # 逐项执行 lint / fmt / test-doc / cov-gate / check / web-check / web-cov / web-build
+mise run dev       # Hub + Vite 调试（Hub 默认 0.0.0.0:8080，Vite 默认 0.0.0.0:3002）
+mise run build     # 先构建前端，再编带 embed-web 的 Rust workspace
+```
+
+前端命令使用 `bun`，不使用 npm。发布构建必须显式开启 `embed-web`，把 `packages/web/dist` 编译期嵌入 `fdhub`。
+
+## Docker 镜像
+
+```bash
+docker build -t fdhub .
+docker run --rm -p 8080:8080 -v fdhub-data:/app/data fdhub
+```
+
+CI 推送多架构镜像到 GHCR：`ghcr.io/jeelin/fdhub:<tag>`（稳定版同时更新 `:latest`）。镜像只打包预构建的静态 `fdhub`，前端已嵌入二进制。
+
+## 发布与安装
+
+发布由唯一 workflow `.github/workflows/release.yml` 完成：推送 `v*` tag 触发（也可在 Actions 手动 `workflow_dispatch` 指定已有 tag 补发）：
+
+```bash
+git tag v0.1.11 && git push origin v0.1.11
+```
+
+门禁全部通过后，流水线产出 Linux musl 静态二进制（amd64 / arm64）的 `fdhub` 与 `fdnode`、GHCR 多架构 Hub 镜像，以及 GitHub Release。Release 附件共 6 个：`fdhub-linux-amd64`、`fdhub-linux-arm64`、`fdnode-linux-amd64`、`fdnode-linux-arm64`、`install.sh`、`SHA256SUMS`。
+
+安装节点（Linux amd64 / arm64）：
+
+```bash
+curl -fsSL https://github.com/JeeLin/Foundry/releases/latest/download/install.sh | sh
+```
+
+安装后按环境变量启动：`FDHUB_URL`（默认 `http://127.0.0.1:8080`）、`FDJOIN_TOKEN`（必填）、`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`。`install.sh` 只安装并校验 `fdnode`，不注册系统服务；Windows / macOS 桌面构建与 Hub 托管 node 二进制下载留待后续里程碑。
+
+## CI 触发
+
+- 本地日常守卫：`mise run ci`，逐项记录命令、阈值与实际值。
+- 远端唯一流水线：`.github/workflows/release.yml`，仅 `v*` tag 与手动 `workflow_dispatch` 触发；PR / main 推送不触发远端流水线。
+- 门禁 job（`gate-static` / `gate-web` / `gate-coverage`）的步骤名逐项对应 `mise.toml [tasks.ci].depends`；CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise；任一失败，构建、镜像与 Release 全部跳过。
+- `scripts/check.sh` 覆盖 C1 / C2 / C4 与 C7–C11（发布流水线策略、Rust 组件、`gh --json` 字段真实性、前端单点构建、硬阻断）及负向自测。
+
 ## 许可证
 
 Foundry 使用 Apache License 2.0，详见 `LICENSE`。
