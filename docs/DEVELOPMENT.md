@@ -5,7 +5,7 @@
 ## 开发基线
 
 - 当前 `main` 已实现对话优先的 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`）：新对话、会话事件流、权限经 Hub 应答与 bypass、模型提供商 / 技能 / 偏好、环境作用域与资源工作台、Registry 在线缓存均已落地。
-- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前无进行中里程碑（`v0.1.10` 已完成，下一里程碑待规划）。
+- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前进行中里程碑：`v0.1.11` CI 与发布流水线。
 - 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-v2/index.html`，操作路径真相源是 `docs/design-prototype-v2/README.md`；旧原型 `docs/design-prototype-final/` 已删除。v2 原型已按 `docs/CONFIRMATIONS.md` §32 更新，UI 子任务以更新后的 `index.html` 与 `README.md` 为比对基准。
 - 2026-12-24 §31 确认对话优先入口与环境 / 节点作用域；**2026-12-25 §32 重新拍板「项目回归、标签退役」**：项目按 `project_id` 归属会话（0 或 1 个），绑定多环境候选（至少 1 个）、可选 Git 平台仓库与合入方式、默认做法；只归档 / 恢复不删除；「任务」即项目会话，不恢复 `project_tasks` 表与静态任务抽屉；新增全局「Git 平台」对象；工作目录固定于 node `${FDNODE_WORK_DIR}` 并按需使用 `git worktree`；Foundry 托管会话的步骤状态以 Hub DB（ACP `plan` 上报）为唯一真相源，不读不写仓库 `.mdflow/` 文件。
 - **代码与 SQL 均不兼容旧版（未发布阶段，用户 2026-12-24 与 2026-12-25 两次裁定）**：schema 直接重写初始建表脚本，不保留迁移链 / `ALTER` 回填 / 兼容视图 / 双写；旧 `tags` 表、标签 API、标签前端视图与测试直接删除，不留弃用层或兼容开关。
@@ -232,6 +232,23 @@
 - **缺陷池 bug**：0 个（`docs/BUGS.md` 当前为空）
 - **不在范围**：跨节点换 agent（仍按「换节点新建会话」）、运行中自动排队 / 中断切换、agent 私有上下文导入、自动模型路由与成本估算、S2 电脑能力边界。
 - **完成情况**：8 个子任务全部完成；协议 / node / Hub / 前端 / v2 原型 / 文档同步落地；`mise run fmt`、`lint`、`cargo test --workspace`、`test-doc`、`check`、`cov-gate`、`web-check`、`web-test`、`web-cov`、`web-build` 全部通过，Rust 与前端行覆盖率保持 100%。
+
+### v0.1.11 CI 与发布流水线 🔄 当前
+- **核心功能**：把现有 `ci.yml` 替换为唯一的 tag 触发发布流水线 `.github/workflows/release.yml`：门禁（`gate-static` / `gate-web` / `gate-coverage`）在产线内执行，全绿后构建 Linux musl 静态双架构 `fdhub` / `fdnode`、多架构 GHCR Hub 镜像，并发布带 `install.sh` 与 `SHA256SUMS` 的 GitHub Release；`fdhub` / `fdnode` 增加 `--version`，`scripts/check.sh` 增加 C7–C11 与负向自测。
+- **承接阶段**：当前仓库已有的本地 `mise run ci` 门禁与 `.github/workflows/ci.yml`；参考旧仓库 `origin/main` 与 `v0.11.3` 的发布流水线结构（多架构 musl、GHCR、SHA256SUMS、install.sh、强门禁），按当前仓库裁剪（不引入桌面构建与 Hub 托管 node 二进制）。
+- **子任务预估**：5 个（二进制名与 `--version` / 工具链锁文件、唯一 release workflow 与多架构 Dockerfile、`install.sh` 与 README、`scripts/check.sh` C7–C11 与负向自测、文档同步）。
+- **依赖**：v0.1.10 完成态与当前 `mise.toml` / `scripts/cov-gate.sh` / `Dockerfile`。
+- **版本类型**：minor
+- **版本号**：v0.1.11
+- **缺陷池 bug**：0 个（`docs/BUGS.md` 当前为空）
+- **不在范围**：Windows / macOS 桌面构建与真机测试（`fdnode` 当前未跨平台编译）、Hub 托管 node 二进制下载端点（`GET /api/node-binary`）、一键 `fdnode join` 与系统服务注册、PR / main 推送远端触发（本地 `mise run ci` 仍是日常守卫）。
+- **完成判据**：
+  - 仓库只有一个 `.github/workflows/release.yml`，只在 `v*` tag 与 `workflow_dispatch` 触发；门禁步骤名与 `mise.toml [tasks.ci].depends` 双向一致，下游构建与 Release 全部 `needs` 门禁。
+  - `fdhub` / `fdnode` 支持 `--version`；`packages/web/bun.lock` 入库，CI 用 `bun install --frozen-lockfile`。
+  - `build-binaries` 在 `ubuntu-24.04` 与 `ubuntu-24.04-arm` 原生构建 Linux musl 静态非 PIE 的 `fdhub` / `fdnode`，显式开启 `embed-web` 并断言 `packages/web/dist/index.html`。
+  - `build-image` 推送 `linux/amd64,linux/arm64` 的 `ghcr.io/<lowercase owner>/fdhub:<tag>`（稳定版追加 `:latest`）。
+  - `release` 产出 4 个干净名二进制 + `install.sh` + `SHA256SUMS` 共 6 个附件，Release body 来自 `CHANGELOG.md` 当前版本段，并用 REST 断言 `prerelease` 与 `releases/latest`。
+  - `scripts/check.sh` 覆盖 C1/C2/C4/C7–C11，负向自测能逐项拒绝违规；`mise run ci` 全部通过，Rust 与前端行覆盖率保持 100%。
 
 ## 体验改进候选（待用户核对）
 

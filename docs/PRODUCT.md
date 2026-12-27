@@ -214,6 +214,7 @@ v0.1.10 新增 / 改造功能：
 
 待规划（`[待规划]`，后续里程碑候选）：
 
+- `[已规划]` CI 与发布流水线：唯一 tag 触发 `.github/workflows/release.yml`、Linux musl 双架构二进制、GHCR 多架构 Hub 镜像、GitHub Release（`install.sh` + `SHA256SUMS`）、`scripts/check.sh` C7–C11
 - `[待规划]` 项目落点环境提交前硬约束（§32 TODO）
 - `[待规划]` Git 平台 issue 同步（拉取 issue、从 issue 一键创建项目会话与 worktree）
 - `[待规划]` 节点 computer use 能力模型与 S2 电脑能力边界
@@ -222,6 +223,8 @@ v0.1.10 新增 / 改造功能：
 - `[待规划]` 关闭再打开会话记住上次停靠资源与「agent 可用 / 仅你可见」标识完善
 - `[待规划]` 批准规则（如 push / 合入前确认）的可选拦截策略细化
 - `[待规划]` Resource workbench 真实执行层（SQL / SSH / S3 后端）
+- `[待规划]` Windows / macOS 桌面构建与真机测试（`fdnode` 跨平台）
+- `[待规划]` Hub 托管 node 二进制下载（`GET /api/node-binary`）与一键接入脚本
 
 已放弃（`[已放弃]`）：
 
