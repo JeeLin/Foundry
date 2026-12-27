@@ -7,6 +7,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -90,7 +91,7 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - name: build fdhub
-        run: FD_WEB_DIST_DIR=packages/web/dist cargo build --release -p foundry-hub --features embed-web
+        run: FD_WEB_DIST_DIR="$PWD/packages/web/dist" cargo build --release -p foundry-hub --features embed-web
       - name: collect dist
         run: mkdir -p dist && cp target/release/foundry-hub dist/fdhub
       - uses: actions/upload-artifact@v4

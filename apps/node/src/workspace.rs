@@ -455,6 +455,10 @@ pub(crate) fn sync_branch(
             dir_text.clone(),
             "-c".to_string(),
             "rebase.autoStash=false".to_string(),
+            "-c".to_string(),
+            "user.name=Foundry".to_string(),
+            "-c".to_string(),
+            "user.email=foundry@localhost".to_string(),
             "rebase".to_string(),
             format!("origin/{base_branch}"),
         ],
@@ -1283,6 +1287,11 @@ mod tests {
             .position(|args| args.iter().any(|a| a == "rebase"))
             .unwrap();
         assert!(fetch < rebase);
+        let rebase_args = &calls[rebase];
+        assert!(rebase_args.iter().any(|a| a == "user.name=Foundry"));
+        assert!(rebase_args
+            .iter()
+            .any(|a| a == "user.email=foundry@localhost"));
         let fetch_args = &calls[fetch];
         assert!(fetch_args
             .iter()
