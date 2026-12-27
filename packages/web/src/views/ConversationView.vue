@@ -53,9 +53,12 @@ const {
   syncBranchAction,
   cleanupWorktreeAction,
   handoffAction,
+  switchModelAction,
+  switchAgentAction,
   projects,
   environments,
   runtimeNodes,
+  providers,
   sessions,
   openSession,
 } = injectApp()
@@ -68,6 +71,27 @@ const handoffProjectId = ref('')
 const handoffEnvironment = ref('')
 const handoffNode = ref('')
 const handoffMessage = ref('')
+const switchModelOpen = ref(false)
+const switchModelSourceId = ref('')
+const switchModelProvider = ref('')
+const switchModelValue = ref('')
+const switchAgentOpen = ref(false)
+const switchAgentSourceId = ref('')
+const switchAgentValue = ref('')
+const switchAgentMessage = ref('')
+
+const switchModelChoices = computed(() => {
+  const provider = providers.value.find((item) => item.name === switchModelProvider.value)
+  const choices = [...(provider?.models ?? [])]
+  if (switchModelValue.value && !choices.includes(switchModelValue.value)) choices.unshift(switchModelValue.value)
+  return choices
+})
+
+const switchAgentOptions = computed(() => {
+  const session = sessions.value.find((item) => item.id === switchAgentSourceId.value)
+  const node = runtimeNodes.value.find((item) => item.name === session?.node)
+  return (node?.agents ?? []).filter((agent) => agent.status === '能用').map((agent) => agent.id)
+})
 
 const handoffEnvironmentOptions = computed(() => {
   const project = projects.value.find((item) => item.id === handoffProjectId.value)
@@ -83,7 +107,12 @@ function hasGitProject(session: ChatSession | null): boolean {
 
 function actionsBusy(session: ChatSession | null): boolean {
   if (!session) return true
-  return session.status === SESSION_RUNNING || session.status === SESSION_PENDING_DECISION || session.fd_merge_state !== ''
+  return session.status === SESSION_RUNNING || session.status === SESSION_PENDING_DECISION || session.fd_merge_state !== '' || Boolean(session.fd_switch_state)
+}
+
+function switchDisabled(session: ChatSession | null): boolean {
+  if (!session) return true
+  return session.status === SESSION_RUNNING || Boolean(session.fd_switch_state) || nodeOfflineFor(session)
 }
 
 function mergeDisabled(session: ChatSession | null): boolean {
@@ -157,6 +186,50 @@ function openTransfer(targetId: string): void {
   if (target) void openSession(target)
 }
 
+function syncSwitchModelChoice(): void {
+  const provider = providers.value.find((item) => item.name === switchModelProvider.value)
+  if (provider && !provider.models.includes(switchModelValue.value)) {
+    switchModelValue.value = provider.default_model || provider.models[0] || ''
+  }
+}
+
+function openSwitchModel(sessionId: string, session: ChatSession | null): void {
+  switchModelSourceId.value = sessionId
+  switchModelProvider.value = session?.model_provider || providers.value[0]?.name || ''
+  switchModelValue.value = session?.model ?? ''
+  switchModelOpen.value = true
+  syncSwitchModelChoice()
+}
+
+function closeSwitchModel(): void {
+  switchModelOpen.value = false
+}
+
+async function submitSwitchModel(): Promise<void> {
+  const source = switchModelSourceId.value
+  if (!source || !switchModelValue.value.trim()) return
+  switchModelOpen.value = false
+  await switchModelAction(source, { model: switchModelValue.value.trim(), provider: switchModelProvider.value })
+}
+
+function openSwitchAgent(sessionId: string, session: ChatSession | null): void {
+  switchAgentSourceId.value = sessionId
+  switchAgentValue.value = session?.agent ?? ''
+  switchAgentMessage.value = ''
+  switchAgentOpen.value = true
+}
+
+function closeSwitchAgent(): void {
+  switchAgentOpen.value = false
+}
+
+async function submitSwitchAgent(): Promise<void> {
+  const source = switchAgentSourceId.value
+  if (!source || !switchAgentValue.value) return
+  switchAgentOpen.value = false
+  await switchAgentAction(source, { agent: switchAgentValue.value, message: switchAgentMessage.value })
+}
+
 function setStreamEl(paneId: number, el: unknown): void {
   if (el instanceof HTMLElement) streamEls.value[paneId] = el
 }
@@ -201,6 +274,7 @@ watch(() => panes.value.map((pane) => {
                 <button v-if="projectForSession(sessionForPane(pane))" type="button" class="chip accent" data-test="conv-project-chip" @click.stop="openProject(projectForSession(sessionForPane(pane))?.id ?? '')">项目 {{ projectForSession(sessionForPane(pane))?.name }}</button>
                 <span v-if="sessionForPane(pane)?.fd_work_branch || sessionForPane(pane)?.work_dir" class="chip mono" :title="branchTooltip(sessionForPane(pane))" data-test="conv-branch-chip">{{ sessionForPane(pane)?.fd_work_branch || '工作目录' }}</span>
                 <span class="chip" data-test="conv-node-chip">{{ sessionForPane(pane)?.node }}</span>
+                <span v-if="sessionForPane(pane)?.fd_switch_state" class="chip warn" data-test="conv-switch-chip">{{ sessionForPane(pane)?.fd_switch_state }}中…</span>
                 <span class="sp"></span>
                 <span class="chip" :class="{ warn: sessionForPane(pane)?.bypass }" data-test="perm-chip">{{ sessionForPane(pane)?.bypass ? '权限：自动放行' : '权限：需要批准' }}</span>
                 <button type="button" class="switch" :class="{ on: sessionForPane(pane)?.bypass }" data-test="bypass-toggle" title="打开后 Hub 自动回复允许并记审计" @click.stop="toggleBypassFor(pane.id)"><span class="knob"></span>bypass</button>
@@ -222,6 +296,8 @@ watch(() => panes.value.map((pane) => {
                   <button v-if="projectForSession(sessionForPane(pane))?.git_repo && sessionForPane(pane)?.work_dir" type="button" class="btn btn-ghost btn-sm" data-test="cleanup-btn" :disabled="actionsBusy(sessionForPane(pane))" @click.stop="openCleanup(tabSessionId(pane))">清理工作目录</button>
                 </template>
                 <span v-else class="hint" data-test="merge-hint">未绑定 Git 仓库，可标记完成</span>
+                <button type="button" class="btn btn-sm" data-test="switch-model-btn" :disabled="switchDisabled(sessionForPane(pane))" @click.stop="openSwitchModel(tabSessionId(pane), sessionForPane(pane))">换模型</button>
+                <button type="button" class="btn btn-sm" data-test="switch-agent-btn" :disabled="switchDisabled(sessionForPane(pane))" @click.stop="openSwitchAgent(tabSessionId(pane), sessionForPane(pane))">换 Agent</button>
                 <button type="button" class="btn btn-sm" data-test="complete-session" :disabled="completeDisabled(sessionForPane(pane))" @click.stop="completeSessionAction(tabSessionId(pane))">标记完成</button>
                 <button v-if="sessionForPane(pane)?.fd_transfer_to" type="button" class="chip accent" data-test="transfer-chip" @click.stop="openTransfer(sessionForPane(pane)?.fd_transfer_to ?? '')">已转交 →</button>
                 <span class="sp"></span>
@@ -344,6 +420,40 @@ watch(() => panes.value.map((pane) => {
       </div>
       <template #actions>
         <button type="button" class="btn btn-primary btn-sm" data-test="handoff-submit" :disabled="!handoffNode" @click.stop="submitHandoff">创建交接会话</button>
+      </template>
+    </AppDialog>
+    <AppDialog :open="switchModelOpen" title="切换模型" note="当前状态非在跑时可用；优先 ACP 热切换并保留上下文，不支持时重启进程恢复原 agent 会话。" test="switch-model-dialog" close-test="switch-model-cancel" @close="closeSwitchModel">
+      <div class="field">
+        <label>模型提供商</label>
+        <select v-model="switchModelProvider" data-test="switch-model-provider" @change="syncSwitchModelChoice">
+          <option v-for="provider in providers" :key="provider.name" :value="provider.name">{{ provider.name }}</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>模型</label>
+        <select v-if="switchModelChoices.length" v-model="switchModelValue" data-test="switch-model-select">
+          <option v-for="model in switchModelChoices" :key="model" :value="model">{{ model }}</option>
+        </select>
+        <input v-else v-model="switchModelValue" data-test="switch-model-input" placeholder="输入模型名" />
+      </div>
+      <template #actions>
+        <button type="button" class="btn btn-primary btn-sm" data-test="switch-model-submit" :disabled="!switchModelValue.trim()" @click.stop="submitSwitchModel">切换模型</button>
+      </template>
+    </AppDialog>
+    <AppDialog :open="switchAgentOpen" title="切换 agent" note="将在同一节点与固定工作目录启动新 agent，并以摘要与最近几轮上下文续接；旧 agent 进程会结束。" test="switch-agent-dialog" close-test="switch-agent-cancel" @close="closeSwitchAgent">
+      <div class="field">
+        <label>目标 agent</label>
+        <select v-model="switchAgentValue" data-test="switch-agent-select">
+          <option v-for="agent in switchAgentOptions" :key="agent" :value="agent">{{ agent }}</option>
+        </select>
+      </div>
+      <p v-if="switchAgentOptions.length === 0" class="hint" data-test="switch-agent-no-agent">该节点没有可用 agent。</p>
+      <div class="field">
+        <label>补充说明</label>
+        <textarea v-model="switchAgentMessage" data-test="switch-agent-message" rows="3" placeholder="告诉新 agent 接下来要做什么（可选）"></textarea>
+      </div>
+      <template #actions>
+        <button type="button" class="btn btn-primary btn-sm" data-test="switch-agent-submit" :disabled="!switchAgentValue" @click.stop="submitSwitchAgent">切换 agent</button>
       </template>
     </AppDialog>
   </div>

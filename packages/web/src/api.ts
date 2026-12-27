@@ -75,6 +75,7 @@ export type ChatSession = {
   fd_pr_url: string
   fd_transfer_to: string
   fd_merge_state: string
+  fd_switch_state: string
 }
 export type SessionEvent = {
   id: number
@@ -388,6 +389,14 @@ export function cleanupWorktree(id: string, confirmForce: boolean): Promise<Chat
 
 export function completeSession(id: string): Promise<ChatSession> {
   return jsonBody('POST', `/api/sessions/${segment(id)}/complete`, {}) as Promise<ChatSession>
+}
+
+export function switchSessionModel(id: string, body: { model: string; provider: string }): Promise<unknown> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/switch-model`, body)
+}
+
+export function switchSessionAgent(id: string, body: { agent: string; message?: string }): Promise<unknown> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/switch-agent`, body)
 }
 
 export function listGitPlatforms(): Promise<GitPlatform[]> {

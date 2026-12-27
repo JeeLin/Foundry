@@ -49,6 +49,8 @@ import {
   completeSession,
   handoffSession,
   mergeSession,
+  switchSessionAgent,
+  switchSessionModel,
   cleanupWorktree,
   syncSessionBranch,
   createProject,
@@ -1054,6 +1056,22 @@ export function useAppState() {
     void refreshSessionState(updated)
   }
 
+  async function switchModelAction(id: string, payload: { model: string; provider: string }): Promise<void> {
+    const result = await callApi(() => switchSessionModel(id, payload))
+    if (result === API_FAILED) return
+    const session = sessions.value.find((item) => item.id === id)
+    toast('已下发切换模型任务')
+    if (session) await refreshSessionState(session)
+  }
+
+  async function switchAgentAction(id: string, payload: { agent: string; message: string }): Promise<void> {
+    const result = await callApi(() => switchSessionAgent(id, payload))
+    if (result === API_FAILED) return
+    const session = sessions.value.find((item) => item.id === id)
+    toast('已下发切换 agent 任务')
+    if (session) await refreshSessionState(session)
+  }
+
   async function handoffAction(sessionId: string, payload: { project_id: string; environment: string; node: string; message: string }): Promise<void> {
     const created = await callApi(() => handoffSession(sessionId, payload))
     if (created === API_FAILED) return
@@ -1293,6 +1311,8 @@ export function useAppState() {
     syncBranchAction,
     cleanupWorktreeAction,
     handoffAction,
+    switchModelAction,
+    switchAgentAction,
     activeProjectId,
     projectFormOpen,
     editingProjectId,
