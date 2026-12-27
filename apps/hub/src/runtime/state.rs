@@ -171,6 +171,14 @@ pub struct SwitchModelRequest {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SwitchAgentRequest {
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HandoffRequest {
     /// Empty means the new session has no project.
     #[serde(default)]
@@ -702,7 +710,8 @@ impl RuntimeState {
         if !result.ok
             || (kind != COMMAND_START_SESSION
                 && kind != COMMAND_RESUME_SESSION
-                && kind != protocol::COMMAND_SWITCH_MODEL)
+                && kind != protocol::COMMAND_SWITCH_MODEL
+                && kind != protocol::COMMAND_SWITCH_AGENT)
         {
             return Ok(());
         }
@@ -733,7 +742,13 @@ impl RuntimeState {
         if id.is_empty() {
             return Ok(());
         }
-        sqlx::query("UPDATE chat_sessions SET agent_session_id = CASE WHEN agent_session_id = '' THEN ?1 ELSE agent_session_id END, work_dir = COALESCE(?3, work_dir), updated_at = ?4 WHERE id = ?2")
+        let overwrite = kind == protocol::COMMAND_SWITCH_AGENT;
+        let sql = if overwrite {
+            "UPDATE chat_sessions SET agent_session_id = ?1, work_dir = COALESCE(?3, work_dir), updated_at = ?4 WHERE id = ?2"
+        } else {
+            "UPDATE chat_sessions SET agent_session_id = CASE WHEN agent_session_id = '' THEN ?1 ELSE agent_session_id END, work_dir = COALESCE(?3, work_dir), updated_at = ?4 WHERE id = ?2"
+        };
+        sqlx::query(sql)
             .bind(&agent_session)
             .bind(id)
             .bind(&result.fd_work_dir)
@@ -863,6 +878,53 @@ impl RuntimeState {
                         "error",
                         &result.detail,
                         "fd.model",
+                        "",
+                    )
+                    .await?;
+                }
+            }
+        } else if kind == protocol::COMMAND_SWITCH_AGENT {
+            let hub_id = text("session_id");
+            if !hub_id.is_empty() {
+                let now = unix_seconds();
+                if result.ok {
+                    let agent = text("agent");
+                    sqlx::query(
+                        "UPDATE chat_sessions SET agent = ?1, fd_switch_state = '', fd_flow = '', fd_step_current = '', fd_step_done = 0, fd_step_total = 0, updated_at = ?2 WHERE id = ?3",
+                    )
+                    .bind(&agent)
+                    .bind(now)
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                    sqlx::query("DELETE FROM session_steps WHERE session_id = ?1")
+                        .bind(&hub_id)
+                        .execute(&mut *connection)
+                        .await?;
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "tool",
+                        &format!("已切换 agent：{agent}"),
+                        "fd.agent",
+                        "",
+                    )
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE chat_sessions SET status = ?1, fd_switch_state = '', updated_at = ?2 WHERE id = ?3",
+                    )
+                    .bind(TASK_FAILED)
+                    .bind(now)
+                    .bind(&hub_id)
+                    .execute(&mut *connection)
+                    .await?;
+                    crate::events::insert_event_full(
+                        &mut *connection,
+                        &hub_id,
+                        "error",
+                        &result.detail,
+                        "fd.agent",
                         "",
                     )
                     .await?;
@@ -5426,5 +5488,268 @@ mod coverage_edges {
         .await
         .unwrap();
         assert_eq!(error, "agent rejected the model switch");
+    }
+
+    #[tokio::test]
+    async fn switch_agent_builds_summary_resets_steps_and_requires_available_agent() {
+        let state = joined_with_environment().await;
+        state
+            .report_agents(
+                protocol::AgentReportRequest {
+                    node_name: "devbox".to_string(),
+                    agents: vec![
+                        AgentProbe {
+                            id: "opencode".to_string(),
+                            name: "OpenCode".to_string(),
+                            status: protocol::PROBE_READY.to_string(),
+                            fd_node: "devbox".to_string(),
+                            fd_reason: None,
+                        },
+                        AgentProbe {
+                            id: "amp".to_string(),
+                            name: "Amp".to_string(),
+                            status: protocol::PROBE_READY.to_string(),
+                            fd_node: "devbox".to_string(),
+                            fd_reason: None,
+                        },
+                    ],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        set_default_environment(&state, "准入环境").await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                title: "换 agent".to_string(),
+                node: "devbox".to_string(),
+                agent: "opencode".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let session_id = created.session.id.clone();
+        let running = state
+            .switch_agent(
+                &session_id,
+                SwitchAgentRequest {
+                    agent: "amp".to_string(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(running.contains("正在运行"), "{running}");
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&session_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_steps (session_id, seq, title, status) VALUES (?1, 1, 'step', 'completed')")
+            .bind(&session_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET fd_flow = 'flow', fd_step_current = 'step', fd_step_done = 1, fd_step_total = 1 WHERE id = ?1")
+            .bind(&session_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO permission_requests (request_id, node_name, session_id, title, status, created_at, updated_at) VALUES ('r1', 'devbox', ?1, '写文件', '待批准', 1, 1)",
+        )
+        .bind(&session_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO session_events (session_id, kind, body, created_at) VALUES (?1, 'agent', '第一答', 1)")
+            .bind(&session_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let unknown_agent = state
+            .switch_agent(
+                &session_id,
+                SwitchAgentRequest {
+                    agent: "missing".to_string(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown_agent.contains("没有可用的 missing"),
+            "{unknown_agent}"
+        );
+        let empty_agent = state
+            .switch_agent(
+                &session_id,
+                SwitchAgentRequest {
+                    agent: String::new(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(empty_agent.contains("请选择 agent"), "{empty_agent}");
+        state
+            .switch_agent(
+                &session_id,
+                SwitchAgentRequest {
+                    agent: "amp".to_string(),
+                    message: "继续".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        let (agent, switch_state): (String, String) =
+            sqlx::query_as("SELECT agent, fd_switch_state FROM chat_sessions WHERE id = ?1")
+                .bind(&session_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(agent, "opencode");
+        assert_eq!(switch_state, "切换 agent");
+        let permission_status: String =
+            sqlx::query_scalar("SELECT status FROM permission_requests WHERE request_id = 'r1'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(permission_status, "已过期");
+        let (command_id, kind, payload): (i64, String, String) =
+            sqlx::query_as("SELECT id, kind, payload FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(kind, protocol::COMMAND_SWITCH_AGENT);
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["agent"], "amp");
+        let context = payload["fd_message"].as_str().unwrap();
+        assert!(context.contains("同节点切换 agent"), "{context}");
+        assert!(context.contains("第一答"), "{context}");
+        assert!(context.contains("继续"), "{context}");
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: command_id,
+                        ok: true,
+                        detail: "已切换 agent：amp".to_string(),
+                        fd_agent_session_id: Some("agent-new".to_string()),
+                        fd_work_dir: Some("/tmp/w".to_string()),
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let (agent, agent_session, switch_state, flow, current, done, total, status): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+        ) = sqlx::query_as(
+            "SELECT agent, agent_session_id, fd_switch_state, fd_flow, fd_step_current, fd_step_done, fd_step_total, status FROM chat_sessions WHERE id = ?1",
+        )
+        .bind(&session_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(agent, "amp");
+        assert_eq!(agent_session, "agent-new");
+        assert_eq!(switch_state, "");
+        assert_eq!(flow, "");
+        assert_eq!(current, "");
+        assert_eq!((done, total), (0, 0));
+        assert_eq!(status, "待验收");
+        let steps: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_steps WHERE session_id = ?1")
+                .bind(&session_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(steps, 0);
+        let tool: String = sqlx::query_scalar(
+            "SELECT body FROM session_events WHERE session_id = ?1 AND kind = 'tool' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&session_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert!(tool.contains("已切换 agent：amp"), "{tool}");
+        // A failed switch marks the session failed and leaves the error visible.
+        state
+            .switch_agent(
+                &session_id,
+                SwitchAgentRequest {
+                    agent: "opencode".to_string(),
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let (failed_id, _): (i64, String) =
+            sqlx::query_as("SELECT id, kind FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id: failed_id,
+                        ok: false,
+                        detail: "switch agent failed: boom".to_string(),
+                        fd_agent_session_id: None,
+                        fd_work_dir: None,
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let (status, switch_state): (String, String) =
+            sqlx::query_as("SELECT status, fd_switch_state FROM chat_sessions WHERE id = ?1")
+                .bind(&session_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "失败");
+        assert_eq!(switch_state, "");
+        let error: String = sqlx::query_scalar(
+            "SELECT body FROM session_events WHERE session_id = ?1 AND kind = 'error' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&session_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(error, "switch agent failed: boom");
+        assert_eq!(
+            state
+                .switch_agent(
+                    "nope",
+                    SwitchAgentRequest {
+                        agent: "amp".to_string(),
+                        message: String::new(),
+                    },
+                )
+                .await
+                .err()
+                .map(|error| error.to_string()),
+            Some("会话不存在".to_string())
+        );
     }
 }

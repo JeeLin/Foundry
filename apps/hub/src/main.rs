@@ -217,6 +217,10 @@ fn build_app(
             post(runtime::switch_session_model),
         )
         .route(
+            "/api/sessions/:id/switch-agent",
+            post(runtime::switch_session_agent),
+        )
+        .route(
             "/api/sessions/:id/sync-branch",
             post(runtime::sync_session_branch),
         )

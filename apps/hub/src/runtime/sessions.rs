@@ -4,7 +4,8 @@
 use super::state::{
     AuditRecord, AuditRow, CleanupRequest, CreatedSession, HandoffRequest, ImportSessionRequest,
     ImportableSession, MergeRequest, NodeProjection, NotificationRecord, NotificationRow,
-    RuntimeState, SessionCreateRequest, SessionOptions, SessionResumeRequest, SwitchModelRequest,
+    RuntimeState, SessionCreateRequest, SessionOptions, SessionResumeRequest, SwitchAgentRequest,
+    SwitchModelRequest,
 };
 use crate::api::{AppError, OkResponse};
 use crate::auth::{random_token, unix_seconds};
@@ -20,8 +21,8 @@ use acp::SessionSummary;
 use protocol::{
     GitCommandPayload, McpServerSettings, PlanReportEntry, PlanReportRequest, ProviderSettings,
     SessionCommand, SkillSettings, COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH,
-    COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION, COMMAND_SWITCH_MODEL,
-    COMMAND_WORKTREE_CLEANUP, PROBE_READY,
+    COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION, COMMAND_SWITCH_AGENT,
+    COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, PROBE_READY,
 };
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -1091,7 +1092,7 @@ impl RuntimeState {
         }
     }
 
-    async fn session_node(&self, session: &crate::events::ChatSession) -> String {
+    fn session_node(&self, session: &crate::events::ChatSession) -> String {
         if session.fd_node_id.trim().is_empty() {
             session.node.clone()
         } else {
@@ -1178,7 +1179,7 @@ impl RuntimeState {
                 "该会话已有进行中的合入/清理操作".to_string(),
             ));
         }
-        let node = self.session_node(&session).await;
+        let node = self.session_node(&session);
         self.require_online_node(&node, "合入").await?;
         let git_ctx = self.git_context(&session.project_id, &session.id).await?;
         if git_ctx.git_url.is_empty() {
@@ -1261,7 +1262,7 @@ impl RuntimeState {
                 "该会话已有进行中的合入/清理操作".to_string(),
             ));
         }
-        let node = self.session_node(&session).await;
+        let node = self.session_node(&session);
         self.require_online_node(&node, "清理工作目录").await?;
         let git_ctx = self.git_context(&session.project_id, &session.id).await?;
         let payload = GitCommandPayload {
@@ -1665,23 +1666,8 @@ impl RuntimeState {
                 session.fd_switch_state
             )));
         }
-        let node = if session.fd_node_id.trim().is_empty() {
-            session.node.clone()
-        } else {
-            session.fd_node_id.clone()
-        };
-        let last_seen: Option<i64> =
-            sqlx::query_scalar("SELECT last_seen FROM nodes WHERE name = ?1")
-                .bind(&node)
-                .fetch_optional(&self.pool)
-                .await?;
-        match last_seen {
-            None => return Err(AppError::InvalidRequest(format!("节点 {node} 不存在"))),
-            Some(seen) if !super::state::online(seen as u64, unix_seconds() as u64) => {
-                return Err(AppError::InvalidRequest(format!("节点 {node} 当前离线")));
-            }
-            Some(_) => {}
-        }
+        let node = self.session_node(&session);
+        self.require_online_node(&node, "切换").await?;
         let provider_name = if request.provider.trim().is_empty() {
             session.model_provider.clone()
         } else {
@@ -1744,6 +1730,152 @@ impl RuntimeState {
             &mut tx,
             &session.id,
             "session.switch_model",
+            "页面",
+            OUTCOME_OK,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(OkResponse { ok: true })
+    }
+
+    async fn switch_agent_prompt(
+        &self,
+        session_id: &str,
+        old_agent: &str,
+        message: &str,
+    ) -> Result<String, AppError> {
+        let mut event_rows = sqlx::query(
+            "SELECT kind, body FROM session_events WHERE session_id = ?1 ORDER BY id DESC LIMIT 300",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        event_rows.reverse();
+        let mut users: Vec<String> = Vec::new();
+        let mut agents: Vec<String> = Vec::new();
+        for row in event_rows {
+            let kind: String = row.get(0);
+            let body: String = row.get(1);
+            if kind == "user" {
+                users.push(body);
+            } else if kind == "agent" {
+                agents.push(body);
+            }
+        }
+        let tail = |items: &[String], count: usize| -> Vec<String> {
+            let start = items.len().saturating_sub(count);
+            items.iter().skip(start).cloned().collect()
+        };
+        let mut context =
+            format!("【同节点切换 agent】\n原 agent：{old_agent}；继续使用原工作目录与分支。\n");
+        let recent_users = tail(&users, 6);
+        let recent_agents = tail(&agents, 4);
+        if !recent_users.is_empty() || !recent_agents.is_empty() {
+            context.push_str("最近对话：\n");
+            for item in recent_users {
+                context.push_str(&format!("user: {}\n", truncate_chars(&item, 500)));
+            }
+            for item in recent_agents {
+                context.push_str(&format!("agent: {}\n", truncate_chars(&item, 500)));
+            }
+        }
+        if !message.trim().is_empty() {
+            context.push_str(&format!("【本次任务】\n{}\n", message.trim()));
+        }
+        Ok(truncate_chars(&context, 6000))
+    }
+
+    pub async fn switch_agent(
+        &self,
+        session_id: &str,
+        request: SwitchAgentRequest,
+    ) -> Result<OkResponse, AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        if session.status == TASK_RUNNING {
+            return Err(AppError::InvalidRequest(
+                "会话正在运行，不能切换 agent".to_string(),
+            ));
+        }
+        if !session.fd_switch_state.trim().is_empty() {
+            return Err(AppError::InvalidRequest(format!(
+                "会话正在{}，请稍后再试",
+                session.fd_switch_state
+            )));
+        }
+        let agent = request.agent.trim().to_string();
+        if agent.is_empty() {
+            return Err(AppError::InvalidRequest("请选择 agent".to_string()));
+        }
+        let node = self.session_node(&session);
+        self.require_online_node(&node, "切换").await?;
+        let available = self
+            .nodes()
+            .await?
+            .into_iter()
+            .find(|projection| projection.name == node)
+            .map(|projection| {
+                projection
+                    .agents
+                    .iter()
+                    .any(|probe| probe.id == agent && probe.status == PROBE_READY)
+            })
+            .unwrap_or(false);
+        if !available {
+            return Err(AppError::InvalidRequest(format!(
+                "节点 {node} 没有可用的 {agent}"
+            )));
+        }
+        let provider = list_provider_records(&self.pool)
+            .await?
+            .into_iter()
+            .find(|provider| provider.name == session.model_provider);
+        let context = self
+            .switch_agent_prompt(&session.id, &session.agent, &request.message)
+            .await?;
+        let git_ctx = self.git_context(&session.project_id, &session.id).await?;
+        let payload = self
+            .start_session_payload(
+                &session.id,
+                &session.title,
+                &agent,
+                &context,
+                &session.environment,
+                &session.model,
+                provider.as_ref(),
+                session.bypass,
+                &session.work_dir,
+                &session.agent_session_id,
+                &git_ctx,
+            )
+            .await?;
+        let mut tx = self.pool.begin().await?;
+        Self::require_node(&mut tx, &node).await?;
+        sqlx::query(
+            "UPDATE permission_requests SET status = '已过期', updated_at = ?1 WHERE session_id = ?2 AND status = '待批准'",
+        )
+        .bind(unix_seconds())
+        .bind(&session.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE chat_sessions SET fd_switch_state = '切换 agent', updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(unix_seconds())
+        .bind(&session.id)
+        .execute(&mut *tx)
+        .await?;
+        enqueue_command(
+            &mut tx,
+            &node,
+            COMMAND_SWITCH_AGENT,
+            &payload.to_string(),
+            self.cipher.as_ref(),
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            &session.id,
+            "session.switch_agent",
             "页面",
             OUTCOME_OK,
         )

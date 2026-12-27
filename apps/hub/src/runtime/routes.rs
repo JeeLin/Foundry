@@ -316,6 +316,14 @@ pub async fn switch_session_model(
     Ok(Json(state.switch_model(&id, request).await?))
 }
 
+pub async fn switch_session_agent(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<SwitchAgentRequest>,
+) -> Result<Json<OkResponse>, AppError> {
+    Ok(Json(state.switch_agent(&id, request).await?))
+}
+
 pub async fn notifications(
     State(state): State<RuntimeState>,
 ) -> Result<Json<Vec<NotificationRecord>>, AppError> {
