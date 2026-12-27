@@ -8,8 +8,8 @@ use protocol::{
     GitCommandPayload, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
     COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH, COMMAND_GIT_SYNC,
     COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
-    COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, NODE_PERMISSION_PATH, NODE_PLAN_PATH,
-    SESSION_NEW, SESSION_RESUME,
+    COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, NODE_PERMISSION_PATH,
+    NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -851,50 +851,125 @@ pub(crate) fn deny_pick(options: &[String], kinds: &[(String, String)]) -> Strin
 /// Execute one Hub command on this node. A failure is reported back rather
 async fn execute_switch_model_command(
     payload: &str,
-    _config: &Config,
-    _client: &reqwest::Client,
-    _key: &KeyPair,
+    config: &Config,
+    client: &reqwest::Client,
+    key: &KeyPair,
     sessions: &mut Vec<LiveSession>,
-    _decisions: &DecisionTable,
+    decisions: &DecisionTable,
 ) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
-    let request: SessionCommand = serde_json::from_str(payload)?;
+    let mut request: SessionCommand = serde_json::from_str(payload)?;
     if request.fd_model.trim().is_empty() {
         return Err("switch_model requires fd_model".into());
     }
-    let Some(index) = sessions
+    let mut hot_error = String::new();
+    let mut live_work_dir = String::new();
+    if let Some(index) = sessions
         .iter()
         .position(|item| item.chat_id == request.session_id)
-    else {
-        return Err("hot switch failed: agent process for this session is not live".into());
-    };
-    let mut live = sessions.remove(index);
-    if live.process.has_exited() {
-        sessions.push(live);
-        return Err("hot switch failed: agent process for this session has exited".into());
-    }
-    match hot_switch_model(&mut live, &request.fd_model) {
-        Ok(()) => {
-            let agent_session = live.summary.id.clone();
-            let work_dir = live.summary.cwd.clone();
-            live.summary.fd_updated_at = Some(acp_client::now_unix_seconds());
-            let base_commit = live.base_commit.clone();
-            let work_branch = live.work_branch.clone();
-            sessions.push(live);
-            Ok(CommandOutcome {
-                ok: true,
-                detail: format!("模型已切换：{}", request.fd_model),
-                fd_agent_session_id: Some(agent_session),
-                fd_work_dir: Some(work_dir),
-                fd_base_commit: (!base_commit.is_empty()).then_some(base_commit),
-                fd_work_branch: (!work_branch.is_empty()).then_some(work_branch),
-                events: Vec::new(),
-            })
+    {
+        let mut live = sessions.remove(index);
+        live_work_dir = live.summary.cwd.clone();
+        if live.process.has_exited() {
+            hot_error = "agent process for this session has exited".to_string();
+        } else {
+            match hot_switch_model(&mut live, &request.fd_model) {
+                Ok(()) => {
+                    let agent_session = live.summary.id.clone();
+                    let work_dir = live.summary.cwd.clone();
+                    live.summary.fd_updated_at = Some(acp_client::now_unix_seconds());
+                    let base_commit = live.base_commit.clone();
+                    let work_branch = live.work_branch.clone();
+                    sessions.push(live);
+                    return Ok(CommandOutcome {
+                        ok: true,
+                        detail: format!("模型已切换：{}", request.fd_model),
+                        fd_agent_session_id: Some(agent_session),
+                        fd_work_dir: Some(work_dir),
+                        fd_base_commit: (!base_commit.is_empty()).then_some(base_commit),
+                        fd_work_branch: (!work_branch.is_empty()).then_some(work_branch),
+                        events: Vec::new(),
+                    });
+                }
+                Err(reason) => {
+                    hot_error = reason;
+                    if request.fd_agent_session_id.is_empty() {
+                        request.fd_agent_session_id = live.summary.id.clone();
+                    }
+                }
+            }
         }
-        Err(reason) => {
-            sessions.push(live);
-            Err(format!("hot switch failed: {reason}").into())
-        }
+        // Dropping `live` here ends the old process before the restart path.
     }
+    if request.fd_agent_session_id.trim().is_empty() {
+        return Err(format!(
+            "hot switch failed: {}; cannot resume without a session id",
+            if hot_error.is_empty() {
+                "agent process is not live"
+            } else {
+                hot_error.as_str()
+            }
+        )
+        .into());
+    }
+    if request.fd_work_dir.trim().is_empty() && !live_work_dir.is_empty() {
+        request.fd_work_dir = live_work_dir;
+    }
+    request.fd_message.clear();
+    let fallback_payload = serde_json::to_string(&request)?;
+    let mut outcome = execute_session_command(
+        &fallback_payload,
+        true,
+        config,
+        client,
+        key,
+        sessions,
+        decisions,
+    )
+    .await?;
+    if outcome.ok {
+        outcome.detail = format!("模型已切换（重启恢复）：{}", request.fd_model);
+    }
+    Ok(outcome)
+}
+
+async fn execute_switch_agent_command(
+    payload: &str,
+    config: &Config,
+    client: &reqwest::Client,
+    key: &KeyPair,
+    sessions: &mut Vec<LiveSession>,
+    decisions: &DecisionTable,
+) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
+    let request: SessionCommand = serde_json::from_str(payload)?;
+    if request.agent.trim().is_empty() {
+        return Err("switch_agent requires agent".into());
+    }
+    if request.fd_work_dir.trim().is_empty() {
+        return Err("switch_agent requires fd_work_dir".into());
+    }
+    let old_index = sessions
+        .iter()
+        .position(|item| item.chat_id == request.session_id)
+        .or_else(|| {
+            if request.fd_agent_session_id.is_empty() {
+                None
+            } else {
+                sessions
+                    .iter()
+                    .position(|item| item.summary.id == request.fd_agent_session_id)
+            }
+        });
+    if let Some(index) = old_index {
+        let old = sessions.remove(index);
+        drop(old);
+    }
+    let payload = serde_json::to_string(&request)?;
+    let mut outcome =
+        execute_session_command(&payload, false, config, client, key, sessions, decisions).await?;
+    if outcome.ok {
+        outcome.detail = format!("已切换 agent：{}", request.agent);
+    }
+    Ok(outcome)
 }
 
 /// than aborting the node: the Hub shows what went wrong to the user.
@@ -926,6 +1001,18 @@ pub(crate) async fn execute_command(
         COMMAND_SWITCH_MODEL => (
             "switch model failed",
             execute_switch_model_command(
+                &command.payload,
+                config,
+                client,
+                key,
+                sessions,
+                decisions,
+            )
+            .await,
+        ),
+        COMMAND_SWITCH_AGENT => (
+            "switch agent failed",
+            execute_switch_agent_command(
                 &command.payload,
                 config,
                 client,

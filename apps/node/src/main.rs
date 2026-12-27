@@ -11,9 +11,10 @@ use identity::KeyPair;
 use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
     JoinRequest, NodeCommand, SessionReportRequest, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
-    NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
-    NODE_KEY_HEADER, NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH,
-    NODE_SIGNATURE_HEADER, SESSION_RESUME,
+    COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, NODE_AGENTS_PATH, NODE_COMMANDS_PATH,
+    NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH, NODE_KEY_HEADER,
+    NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH, NODE_SIGNATURE_HEADER,
+    SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -780,7 +781,10 @@ pub async fn run(
                     reap_sessions(&mut sessions);
                     let session_command = matches!(
                         command.kind.as_str(),
-                        COMMAND_START_SESSION | COMMAND_RESUME_SESSION
+                        COMMAND_START_SESSION
+                            | COMMAND_RESUME_SESSION
+                            | COMMAND_SWITCH_MODEL
+                            | COMMAND_SWITCH_AGENT
                     );
                     let outcome =
                         execute_command(&command, &config, &client, &key, &mut sessions, &decisions).await;

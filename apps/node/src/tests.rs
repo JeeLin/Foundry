@@ -3765,3 +3765,179 @@ done
     assert_eq!(sessions[0].model_option_id.as_deref(), Some("model"));
     std::fs::remove_dir_all(config.base).unwrap();
 }
+
+#[tokio::test]
+async fn switch_model_falls_back_to_restart_and_resume_without_prompt() {
+    let log_dir = temp_dir("switch-model-fallback");
+    let model_log = log_dir.join("models.log");
+    let prompt_log = log_dir.join("prompted");
+    let model_text = model_log.display().to_string();
+    let prompt_text = prompt_log.display().to_string();
+    let agent = node_script(&format!(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "$FD_MODEL" >> "{model_text}"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-1,\"message\":\"hot switch unsupported\"}}}}" ;;
+    *'"session/resume"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agent-s1\"}}}}" ;;
+    *'"session/prompt"'*) printf 'prompted' > "{prompt_text}"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}" ;;
+  esac
+done
+"#
+    ));
+    let (hub, _calls) = stub_hub({
+        let agent = agent.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => {
+                StubReply::ok(serde_json::json!([registry_entry_json("amp", &agent)]).to_string())
+            }
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("switch-model-fallback-config"));
+    let work_dir = config.work_dir.join("sess");
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "agent-s1".to_string(),
+            title: "t".to_string(),
+            cwd: work_dir.to_string_lossy().to_string(),
+            fd_node: None,
+            fd_agent: Some("amp".to_string()),
+            fd_updated_at: None,
+        },
+        process: acp_client::AcpProcess::start(&agent).unwrap(),
+        chat_id: "hub-s1".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: vec!["m1".to_string()],
+        model_option_id: None,
+    }];
+    let command = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_SWITCH_MODEL.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "title": "t",
+            "agent": "amp",
+            "fd_model": "m2",
+            "fd_agent_session_id": "agent-s1",
+            "fd_work_dir": work_dir.to_string_lossy()
+        })
+        .to_string(),
+    };
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.contains("m2"), "{}", outcome.detail);
+    assert_eq!(sessions.len(), 1);
+    assert!(std::fs::read_to_string(&model_log).unwrap().contains("m2"));
+    assert!(
+        !prompt_log.exists(),
+        "restarting for a model switch must not prompt"
+    );
+    std::fs::remove_dir_all(config.base).unwrap();
+    std::fs::remove_dir_all(log_dir).unwrap();
+}
+
+#[tokio::test]
+async fn switch_agent_starts_new_agent_in_the_same_work_dir_with_summary() {
+    let log_dir = temp_dir("switch-agent");
+    let prompt_log = log_dir.join("agent-prompt.txt");
+    let prompt_text = prompt_log.display().to_string();
+    let new_agent = node_script(&format!(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
+    *'"session/new"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"new-agent-s1\"}}}}" ;;
+    *'"session/prompt"'*) printf '%s\n' "$line" > "{prompt_text}"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}" ;;
+  esac
+done
+"#
+    ));
+    let old_agent = node_script("#!/bin/sh\nwhile read line; do :; done\n");
+    let (hub, _calls) = stub_hub({
+        let old = old_agent.to_string_lossy().to_string();
+        let new = new_agent.to_string_lossy().to_string();
+        move |path, _body| match path {
+            NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+            NODE_REGISTRY_PATH => StubReply::ok(
+                serde_json::json!([
+                    registry_entry_json("old", &old),
+                    registry_entry_json("new", &new)
+                ])
+                .to_string(),
+            ),
+            other => StubReply::error(404, format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("switch-agent-config"));
+    let work_dir = config.work_dir.join("sess");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let mut sessions = vec![LiveSession {
+        summary: SessionSummary {
+            id: "old-agent-s1".to_string(),
+            title: "t".to_string(),
+            cwd: work_dir.to_string_lossy().to_string(),
+            fd_node: None,
+            fd_agent: Some("old".to_string()),
+            fd_updated_at: None,
+        },
+        process: acp_client::AcpProcess::start(&old_agent).unwrap(),
+        chat_id: "hub-s1".to_string(),
+        base_commit: String::new(),
+        work_branch: String::new(),
+        models: Vec::new(),
+        model_option_id: None,
+    }];
+    let command = NodeCommand {
+        id: 1,
+        kind: protocol::COMMAND_SWITCH_AGENT.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "title": "t",
+            "agent": "new",
+            "fd_message": "SUMMARY-CONTEXT",
+            "fd_agent_session_id": "old-agent-s1",
+            "fd_work_dir": work_dir.to_string_lossy()
+        })
+        .to_string(),
+    };
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let outcome = execute_command(
+        &command,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].summary.id, "new-agent-s1");
+    assert_eq!(sessions[0].summary.fd_agent.as_deref(), Some("new"));
+    assert_eq!(
+        sessions[0].summary.cwd,
+        work_dir.to_string_lossy().to_string()
+    );
+    let prompt = std::fs::read_to_string(&prompt_log).unwrap();
+    assert!(prompt.contains("SUMMARY-CONTEXT"), "{prompt}");
+    std::fs::remove_dir_all(config.base).unwrap();
+    std::fs::remove_dir_all(log_dir).unwrap();
+}
