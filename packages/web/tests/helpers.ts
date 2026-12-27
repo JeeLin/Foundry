@@ -78,6 +78,7 @@ export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSessio
     fd_pr_url: '',
     fd_transfer_to: '',
     fd_merge_state: '',
+    fd_switch_state: '',
     ...overrides,
   }
 }
@@ -281,6 +282,22 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       if (!s) return json({ error: '会话不存在' }, 400)
       s.bypass = Boolean(body.enabled)
       store.events[parts[2]] = [...(store.events[parts[2]] ?? []), { id: 100, session_id: parts[2], kind: 'warn', body: s.bypass ? '已开启 bypass：权限自动放行' : '已关闭 bypass：恢复需要批准', tool_name: '', tool_detail: '', diff: '', created_at: 1700000002 }]
+      return json({ ok: true })
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'switch-model' && method === 'POST') {
+      const found = store.sessions.find((row) => row.id === parts[2])
+      if (!found) return json({ error: '会话不存在' }, 400)
+      if (found.status === '在跑' || found.fd_switch_state) return json({ error: '会话正在运行，不能切换模型' }, 400)
+      found.fd_switch_state = '切换模型'
+      found.model = String(body.model ?? found.model)
+      found.model_provider = String(body.provider ?? found.model_provider)
+      return json({ ok: true })
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'switch-agent' && method === 'POST') {
+      const found = store.sessions.find((row) => row.id === parts[2])
+      if (!found) return json({ error: '会话不存在' }, 400)
+      if (found.status === '在跑' || found.fd_switch_state) return json({ error: '会话正在运行，不能切换 agent' }, 400)
+      found.fd_switch_state = '切换 agent'
       return json({ ok: true })
     }
     if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'handoff' && method === 'POST') {

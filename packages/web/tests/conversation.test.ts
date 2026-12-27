@@ -712,3 +712,134 @@ describe('multi-pane workspace', () => {
   })
 
 })
+
+describe('session model and agent switching', () => {
+  beforeEach(() => vi.restoreAllMocks())
+  afterEach(() => {
+    resetDom()
+    vi.unstubAllGlobals()
+  })
+
+  const nodes = [
+    { name: 'devbox', fingerprint: 'fp-devbox', environment: 'work', status: '在线', last_seen: 1_700_000_000, agents: [{ id: 'opencode', name: 'opencode', status: '能用' }, { id: 'amp', name: 'amp', status: '能用' }, { id: 'missing-agent', name: 'missing-agent', status: '没找到' }], tags: ['linux'], current: '' },
+    { name: 'mac-mini', fingerprint: 'fp-mac', environment: 'lab', status: '离线', last_seen: 1_699_000_000, agents: [{ id: 'goose', name: 'goose', status: '起不来' }], tags: ['gpu'], current: '' },
+  ]
+
+  it('switches model from the conversation header', async () => {
+    const store = makeStore({
+      nodes,
+      providers: [
+        { name: 'Anthropic', endpoint: 'https://api.anthropic.com', default_model: 'claude-sonnet-4.5', models: ['claude-sonnet-4.5', 'claude-opus-4'], credential_hint: 'sk-…', has_credential: true },
+        { name: 'OpenAI', endpoint: 'https://api.openai.com', default_model: 'gpt-4', models: ['gpt-4'], credential_hint: '', has_credential: false },
+      ],
+      sessions: [sessionFixture({ status: '待验收', model_provider: 'Anthropic', model: 'claude-sonnet-4.5' })],
+    })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="switch-model-btn"]').attributes('disabled')).toBeUndefined()
+    await clickTest(wrapper, '[data-test="switch-model-btn"]')
+    expect(wrapper.find('[data-test="switch-model-dialog"]').exists()).toBe(true)
+    expect((wrapper.get('[data-test="switch-model-provider"]').element as HTMLSelectElement).value).toBe('Anthropic')
+    await clickTest(wrapper, '[data-test="switch-model-cancel"]')
+    expect(wrapper.find('[data-test="switch-model-dialog"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="switch-model-btn"]')
+    await wrapper.get('[data-test="switch-model-provider"]').setValue('OpenAI')
+    await flushPromises()
+    expect(wrapper.get('[data-test="switch-model-select"]').findAll('option').map((option) => option.text())).toEqual(['gpt-4'])
+    await wrapper.get('[data-test="switch-model-provider"]').setValue('Anthropic')
+    await flushPromises()
+    const modelSelect = wrapper.get('[data-test="switch-model-select"]')
+    expect(modelSelect.findAll('option').map((option) => option.text())).toContain('claude-opus-4')
+    await modelSelect.setValue('claude-opus-4')
+    await clickTest(wrapper, '[data-test="switch-model-submit"]')
+    await flushPromises()
+    const call = calls.find((item) => item.method === 'POST' && item.url === '/api/sessions/s1/switch-model')
+    expect(call?.body).toEqual({ model: 'claude-opus-4', provider: 'Anthropic' })
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已下发切换模型任务')
+    expect(wrapper.get('.conv-head .meta').text()).toContain('claude-opus-4')
+    expect(wrapper.get('[data-test="conv-switch-chip"]').text()).toContain('切换模型中')
+    expect(wrapper.get('[data-test="switch-model-btn"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('offers a custom model input when the provider lists no models', async () => {
+    const store = makeStore({
+      nodes,
+      providers: [{ name: 'Local', endpoint: 'http://localhost', default_model: '', models: [], credential_hint: '', has_credential: false }],
+      sessions: [sessionFixture({ status: '待验收', model_provider: '', model: 'custom-model' })],
+    })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="switch-model-btn"]')
+    expect(wrapper.find('[data-test="switch-model-input"]').exists()).toBe(true)
+    await wrapper.get('[data-test="switch-model-input"]').setValue('next-model')
+    await clickTest(wrapper, '[data-test="switch-model-submit"]')
+    await flushPromises()
+    const call = calls.find((item) => item.method === 'POST' && item.url === '/api/sessions/s1/switch-model')
+    expect(call?.body).toEqual({ model: 'next-model', provider: 'Local' })
+    wrapper.unmount()
+  })
+
+  it('switches agent on the same node with an optional note', async () => {
+    const store = makeStore({
+      nodes,
+      sessions: [sessionFixture({ status: '待验收', agent: 'opencode' })],
+    })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="switch-agent-btn"]')
+    expect(wrapper.find('[data-test="switch-agent-dialog"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="switch-agent-cancel"]')
+    expect(wrapper.find('[data-test="switch-agent-dialog"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="switch-agent-btn"]')
+    expect(wrapper.get('[data-test="switch-agent-select"]').findAll('option').map((option) => option.text())).toEqual(['opencode', 'amp'])
+    await wrapper.get('[data-test="switch-agent-select"]').setValue('amp')
+    await wrapper.get('[data-test="switch-agent-message"]').setValue('请继续收尾')
+    await clickTest(wrapper, '[data-test="switch-agent-submit"]')
+    await flushPromises()
+    const call = calls.find((item) => item.method === 'POST' && item.url === '/api/sessions/s1/switch-agent')
+    expect(call?.body).toEqual({ agent: 'amp', message: '请继续收尾' })
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已下发切换 agent 任务')
+    expect(wrapper.get('[data-test="conv-switch-chip"]').text()).toContain('切换 agent中')
+    expect(wrapper.get('[data-test="switch-agent-btn"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('disables switching while running or when the node is offline', async () => {
+    const running = makeStore({
+      nodes,
+      sessions: [sessionFixture({ status: '在跑' })],
+    })
+    installHub({ store: running })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="switch-model-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-test="switch-agent-btn"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('reports switch failures without changing the session', async () => {
+    const store = makeStore({
+      nodes,
+      sessions: [sessionFixture({ status: '待验收' })],
+    })
+    installHub({
+      store,
+      intercept: (url, method) => {
+        if (url.pathname === '/api/sessions/s1/switch-model' && method === 'POST') return new Response(JSON.stringify({ error: '会话正在运行，不能切换模型' }), { status: 400, headers: { 'content-type': 'application/json' } })
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    await clickTest(wrapper, '[data-test="switch-model-btn"]')
+    await clickTest(wrapper, '[data-test="switch-model-submit"]')
+    await flushPromises()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('操作失败')
+    expect(wrapper.find('[data-test="conv-switch-chip"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
