@@ -34,6 +34,7 @@ const project = computed(() => projects.value.find((item) => item.id === activeP
 watch(project, (next) => {
   projectIssues.value = []
   projectIssuesError.value = ''
+  projectIssuesLoading.value = false
   if (next?.git_repo) void loadProjectIssues(next.id)
 }, { immediate: true })
 const projectSessions = computed(() => (project.value ? sessions.value.filter((session) => session.project_id === project.value?.id) : []))

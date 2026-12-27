@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-28
+
+### Added
+- Git platform issue sync: GitHub/GitLab open issue listing and unified projection, `GET /api/projects/:id/issues` snapshot endpoint, and session creation from issues via `issue_number` with `fd_issue_*` metadata.
+- Project page issues panel with refresh, empty/error states and "start" action; issue chips in conversations and issue numbers on project board cards.
+
+### Fixed
+- Hide desktop keyboard shortcut hints on narrow/mobile screens.
+- Fall back to selection copy when the async clipboard API is unavailable on plain HTTP.
+- Ignore stale project issue responses after switching projects.
+
 ## [0.1.11] - 2026-12-27
 
 ### Added

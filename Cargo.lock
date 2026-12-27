@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "fd-acp"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "serde",
  "serde_json",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "fd-identity"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "fd-logging"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "tracing",
  "tracing-appender",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "fd-protocol"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fd-acp",
  "serde",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "fdnode"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fd-acp",
  "fd-identity",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-hub"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "axum",
  "fd-acp",

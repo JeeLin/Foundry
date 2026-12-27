@@ -1095,6 +1095,7 @@ export function useAppState() {
     projectIssuesLoading.value = true
     projectIssuesError.value = ''
     const result = await callApi(() => listProjectIssues(projectId))
+    if (activeProjectId.value !== projectId) return
     projectIssuesLoading.value = false
     if (result === API_FAILED) {
       projectIssues.value = []

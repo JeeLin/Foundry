@@ -87,4 +87,31 @@ describe('project issues', () => {
     expect(wrapper.find('[data-test="project-issues"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('ignores a stale issue response after switching projects', async () => {
+    let releaseA: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseA = resolve
+    })
+    const store = issueStore()
+    store.projects = store.projects.map((project) => (project.id === 'p2' ? { ...project, git_platform_id: 'g1', git_repo: 'acme/plain' } : project))
+    installHub({
+      store,
+      intercept: async (url, method) => {
+        if (url.pathname === '/api/projects/p1/issues' && method === 'GET') {
+          await gate
+          return json([{ number: 99, title: '旧项目 issue', body: '', state: 'open', labels: [], url: 'https://example.invalid/99' }])
+        }
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-project-p1"]')
+    await clickTest(wrapper, '[data-test="rail-project-p2"]')
+    releaseA?.()
+    await flushPromises()
+    expect(wrapper.find('[data-test="project-issue-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="project-issues-empty"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })
