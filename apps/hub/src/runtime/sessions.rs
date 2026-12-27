@@ -65,6 +65,71 @@ struct PullRequestWork {
     record: crate::git_platforms::GitPlatformRecord,
 }
 
+struct IssueStart {
+    number: i64,
+    url: String,
+    title: String,
+    issue_title: String,
+    message: String,
+}
+
+async fn issue_start(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    request: &SessionCreateRequest,
+) -> Result<Option<IssueStart>, AppError> {
+    if request.issue_number == 0 {
+        return Ok(None);
+    }
+    if project_id.trim().is_empty() {
+        return Err(AppError::InvalidRequest(
+            "从 issue 创建会话需要先选择项目".to_string(),
+        ));
+    }
+    let Ok(number) = i64::try_from(request.issue_number) else {
+        return Err(AppError::InvalidRequest(
+            "issue 不存在或尚未同步".to_string(),
+        ));
+    };
+    let row = sqlx::query(
+        "SELECT title, body, url FROM project_issues WHERE project_id = ?1 AND number = ?2",
+    )
+    .bind(project_id)
+    .bind(number)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::InvalidRequest("issue 不存在或尚未同步".to_string()))?;
+    let issue_title: String = row.get(0);
+    let body: String = row.get(1);
+    let url: String = row.get(2);
+    let header = format!("处理 issue #{}: {}", request.issue_number, issue_title);
+    let context = if body.trim().is_empty() {
+        format!("{header}\n{url}")
+    } else {
+        format!("{header}\n{url}\n\n{}", body.trim())
+    };
+    let message = if request.message.trim().is_empty() {
+        context
+    } else {
+        format!("{context}\n\n{}", request.message.trim())
+    };
+    let title = if request.title.trim().is_empty() {
+        format!("#{} {}", request.issue_number, issue_title)
+            .chars()
+            .take(60)
+            .collect()
+    } else {
+        request.title.trim().to_string()
+    };
+    Ok(Some(IssueStart {
+        number,
+        url,
+        title,
+        issue_title,
+        message,
+    }))
+}
+
 struct HandoffTarget {
     project_id: String,
     environment: String,
@@ -361,6 +426,63 @@ impl RuntimeState {
         Ok(ctx)
     }
 
+    pub async fn list_project_issues(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<crate::git_platforms::GitIssue>, AppError> {
+        let project =
+            crate::projects::require_active_project(&self.pool, project_id.trim()).await?;
+        if project.git_platform_id.trim().is_empty() || project.git_repo.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "项目未绑定 Git 平台与仓库，无法拉取 issue".to_string(),
+            ));
+        }
+        let record = crate::git_platforms::get_git_platform_record(
+            &self.pool,
+            project.git_platform_id.trim(),
+        )
+        .await?;
+        let platform = crate::git_platforms::GitPlatform {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            kind: record.kind.clone(),
+            base_url: record.base_url.clone(),
+            clone_protocol: record.clone_protocol.clone(),
+            credential_hint: record.credential_hint.clone(),
+        };
+        let token = crate::git_platforms::decrypt_git_token(self.cipher.as_ref(), &record)?;
+        let issues = crate::git_platforms::GitApiClient::new()
+            .list_issues(&platform, &token, &project.git_repo)
+            .await?;
+        let now = unix_seconds();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM project_issues WHERE project_id = ?1")
+            .bind(&project.id)
+            .execute(&mut *tx)
+            .await?;
+        for issue in &issues {
+            let number = i64::try_from(issue.number)
+                .map_err(|_| AppError::Internal("issue 编号超出范围".to_string()))?;
+            let labels =
+                serde_json::to_string(&issue.labels).map_err(crate::api::internal_error)?;
+            sqlx::query(
+                "INSERT INTO project_issues (project_id, number, title, body, state, labels, url, synced_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .bind(&project.id)
+            .bind(number)
+            .bind(&issue.title)
+            .bind(&issue.body)
+            .bind(&issue.state)
+            .bind(&labels)
+            .bind(&issue.url)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(issues)
+    }
+
     pub async fn create_session(
         &self,
         request: SessionCreateRequest,
@@ -403,7 +525,23 @@ impl RuntimeState {
         };
         let resolved = preview::resolve(&input, &ctx).map_err(AppError::InvalidRequest)?;
         let id = crate::auth::random_token();
-        let title = request.display_title();
+        let issue = issue_start(&self.pool, request.project_id.trim(), &request).await?;
+        let message = issue
+            .as_ref()
+            .map(|issue| issue.message.clone())
+            .unwrap_or_else(|| request.message.clone());
+        let title = issue
+            .as_ref()
+            .map(|issue| issue.title.clone())
+            .unwrap_or_else(|| request.display_title());
+        let (issue_number, issue_url, issue_title) = match issue.as_ref() {
+            Some(issue) => (
+                issue.number,
+                issue.url.clone(),
+                issue.issue_title.clone(),
+            ),
+            None => (0, String::new(), String::new()),
+        };
         let now = unix_seconds();
         let provider = list_provider_records(&self.pool)
             .await?
@@ -423,7 +561,7 @@ impl RuntimeState {
                 &id,
                 &title,
                 &input.agent,
-                &request.message,
+                &message,
                 &resolved.environment,
                 &model,
                 provider.as_ref(),
@@ -437,11 +575,11 @@ impl RuntimeState {
         let mut tx = self.pool.begin().await?;
         Self::require_node(&mut tx, &resolved.node).await?;
         sqlx::query(
-            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, bypass, status, created_at, updated_at, work_dir, fd_work_branch, fd_node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?9)",
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, bypass, status, created_at, updated_at, work_dir, fd_work_branch, fd_node_id, fd_issue_number, fd_issue_url, fd_issue_title) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?9, ?15, ?16, ?17)",
         )
         .bind(&id)
         .bind(&title)
-        .bind(&request.message)
+        .bind(&message)
         .bind(&resolved.environment)
         .bind(input.agent.trim())
         .bind(input.provider.trim())
@@ -453,9 +591,12 @@ impl RuntimeState {
         .bind(now)
         .bind(request.work_dir.trim())
         .bind(&git_ctx.work_branch)
+        .bind(issue_number)
+        .bind(&issue_url)
+        .bind(&issue_title)
         .execute(&mut *tx)
         .await?;
-        let event = crate::events::insert_event(&mut tx, &id, "user", &request.message).await?;
+        let event = crate::events::insert_event(&mut tx, &id, "user", &message).await?;
         enqueue_command(
             &mut tx,
             &resolved.node,

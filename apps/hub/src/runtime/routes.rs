@@ -242,6 +242,13 @@ pub async fn create_session(
     Ok(Json(state.create_session(request).await?))
 }
 
+pub async fn list_project_issues(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Vec<crate::git_platforms::GitIssue>>, AppError> {
+    Ok(Json(state.list_project_issues(&id).await?))
+}
+
 pub async fn complete_session(
     State(state): State<RuntimeState>,
     axum::extract::Path(id): axum::extract::Path<String>,

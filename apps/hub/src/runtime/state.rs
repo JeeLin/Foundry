@@ -136,6 +136,9 @@ pub struct SessionCreateRequest {
     /// Optional working directory on the node; empty creates a per-session subdirectory.
     #[serde(default)]
     pub work_dir: String,
+    /// Optional linked Git issue number in the selected project.
+    #[serde(default)]
+    pub issue_number: u64,
 }
 
 impl SessionCreateRequest {
@@ -5887,5 +5890,268 @@ mod coverage_edges {
                 .map(|error| error.to_string()),
             Some("会话不存在".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod issue_sync_tests {
+    use super::tests::{joined_with_environment, ready_opencode, set_default_environment};
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn serve_once(status: &str, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let body = body.to_string();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 8192];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        format!("http://{addr}")
+    }
+
+    async fn issue_state() -> (RuntimeState, String) {
+        let state = joined_with_environment().await;
+        let cipher = crate::crypto::CredentialCipher::new(&[11u8; 32]).unwrap();
+        let state = state.with_cipher(cipher.clone());
+        ready_opencode(&state).await;
+        set_default_environment(&state, "准入环境").await;
+        let sealed = cipher.encrypt("git-token").unwrap();
+        sqlx::query(
+            "INSERT INTO git_platforms (id, name, kind, base_url, credential_enc, credential_hint, clone_protocol, created_at, updated_at) VALUES ('gh', 'GitHub', 'github', ?1, ?2, 'ghp_…', 'https', 1, 1)",
+        )
+        .bind("https://github.com")
+        .bind(&sealed)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, name, environments, git_platform_id, git_repo, base_branch, defaults, merge_strategy, created_at, updated_at) VALUES ('docs', 'Docs', '[\"准入环境\"]', 'gh', 'acme/docs', 'main', '{}', 'pr_manual', 1, 1)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, name, environments, defaults, created_at, updated_at) VALUES ('plain', 'Plain', '[\"准入环境\"]', '{}', 1, 1)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        (state, "docs".to_string())
+    }
+
+    #[tokio::test]
+    async fn list_project_issues_validates_binding_and_replaces_snapshot() {
+        let (state, project_id) = issue_state().await;
+        let error = state
+            .list_project_issues("plain")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("未绑定 Git 平台与仓库"));
+        assert!(state.list_project_issues("missing").await.is_err());
+
+        let base = serve_once(
+            "200 OK",
+            r#"[{"number":7,"title":"修复登录","body":"详情","state":"open","labels":[{"name":"bug"}],"html_url":"https://github.com/acme/docs/issues/7"},{"number":8,"title":"PR","html_url":"u","pull_request":{}}]"#,
+        );
+        sqlx::query("UPDATE git_platforms SET base_url = ?1 WHERE id = 'gh'")
+            .bind(&base)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let issues = state.list_project_issues(&project_id).await.unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 7);
+        let stored: (i64, String, String, String) = sqlx::query_as(
+            "SELECT number, title, labels, url FROM project_issues WHERE project_id = ?1",
+        )
+        .bind(&project_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.0, 7);
+        assert_eq!(stored.1, "修复登录");
+        assert_eq!(stored.2, "[\"bug\"]");
+        assert_eq!(stored.3, "https://github.com/acme/docs/issues/7");
+
+        let failing = serve_once("401 Unauthorized", "denied");
+        sqlx::query("UPDATE git_platforms SET base_url = ?1 WHERE id = 'gh'")
+            .bind(&failing)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state.list_project_issues(&project_id).await.is_err());
+        let still: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_issues")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(still, 1);
+
+        let empty = serve_once("200 OK", "[]");
+        sqlx::query("UPDATE git_platforms SET base_url = ?1 WHERE id = 'gh'")
+            .bind(&empty)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .list_project_issues(&project_id)
+            .await
+            .unwrap()
+            .is_empty());
+        let cleared: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_issues")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(cleared, 0);
+
+        let huge = serve_once(
+            "200 OK",
+            r#"[{"number":18446744073709551615,"title":"big","html_url":"u"}]"#,
+        );
+        sqlx::query("UPDATE git_platforms SET base_url = ?1 WHERE id = 'gh'")
+            .bind(&huge)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert!(state
+            .list_project_issues(&project_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("超出范围"));
+    }
+
+    #[tokio::test]
+    async fn create_session_from_issue_injects_context_and_metadata() {
+        let (state, project_id) = issue_state().await;
+        sqlx::query(
+            "INSERT INTO project_issues (project_id, number, title, body, state, labels, url, synced_at) VALUES (?1, 7, '修复登录问题', '用户无法登录', 'open', '[]', 'https://github.com/acme/docs/issues/7', 1)",
+        )
+        .bind(&project_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                project_id: project_id.clone(),
+                issue_number: 7,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.session.title, "#7 修复登录问题");
+        assert_eq!(
+            created.session.message,
+            "处理 issue #7: 修复登录问题\nhttps://github.com/acme/docs/issues/7\n\n用户无法登录"
+        );
+        assert_eq!(created.session.fd_issue_number, 7);
+        assert_eq!(
+            created.session.fd_issue_url,
+            "https://github.com/acme/docs/issues/7"
+        );
+        assert_eq!(created.session.fd_issue_title, "修复登录问题");
+        assert_eq!(created.event.body, created.session.message);
+
+        sqlx::query(
+            "INSERT INTO project_issues (project_id, number, title, body, state, labels, url, synced_at) VALUES (?1, 9, '只补消息', '', 'open', '[]', 'https://github.com/acme/docs/issues/9', 1)",
+        )
+        .bind(&project_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let second = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                project_id: project_id.clone(),
+                issue_number: 9,
+                title: "自定义标题".to_string(),
+                message: "也看看测试".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.session.title, "自定义标题");
+        assert_eq!(
+            second.session.message,
+            "处理 issue #9: 只补消息\nhttps://github.com/acme/docs/issues/9\n\n也看看测试"
+        );
+
+        let long_title = "很长".repeat(40);
+        sqlx::query(
+            "INSERT INTO project_issues (project_id, number, title, body, state, labels, url, synced_at) VALUES (?1, 10, ?2, '', 'open', '[]', 'https://github.com/acme/docs/issues/10', 1)",
+        )
+        .bind(&project_id)
+        .bind(&long_title)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let third = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                project_id: project_id.clone(),
+                issue_number: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(third.session.title.chars().count(), 60);
+        assert!(third.session.title.starts_with("#10 "));
+
+        assert!(state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                issue_number: 7,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("需要先选择项目"));
+        assert!(state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                project_id: project_id.clone(),
+                issue_number: 404,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("issue 不存在或尚未同步"));
+        assert!(state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                project_id,
+                issue_number: u64::MAX,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("issue 不存在或尚未同步"));
+
+        let plain = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "普通会话".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(plain.session.fd_issue_number, 0);
+        assert_eq!(plain.session.fd_issue_url, "");
+        assert_eq!(plain.session.fd_issue_title, "");
+        assert_eq!(plain.session.title, "普通会话");
     }
 }

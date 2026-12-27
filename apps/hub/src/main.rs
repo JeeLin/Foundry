@@ -189,6 +189,7 @@ fn build_app(
             "/api/sessions",
             get(runtime::sessions).post(runtime::create_session),
         )
+        .route("/api/projects/:id/issues", get(runtime::list_project_issues))
         .route("/api/sessions/resume", post(runtime::resume_session))
         .route(
             "/api/sessions/importable",

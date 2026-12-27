@@ -58,7 +58,10 @@ CREATE TABLE chat_sessions (
     fd_pr_url TEXT NOT NULL DEFAULT '',
     fd_transfer_to TEXT NOT NULL DEFAULT '',
     fd_merge_state TEXT NOT NULL DEFAULT '',
-    fd_switch_state TEXT NOT NULL DEFAULT ''
+    fd_switch_state TEXT NOT NULL DEFAULT '',
+    fd_issue_number INTEGER NOT NULL DEFAULT 0,
+    fd_issue_url TEXT NOT NULL DEFAULT '',
+    fd_issue_title TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE session_events (
@@ -98,6 +101,18 @@ CREATE TABLE git_platforms (
     clone_protocol TEXT NOT NULL DEFAULT 'https',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE project_issues (
+    project_id TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'open',
+    labels TEXT NOT NULL DEFAULT '[]',
+    url TEXT NOT NULL DEFAULT '',
+    synced_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, number)
 );
 
 CREATE TABLE session_steps (

@@ -35,6 +35,7 @@ mod route_tests {
             .route("/api/registry/scan", post(request_scan))
             .route("/api/registry/bin", post(add_manual_bin))
             .route("/api/sessions", get(sessions).post(create_session))
+            .route("/api/projects/:id/issues", get(list_project_issues))
             .route("/api/sessions/importable", get(importable_sessions))
             .route("/api/sessions/import", post(import_session))
             .route("/api/sessions/resume", post(resume_session))
@@ -573,6 +574,27 @@ mod route_tests {
             200
         );
         assert_eq!(get_body(&router, "/api/audit").await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn project_issues_route_requires_a_git_binding() {
+        let (runtime, router) = app().await;
+        sqlx::query(
+            "INSERT INTO projects (id, name, environments, defaults, created_at, updated_at) VALUES ('p', 'P', '[\"主环境\"]', '{}', 1, 1)",
+        )
+        .execute(runtime.pool())
+        .await
+        .unwrap();
+        let response = get_body(&router, "/api/projects/p/issues").await;
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value = json(response).await;
+        assert!(body["error"].as_str().unwrap().contains("未绑定"));
+        assert_eq!(
+            get_body(&router, "/api/projects/missing/issues")
+                .await
+                .status(),
+            400
+        );
     }
 
     #[tokio::test]
