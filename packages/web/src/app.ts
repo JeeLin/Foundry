@@ -13,6 +13,7 @@ import {
   type AuditRecord,
   type ChatSession,
   type Environment,
+  type GitIssue,
   type HubSettings,
   type Notification,
   type PermissionRequestView,
@@ -45,6 +46,7 @@ import {
   listProviders,
   listSkills,
   listProjects,
+  listProjectIssues,
   listGitPlatforms,
   completeSession,
   handoffSession,
@@ -141,6 +143,9 @@ export function useAppState() {
   const sessionOptions = ref<SessionOptions | null>(null)
 
   const projects = ref<Project[]>([])
+  const projectIssues = ref<GitIssue[]>([])
+  const projectIssuesLoading = ref(false)
+  const projectIssuesError = ref('')
   const gitPlatforms = ref<GitPlatform[]>([])
   const activeProjectId = ref('')
   const projectFormOpen = ref(false)
@@ -1085,6 +1090,48 @@ export function useAppState() {
     show('project')
   }
 
+  async function loadProjectIssues(projectId = activeProjectId.value): Promise<void> {
+    if (!projectId) return
+    projectIssuesLoading.value = true
+    projectIssuesError.value = ''
+    const result = await callApi(() => listProjectIssues(projectId))
+    projectIssuesLoading.value = false
+    if (result === API_FAILED) {
+      projectIssues.value = []
+      projectIssuesError.value = '拉取 issue 失败，请重试'
+      return
+    }
+    projectIssues.value = result
+  }
+
+  async function startIssueAction(issue: GitIssue): Promise<void> {
+    const project = projects.value.find((item) => item.id === activeProjectId.value)
+    if (!project) return
+    const created = await callApi(() => createSession({
+      title: '',
+      node: '',
+      agent: project.defaults.agent,
+      message: '',
+      provider: project.defaults.provider,
+      model: project.defaults.model,
+      project_id: project.id,
+      bypass: false,
+      environment: project.environments[0] ?? '',
+      issue_number: issue.number,
+    }))
+    if (created === API_FAILED) return
+    sessions.value = [created.session, ...sessions.value.filter((session) => session.id !== created.session.id)]
+    openSessionTab(created.session)
+    activeSession.value = created.session
+    const state = viewFor(created.session.id)
+    state.events = [created.event]
+    state.permNote = ''
+    state.permRequest = null
+    show('conversation')
+    startPolling()
+    toast(`已从 issue #${issue.number} 创建会话`)
+  }
+
   function openProjectForm(id = ''): void {
     editingProjectId.value = id
     projectFormOpen.value = true
@@ -1299,6 +1346,11 @@ export function useAppState() {
     settings,
     sessionOptions,
     projects,
+    projectIssues,
+    projectIssuesLoading,
+    projectIssuesError,
+    loadProjectIssues,
+    startIssueAction,
     gitPlatforms,
     mergeChoices,
     projectForSession,

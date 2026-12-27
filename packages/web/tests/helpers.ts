@@ -21,6 +21,7 @@ import type {
   Skill,
   Project,
   GitPlatform,
+  GitIssue,
 } from '../src/api'
 
 export function json(body: unknown, status = 200): Response {
@@ -34,6 +35,7 @@ export type HubStore = {
   sessions: ChatSession[]
   importable: ImportableSession[]
   projects: Project[]
+  issues?: Record<string, GitIssue[]>
   gitPlatforms: GitPlatform[]
   providers: Provider[]
   skills: Skill[]
@@ -79,6 +81,9 @@ export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSessio
     fd_transfer_to: '',
     fd_merge_state: '',
     fd_switch_state: '',
+    fd_issue_number: 0,
+    fd_issue_url: '',
+    fd_issue_title: '',
     ...overrides,
   }
 }
@@ -101,6 +106,7 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     sessions: [],
     importable: [],
     projects: [{ id: 'p1', name: 'Foundry', environments: ['work'], git_platform_id: '', git_repo: '', base_branch: 'main', defaults: { agent: '', provider: '', model: '', skills: '技能 3 项' }, merge_strategy: 'pr_manual', archived: false }],
+    issues: {},
     gitPlatforms: [
       { id: 'g1', name: 'GitHub', kind: 'github', base_url: 'https://api.github.com', clone_protocol: 'https', credential_hint: 'ghp_…a91f' },
       { id: 'g2', name: '自建 GitLab', kind: 'gitlab', base_url: 'https://gitlab.example.com', clone_protocol: 'ssh', credential_hint: 'glpat-…7c20' },
@@ -240,8 +246,15 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       return json(imported)
     }
     if (path === '/api/sessions' && method === 'POST') {
-      const message = String(body.message ?? '')
-      const title = body.title ? String(body.title) : message.slice(0, 30)
+      const issueNumber = Number(body.issue_number ?? 0)
+      const issue = issueNumber
+        ? (store.issues?.[String(body.project_id ?? '')] ?? []).find((row) => row.number === issueNumber)
+        : undefined
+      const rawMessage = String(body.message ?? '')
+      const message = issue && !rawMessage.trim()
+        ? `处理 issue #${issue.number}: ${issue.title}\n${issue.url}${issue.body.trim() ? `\n\n${issue.body.trim()}` : ''}`
+        : rawMessage
+      const title = body.title ? String(body.title) : issue ? `#${issue.number} ${issue.title}` : message.slice(0, 30)
       const created = sessionFixture({
         id: `s${store.sessions.length + 1}`,
         title,
@@ -250,8 +263,11 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         model_provider: String(body.provider ?? ''),
         model: String(body.model ?? ''),
         project_id: String(body.project_id ?? ''),
-        environment: String(body.environment ?? 'work'),
+        environment: String(body.environment ?? '') || 'work',
         node: String(body.node ?? '') || 'devbox',
+        fd_issue_number: issue?.number ?? 0,
+        fd_issue_url: issue?.url ?? '',
+        fd_issue_title: issue?.title ?? '',
       })
       const event: SessionEvent = { id: 1, session_id: created.id, kind: 'user', body: message, tool_name: '', tool_detail: '', diff: '', created_at: created.created_at }
       store.events[created.id] = [event]
@@ -399,6 +415,9 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       if (!found) return json({ error: '项目不存在' }, 400)
       found.archived = false
       return json(found)
+    }
+    if (parts[1] === 'projects' && parts.length === 4 && parts[3] === 'issues' && method === 'GET') {
+      return json(store.issues?.[parts[2]] ?? [])
     }
     if (parts[1] === 'projects' && parts.length === 3 && method === 'GET') {
       const found = store.projects.find((p) => p.id === parts[2])

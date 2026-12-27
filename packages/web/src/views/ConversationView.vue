@@ -276,6 +276,7 @@ watch(() => panes.value.map((pane) => {
                 <span class="title">{{ sessionForPane(pane)?.title }}</span>
                 <span class="meta">{{ sessionMetaFor(sessionForPane(pane)) }}</span>
                 <button v-if="projectForSession(sessionForPane(pane))" type="button" class="chip accent" data-test="conv-project-chip" @click.stop="openProject(projectForSession(sessionForPane(pane))?.id ?? '')">项目 {{ projectForSession(sessionForPane(pane))?.name }}</button>
+                <a v-if="sessionForPane(pane)?.fd_issue_url" :href="sessionForPane(pane)?.fd_issue_url" target="_blank" rel="noreferrer" class="chip" :title="sessionForPane(pane)?.fd_issue_title" data-test="conv-issue-chip">#{{ sessionForPane(pane)?.fd_issue_number }}</a>
                 <span v-if="sessionForPane(pane)?.fd_work_branch || sessionForPane(pane)?.work_dir" class="chip mono" :title="branchTooltip(sessionForPane(pane))" data-test="conv-branch-chip">{{ sessionForPane(pane)?.fd_work_branch || '工作目录' }}</span>
                 <span class="chip" data-test="conv-node-chip">{{ sessionForPane(pane)?.node }}</span>
                 <span v-if="sessionForPane(pane)?.fd_switch_state" class="chip warn" data-test="conv-switch-chip">{{ sessionForPane(pane)?.fd_switch_state }}中…</span>

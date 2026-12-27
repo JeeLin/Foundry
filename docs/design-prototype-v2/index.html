@@ -175,6 +175,13 @@ body.has-dock .dock-off{display:flex}
 .proj-card:hover{border-color:var(--border-strong)}
 .proj-card .t{font-size:12px;color:var(--text)}
 .proj-card .m{font:10px/1.5 var(--mono);color:var(--faint);margin-top:4px;white-space:pre-wrap}
+.issue-panel{border:1px solid var(--border-soft);border-radius:var(--radius-sm);background:var(--surface);padding:10px 12px;margin-bottom:14px}
+.issue-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.issue-head h3{font-size:11.5px;margin:0;color:var(--text)}
+.issue-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px}
+.issue-card{border:1px solid var(--border);border-radius:var(--radius-xs);background:var(--raised);padding:8px}
+.issue-card .t{font-size:12px;color:var(--text)}
+.issue-card .m{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}
 .proj-col.hidden{display:none}
 @media(max-width:900px){
   .rail{position:fixed;top:0;bottom:0;left:0;z-index:50;transform:translateX(-100%);transition:transform .15s}
@@ -401,6 +408,7 @@ body.has-dock .dock-off{display:flex}
           <span class="title">修复 staging 慢查询</span>
           <span class="meta">#12 · opencode · Anthropic claude-sonnet-4.5</span>
           <span class="chip accent">项目 foundry</span>
+          <span class="chip" title="修复 staging 慢查询">#12</span>
           <span class="chip" title="base_commit 9f2c1ab · /var/lib/foundry/worktrees/foundry/12">分支 fd/session-12</span>
           <span class="chip">节点 devbox</span>
           <span class="chip warn">切换中…</span>
@@ -571,6 +579,13 @@ ok 148 passed</div>
       <button class="btn btn-sm">归档</button>
     </div>
     <div class="pad">
+      <section class="issue-panel" id="project-issues">
+        <div class="issue-head"><h3>Issues</h3><span class="hint mono">acme/foundry</span><span class="sp"></span><button class="btn btn-sm" type="button">刷新</button></div>
+        <div class="issue-list">
+          <div class="issue-card" data-scene="conversation"><div class="t"><span class="mono">#12</span> 修复 staging 慢查询</div><div class="m"><span class="chip">bug</span><span class="chip">db</span></div><button class="btn btn-primary btn-sm" type="button" data-scene="conversation">开始处理</button></div>
+          <div class="issue-card" data-scene="conversation"><div class="t"><span class="mono">#15</span> 给 README 加接入示例</div><div class="m"><span class="chip">docs</span></div><button class="btn btn-primary btn-sm" type="button" data-scene="conversation">开始处理</button></div>
+        </div>
+      </section>
       <div class="stat-cards">
         <button class="stat-card" data-board-filter="在跑"><div class="n">1</div><div class="l">在跑</div></button>
         <button class="stat-card" data-board-filter="等你决定"><div class="n">1</div><div class="l">等你决定</div></button>
@@ -589,7 +604,7 @@ ok 148 passed</div>
       </select>
       <div class="proj-board" id="project-board">
         <div class="proj-col" data-board-col="在跑"><h3><span class="dot dot-run"></span>在跑<span class="cnt">1</span></h3>
-          <div class="proj-card" data-scene="conversation"><div class="t">修复 staging 慢查询</div><div class="m">devbox · fd/session-12<br>2 / 4 步</div></div>
+          <div class="proj-card" data-scene="conversation"><div class="t">修复 staging 慢查询</div><div class="m">devbox · fd/session-12 · #12<br>2 / 4 步</div></div>
         </div>
         <div class="proj-col" data-board-col="等你决定"><h3><span class="dot dot-warn"></span>等你决定<span class="cnt">1</span></h3>
           <div class="proj-card" data-scene="conversation"><div class="t">整理 Foundry 仓库</div><div class="m">devbox · fd/session-9<br>4 步计划等你确认</div></div>

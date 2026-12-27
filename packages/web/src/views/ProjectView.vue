@@ -1,10 +1,24 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { injectApp } from '../app-context'
 import { SESSION_DONE, SESSION_FAILED, SESSION_PENDING_DECISION, SESSION_REVIEW, SESSION_RUNNING } from '../model'
 import type { ChatSession } from '../api'
 
-const { projects, activeProjectId, sessions, show, openSession, askArchiveProject, openProjectForm, sel } = injectApp()
+const {
+  projects,
+  activeProjectId,
+  sessions,
+  projectIssues,
+  projectIssuesLoading,
+  projectIssuesError,
+  loadProjectIssues,
+  startIssueAction,
+  show,
+  openSession,
+  askArchiveProject,
+  openProjectForm,
+  sel,
+} = injectApp()
 
 const columns = [
   { key: 'running', label: '在跑', status: SESSION_RUNNING, dot: 'dot-run' },
@@ -16,6 +30,12 @@ const columns = [
 const boardFilter = ref('')
 
 const project = computed(() => projects.value.find((item) => item.id === activeProjectId.value) ?? null)
+
+watch(project, (next) => {
+  projectIssues.value = []
+  projectIssuesError.value = ''
+  if (next?.git_repo) void loadProjectIssues(next.id)
+}, { immediate: true })
 const projectSessions = computed(() => (project.value ? sessions.value.filter((session) => session.project_id === project.value?.id) : []))
 const countFor = (status: string): number => projectSessions.value.filter((session) => session.status === status).length
 const sessionsFor = (status: string): ChatSession[] => projectSessions.value.filter((session) => session.status === status)
@@ -67,6 +87,26 @@ function editProject(): void {
         <button type="button" class="btn btn-sm" data-test="project-board-archive" @click="askArchiveProject(project)">归档</button>
       </div>
       <div class="pad">
+        <section v-if="project.git_repo" class="issue-panel" data-test="project-issues">
+          <div class="issue-head">
+            <h3>Issues</h3>
+            <span class="hint mono">{{ project.git_repo }}</span>
+            <span class="sp"></span>
+            <button type="button" class="btn btn-sm" data-test="project-issues-refresh" :disabled="projectIssuesLoading" @click="loadProjectIssues(project.id)">{{ projectIssuesLoading ? '拉取中…' : '刷新' }}</button>
+          </div>
+          <p v-if="projectIssuesError" class="hint issue-error" data-test="project-issues-error">{{ projectIssuesError }}</p>
+          <p v-else-if="!projectIssuesLoading && !projectIssues.length" class="hint" data-test="project-issues-empty">暂无 open issue</p>
+          <div v-else class="issue-list">
+            <div v-for="issue in projectIssues" :key="issue.number" class="issue-card" data-test="project-issue-card">
+              <div class="t"><span class="mono">#{{ issue.number }}</span> {{ issue.title }}</div>
+              <div class="m">
+                <span v-for="label in issue.labels" :key="label" class="chip">{{ label }}</span>
+                <a v-if="issue.url" :href="issue.url" target="_blank" rel="noreferrer" class="chip mono" data-test="project-issue-link">查看 issue</a>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" data-test="project-issue-start" @click="startIssueAction(issue)">开始处理</button>
+            </div>
+          </div>
+        </section>
         <div class="stat-cards">
           <button v-for="column in columns" :key="column.key" type="button" class="stat-card" :class="{ on: boardFilter === column.status }" :data-test="`proj-stat-${column.key}`" @click="toggleFilter(column.status)">
             <div class="n">{{ countFor(column.status) }}</div><div class="l">{{ column.label }}</div>
@@ -84,6 +124,7 @@ function editProject(): void {
               <div class="m">
                 <span v-if="session.node">{{ session.node }}</span>
                 <span v-if="session.fd_work_branch"> · {{ session.fd_work_branch }}</span>
+                <span v-if="session.fd_issue_number" data-test="project-card-issue"> · #{{ session.fd_issue_number }}</span>
                 <span v-if="sessionSteps(session)"> · {{ sessionSteps(session) }}</span>
                 <div v-if="sessionSummary(session)">{{ sessionSummary(session) }}</div>
               </div>

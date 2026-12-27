@@ -76,6 +76,9 @@ export type ChatSession = {
   fd_transfer_to: string
   fd_merge_state: string
   fd_switch_state: string
+  fd_issue_number: number
+  fd_issue_url: string
+  fd_issue_title: string
 }
 export type SessionEvent = {
   id: number
@@ -130,6 +133,7 @@ export type Project = {
 }
 export type GitPlatform = { id: string; name: string; kind: string; base_url: string; clone_protocol: string; credential_hint: string }
 export type GitPlatformInput = { name: string; kind: string; base_url: string; credential?: string; clone_protocol: string }
+export type GitIssue = { number: number; title: string; body: string; state: string; labels: string[]; url: string }
 export type ProjectInput = {
   name: string
   environments: string[]
@@ -164,6 +168,7 @@ type SessionCreateRequest = {
   project_id: string
   bypass: boolean
   environment: string
+  issue_number?: number
 }
 export type RuntimeRegistry = { id: string; name: string; version: string; license?: string; distribution?: string; authMethods: string[]; description?: string; repository?: string; icon?: string }
 export type Notification = { id: number; kind: string; title: string; meta: string; read: boolean; taskId?: string; context?: Record<string, string> }
@@ -349,6 +354,10 @@ export function importSession(sessionId: string, node: string): Promise<ChatSess
 
 export function listProjects(): Promise<Project[]> {
   return request<Project[]>('/api/projects')
+}
+
+export function listProjectIssues(id: string): Promise<GitIssue[]> {
+  return request<GitIssue[]>(`/api/projects/${segment(id)}/issues`)
 }
 
 export function getProject(id: string): Promise<Project> {
