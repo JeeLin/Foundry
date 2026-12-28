@@ -27,13 +27,23 @@ pub struct OAuthConfig {
 }
 
 impl OAuthConfig {
-    pub fn from_env() -> Self {
+    /// Builds the OAuth config from a key lookup so tests can supply values
+    /// without mutating the process environment.
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let read = |key: &str| lookup(key).unwrap_or_default();
         Self {
-            github_client_id: std::env::var("FDGITHUB_CLIENT_ID").unwrap_or_default(),
-            github_client_secret: std::env::var("FDGITHUB_CLIENT_SECRET").unwrap_or_default(),
-            gitlab_client_id: std::env::var("FDGITLAB_CLIENT_ID").unwrap_or_default(),
-            gitlab_client_secret: std::env::var("FDGITLAB_CLIENT_SECRET").unwrap_or_default(),
+            github_client_id: read("FDGITHUB_CLIENT_ID"),
+            github_client_secret: read("FDGITHUB_CLIENT_SECRET"),
+            gitlab_client_id: read("FDGITLAB_CLIENT_ID"),
+            gitlab_client_secret: read("FDGITLAB_CLIENT_SECRET"),
         }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
     }
 
     fn credentials(&self, kind: &str) -> Result<(&str, &str), AppError> {
@@ -381,35 +391,23 @@ mod tests {
 
     #[test]
     fn oauth_config_reads_the_environment() {
-        // This module is the only reader of these four variables, so mutating
-        // them here cannot race another test in this binary.
-        let keys = [
-            "FDGITHUB_CLIENT_ID",
-            "FDGITHUB_CLIENT_SECRET",
-            "FDGITLAB_CLIENT_ID",
-            "FDGITLAB_CLIENT_SECRET",
-        ];
-        let saved: Vec<(String, Option<String>)> = keys
-            .iter()
-            .map(|key| ((*key).to_string(), std::env::var(key).ok()))
-            .collect();
-        for (key, value) in
-            keys.iter()
-                .zip(["gh-id-env", "gh-secret-env", "gl-id-env", "gl-secret-env"])
-        {
-            std::env::set_var(key, value);
-        }
-        let cfg = OAuthConfig::from_env();
-        for (key, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(&key, value),
-                None => std::env::remove_var(&key),
-            }
-        }
+        let values = HashMap::from([
+            ("FDGITHUB_CLIENT_ID", "gh-id-env"),
+            ("FDGITHUB_CLIENT_SECRET", "gh-secret-env"),
+            ("FDGITLAB_CLIENT_ID", "gl-id-env"),
+            ("FDGITLAB_CLIENT_SECRET", "gl-secret-env"),
+        ]);
+        let cfg = OAuthConfig::from_lookup(|key| values.get(key).map(|value| (*value).to_string()));
         assert_eq!(cfg.github_client_id, "gh-id-env");
         assert_eq!(cfg.github_client_secret, "gh-secret-env");
         assert_eq!(cfg.gitlab_client_id, "gl-id-env");
         assert_eq!(cfg.gitlab_client_secret, "gl-secret-env");
+
+        let empty = OAuthConfig::from_lookup(|_| None);
+        assert_eq!(empty.github_client_id, "");
+        assert_eq!(empty.github_client_secret, "");
+        assert_eq!(empty.gitlab_client_id, "");
+        assert_eq!(empty.gitlab_client_secret, "");
     }
 
     #[tokio::test]

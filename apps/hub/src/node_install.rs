@@ -2,12 +2,14 @@
 //! the Hub so devices can join without building or fetching a GitHub Release.
 
 use crate::api::AppError;
-use axum::extract::Query;
+use axum::extract::{Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const INSTALL_SCRIPT: &str = include_str!("../../../scripts/install.sh");
 const PLATFORMS: &[&str] = &["linux", "darwin", "windows"];
@@ -40,17 +42,40 @@ fn host_arch() -> &'static str {
 /// Directory holding one `fdnode-<platform>-<arch>[.exe]` per supported target.
 /// The Docker image copies it to `/app/nodes`; local builds can override the
 /// location with `FDHUB_NODE_DIR`.
-pub fn node_dir() -> PathBuf {
-    if let Ok(value) = std::env::var("FDHUB_NODE_DIR") {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
+fn default_node_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("nodes")))
         .unwrap_or(PathBuf::from("nodes"))
+}
+
+fn node_dir_from(configured: Option<&str>, fallback: PathBuf) -> PathBuf {
+    match configured.map(str::trim) {
+        Some(trimmed) if !trimmed.is_empty() => PathBuf::from(trimmed),
+        _ => fallback,
+    }
+}
+
+/// Runtime state for the public node-binary routes. Keeping the directory on
+/// the router state means tests can point at a fixture directory without
+/// mutating process-wide environment variables.
+#[derive(Clone)]
+pub struct NodeInstallState {
+    dir: PathBuf,
+}
+
+impl NodeInstallState {
+    pub fn from_env() -> Self {
+        let configured = std::env::var("FDHUB_NODE_DIR").ok();
+        Self {
+            dir: node_dir_from(configured.as_deref(), default_node_dir()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_dir(dir: PathBuf) -> Self {
+        Self { dir }
+    }
 }
 
 fn node_file_name(platform: &str, arch: &str) -> Result<String, AppError> {
@@ -68,8 +93,8 @@ fn node_file_name(platform: &str, arch: &str) -> Result<String, AppError> {
     Ok(format!("fdnode-{platform}-{arch}{suffix}"))
 }
 
-fn node_binary_path(platform: &str, arch: &str) -> Result<PathBuf, AppError> {
-    Ok(node_dir().join(node_file_name(platform, arch)?))
+fn node_binary_path(dir: &Path, platform: &str, arch: &str) -> Result<PathBuf, AppError> {
+    Ok(dir.join(node_file_name(platform, arch)?))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -97,9 +122,12 @@ fn requested_target(query: &NodeBinaryQuery) -> (String, String) {
     (platform, arch)
 }
 
-async fn read_node_binary(query: &NodeBinaryQuery) -> Result<Vec<u8>, AppError> {
+async fn read_node_binary(
+    state: &NodeInstallState,
+    query: &NodeBinaryQuery,
+) -> Result<Vec<u8>, AppError> {
     let (platform, arch) = requested_target(query);
-    let path = node_binary_path(&platform, &arch)?;
+    let path = node_binary_path(&state.dir, &platform, &arch)?;
     tokio::fs::read(&path).await.map_err(|error| {
         AppError::InvalidRequest(format!(
             "node binary is not available at {}: {error}",
@@ -115,15 +143,19 @@ pub async fn install_script() -> impl IntoResponse {
     )
 }
 
-pub async fn node_binary(Query(query): Query<NodeBinaryQuery>) -> Result<Response, AppError> {
-    let bytes = read_node_binary(&query).await?;
+pub async fn node_binary(
+    State(state): State<NodeInstallState>,
+    Query(query): Query<NodeBinaryQuery>,
+) -> Result<Response, AppError> {
+    let bytes = read_node_binary(&state, &query).await?;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
 
 pub async fn node_binary_sha256(
+    State(state): State<NodeInstallState>,
     Query(query): Query<NodeBinaryQuery>,
 ) -> Result<Response, AppError> {
-    let bytes = read_node_binary(&query).await?;
+    let bytes = read_node_binary(&state, &query).await?;
     Ok((
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         sha256_hex(&bytes),
@@ -131,11 +163,21 @@ pub async fn node_binary_sha256(
         .into_response())
 }
 
+/// Public routes serving the architecture-matched node binaries. Mounted by
+/// `build_app` without the web login layer.
+pub fn node_install_router(state: NodeInstallState) -> Router {
+    Router::new()
+        .route("/api/node-binary", get(node_binary))
+        .route("/api/node-binary.sha256", get(node_binary_sha256))
+        .with_state(state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::to_bytes;
     use axum::http::StatusCode;
+    use tower::ServiceExt;
 
     fn temp_node_dir(name: &str, body: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -157,20 +199,22 @@ mod tests {
 
     #[tokio::test]
     async fn serves_install_script_and_architecture_matched_binaries() {
-        std::env::remove_var("FDHUB_NODE_DIR");
-        assert!(node_dir().ends_with("nodes"));
+        let fallback = PathBuf::from("/fallback/nodes");
+        assert_eq!(node_dir_from(None, fallback.clone()), fallback);
+        assert_eq!(node_dir_from(Some("  "), fallback.clone()), fallback);
+        let configured = PathBuf::from("/configured/nodes");
+        assert_eq!(
+            node_dir_from(Some(" /configured/nodes "), fallback),
+            configured
+        );
         assert_eq!(platform_from_os("macos"), "darwin");
         assert_eq!(platform_from_os("linux"), "linux");
         assert_eq!(arch_from_name("x86_64"), "amd64");
         assert_eq!(arch_from_name("aarch64"), "arm64");
         assert_eq!(arch_from_name("riscv64"), "riscv64");
-        assert!(node_binary_path(host_platform(), host_arch()).is_ok());
-        std::env::set_var("FDHUB_NODE_DIR", "  ");
-        assert!(node_dir().ends_with("nodes"));
-
         let dir = temp_node_dir("ok", b"binary-bytes");
-        std::env::set_var("FDHUB_NODE_DIR", &dir);
-        assert_eq!(node_dir(), dir);
+        let state = NodeInstallState::with_dir(dir.clone());
+        assert!(node_binary_path(&dir, host_platform(), host_arch()).is_ok());
 
         let script = install_script().await.into_response();
         assert_eq!(script.status(), StatusCode::OK);
@@ -181,49 +225,92 @@ mod tests {
         let body = to_bytes(script.into_body(), usize::MAX).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains("FDHUB_URL"));
 
-        let binary = node_binary(Query(query(Some("linux"), Some("amd64"))))
-            .await
-            .unwrap();
+        let binary = node_binary(
+            State(state.clone()),
+            Query(query(Some("linux"), Some("amd64"))),
+        )
+        .await
+        .unwrap();
         assert_eq!(binary.status(), StatusCode::OK);
         let body = to_bytes(binary.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], b"binary-bytes");
 
-        let windows = node_binary(Query(query(Some("windows"), Some("amd64"))))
-            .await
-            .unwrap();
+        let windows = node_binary(
+            State(state.clone()),
+            Query(query(Some("windows"), Some("amd64"))),
+        )
+        .await
+        .unwrap();
         assert_eq!(windows.status(), StatusCode::OK);
 
-        let checksum = node_binary_sha256(Query(query(Some("linux"), Some("amd64"))))
-            .await
-            .unwrap();
+        let checksum = node_binary_sha256(
+            State(state.clone()),
+            Query(query(Some("linux"), Some("amd64"))),
+        )
+        .await
+        .unwrap();
         let body = to_bytes(checksum.into_body(), usize::MAX).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&body), sha256_hex(b"binary-bytes"));
 
         let expected_name = node_file_name(host_platform(), host_arch()).unwrap();
         let expected_ok = dir.join(expected_name).exists();
-        let defaulted = node_binary(Query(query(None, None))).await;
+        let defaulted = node_binary(State(state.clone()), Query(query(None, None))).await;
         assert_eq!(defaulted.is_ok(), expected_ok);
 
-        let missing = node_binary(Query(query(Some("linux"), Some("arm64"))))
-            .await
-            .unwrap_err();
+        let missing = node_binary(
+            State(state.clone()),
+            Query(query(Some("linux"), Some("arm64"))),
+        )
+        .await
+        .unwrap_err();
         assert!(missing.to_string().contains("node binary is not available"));
 
-        let bad_platform = node_binary(Query(query(Some("plan9"), Some("amd64"))))
-            .await
-            .unwrap_err();
+        let bad_platform = node_binary(
+            State(state.clone()),
+            Query(query(Some("plan9"), Some("amd64"))),
+        )
+        .await
+        .unwrap_err();
         assert!(bad_platform
             .to_string()
             .contains("unsupported node platform"));
 
-        let bad_arch = node_binary(Query(query(Some("linux"), Some("mips"))))
-            .await
-            .unwrap_err();
+        let bad_arch = node_binary(
+            State(state.clone()),
+            Query(query(Some("linux"), Some("mips"))),
+        )
+        .await
+        .unwrap_err();
         assert!(bad_arch
             .to_string()
             .contains("unsupported node architecture"));
 
-        std::env::remove_var("FDHUB_NODE_DIR");
+        let router = node_install_router(state.clone());
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/node-binary?platform=linux&arch=amd64")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"binary-bytes");
+        let checksum = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/node-binary.sha256?platform=linux&arch=amd64")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(checksum.status(), StatusCode::OK);
+        let body = to_bytes(checksum.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&body), sha256_hex(b"binary-bytes"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

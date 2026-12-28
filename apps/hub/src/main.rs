@@ -362,11 +362,9 @@ fn build_app(
         .merge(git_oauth_callback_router)
         .merge(web_router)
         .route("/install.sh", get(node_install::install_script))
-        .route("/api/node-binary", get(node_install::node_binary))
-        .route(
-            "/api/node-binary.sha256",
-            get(node_install::node_binary_sha256),
-        )
+        .merge(node_install::node_install_router(
+            node_install::NodeInstallState::from_env(),
+        ))
         .route("/health", get(health))
         .route("/", get(static_asset))
         .fallback(static_asset)
