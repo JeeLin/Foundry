@@ -72,14 +72,22 @@ impl Config {
         let base = std::path::absolute(PathBuf::from(
             std::env::var("FDNODE_DATA_DIR").unwrap_or_else(|_| "data/node".to_string()),
         ))?;
-        let work_dir = std::path::absolute(PathBuf::from(
-            std::env::var("FDNODE_WORK_DIR").unwrap_or_else(|_| ".".to_string()),
-        ))?;
-        if !work_dir.is_dir() {
-            return Err(
-                format!("FDNODE_WORK_DIR {} is not a directory", work_dir.display()).into(),
-            );
-        }
+        let work_dir = match std::env::var("FDNODE_WORK_DIR") {
+            Ok(value) => {
+                let dir = std::path::absolute(PathBuf::from(value))?;
+                if !dir.is_dir() {
+                    return Err(
+                        format!("FDNODE_WORK_DIR {} is not a directory", dir.display()).into(),
+                    );
+                }
+                dir
+            }
+            Err(_) => {
+                let dir = base.join("work");
+                std::fs::create_dir_all(&dir)?;
+                dir
+            }
+        };
         Ok(Self {
             hub,
             token,
@@ -335,6 +343,27 @@ pub fn bin_for_entry(entry: &RegistryEntry, manual_bins: &[String]) -> Option<Pa
     None
 }
 
+/// Registry entries can share one real binary (for example an old `-v2` id and
+/// its canonical id). Probe the binary once so the node does not advertise the
+/// same executable twice.
+pub fn dedupe_entries_by_bin(
+    entries: Vec<RegistryEntry>,
+    manual_bins: &[String],
+) -> Vec<RegistryEntry> {
+    let mut seen = Vec::new();
+    let mut unique = Vec::new();
+    for entry in entries {
+        if let Some(bin) = bin_for_entry(&entry, manual_bins) {
+            if seen.contains(&bin) {
+                continue;
+            }
+            seen.push(bin);
+        }
+        unique.push(entry);
+    }
+    unique
+}
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     find_in_path_var(name, &path)
@@ -562,12 +591,13 @@ pub async fn scan_and_report(
     live: &[SessionSummary],
 ) -> Result<ScanReport, Box<dyn std::error::Error>> {
     let registry = Registry::fetch(client, hub, key).await?;
+    let entries = dedupe_entries_by_bin(registry.entries, &registry.manual_bins);
     let mut report = ScanReport {
         probes: Vec::new(),
         sessions: Vec::new(),
         errors: Vec::new(),
     };
-    for entry in &registry.entries {
+    for entry in &entries {
         let bin = bin_for_entry(entry, &registry.manual_bins);
         let args = entry.fd_args.clone();
         let id = entry.id.clone();
@@ -695,7 +725,7 @@ pub async fn run(
         let resumed = acp_client::AcpProcess::start(bin).and_then(|mut process| {
             session_reply(
                 SESSION_RESUME,
-                process.session_resume(session_id, &config.work_dir.to_string_lossy())?,
+                process.session_resume(session_id, &config.work_dir.to_string_lossy(), None)?,
             )?;
             Ok(process)
         });

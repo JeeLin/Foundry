@@ -7,7 +7,9 @@ use crate::auth::unix_seconds;
 use crate::history::{notify, record_audit};
 use crate::status::{NODE_OFFLINE, NODE_ONLINE};
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
-use protocol::{AgentReportRequest, SessionReportRequest, NOTICE_PROBE, PROBE_READY};
+use protocol::{
+    AgentReportRequest, SessionReportRequest, NOTICE_PROBE, PROBE_NOT_FOUND, PROBE_READY,
+};
 use sqlx::Row;
 
 impl RuntimeState {
@@ -58,14 +60,17 @@ impl RuntimeState {
                 None,
             )
             .await?;
-            record_audit(
-                &mut tx,
-                &agent.name,
-                "ACP initialize",
-                "node",
-                &agent.status,
-            )
-            .await?;
+            if agent.status != PROBE_NOT_FOUND {
+                record_audit(
+                    &mut tx,
+                    &agent.name,
+                    "ACP initialize",
+                    "node",
+                    &agent.status,
+                    agent.fd_reason.as_deref().unwrap_or(""),
+                )
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(OkResponse { ok: true })

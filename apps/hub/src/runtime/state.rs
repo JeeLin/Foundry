@@ -275,6 +275,7 @@ pub struct AuditRecord {
     pub action: String,
     pub source: String,
     pub result: String,
+    pub detail: String,
     pub at: u64,
 }
 
@@ -317,6 +318,7 @@ pub(super) struct AuditRow {
     pub(super) action: String,
     pub(super) source: String,
     pub(super) result: String,
+    pub(super) detail: String,
     pub(super) at: i64,
 }
 
@@ -538,7 +540,15 @@ impl RuntimeState {
                 None,
             )
             .await?;
-            record_audit(&mut tx, &request.node_name, "节点接入", "node", OUTCOME_OK).await?;
+            record_audit(
+                &mut tx,
+                &request.node_name,
+                "节点接入",
+                "node",
+                OUTCOME_OK,
+                fingerprint,
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(OkResponse { ok: true })
@@ -671,6 +681,7 @@ impl RuntimeState {
                 } else {
                     OUTCOME_FAILED
                 },
+                result.fd_work_dir.as_deref().unwrap_or(""),
             )
             .await?;
         }
@@ -2158,7 +2169,7 @@ mod tests {
         );
         let mut tx = state.pool.begin().await.unwrap();
         for _ in 0..=MAX_AUDIT {
-            record_audit(&mut tx, "o", "a", "页面", "成功")
+            record_audit(&mut tx, "o", "a", "页面", "成功", "detail")
                 .await
                 .unwrap();
         }
@@ -2856,13 +2867,13 @@ mod coverage_edges {
         let state = joined().await;
         ready_opencode(&state).await;
         sqlx::query(
-            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_ref) VALUES ('准入环境', 1, 'public-mcp', 'npx public', 1, '只读', 0, '', '', '', '')",
+            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_enc, fd_credential_hint) VALUES ('准入环境', 1, 'public-mcp', 'npx public', 1, '只读', 0, '', '', '', '', '')",
         )
         .execute(&state.pool)
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_ref) VALUES ('准入环境', 2, 'sensitive-mcp', 'npx secret', 1, '只读', 1, '', '', '', '')",
+            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_enc, fd_credential_hint) VALUES ('准入环境', 2, 'sensitive-mcp', 'npx secret', 1, '只读', 1, '', '', '', '', '')",
         )
         .execute(&state.pool)
         .await

@@ -77,14 +77,16 @@ pub async fn record_audit(
     action: &str,
     source: &str,
     result: &str,
+    detail: &str,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "INSERT INTO audit (object, action, source, result, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO audit (object, action, source, result, detail, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )
     .bind(object)
     .bind(action)
     .bind(source)
     .bind(result)
+    .bind(detail)
     .bind(unix_seconds())
     .execute(&mut *connection)
     .await?;

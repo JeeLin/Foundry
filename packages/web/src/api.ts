@@ -27,7 +27,7 @@ export type Resource = {
   fd_session_grants: string
   fd_kind: string
   fd_username: string
-  fd_credential_ref: string
+  fd_credential_hint: string
 }
 export type Environment = {
   name: string
@@ -172,7 +172,7 @@ type SessionCreateRequest = {
 }
 export type RuntimeRegistry = { id: string; name: string; version: string; license?: string; distribution?: string; authMethods: string[]; description?: string; repository?: string; icon?: string }
 export type Notification = { id: number; kind: string; title: string; meta: string; read: boolean; taskId?: string; context?: Record<string, string> }
-export type AuditRecord = { id: number; object: string; action: string; source: string; result: string; at: number }
+export type AuditRecord = { id: number; object: string; action: string; source: string; result: string; detail: string; at: number }
 
 const apiPaths = {
   environments: '/api/environments',
@@ -476,7 +476,11 @@ export function deleteEnvironment(name: string): Promise<unknown> {
   return jsonBody('DELETE', `${apiPaths.environments}/${segment(name)}`)
 }
 
-export function addResource(environment: string, resource: Omit<Resource, 'id' | 'fd_session_grants'>): Promise<Resource> {
+export type ResourceInput = Omit<Resource, 'id' | 'fd_session_grants' | 'fd_credential_hint'> & {
+  fd_credential_ref: string
+}
+
+export function addResource(environment: string, resource: ResourceInput): Promise<Resource> {
   return jsonBody('POST', `${apiPaths.environments}/${segment(environment)}/resources`, resource)
 }
 

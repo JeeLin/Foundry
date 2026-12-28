@@ -89,7 +89,7 @@ export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSessio
 }
 
 export function resourceFixture(id: number, name: string, overrides: Partial<Environment['resources'][number]> = {}) {
-  return { id, name, address: '127.0.0.1:3306', mcp: true, mode: '只读', fd_sensitive: false, fd_session_grants: '', fd_kind: 'SQL', fd_username: '', fd_credential_ref: '', ...overrides }
+  return { id, name, address: '127.0.0.1:3306', mcp: true, mode: '只读', fd_sensitive: false, fd_session_grants: '', fd_kind: 'SQL', fd_username: '', fd_credential_hint: '', ...overrides }
 }
 
 export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
@@ -116,7 +116,7 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     preferences: [{ id: 1, tag: 'bun', text: '用 bun 不用 npm' }],
     approvalRules: [{ id: 1, environment: 'work', action: 'write', condition: '', enabled: true }],
     notifications: [{ id: 1, kind: '完成', title: '会话已启动', meta: 'm', read: false }],
-    audit: [{ id: 1, object: 's1', action: '会话创建', source: '页面', result: '成功', at: 1_700_000_000 }],
+    audit: [{ id: 1, object: 's1', action: '会话创建', source: '页面', result: '成功', detail: '项目 demo', at: 1_700_000_000 }],
     registry: [{ id: 'opencode', name: 'opencode', version: '1.0', authMethods: [] }],
     tokens: [],
     events: {},
@@ -357,7 +357,14 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
     }
     if (parts[1] === 'environments' && parts[3] === 'resources' && parts.length === 4 && method === 'POST') {
       const env = store.environments.find((e) => e.name === parts[2])
-      const resource = { ...resourceFixture(env ? env.next_resource_id : 1, String(body.name)), ...body } as Environment['resources'][number]
+      const input = body as Record<string, unknown>
+      const secret = typeof input.fd_credential_ref === 'string' ? input.fd_credential_ref.trim() : ''
+      delete input.fd_credential_ref
+      const resource = {
+        ...resourceFixture(env ? env.next_resource_id : 1, String(body.name)),
+        ...input,
+        fd_credential_hint: secret ? `${secret.slice(0, 3)}… 已保存` : '',
+      } as Environment['resources'][number]
       if (env) {
         env.resources = [...env.resources, resource]
         env.next_resource_id += 1

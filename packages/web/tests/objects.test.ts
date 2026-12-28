@@ -332,9 +332,16 @@ describe('object pages and inbox', () => {
     await clickTest(res, '[data-test="resource-new"]')
     await res.get('[data-test="resource-name-input"]').setValue('redis-1')
     await res.get('[data-test="resource-address-input"]').setValue('127.0.0.1:6379')
+    await res.get('[data-test="resource-username-input"]').setValue('redis-user')
+    await res.get('[data-test="resource-credential-input"]').setValue('super-secret-password')
     await clickTest(res, '[data-test="resource-save"]')
     await flushPromises()
-    expect(resStore.environments.find((e) => e.name === 'work')?.resources.length).toBe(2)
+    const added = resStore.environments.find((e) => e.name === 'work')?.resources[1]
+    expect(added?.fd_username).toBe('redis-user')
+    expect(added?.fd_credential_hint).toContain('已保存')
+    expect(JSON.stringify(added)).not.toContain('super-secret-password')
+    expect(res.text()).toContain('redis-user')
+    expect(res.text()).toContain('已保存')
 
     // remove resource id 1
     await clickTest(res, '[data-test="resource-del-1"]')
@@ -403,6 +410,7 @@ describe('object pages and inbox', () => {
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-audit"]')
     expect(wrapper.get('[data-test="view-audit"]').text()).toContain('会话创建')
+    expect(wrapper.get('[data-test="view-audit"]').text()).toContain('项目 demo')
     wrapper.unmount()
     installHub({ store: makeStore({ audit: [] }) })
     const empty = await mountApp()

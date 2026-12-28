@@ -210,6 +210,41 @@ fn merged_sessions_keeps_one_row_for_an_auto_selected_agent() {
 }
 
 #[test]
+fn dedupe_entries_by_bin_keeps_one_entry_per_real_binary() {
+    let bin = std::env::temp_dir().join(format!("foundry-node-dedupe-{}-bin", std::process::id()));
+    std::fs::write(&bin, "x").unwrap();
+    let shared = bin.to_string_lossy().into_owned();
+    let entry = |id: &str, distribution: &str| RegistryEntry {
+        id: id.to_string(),
+        name: id.to_string(),
+        version: "1".to_string(),
+        description: String::new(),
+        repository: String::new(),
+        license: String::new(),
+        icon: String::new(),
+        distribution: distribution.to_string(),
+        auth_methods: Vec::new(),
+        fd_bin: String::new(),
+        fd_args: Vec::new(),
+    };
+    let unique = dedupe_entries_by_bin(
+        vec![entry("opencode", &shared), entry("opencode-v2", &shared)],
+        &[],
+    );
+    assert_eq!(unique.len(), 1);
+    assert_eq!(unique[0].id, "opencode");
+    let missing = dedupe_entries_by_bin(
+        vec![
+            entry("missing-a", "missing-a"),
+            entry("missing-b", "missing-b"),
+        ],
+        &[],
+    );
+    assert_eq!(missing.len(), 2);
+    std::fs::remove_file(&bin).unwrap();
+}
+
+#[test]
 fn merge_registry_adds_manual_bins_without_duplicate_ids() {
     let entry = RegistryEntry {
         id: "amp".to_string(),
@@ -456,7 +491,8 @@ fn config_requires_a_token_and_reads_overrides() {
     assert_eq!(config.token, "join-token");
     assert_eq!(config.name, "devbox");
     assert_eq!(config.base, PathBuf::from("/tmp/fdnode-data"));
-    assert_eq!(config.work_dir, std::path::absolute(".").unwrap());
+    assert_eq!(config.work_dir, PathBuf::from("/tmp/fdnode-data/work"));
+    assert!(config.work_dir.is_dir());
     std::env::set_var("FDNODE_WORK_DIR", "/tmp");
     let work_config = Config::from_env().unwrap();
     assert_eq!(work_config.work_dir, PathBuf::from("/tmp"));
@@ -482,8 +518,12 @@ fn config_requires_a_token_and_reads_overrides() {
         std::path::absolute("data/node").unwrap(),
         "the default data dir must be absolute"
     );
+    assert_eq!(config.work_dir, config.base.join("work"));
+    assert!(config.work_dir.is_dir());
     assert!(config.resume_session.is_none());
     assert!(config.resume_bin.is_none());
+    std::fs::remove_dir_all("/tmp/fdnode-data").unwrap();
+    std::fs::remove_dir_all(config.base).unwrap();
     for key in [
         "FDJOIN_TOKEN",
         "FDHUB_URL",
@@ -2962,7 +3002,7 @@ fn lock_decisions_recovers_poisoned_mutex() {
 }
 
 #[test]
-fn session_env_carries_provider_credential_and_writes_skills() {
+fn session_env_writes_skills_and_session_meta_carries_the_provider() {
     let base = temp_dir("session-env");
     let request: SessionCommand = serde_json::from_str(
         r#"{"session_id":"s1","title":"t","agent":"amp","fd_model":"m1",
@@ -2972,10 +3012,11 @@ fn session_env_carries_provider_credential_and_writes_skills() {
     .unwrap();
     let env = session_env(&request, &base).unwrap();
     let env_map: std::collections::HashMap<_, _> = env.into_iter().collect();
-    assert_eq!(env_map["FD_PROVIDER_CREDENTIAL"], "sk-secret");
-    assert_eq!(env_map["FD_PROVIDER_ENDPOINT"], "https://x");
-    assert_eq!(env_map["FD_PROVIDER_MODEL"], "m1");
-    assert_eq!(env_map["FD_MODEL"], "m1");
+    assert_eq!(env_map.len(), 1);
+    assert!(!env_map.contains_key("FD_PROVIDER_CREDENTIAL"));
+    assert!(!env_map.contains_key("FD_PROVIDER_ENDPOINT"));
+    assert!(!env_map.contains_key("FD_PROVIDER_MODEL"));
+    assert!(!env_map.contains_key("FD_MODEL"));
     let skills_dir = PathBuf::from(&env_map["FD_SKILLS_DIR"]);
     assert_eq!(skills_dir, base.join("skills"));
     assert_eq!(
@@ -2983,6 +3024,11 @@ fn session_env_carries_provider_credential_and_writes_skills() {
         "检查代码"
     );
     assert!(skills_dir.join("___evil_name.md").exists());
+    let meta = session_meta(&request).unwrap();
+    assert_eq!(meta["foundry"]["provider"]["name"], "openrouter");
+    assert_eq!(meta["foundry"]["provider"]["endpoint"], "https://x");
+    assert_eq!(meta["foundry"]["provider"]["credential"], "sk-secret");
+    assert_eq!(meta["foundry"]["model"], "m1");
 
     // Without a model the provider default is used; an empty credential is
     // omitted and no skills directory is created.
@@ -2993,30 +3039,41 @@ fn session_env_carries_provider_credential_and_writes_skills() {
     let bare_base = temp_dir("session-env-bare");
     let env = session_env(&bare, &bare_base).unwrap();
     let env_map: std::collections::HashMap<_, _> = env.into_iter().collect();
-    assert_eq!(env_map["FD_PROVIDER_MODEL"], "d");
-    assert!(!env_map.contains_key("FD_PROVIDER_CREDENTIAL"));
     assert!(!env_map.contains_key("FD_SKILLS_DIR"));
+    let meta = session_meta(&bare).unwrap();
+    assert_eq!(meta["foundry"]["model"], "d");
+    assert!(meta["foundry"]["provider"].get("credential").is_none());
+    let empty: SessionCommand = serde_json::from_str("{}").unwrap();
+    assert!(session_meta(&empty).is_none());
+    let blank_provider: SessionCommand = serde_json::from_str(
+        r#"{"agent":"amp","fd_provider":{"name":"","endpoint":"","default_model":"","models":[],"credential":""}}"#,
+    )
+    .unwrap();
+    assert!(session_meta(&blank_provider).is_none());
     assert_eq!(skill_file_name(""), "skill");
     std::fs::remove_dir_all(base).unwrap();
     std::fs::remove_dir_all(bare_base).unwrap();
 }
 
 #[tokio::test]
-async fn start_session_injects_provider_credential_and_skills_into_the_agent() {
+async fn start_session_sends_provider_via_acp_meta_and_skills_into_the_agent() {
     let base = temp_dir("inject");
-    let dump = base.join("env-dump.txt");
+    let env_dump = base.join("env-dump.txt");
+    let meta_dump = base.join("meta-dump.txt");
     let script = node_script(&format!(
         r#"#!/bin/sh
-printf '%s|%s|%s\n' "$FD_PROVIDER_CREDENTIAL" "$FD_PROVIDER_ENDPOINT" "$FD_MODEL" > "{}"
+printf '%s|%s|%s\n' "${{FD_PROVIDER_CREDENTIAL:-}}" "${{FD_PROVIDER_ENDPOINT:-}}" "${{FD_MODEL:-}}" > "{}"
 while read line; do
   __READ_ID__
   case "$line" in
     *'"initialize"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
-    *'"session/new"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"new-s1\"}}}}" ;;
+    *'"session/new"'*) printf '%s\n' "$line" >> "{}"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"new-s1\"}}}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}" ;;
   esac
 done
 "#,
-        dump.display()
+        env_dump.display(),
+        meta_dump.display()
     ));
     let (hub, _calls) = stub_hub(move |path, _body| match path {
         NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
@@ -3058,8 +3115,13 @@ done
         !detail.contains("sk-secret"),
         "credential leaked into the command detail: {detail}"
     );
-    let dumped = std::fs::read_to_string(&dump).unwrap();
-    assert_eq!(dumped.trim(), "sk-secret|https://x|m1");
+    assert_eq!(std::fs::read_to_string(&env_dump).unwrap().trim(), "||");
+    let posted = std::fs::read_to_string(&meta_dump).unwrap();
+    assert!(posted.contains("\"_meta\""), "{posted}");
+    assert!(posted.contains("\"foundry\""), "{posted}");
+    assert!(posted.contains("\"credential\":\"sk-secret\""), "{posted}");
+    assert!(posted.contains("\"endpoint\":\"https://x\""), "{posted}");
+    assert!(posted.contains("\"model\":\"m1\""), "{posted}");
     assert_eq!(
         std::fs::read_to_string(base.join("skills/review.md")).unwrap(),
         "检查代码"
@@ -3902,6 +3964,7 @@ while read line; do
   case "$line" in
     *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
     *'"session/new"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"new-s1\",\"models\":{\"availableModels\":[{\"modelId\":\"m1\"},{\"modelId\":\"m2\"}]},\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"options\":[{\"value\":\"m2\"},{\"value\":\"m3\"}]}]}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
     *'"session/prompt"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
   esac
 done
@@ -3948,6 +4011,27 @@ done
 }
 
 #[tokio::test]
+async fn apply_model_switch_returns_the_config_option_error_message() {
+    let agent = node_script(
+        r#"#!/bin/sh
+while read line; do
+  __READ_ID__
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"session/set_model"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"set failed\"}}" ;;
+    *'"session/set_config_option"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"config failed\"}}" ;;
+  esac
+done
+"#,
+    );
+    let mut process = acp_client::AcpProcess::start(&agent).unwrap();
+    let error = apply_model_switch(&mut process, "s1", "m2", Some("model")).unwrap_err();
+    assert_eq!(error, "config failed");
+    drop(process);
+    std::fs::remove_file(agent).unwrap();
+}
+
+#[tokio::test]
 async fn switch_model_falls_back_to_restart_and_resume_without_prompt() {
     let log_dir = temp_dir("switch-model-fallback");
     let model_log = log_dir.join("models.log");
@@ -3959,9 +4043,9 @@ async fn switch_model_falls_back_to_restart_and_resume_without_prompt() {
 while read line; do
   __READ_ID__
   case "$line" in
-    *'"initialize"'*) printf '%s\n' "$FD_MODEL" >> "{model_text}"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
+    *'"initialize"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
     *'"session/set_model"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-1,\"message\":\"hot switch unsupported\"}}}}" ;;
-    *'"session/resume"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agent-s1\"}}}}" ;;
+    *'"session/resume"'*) printf '%s\n' "$line" >> "{model_text}"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agent-s1\"}}}}" ;;
     *'"session/prompt"'*) printf 'prompted' > "{prompt_text}"; printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}" ;;
   esac
 done
@@ -4023,7 +4107,9 @@ done
     assert!(outcome.ok, "{}", outcome.detail);
     assert!(outcome.detail.contains("m2"), "{}", outcome.detail);
     assert_eq!(sessions.len(), 1);
-    assert!(std::fs::read_to_string(&model_log).unwrap().contains("m2"));
+    assert!(std::fs::read_to_string(&model_log)
+        .unwrap()
+        .contains("\"model\":\"m2\""));
     assert!(
         !prompt_log.exists(),
         "restarting for a model switch must not prompt"

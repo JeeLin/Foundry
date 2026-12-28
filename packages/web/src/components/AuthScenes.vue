@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 
-const { scene, password, confirm, message, passwordVisible, submitLogin, submitSetup, guideOpen, guideDone, environments, runtimeNodes, providers, skills } = injectApp()
-
-const guideStep = ref(0)
+const { scene, password, confirm, message, passwordVisible, submitLogin, submitSetup, guideOpen, guideDone, guideStep, guideNextStep, guidePrevStep, environments, runtimeNodes, providers, skills } = injectApp()
 const guideSteps = computed(() => [
   { index: 0, title: '创建第一个环境', detail: '环境是节点与资源的作用域；节点接入时绑定一个环境', action: '去创建', test: 'guide-environment', done: environments.value.length > 0 },
   { index: 1, title: '接入节点', detail: '在节点页生成一次性准入令牌，fdnode 主动外联接入', action: '看令牌', test: 'guide-node', done: runtimeNodes.value.length > 0 },
@@ -14,12 +12,6 @@ const guideSteps = computed(() => [
   { index: 4, title: '登记资源 / MCP', detail: '给环境登记 SQL / SSH / MCP 资源，会话中可停靠打开并按需授权', action: '去登记', test: 'guide-resource', done: environments.value.some((env) => env.resources.length > 0) },
 ])
 const currentStep = computed(() => guideSteps.value[guideStep.value] ?? guideSteps.value[0])
-function nextGuideStep(): void {
-  if (guideStep.value < guideSteps.value.length - 1) guideStep.value += 1
-}
-function prevGuideStep(): void {
-  if (guideStep.value > 0) guideStep.value -= 1
-}
 </script>
 
 <template>
@@ -62,9 +54,9 @@ function prevGuideStep(): void {
         </div>
       </div>
       <div class="guide-pager">
-        <button type="button" class="btn btn-sm" data-test="guide-prev" :disabled="guideStep === 0" @click="prevGuideStep">上一步</button>
+        <button type="button" class="btn btn-sm" data-test="guide-prev" :disabled="guideStep === 0" @click="guidePrevStep">上一步</button>
         <span class="sp"></span>
-        <button type="button" class="btn btn-sm" data-test="guide-next" :disabled="guideStep === guideSteps.length - 1" @click="nextGuideStep">下一步</button>
+        <button type="button" class="btn btn-sm" data-test="guide-next" :disabled="guideStep === guideSteps.length - 1" @click="guideNextStep">下一步</button>
       </div>
       <div class="auth-actions"><button type="button" class="btn btn-primary" data-test="guide-later" @click="guideDone">进入 Foundry</button></div>
     </div>

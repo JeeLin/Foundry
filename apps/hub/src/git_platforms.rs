@@ -161,7 +161,15 @@ impl GitPlatformStore {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        record_audit(&mut tx, name, "git_platform.create", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            name,
+            "git_platform.create",
+            "页面",
+            OUTCOME_OK,
+            &format!("{} · {}", kind, base_url),
+        )
+        .await?;
         tx.commit().await?;
         self.get(&id).await.map(|record| GitPlatform {
             id: record.id,
@@ -243,6 +251,7 @@ impl GitPlatformStore {
             "git_platform.update",
             "页面",
             OUTCOME_OK,
+            &format!("{} · {}", base_url, protocol),
         )
         .await?;
         tx.commit().await?;
@@ -277,6 +286,7 @@ impl GitPlatformStore {
             "git_platform.delete",
             "页面",
             OUTCOME_OK,
+            &format!("{} · {}", current.kind, current.clone_protocol),
         )
         .await?;
         tx.commit().await?;

@@ -66,6 +66,12 @@ describe('auth scenes, renewal and errors', () => {
 
     await clickTest(wrapper, '[data-test="guide-environment"]')
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="guide-banner"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="guide-return"]')
+    expect(wrapper.get('[data-test="guide-progress"]').text()).toContain('第 1 / 5 步')
+    await clickTest(wrapper, '[data-test="guide-later"]')
+    expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="guide-banner"]').exists()).toBe(false)
     wrapper.unmount()
 
     // fresh setup-done -> open node and provider guide steps

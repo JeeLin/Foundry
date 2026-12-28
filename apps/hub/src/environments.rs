@@ -1,4 +1,5 @@
 use crate::api::AppError;
+use crate::crypto::{credential_hint, CredentialCipher};
 use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ const ENVIRONMENT_ALREADY_EXISTS: &str = "environment already exists";
 /// expects. Keeping one list means a new field cannot be silently dropped from
 /// only some of the queries.
 pub(crate) const RESOURCE_COLUMNS: &str =
-    "id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_ref";
+    "id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_hint";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Resource {
@@ -35,7 +36,7 @@ pub struct Resource {
     pub fd_session_grants: String,
     pub fd_kind: String,
     pub fd_username: String,
-    pub fd_credential_ref: String,
+    pub fd_credential_hint: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -111,7 +112,7 @@ fn resource_from_row(row: &SqliteRow) -> Resource {
         fd_session_grants: row.get(6),
         fd_kind: row.get(7),
         fd_username: row.get(8),
-        fd_credential_ref: row.get(9),
+        fd_credential_hint: row.get(9),
     }
 }
 
@@ -122,11 +123,29 @@ type Fleets = BTreeMap<String, (Vec<String>, Vec<String>)>;
 #[derive(Clone)]
 pub struct EnvironmentState {
     pool: SqlitePool,
+    cipher: Option<CredentialCipher>,
 }
 
 impl EnvironmentState {
     pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self { pool, cipher: None }
+    }
+
+    pub fn with_cipher(mut self, cipher: CredentialCipher) -> Self {
+        self.cipher = Some(cipher);
+        self
+    }
+
+    fn seal_credential(&self, input: &str) -> Result<(String, String), AppError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Ok((String::new(), String::new()));
+        }
+        let cipher = self
+            .cipher
+            .as_ref()
+            .ok_or_else(|| crate::api::internal_error("credential encryption is not configured"))?;
+        Ok((cipher.encrypt(trimmed)?, credential_hint(trimmed)))
     }
 
     /// Whether an environment with this name exists. Every existence check
@@ -409,8 +428,9 @@ impl EnvironmentState {
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or(AppError::InvalidRequest(ENVIRONMENT_NOT_FOUND.to_string()))?;
+        let (credential_enc, credential_hint) = self.seal_credential(&request.fd_credential_ref)?;
         let row = sqlx::query(&format!(
-            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_ref) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING {RESOURCE_COLUMNS}",
+            "INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_enc, fd_credential_hint) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) RETURNING {RESOURCE_COLUMNS}",
         ))
         .bind(environment)
         .bind(id)
@@ -422,7 +442,8 @@ impl EnvironmentState {
         .bind(&fd_session_grants)
         .bind(&request.fd_kind)
         .bind(&request.fd_username)
-        .bind(&request.fd_credential_ref)
+        .bind(&credential_enc)
+        .bind(&credential_hint)
         .fetch_one(&mut *transaction)
         .await?;
         transaction.commit().await?;
@@ -530,8 +551,21 @@ impl EnvironmentState {
         Self::validate_mode(&request.mode)?;
         let fd_session_grants = Self::normalize_grants(&request.fd_session_grants)?;
         let mut transaction = self.pool.begin().await?;
+        let (credential_enc, credential_hint) = if request.fd_credential_ref.trim().is_empty() {
+            let existing = sqlx::query(
+                "SELECT fd_credential_enc, fd_credential_hint FROM resources WHERE environment = ?1 AND id = ?2",
+            )
+            .bind(environment)
+            .bind(id as i64)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(AppError::InvalidRequest(RESOURCE_NOT_FOUND.to_string()))?;
+            (existing.get::<String, _>(0), existing.get::<String, _>(1))
+        } else {
+            self.seal_credential(&request.fd_credential_ref)?
+        };
         let row = sqlx::query(&format!(
-            "UPDATE resources SET name = ?3, address = ?4, mcp = ?5, mode = ?6, fd_sensitive = ?7, fd_session_grants = ?8, fd_kind = ?9, fd_username = ?10, fd_credential_ref = ?11 WHERE environment = ?1 AND id = ?2 RETURNING {RESOURCE_COLUMNS}",
+            "UPDATE resources SET name = ?3, address = ?4, mcp = ?5, mode = ?6, fd_sensitive = ?7, fd_session_grants = ?8, fd_kind = ?9, fd_username = ?10, fd_credential_enc = ?11, fd_credential_hint = ?12 WHERE environment = ?1 AND id = ?2 RETURNING {RESOURCE_COLUMNS}",
         ))
         .bind(environment)
         .bind(id as i64)
@@ -543,7 +577,8 @@ impl EnvironmentState {
         .bind(&fd_session_grants)
         .bind(&request.fd_kind)
         .bind(&request.fd_username)
-        .bind(&request.fd_credential_ref)
+        .bind(&credential_enc)
+        .bind(&credential_hint)
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or(AppError::InvalidRequest(RESOURCE_NOT_FOUND.to_string()))?;
@@ -736,6 +771,7 @@ mod tests {
 
     async fn state() -> EnvironmentState {
         EnvironmentState::from_pool(crate::db::open_in_memory().await.unwrap())
+            .with_cipher(CredentialCipher::new(&[7u8; 32]).unwrap())
     }
 
     fn create_request(name: &str) -> EnvironmentCreateRequest {
@@ -758,6 +794,43 @@ mod tests {
             fd_username: "reader".to_string(),
             fd_credential_ref: "env:MYSQL_PASSWORD".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn resource_credentials_are_encrypted_and_kept_when_omitted() {
+        let state = state().await;
+        state.create(create_request("work")).await.unwrap();
+        let created = state.add_resource("work", request()).await.unwrap();
+        assert_eq!(created.fd_credential_hint, "env… 已保存");
+        let encrypted: String = sqlx::query_scalar(
+            "SELECT fd_credential_enc FROM resources WHERE environment = 'work' AND id = ?1",
+        )
+        .bind(created.id as i64)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert!(encrypted.starts_with("v1:"));
+        assert!(!encrypted.contains("env:MYSQL_PASSWORD"));
+
+        let updated = state
+            .update_resource(
+                "work",
+                created.id,
+                ResourceRequest {
+                    fd_credential_ref: String::new(),
+                    ..request()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.fd_credential_hint, "env… 已保存");
+
+        let no_cipher = EnvironmentState::from_pool(crate::db::open_in_memory().await.unwrap());
+        no_cipher.create(create_request("work")).await.unwrap();
+        let error = no_cipher.add_resource("work", request()).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("credential encryption is not configured"));
     }
 
     #[tokio::test]
@@ -811,7 +884,7 @@ mod tests {
         assert_eq!(resource.id, 1);
         assert_eq!(resource.fd_kind, "MySQL");
         assert_eq!(resource.fd_username, "reader");
-        assert_eq!(resource.fd_credential_ref, "env:MYSQL_PASSWORD");
+        assert_eq!(resource.fd_credential_hint, "env… 已保存");
         assert!(state.resource_access("主环境", 1, "s1").await.unwrap());
 
         let sensitive = state

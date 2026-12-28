@@ -202,7 +202,15 @@ pub(crate) async fn record_request(
             DECISION_ALLOW_SESSION,
         )
         .await?;
-        record_audit(&mut tx, &session_id, "自动放行", "Hub", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            &session_id,
+            "自动放行",
+            "Hub",
+            OUTCOME_OK,
+            &format!("工具={}", row.get::<String, _>(3)),
+        )
+        .await?;
         view
     } else {
         sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3")
@@ -211,7 +219,15 @@ pub(crate) async fn record_request(
             .bind(&session_id)
             .execute(&mut *tx)
             .await?;
-        record_audit(&mut tx, &session_id, "权限请求", node_name, OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            &session_id,
+            "权限请求",
+            node_name,
+            OUTCOME_OK,
+            &format!("工具={}", row.get::<String, _>(3)),
+        )
+        .await?;
         PermissionView {
             request_id: row.get(0),
             session_id: row.get(1),
@@ -242,7 +258,15 @@ pub(crate) async fn decide(
     let node_name: String = row.get(6);
     let status = decision_label(decision);
     let view = finish_request(&mut tx, &node_name, &row, status, decision, decision).await?;
-    record_audit(&mut tx, session_id, status, "页面", OUTCOME_OK).await?;
+    record_audit(
+        &mut tx,
+        session_id,
+        status,
+        "页面",
+        OUTCOME_OK,
+        &format!("工具={} 决定={}", row.get::<String, _>(3), decision),
+    )
+    .await?;
     tx.commit().await?;
     Ok(view)
 }
@@ -281,6 +305,11 @@ pub(crate) async fn set_bypass(
         },
         "页面",
         OUTCOME_OK,
+        if enabled {
+            "权限自动放行"
+        } else {
+            "恢复人工批准"
+        },
     )
     .await?;
     if enabled {

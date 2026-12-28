@@ -37,6 +37,10 @@ export default defineComponent({
       <div v-if="railOpen" class="rail-mask" data-test="rail-mask" @click="railOpen = false"></div>
       <RailNav />
       <section class="main">
+        <div v-if="guideActive" class="guide-banner" data-test="guide-banner">
+          <span>配置指南进行中 · 第 {{ guideStep + 1 }} / 5 步</span>
+          <button type="button" class="btn btn-sm" data-test="guide-return" @click="reopenGuide">返回配置指南</button>
+        </div>
         <header class="topbar" data-test="topbar">
           <nav class="topbar-nav" aria-label="对象">
             <button v-for="item in objectNav" :key="item.scene" type="button" class="topbar-item" :class="{ 'is-active': view === item.scene }" :data-scene="item.scene" :data-test="`rail-${item.scene}`" @click="show(item.scene)"><span class="ico">{{ item.ico }}</span>{{ item.label }}</button>

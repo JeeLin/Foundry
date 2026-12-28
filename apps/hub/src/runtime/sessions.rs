@@ -260,7 +260,15 @@ impl RuntimeState {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        record_audit(&mut tx, &id, "会话导入", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            &id,
+            "会话导入",
+            "页面",
+            OUTCOME_OK,
+            &format!("{title} · {environment} · {node}"),
+        )
+        .await?;
         tx.commit().await?;
         crate::events::fetch_session(&self.pool, &id).await
     }
@@ -601,6 +609,13 @@ impl RuntimeState {
             self.cipher.as_ref(),
         )
         .await?;
+        let audit_detail = format!(
+            "agent={} model={} 项目={} 节点={}",
+            input.agent.trim(),
+            model,
+            resolved.project_id,
+            resolved.node
+        );
         let choices = serde_json::to_string(&crate::objects::LastSessionChoices {
             agent: input.agent.trim().to_string(),
             provider: input.provider.trim().to_string(),
@@ -615,7 +630,7 @@ impl RuntimeState {
         .bind(choices)
         .execute(&mut *tx)
         .await?;
-        record_audit(&mut tx, &id, "会话创建", "页面", OUTCOME_OK).await?;
+        record_audit(&mut tx, &id, "会话创建", "页面", OUTCOME_OK, &audit_detail).await?;
         tx.commit().await?;
         let session = crate::events::fetch_session(&self.pool, &id).await?;
         Ok(CreatedSession { session, event })
@@ -1119,7 +1134,15 @@ impl RuntimeState {
             "",
         )
         .await?;
-        record_audit(&mut tx, session_id, "session.handoff", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            session_id,
+            "session.handoff",
+            "页面",
+            OUTCOME_OK,
+            &format!("项目 {} · 节点 {}", target.project_name, target.node),
+        )
+        .await?;
         tx.commit().await?;
         let session = crate::events::fetch_session(&self.pool, &new_id).await?;
         Ok(CreatedSession { session, event })
@@ -1869,6 +1892,7 @@ impl RuntimeState {
             "session.switch_model",
             "页面",
             OUTCOME_OK,
+            &format!("模型={} 提供商={} 节点={}", model, provider_name, node),
         )
         .await?;
         tx.commit().await?;
@@ -2015,6 +2039,7 @@ impl RuntimeState {
             "session.switch_agent",
             "页面",
             OUTCOME_OK,
+            &format!("agent={} 节点={}", agent, node),
         )
         .await?;
         tx.commit().await?;
@@ -2121,6 +2146,11 @@ impl RuntimeState {
             "session/resume",
             "页面",
             OUTCOME_OK,
+            &format!(
+                "节点={} 消息={}",
+                node,
+                truncate_chars(&request.fd_message, 60)
+            ),
         )
         .await?;
         tx.commit().await?;
@@ -2228,7 +2258,7 @@ impl RuntimeState {
 
     pub async fn audit(&self) -> Result<Vec<AuditRecord>, AppError> {
         let rows = sqlx::query_as::<_, AuditRow>(
-            "SELECT id, object, action, source, result, at FROM audit ORDER BY id DESC",
+            "SELECT id, object, action, source, result, detail, at FROM audit ORDER BY id DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2240,6 +2270,7 @@ impl RuntimeState {
                 action: row.action,
                 source: row.source,
                 result: row.result,
+                detail: row.detail,
                 at: row.at as u64,
             })
             .collect())

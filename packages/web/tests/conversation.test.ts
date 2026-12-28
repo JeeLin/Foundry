@@ -274,6 +274,9 @@ describe('permission hub integration failures', () => {
     await flushPromises()
     expect(wrapper.get('[data-test="events"]').text()).toContain('新回复')
     expect(scrollTop).toBe(0)
+    await clickTest(wrapper, '[data-test="jump-bottom"]')
+    expect(scrollTop).toBe(600)
+    expect(wrapper.find('[data-test="jump-bottom"]').exists()).toBe(false)
 
     scrollTop = 300
     el.dispatchEvent(new Event('scroll'))

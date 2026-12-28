@@ -252,27 +252,42 @@ impl AcpProcess {
         &mut self,
         cwd: &str,
         mcp_servers: &[McpServerSettings],
+        meta: Option<&serde_json::Value>,
     ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
-        let params = serde_json::json!({
-            "cwd": cwd,
-            "mcpServers": mcp_servers.iter().map(|server| serde_json::json!({
-                "name": server.name,
-                "command": server.command,
-                "args": server.args,
-            })).collect::<Vec<_>>(),
-        });
-        self.call(SESSION_NEW, Some(params))
+        let mut params = serde_json::Map::new();
+        params.insert("cwd".to_string(), serde_json::json!(cwd));
+        params.insert(
+            "mcpServers".to_string(),
+            serde_json::json!(mcp_servers
+                .iter()
+                .map(|server| serde_json::json!({
+                    "name": server.name,
+                    "command": server.command,
+                    "args": server.args,
+                }))
+                .collect::<Vec<_>>()),
+        );
+        if let Some(meta) = meta {
+            params.insert("_meta".to_string(), meta.clone());
+        }
+        self.call(SESSION_NEW, Some(serde_json::Value::Object(params)))
     }
 
     pub fn session_resume(
         &mut self,
         session_id: &str,
         cwd: &str,
+        meta: Option<&serde_json::Value>,
     ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
-        let params = serde_json::json!({ "sessionId": session_id, "cwd": cwd });
-        self.call(SESSION_RESUME, Some(params))
+        let mut params = serde_json::Map::new();
+        params.insert("sessionId".to_string(), serde_json::json!(session_id));
+        params.insert("cwd".to_string(), serde_json::json!(cwd));
+        if let Some(meta) = meta {
+            params.insert("_meta".to_string(), meta.clone());
+        }
+        self.call(SESSION_RESUME, Some(serde_json::Value::Object(params)))
     }
 
     pub fn session_set_model(
@@ -573,7 +588,7 @@ fn not_found(entry: &RegistryEntry, node: &str) -> EntryScan {
             &entry.name,
             PROBE_NOT_FOUND,
             node,
-            Some("binary not found".to_string()),
+            Some("未找到可执行文件（普通 CLI 需 ACP 包装器，或手动填 bin）".to_string()),
         ),
         sessions: Vec::new(),
         error: None,
@@ -944,7 +959,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             "{INIT_OK}\n    *'\"session/resume\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\" ;;"
         ));
         let mut process = AcpProcess::start(&path).unwrap();
-        let response = process.session_resume("s1", "/tmp").unwrap();
+        let response = process.session_resume("s1", "/tmp", None).unwrap();
         assert!(response.result.is_some());
         std::fs::remove_file(path).unwrap();
     }
@@ -1129,7 +1144,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
             command: "npx".to_string(),
             args: vec!["-y".to_string(), "mysql-mcp".to_string()],
         }];
-        let response = process.session_new("/tmp", &servers).unwrap();
+        let response = process.session_new("/tmp", &servers, None).unwrap();
         assert_eq!(response.result.unwrap()["sessionId"], "s1");
         let request = std::fs::read_to_string(&log).unwrap();
         assert!(request.contains("\"mcpServers\""));

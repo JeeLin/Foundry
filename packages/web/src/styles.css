@@ -153,7 +153,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 
 /* conversation */
 .conv-body { flex: 1; min-height: 0; display: flex }
-.conv-main { flex: 1; min-width: 0; display: flex; flex-direction: column }
+.conv-main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative }
 .conv-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--border-soft) }
 .conv-head .title { color: var(--text); font-size: 13.5px; font-weight: 600 }
 .conv-head .meta { color: var(--faint); font: 10.5px var(--mono) }
@@ -176,6 +176,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .step .st.done { color: var(--success) } .step .st.run { color: var(--accent-press) }
 .step .t { flex: 1 } .step .tm { font: 10px var(--mono); color: var(--faint) }
 .events { flex: 1; min-height: 0; overflow: auto; padding: 14px 16px }
+.jump-bottom { position: absolute; right: 24px; bottom: 120px; z-index: 5; box-shadow: var(--shadow) }
 .ev { display: flex; gap: 10px; margin-bottom: 11px; justify-content: flex-start; text-align: left }
 .ev .who { width: 44px; flex: 0 0 44px; color: var(--faint); font: 10px var(--mono); padding-top: 2px }
 .ev .body { white-space: pre-wrap; color: var(--body); font-size: 12px; min-width: 0; flex: 1 }
@@ -227,6 +228,8 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .guide-actions { margin-top: 12px }
 .guide-pager { display: flex; align-items: center; gap: 8px; margin-top: 12px }
 .guide-pager .sp { flex: 1 }
+.guide-banner { display: flex; align-items: center; gap: 10px; padding: 6px 16px; background: var(--accent-soft); border-bottom: 1px solid var(--accent); color: var(--text); font-size: 11.5px }
+.guide-banner .btn { margin-left: auto }
 .field-with-toggle { display: flex; align-items: center; gap: 6px }
 .field-with-toggle input { flex: 1; min-width: 0 }
 .eye { display: grid; place-items: center; width: 28px; height: 28px; color: var(--muted) }

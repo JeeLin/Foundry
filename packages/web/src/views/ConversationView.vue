@@ -250,7 +250,9 @@ function onStreamScroll(paneId: number): void {
 
 function scrollPane(paneId: number): void {
   const el = streamEls.value[paneId]
-  if (el) el.scrollTop = el.scrollHeight
+  if (!el) return
+  el.scrollTop = el.scrollHeight
+  streamAtBottom.value[paneId] = true
 }
 
 watch(() => panes.value.map((pane) => {
@@ -349,6 +351,7 @@ watch(() => panes.value.map((pane) => {
                 </div>
                 <p v-if="eventsFor(tabSessionId(pane)).length === 0" class="hint" data-test="events-empty">还没有事件；Agent 的回复与工具调用会出现在这里。</p>
               </div>
+              <button v-if="streamAtBottom[pane.id] === false" type="button" class="btn btn-sm jump-bottom" data-test="jump-bottom" title="滚动到最新消息" @click.stop="scrollPane(pane.id)">↓ 回到最底部</button>
               <div v-if="permVisibleFor(tabSessionId(pane))" class="perm" :class="{ bypassed: sessionForPane(pane)?.bypass || permNoteFor(tabSessionId(pane)) !== '' }" data-test="perm-card">
                 <div class="ph"><span class="dot dot-warn"></span><b>权限请求</b><span class="sp"></span><span class="hint">来自 {{ sessionForPane(pane)?.agent }} · {{ sessionForPane(pane)?.node }}</span></div>
                 <div class="pm">{{ permRequestFor(tabSessionId(pane))?.title || sessionForPane(pane)?.message }}</div>

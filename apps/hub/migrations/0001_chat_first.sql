@@ -28,7 +28,8 @@ CREATE TABLE resources (
     fd_session_grants TEXT NOT NULL DEFAULT '',
     fd_kind TEXT NOT NULL DEFAULT '',
     fd_username TEXT NOT NULL DEFAULT '',
-    fd_credential_ref TEXT NOT NULL DEFAULT '',
+    fd_credential_enc TEXT NOT NULL DEFAULT '',
+    fd_credential_hint TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (environment, id)
 );
 
@@ -205,6 +206,7 @@ CREATE TABLE audit (
     action TEXT NOT NULL,
     source TEXT NOT NULL,
     result TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
     at INTEGER NOT NULL
 );
 

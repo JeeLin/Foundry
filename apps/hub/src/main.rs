@@ -387,9 +387,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind = parse_bind(&bind_value)?;
     let pool = db::open(&AppState::default_path()).await?;
     let state = Arc::new(AppState::from_pool(pool.clone()));
-    let environments = environments::EnvironmentState::from_pool(pool.clone());
     let objects =
         objects::ObjectStore::from_pool_in_dir(pool.clone(), &AppState::default_data_dir())?;
+    let environments =
+        environments::EnvironmentState::from_pool(pool.clone()).with_cipher(objects.cipher());
     let runtime = RuntimeState::from_pool(pool.clone());
     if runtime.registry().await?.is_empty() {
         // A fresh Hub has no cached metadata yet: pull it once in the
@@ -433,14 +434,17 @@ mod tests {
 
     async fn test_app() -> Router {
         let pool = db::open_in_memory().await.unwrap();
+        let objects = objects::ObjectStore::with_cipher(
+            pool.clone(),
+            crypto::CredentialCipher::new(&[4u8; 32]).unwrap(),
+        );
+        let environments =
+            environments::EnvironmentState::from_pool(pool.clone()).with_cipher(objects.cipher());
         build_app(
             test_state().await,
-            RuntimeState::from_pool(pool.clone()),
-            environments::EnvironmentState::from_pool(pool.clone()),
-            objects::ObjectStore::with_cipher(
-                pool,
-                crypto::CredentialCipher::new(&[4u8; 32]).unwrap(),
-            ),
+            RuntimeState::from_pool(pool),
+            environments,
+            objects,
         )
     }
 
@@ -895,7 +899,7 @@ mod tests {
         let app = build_app(
             state,
             RuntimeState::from_pool(pool.clone()).with_cipher(objects.cipher()),
-            environments::EnvironmentState::from_pool(pool),
+            environments::EnvironmentState::from_pool(pool).with_cipher(objects.cipher()),
             objects,
         );
         (app, cookie)

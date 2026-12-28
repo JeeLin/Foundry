@@ -43,37 +43,14 @@ pub(crate) async fn agent_bin(
     Ok((bin, entry.fd_args.clone(), entry.id.clone()))
 }
 
-/// Builds the environment for the agent process started for one session:
-/// the provider credential and model travel only in memory, and skills are
-/// written out as files each session start instead of being pre-synced.
+/// Builds the environment for the agent process started for one session.
+/// Provider context travels through ACP `_meta`, not process environment
+/// variables; only skills are materialized as files for this turn.
 pub(crate) fn session_env(
     request: &SessionCommand,
     base: &Path,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     let mut env = Vec::new();
-    if !request.fd_model.is_empty() {
-        env.push(("FD_MODEL".to_string(), request.fd_model.clone()));
-    }
-    if let Some(provider) = &request.fd_provider {
-        env.push(("FD_PROVIDER_NAME".to_string(), provider.name.clone()));
-        env.push((
-            "FD_PROVIDER_ENDPOINT".to_string(),
-            provider.endpoint.clone(),
-        ));
-        env.push(("FD_PROVIDER_MODEL".to_string(), {
-            if request.fd_model.is_empty() {
-                provider.default_model.clone()
-            } else {
-                request.fd_model.clone()
-            }
-        }));
-        if !provider.credential.is_empty() {
-            env.push((
-                "FD_PROVIDER_CREDENTIAL".to_string(),
-                provider.credential.clone(),
-            ));
-        }
-    }
     if !request.fd_skills.is_empty() {
         let dir = base.join("skills");
         std::fs::create_dir_all(&dir)?;
@@ -86,6 +63,59 @@ pub(crate) fn session_env(
         ));
     }
     Ok(env)
+}
+
+/// The effective model for a session: an explicit choice wins, otherwise the
+/// provider's default model is used.
+fn effective_model(request: &SessionCommand) -> String {
+    if !request.fd_model.is_empty() {
+        return request.fd_model.clone();
+    }
+    request
+        .fd_provider
+        .as_ref()
+        .map(|provider| provider.default_model.clone())
+        .unwrap_or_default()
+}
+
+/// ACP extension metadata carried on `session/new` and `session/resume`.
+/// Provider settings stay out of the agent's process environment, and the
+/// credential never reaches logs or the persisted command payload.
+pub(crate) fn session_meta(request: &SessionCommand) -> Option<serde_json::Value> {
+    let mut foundry = serde_json::Map::new();
+    if let Some(provider) = &request.fd_provider {
+        let mut meta = serde_json::Map::new();
+        for (key, value) in [
+            ("name", provider.name.as_str()),
+            ("endpoint", provider.endpoint.as_str()),
+            ("defaultModel", provider.default_model.as_str()),
+        ] {
+            if !value.is_empty() {
+                meta.insert(
+                    key.to_string(),
+                    serde_json::Value::String(value.to_string()),
+                );
+            }
+        }
+        if !provider.credential.is_empty() {
+            meta.insert(
+                "credential".to_string(),
+                serde_json::Value::String(provider.credential.clone()),
+            );
+        }
+        if !meta.is_empty() {
+            foundry.insert("provider".to_string(), serde_json::Value::Object(meta));
+        }
+    }
+    let model = effective_model(request);
+    if !model.is_empty() {
+        foundry.insert("model".to_string(), serde_json::Value::String(model));
+    }
+    if foundry.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!({ "foundry": foundry }))
+    }
 }
 
 /// Keeps a skill name safe as a single file name so a name delivered by the
@@ -473,6 +503,8 @@ pub(crate) async fn execute_session_command(
     let ctx = prompt_context(client, config, key, decisions);
     let setup_cwd = cwd_path.to_string_lossy().to_string();
     let hint = agent_session_hint.clone();
+    let meta = session_meta(&request);
+    let model = effective_model(&request);
     let result = run_prompt_blocking(
         process,
         message,
@@ -483,14 +515,14 @@ pub(crate) async fn execute_session_command(
                 session_reply(
                     SESSION_RESUME,
                     process
-                        .session_resume(&hint, &setup_cwd)
+                        .session_resume(&hint, &setup_cwd, meta.as_ref())
                         .map_err(|error| error.to_string())?,
                 )
             } else {
                 session_reply(
                     SESSION_NEW,
                     process
-                        .session_new(&setup_cwd, &mcp_servers)
+                        .session_new(&setup_cwd, &mcp_servers, meta.as_ref())
                         .map_err(|error| error.to_string())?,
                 )
             }
@@ -507,6 +539,16 @@ pub(crate) async fn execute_session_command(
                     .to_string()
             };
             let (models, model_option_id) = session_model_meta(&response);
+            if !model.is_empty() {
+                if let Err(error) = apply_model_switch(
+                    process,
+                    &agent_session,
+                    &model,
+                    model_option_id.as_deref(),
+                ) {
+                    tracing::debug!(%error, %model, "agent did not accept the selected model; continuing");
+                }
+            }
             Ok(SessionSetup {
                 agent_session,
                 cwd: setup_cwd,
@@ -634,22 +676,21 @@ fn session_model_meta(response: &acp_client::RpcResponse) -> (Vec<String>, Optio
     (models, model_option_id)
 }
 
-fn hot_switch_model(live: &mut LiveSession, model: &str) -> Result<(), String> {
-    if !live.models.is_empty() && !live.models.iter().any(|item| item == model) {
-        return Err(format!("model {model} is not offered by the agent"));
-    }
-    let first_error = match live.process.session_set_model(&live.summary.id, model) {
+pub(crate) fn apply_model_switch(
+    process: &mut acp_client::AcpProcess,
+    session_id: &str,
+    model: &str,
+    model_option_id: Option<&str>,
+) -> Result<(), String> {
+    let first_error = match process.session_set_model(session_id, model) {
         Ok(response) => match response.error {
             None => return Ok(()),
             Some(error) => error.message,
         },
         Err(error) => error.to_string(),
     };
-    if let Some(config_id) = live.model_option_id.clone() {
-        match live
-            .process
-            .session_set_config_option(&live.summary.id, &config_id, model)
-        {
+    if let Some(config_id) = model_option_id {
+        match process.session_set_config_option(session_id, config_id, model) {
             Ok(response) => match response.error {
                 None => return Ok(()),
                 Some(error) => {
@@ -668,6 +709,18 @@ fn hot_switch_model(live: &mut LiveSession, model: &str) -> Result<(), String> {
     } else {
         first_error
     })
+}
+
+fn hot_switch_model(live: &mut LiveSession, model: &str) -> Result<(), String> {
+    if !live.models.is_empty() && !live.models.iter().any(|item| item == model) {
+        return Err(format!("model {model} is not offered by the agent"));
+    }
+    apply_model_switch(
+        &mut live.process,
+        &live.summary.id,
+        model,
+        live.model_option_id.as_deref(),
+    )
 }
 
 async fn run_prompt_blocking<Setup>(

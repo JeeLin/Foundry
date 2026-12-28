@@ -32,7 +32,7 @@ async function submit() {
 
 <template>
   <div class="view-inner" data-test="view-providers">
-    <div class="page-head"><h1>模型提供商</h1><span class="sub">全局目录；凭据保存在 Hub（加密），会话开始时随提供商下发给 node</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="provider-new" @click="edit()">＋ 添加提供商</button></div>
+    <div class="page-head"><h1>模型提供商</h1><span class="sub">全局目录；凭据保存在 Hub（加密），会话开始时经 ACP 交给 agent</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="provider-new" @click="edit()">＋ 添加提供商</button></div>
     <div class="pad">
       <div class="panel">
         <table class="tbl">
@@ -42,7 +42,7 @@ async function submit() {
           </tbody>
         </table>
       </div>
-      <p class="hint">凭据不下发到不相关的节点；下发给 agent 后不写日志、不在通知 / 审计里回显。</p>
+      <p class="hint">Foundry 不直接调用模型 API：端点、模型与凭据随会话经 ACP 交给所选 agent，API 格式（OpenAI 兼容 / Anthropic 等）由 agent 的支持范围决定。凭据不下发到不相关的节点，也不写日志、通知或审计。</p>
       <AppDialog :open="formOpen" :title="editing ? `编辑提供商 ${editing}` : '添加提供商'" test="provider-form" @close="closeForm">
         <div class="field"><label>名称</label><input v-model="form.name" data-test="provider-name-input" /></div>
         <div class="field"><label>端点</label><input v-model="form.endpoint" data-test="provider-endpoint-input" placeholder="https://api.example.com/v1" /></div>

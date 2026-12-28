@@ -42,7 +42,7 @@ curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 sh
 
 Windows（amd64）从 Hub 下载 `http://<hub>:8080/api/node-binary?platform=windows&arch=amd64`（或 Release 的 `fdnode-windows-amd64.exe`），保存为 `fdnode.exe` 后启动。
 
-安装后按环境变量启动：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`，以及 `FDHUB_URL`、`FDJOIN_TOKEN`（必填）。`scripts/install.sh` 只安装并校验 `fdnode`，不注册系统服务；Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` 提供安装脚本。
+安装后按环境变量启动：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`（未设置时默认 `${FDNODE_DATA_DIR}/work`），以及 `FDHUB_URL`、`FDJOIN_TOKEN`（必填）。`scripts/install.sh` 只安装并校验 `fdnode`，不注册系统服务；Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` 提供安装脚本。
 
 ## CI 触发
 

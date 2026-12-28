@@ -317,7 +317,21 @@ impl ProjectStore {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        record_audit(&mut tx, name, "project.create", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            name,
+            "project.create",
+            "页面",
+            OUTCOME_OK,
+            &format!(
+                "环境={} 仓库={} 分支={} 合入={}",
+                environments.join(","),
+                repo,
+                base_branch,
+                strategy
+            ),
+        )
+        .await?;
         tx.commit().await?;
         self.get(&id).await
     }
@@ -372,7 +386,21 @@ impl ProjectStore {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        record_audit(&mut tx, &current.name, "project.update", "页面", OUTCOME_OK).await?;
+        record_audit(
+            &mut tx,
+            &current.name,
+            "project.update",
+            "页面",
+            OUTCOME_OK,
+            &format!(
+                "环境={} 仓库={} 分支={} 合入={}",
+                environments.join(","),
+                repo,
+                base_branch,
+                strategy
+            ),
+        )
+        .await?;
         tx.commit().await?;
         self.get(id).await
     }
@@ -402,6 +430,7 @@ impl ProjectStore {
             "project.archive",
             "页面",
             OUTCOME_OK,
+            &format!("运行中会话={}", current.running_count),
         )
         .await?;
         tx.commit().await?;
@@ -423,6 +452,7 @@ impl ProjectStore {
             "project.restore",
             "页面",
             OUTCOME_OK,
+            &format!("仓库={} 分支={}", current.git_repo, current.base_branch),
         )
         .await?;
         tx.commit().await?;

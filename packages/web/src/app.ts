@@ -109,6 +109,8 @@ const TOAST_MS = 4000
 export function useAppState() {
   const scene = ref<SceneName>('auth')
   const view = ref<ViewName>('chat')
+  const guideActive = ref(false)
+  const guideStep = ref(0)
   const objectNav: { scene: ViewName; label: string; ico: string }[] = [
     { scene: 'environments', label: '环境', ico: 'E' },
     { scene: 'nodes', label: '节点', ico: 'N' },
@@ -362,6 +364,8 @@ export function useAppState() {
       return
     }
     if (!await callAuth('/api/auth/setup', password.value, confirm.value)) return
+    guideStep.value = 0
+    guideActive.value = true
     scene.value = 'guide'
     clearCredentials()
     await loadRuntime()
@@ -1257,8 +1261,8 @@ export function useAppState() {
     }
   }
 
-  async function addResourceAction(envName: string, form: { name: string; address: string; fd_kind: string; mcp: boolean; mode: string }): Promise<boolean> {
-    const created = await callApi(() => addResource(envName, { ...form, fd_sensitive: false, fd_username: '', fd_credential_ref: '' }))
+  async function addResourceAction(envName: string, form: { name: string; address: string; fd_kind: string; mcp: boolean; mode: string; fd_username: string; fd_credential_ref: string }): Promise<boolean> {
+    const created = await callApi(() => addResource(envName, { ...form, fd_sensitive: false }))
     if (created === API_FAILED) return false
     await loadRuntime()
     toast(`已登记资源 ${created.name}`)
@@ -1307,12 +1311,26 @@ export function useAppState() {
   }
 
   function guideOpen(index: number): void {
+    guideStep.value = index
     scene.value = 'app'
     const pages: ViewName[] = ['environments', 'nodes', 'providers', 'skills', 'resources']
     show(pages[index] ?? 'chat')
   }
 
+  function guideNextStep(): void {
+    if (guideStep.value < 4) guideStep.value += 1
+  }
+
+  function guidePrevStep(): void {
+    if (guideStep.value > 0) guideStep.value -= 1
+  }
+
+  function reopenGuide(): void {
+    scene.value = 'guide'
+  }
+
   function guideDone(): void {
+    guideActive.value = false
     scene.value = 'app'
     show('chat')
   }
@@ -1500,7 +1518,12 @@ export function useAppState() {
     savePreferenceAction,
     deletePreferenceAction,
     toggleTheme,
+    guideActive,
+    guideStep,
     guideOpen,
+    guideNextStep,
+    guidePrevStep,
+    reopenGuide,
     guideDone,
     formatTimestamp,
     formatClock,
