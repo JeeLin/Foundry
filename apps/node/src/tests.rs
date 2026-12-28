@@ -574,6 +574,14 @@ impl StubReply {
             truncated: true,
         }
     }
+
+    fn truncated_ok() -> Self {
+        Self {
+            status: 200,
+            body: "partial".to_string(),
+            truncated: true,
+        }
+    }
 }
 
 type StubHandler = dyn Fn(&str, &[u8]) -> StubReply + Send + Sync;
@@ -1176,6 +1184,14 @@ fn upgrade_version_mapping_covers_supported_and_unknown_targets() {
     assert_eq!(upgrade::map_arch("x86_64"), Some("amd64"));
     assert_eq!(upgrade::map_arch("aarch64"), Some("arm64"));
     assert_eq!(upgrade::map_arch("riscv64"), None);
+    assert!(upgrade::target_for("plan9", "x86_64")
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported node OS"));
+    assert!(upgrade::target_for("linux", "mips")
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported node architecture"));
     let (platform, arch) = upgrade::target().unwrap();
     assert!(!platform.is_empty() && !arch.is_empty());
     assert_eq!(
@@ -1210,11 +1226,19 @@ fn upgrade_cleanup_removes_old_backups_and_ignores_missing_files() {
     std::fs::write(&binary, b"current").unwrap();
     std::fs::write(binary.with_extension("bak"), b"old").unwrap();
     std::fs::write(binary.with_extension("old"), b"older").unwrap();
+    std::fs::write(binary.with_extension("old.exe"), b"windows-old").unwrap();
     upgrade::cleanup_leftovers(&binary);
     assert!(!binary.with_extension("bak").exists());
     assert!(!binary.with_extension("old").exists());
+    assert!(!binary.with_extension("old.exe").exists());
     assert!(binary.exists());
     upgrade::cleanup_leftovers(&binary);
+    let locked = dir.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::create_dir(locked.with_extension("bak")).unwrap();
+    upgrade::cleanup_leftovers(&locked);
+    assert!(locked.with_extension("bak").exists());
+    std::fs::remove_dir(locked.with_extension("bak")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1240,6 +1264,14 @@ fn upgrade_replace_binary_writes_and_keeps_executable_permissions() {
         assert_eq!(mode & 0o777, 0o755);
     }
     assert!(upgrade::replace_binary(Path::new("/"), b"x").is_err());
+    let blocked = dir.join("blocked");
+    std::fs::write(&blocked, b"existing").unwrap();
+    std::fs::create_dir(blocked.with_extension("bak")).unwrap();
+    assert!(upgrade::replace_binary(&blocked, b"new").is_err());
+    let fresh = dir.join("fresh");
+    upgrade::replace_binary(&fresh, b"new").unwrap();
+    assert_eq!(std::fs::read(&fresh).unwrap(), b"new");
+    assert!(!fresh.with_extension("bak").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1284,6 +1316,44 @@ async fn upgrade_download_reports_hub_errors_and_succeeds() {
             .await
             .is_err()
     );
+
+    // The checksum request itself cannot connect.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    assert!(upgrade::download_verified(&client, &dead, "linux", "amd64")
+        .await
+        .is_err());
+
+    // A truncated binary body fails while reading the body.
+    let (truncated, _calls) = stub_hub(|path, _body| {
+        if path.starts_with("/api/node-binary.sha256") {
+            StubReply::ok("whatever")
+        } else {
+            StubReply::truncated_ok()
+        }
+    })
+    .await;
+    assert!(
+        upgrade::download_verified(&client, &truncated, "linux", "amd64")
+            .await
+            .is_err()
+    );
+
+    // A checksum mismatch is rejected.
+    let (mismatch, _calls) = stub_hub(|path, _body| {
+        if path.starts_with("/api/node-binary.sha256") {
+            StubReply::ok("0000")
+        } else {
+            StubReply::ok("body")
+        }
+    })
+    .await;
+    assert!(
+        upgrade::download_verified(&client, &mismatch, "linux", "amd64")
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -1316,6 +1386,82 @@ async fn run_upgrades_the_node_binary_and_requests_restart() {
     assert!(error.downcast_ref::<RestartRequired>().is_some());
     assert_eq!(std::fs::read(&binary).unwrap(), fresh);
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_self_upgrade_keeps_the_node_running() {
+    let base = temp_dir("self-upgrade-fails");
+    let binary = base.join("fdnode");
+    std::fs::write(&binary, b"old-binary").unwrap();
+    let (hub, calls) = stub_hub(|path, _body| match path {
+        NODE_JOIN_PATH => StubReply::ok("{}"),
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok("[]"),
+        NODE_AGENTS_PATH | NODE_SESSIONS_PATH => StubReply::ok("{}"),
+        NODE_HEARTBEAT_PATH => {
+            StubReply::ok("{\"ok\":true,\"scan_epoch\":0,\"hub_version\":\"9.9.9\"}")
+        }
+        path if path.starts_with("/api/node-binary") => StubReply::error(500, "binary down"),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, base.clone());
+    let watched = calls.clone();
+    let shutdown = async move {
+        until(|| {
+            watched
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.starts_with("GET /api/node-binary"))
+                .count()
+                >= 2
+        })
+        .await
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(10), run(config, shutdown))
+        .await
+        .unwrap();
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
+    assert_eq!(std::fs::read(&binary).unwrap(), b"old-binary");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[tokio::test]
+async fn heartbeat_loop_stops_when_the_upgrade_event_receiver_is_gone() {
+    let (hub, _calls) = stub_hub(|path, _body| match path {
+        NODE_HEARTBEAT_PATH => {
+            StubReply::ok("{\"ok\":true,\"scan_epoch\":0,\"hub_version\":\"9.9.9\"}")
+        }
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let (scan, scan_receiver) = tokio::sync::mpsc::channel(1);
+    drop(scan_receiver);
+    let task = tokio::spawn(run_heartbeat_loop(
+        reqwest::Client::new(),
+        hub,
+        HeartbeatRequest {
+            node_name: "n".to_string(),
+            last_scan_epoch: 0,
+            tags: Vec::new(),
+        },
+        KeyPair::from_bytes([1u8; 32]),
+        scan,
+        scan_done(),
+        Duration::from_millis(10),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn restart_required_error_is_readable() {
+    let error = RestartRequired(PathBuf::from("/usr/local/bin/fdnode"));
+    assert!(error.to_string().contains("restart required"));
+    assert!(error.to_string().contains("/usr/local/bin/fdnode"));
 }
 
 /// A registry scan that fails after the node is up must not end the node: the

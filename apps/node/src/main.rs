@@ -413,7 +413,10 @@ pub struct ScanOutcome {
 /// a slow scan cannot hold up shutdown, and the heartbeat reads the latest
 /// result on each tick.
 #[derive(Clone, Default)]
-pub struct ScanAck(Arc<Mutex<Option<ScanOutcome>>>);
+pub struct ScanAck {
+    scan: Arc<Mutex<Option<ScanOutcome>>>,
+    upgrade_failed: Arc<Mutex<bool>>,
+}
 
 /// Locks the shared slot, recovering a poisoned lock. Only plain assignments
 /// happen while the lock is held, so a poisoned lock still holds a complete
@@ -428,11 +431,25 @@ impl ScanAck {
     /// Stores a new result, replacing any result the heartbeat has not read
     /// yet: only the latest scan matters.
     pub fn record(&self, outcome: ScanOutcome) {
-        *lock(&self.0) = Some(outcome);
+        *lock(&self.scan) = Some(outcome);
     }
 
     fn take(&self) -> Option<ScanOutcome> {
-        lock(&self.0).take()
+        lock(&self.scan).take()
+    }
+
+    /// Lets the next heartbeat retry an upgrade that could not be downloaded
+    /// or installed, so a transient Hub outage does not strand the node on
+    /// the old binary until it restarts.
+    pub fn record_upgrade_failed(&self) {
+        *lock(&self.upgrade_failed) = true;
+    }
+
+    fn take_upgrade_failed(&self) -> bool {
+        let mut failed = lock(&self.upgrade_failed);
+        let value = *failed;
+        *failed = false;
+        value
     }
 }
 
@@ -544,6 +561,9 @@ pub async fn run_heartbeat_loop(
                 request.last_scan_epoch = request.last_scan_epoch.max(outcome.epoch);
             }
             pending_scan = None;
+        }
+        if scan_done.take_upgrade_failed() {
+            upgrade_requested = false;
         }
         let url = format!("{hub}{NODE_HEARTBEAT_PATH}");
         // The error is flattened to a string right away: a boxed error is not
@@ -846,17 +866,18 @@ pub async fn run(
                 }
                 HeartbeatEvent::Upgrade(version) => {
                     tracing::info!(%version, "upgrading fdnode from the Hub");
-                    // Live agents belong to the old binary; drop them before
-                    // replacing it. New sessions start on the upgraded node.
-                    sessions.clear();
                     match upgrade::self_upgrade(&client, &config.hub, &config.bin_path).await {
                         Ok(()) => {
                             tracing::info!(%version, "fdnode upgraded; restarting");
+                            // Live agents belong to the old binary; drop them
+                            // now that the replacement succeeded.
+                            sessions.clear();
                             heartbeat.abort();
                             return Err(Box::new(RestartRequired(config.bin_path.clone())));
                         }
                         Err(error) => {
                             tracing::warn!(%error, "node self-upgrade failed; continuing on the current version");
+                            scan_done.record_upgrade_failed();
                         }
                     }
                 }

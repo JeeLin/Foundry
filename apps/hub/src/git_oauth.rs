@@ -132,18 +132,11 @@ fn lock_pending(
 
 impl GitOAuthState {
     pub fn new(platforms: GitPlatformStore, config: OAuthConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "OAuth HTTP client build failed; using defaults");
-                reqwest::Client::new()
-            });
         Self {
             platforms,
             config: Arc::new(config),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            client,
+            client: reqwest::Client::new(),
         }
     }
 
@@ -178,6 +171,7 @@ impl GitOAuthState {
         let response = self
             .client
             .post(&token_url)
+            .timeout(Duration::from_secs(20))
             .header("Accept", "application/json")
             .json(&body)
             .send()
@@ -303,13 +297,11 @@ pub async fn callback(
             return Ok(state.redirect_error(&pending.return_origin));
         }
     };
-    let mut redirect = reqwest::Url::parse(&format!("{}/", pending.return_origin))
-        .map_err(|error| bad(format!("无法构造返回地址：{error}")))?;
-    redirect
-        .query_pairs_mut()
-        .append_pair("git_oauth", "ok")
-        .append_pair("git_platform", &created.id);
-    Ok(Redirect::to(redirect.as_str()).into_response())
+    Ok(Redirect::to(&format!(
+        "{}/?git_oauth=ok&git_platform={}",
+        pending.return_origin, created.id
+    ))
+    .into_response())
 }
 
 #[cfg(test)]
@@ -377,10 +369,44 @@ mod tests {
     }
 
     #[test]
+    fn oauth_lock_recovers_from_poisoning() {
+        let pending = Mutex::new(HashMap::new());
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = pending.lock().unwrap();
+            panic!("poison the lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(lock_pending(&pending).is_empty());
+    }
+
+    #[test]
     fn oauth_config_reads_the_environment() {
+        // This module is the only reader of these four variables, so mutating
+        // them here cannot race another test in this binary.
+        let keys = [
+            "FDGITHUB_CLIENT_ID",
+            "FDGITHUB_CLIENT_SECRET",
+            "FDGITLAB_CLIENT_ID",
+            "FDGITLAB_CLIENT_SECRET",
+        ];
+        let saved: Vec<(String, String)> = keys
+            .iter()
+            .map(|key| ((*key).to_string(), std::env::var(key).unwrap_or_default()))
+            .collect();
+        for (key, value) in
+            keys.iter()
+                .zip(["gh-id-env", "gh-secret-env", "gl-id-env", "gl-secret-env"])
+        {
+            std::env::set_var(key, value);
+        }
         let cfg = OAuthConfig::from_env();
-        assert!(cfg.github_client_id.len() < 1024);
-        assert!(cfg.gitlab_client_secret.len() < 1024);
+        for (key, value) in saved {
+            std::env::set_var(&key, value);
+        }
+        assert_eq!(cfg.github_client_id, "gh-id-env");
+        assert_eq!(cfg.github_client_secret, "gh-secret-env");
+        assert_eq!(cfg.gitlab_client_id, "gl-id-env");
+        assert_eq!(cfg.gitlab_client_secret, "gl-secret-env");
     }
 
     #[tokio::test]
@@ -417,6 +443,10 @@ mod tests {
         assert!(start(State(state.clone()), Json(bad_kind)).await.is_err());
         let bad_base = start_request("github", "ftp://example.com");
         assert!(start(State(state.clone()), Json(bad_base)).await.is_err());
+        let malformed_base = start_request("github", "http://[");
+        assert!(start(State(state.clone()), Json(malformed_base))
+            .await
+            .is_err());
         let mut bad_protocol = start_request("github", "");
         bad_protocol.clone_protocol = "file".to_string();
         assert!(start(State(state.clone()), Json(bad_protocol))
@@ -555,6 +585,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), 303);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "http://hub.local:8080/?git_oauth=error"
+        );
 
         // expired state
         let started = start(
@@ -564,12 +598,10 @@ mod tests {
         .await
         .unwrap();
         let flow = flow_state(&started.authorize_url);
-        {
-            let mut pending = lock_pending(&state.pending);
-            if let Some(item) = pending.get_mut(&flow) {
-                item.expires_at = 0;
-            }
-        }
+        lock_pending(&state.pending)
+            .get_mut(&flow)
+            .unwrap()
+            .expires_at = 0;
         assert!(callback(
             State(state.clone()),
             Query(OAuthCallbackQuery {
@@ -600,6 +632,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), 303);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "http://hub.local:8080/?git_oauth=error"
+        );
 
         // token endpoint returns an error object
         let (upstream, _rx) = serve_once("200 OK", r#"{"error":"bad_verification_code"}"#);
@@ -620,6 +656,60 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), 303);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "http://hub.local:8080/?git_oauth=error"
+        );
+
+        // token endpoint returns invalid JSON
+        let (upstream, _rx) = serve_once("200 OK", "not-json");
+        let started = start(
+            State(state.clone()),
+            Json(start_request("github", &upstream)),
+        )
+        .await
+        .unwrap();
+        let response = callback(
+            State(state.clone()),
+            Query(OAuthCallbackQuery {
+                code: Some("code".to_string()),
+                state: Some(flow_state(&started.authorize_url)),
+                error: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 303);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "http://hub.local:8080/?git_oauth=error"
+        );
+
+        // token endpoint is unreachable
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unreachable = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let started = start(
+            State(state.clone()),
+            Json(start_request("github", &unreachable)),
+        )
+        .await
+        .unwrap();
+        let response = callback(
+            State(state.clone()),
+            Query(OAuthCallbackQuery {
+                code: Some("code".to_string()),
+                state: Some(flow_state(&started.authorize_url)),
+                error: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 303);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "http://hub.local:8080/?git_oauth=error"
+        );
 
         // token endpoint returns no access_token
         let (upstream, _rx) = serve_once("200 OK", "{}");
@@ -640,6 +730,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), 303);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "http://hub.local:8080/?git_oauth=error"
+        );
 
         // duplicate platform name during creation
         let (upstream, _rx) = serve_once("200 OK", r#"{"access_token":"oauth-token"}"#);
@@ -674,5 +768,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), 303);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "http://hub.local:8080/?git_oauth=error"
+        );
     }
 }

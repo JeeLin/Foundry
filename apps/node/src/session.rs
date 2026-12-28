@@ -233,27 +233,24 @@ fn prompt_session(
     message: &str,
     hub_session_id: &str,
     ctx: &PromptContext,
-) -> (Result<(), String>, Vec<SessionEventInput>, bool) {
-    let mut events = Vec::new();
+) -> (Result<(), String>, bool) {
     let mut pending_agent = String::new();
     let mut report_failed = false;
-    let flush_agent =
-        |pending: &mut String, buffered: &mut Vec<SessionEventInput>, failed: &mut bool| {
-            if pending.is_empty() {
-                return;
-            }
-            let item = SessionEventInput {
-                kind: "agent".to_string(),
-                body: std::mem::take(pending),
-                tool_name: String::new(),
-                tool_detail: String::new(),
-                fd_chat_session_id: hub_session_id.to_string(),
-            };
-            if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
-                *failed = true;
-            }
-            buffered.push(item);
+    let flush_agent = |pending: &mut String, failed: &mut bool| {
+        if pending.is_empty() {
+            return;
+        }
+        let item = SessionEventInput {
+            kind: "agent".to_string(),
+            body: std::mem::take(pending),
+            tool_name: String::new(),
+            tool_detail: String::new(),
+            fd_chat_session_id: hub_session_id.to_string(),
         };
+        if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
+            *failed = true;
+        }
+    };
     let outcome = process.session_prompt_with_plan(
         session_id,
         message,
@@ -262,7 +259,7 @@ fn prompt_session(
                 pending_agent.push_str(&event.body);
                 return;
             }
-            flush_agent(&mut pending_agent, &mut events, &mut report_failed);
+            flush_agent(&mut pending_agent, &mut report_failed);
             let item = SessionEventInput {
                 kind: event.kind,
                 body: event.body,
@@ -273,7 +270,6 @@ fn prompt_session(
             if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
                 report_failed = true;
             }
-            events.push(item);
         },
         &mut |rpc_id, params| match ask_permission(ctx, session_id, hub_session_id, rpc_id, params)
         {
@@ -293,7 +289,7 @@ fn prompt_session(
             }
         },
     );
-    flush_agent(&mut pending_agent, &mut events, &mut report_failed);
+    flush_agent(&mut pending_agent, &mut report_failed);
     let result = match outcome {
         Ok(response) => match response.error {
             Some(error) => {
@@ -307,14 +303,13 @@ fn prompt_session(
                 if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
                     report_failed = true;
                 }
-                events.push(item);
                 Err(format!("session/prompt failed: {}", error.message))
             }
             None => Ok(()),
         },
         Err(error) => Err(format!("session/prompt failed: {error}")),
     };
-    (result, events, report_failed)
+    (result, report_failed)
 }
 
 /// Reports the agent's full plan snapshot to the Hub while the prompt turn is
@@ -737,7 +732,7 @@ where
         let setup = setup(&mut process)?;
         let mut events_failed = false;
         if !message.is_empty() {
-            let (outcome, _events, failed) = prompt_session(
+            let (outcome, failed) = prompt_session(
                 &mut process,
                 &setup.agent_session,
                 &message,

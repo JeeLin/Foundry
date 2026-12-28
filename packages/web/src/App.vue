@@ -49,6 +49,7 @@ export default defineComponent({
           <button type="button" class="topbar-item topbar-inbox-mobile" data-test="topbar-inbox" @click="show('inbox')">收件箱<span v-if="inboxCount" class="badge">{{ inboxCount }}</span></button>
           <button type="button" class="rail-search topbar-search" data-test="open-command-rail" @click="openCommand()"><span class="ico">⌕</span><span class="topbar-search-text">搜索会话 / 项目 / 节点</span><kbd>⌘K</kbd></button>
           <button type="button" class="topbar-item" :class="{ 'is-active': view === 'audit' }" data-scene="audit" data-test="rail-audit" @click="show('audit')">审计日志</button>
+          <button type="button" class="topbar-item" data-test="topbar-shortcuts" @click="shortcutsOpen = true">快捷键</button>
           <button type="button" class="topbar-item" :class="{ 'is-active': view === 'settings' }" data-scene="settings" data-test="rail-settings" @click="show('settings')">设置</button>
         </header>
         <ChatView v-if="view === 'chat'" />

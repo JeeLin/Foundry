@@ -270,6 +270,12 @@ describe('chat landing and rail', () => {
     await wrapper.get('[data-test="shortcuts-scrim"]').trigger('click')
     expect(wrapper.find('[data-test="shortcuts-scrim"]').exists()).toBe(false)
 
+    await clickTest(wrapper, '[data-test="topbar-shortcuts"]')
+    expect(wrapper.find('[data-test="shortcuts-scrim"]').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="shortcuts-scrim"]').exists()).toBe(false)
+
     window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }))
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     await flushPromises()

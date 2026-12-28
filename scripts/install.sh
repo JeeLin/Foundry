@@ -87,6 +87,13 @@ xml_escape() {
 }
 
 service_mode="${FDNODE_SERVICE:-auto}"
+case "$service_mode" in
+    auto|systemd|launchd|none) ;;
+    *)
+        echo "fdnode: FDNODE_SERVICE must be auto, systemd, launchd or none (got '$service_mode')" >&2
+        exit 1
+        ;;
+esac
 if [ "$service_mode" = "auto" ]; then
     if [ "$platform" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
         service_mode=systemd
@@ -96,10 +103,18 @@ if [ "$service_mode" = "auto" ]; then
         service_mode=none
     fi
 fi
+if [ "$service_mode" = "systemd" ] && [ "$platform" != "linux" ]; then
+    echo "fdnode: systemd is only available on Linux; skipping service registration" >&2
+    service_mode=none
+elif [ "$service_mode" = "launchd" ] && [ "$platform" != "darwin" ]; then
+    echo "fdnode: launchd is only available on macOS; skipping service registration" >&2
+    service_mode=none
+fi
 if [ "$service_mode" != "none" ] && [ -z "${FDJOIN_TOKEN:-}" ]; then
     echo "fdnode: FDJOIN_TOKEN not set; skipping service registration"
     service_mode=none
 fi
+service_installed=0
 
 if [ "$service_mode" = "systemd" ]; then
     data_dir="${FDNODE_DATA_DIR:-$HOME/.local/share/foundry/node}"
@@ -132,13 +147,14 @@ if [ "$service_mode" = "systemd" ]; then
     chmod 0600 "$tmp_unit"
     mv -f "$tmp_unit" "$unit_file"
     if systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable fdnode.service >/dev/null 2>&1 && systemctl --user restart fdnode.service >/dev/null 2>&1; then
+        service_installed=1
         echo "fdnode service installed and started (systemd user unit: $unit_file)"
         echo "tip: run 'loginctl enable-linger $USER' to keep it running after logout"
     else
         echo "fdnode: wrote $unit_file but systemctl --user could not start it; run manually:" >&2
         echo "  systemctl --user daemon-reload && systemctl --user enable --now fdnode.service" >&2
     fi
-elif [ "$service_mode" = "launchd" ] && [ "$platform" = "darwin" ]; then
+elif [ "$service_mode" = "launchd" ]; then
     data_dir="${FDNODE_DATA_DIR:-$HOME/.local/share/foundry/node}"
     mkdir -p "$data_dir"
     launch_dir="$HOME/Library/LaunchAgents"
@@ -175,6 +191,7 @@ elif [ "$service_mode" = "launchd" ] && [ "$platform" = "darwin" ]; then
     uid=$(id -u)
     launchctl bootout "gui/$uid/com.foundry.fdnode" >/dev/null 2>&1 || true
     if launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1; then
+        service_installed=1
         echo "fdnode service installed and started (launchd agent: $plist)"
     else
         echo "fdnode: wrote $plist but launchctl could not start it; load manually:" >&2
@@ -182,8 +199,8 @@ elif [ "$service_mode" = "launchd" ] && [ "$platform" = "darwin" ]; then
     fi
 fi
 
-if [ "$service_mode" = "none" ]; then
-    echo "start it with: FDHUB_URL=$base FDJOIN_TOKEN=... FDNODE_DATA_DIR=data/node $target"
-else
+if [ "$service_installed" = "1" ]; then
     echo "the service keeps running; fdnode upgrades itself when the Hub has a new version"
+else
+    echo "start it with: FDHUB_URL=$base FDJOIN_TOKEN=... FDNODE_DATA_DIR=data/node $target"
 fi

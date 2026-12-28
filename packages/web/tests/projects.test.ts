@@ -302,7 +302,6 @@ describe('shell navigation, projects and git platforms', () => {
 
   it('manages git platforms with masked credentials, inline delete confirmation and edit semantics', async () => {
     const { store, calls } = installHub({ store: storeWithProjects() })
-    const origin = window.location.origin
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-git-platforms"]')
     expect(wrapper.find('[data-test="view-git-platforms"]').exists()).toBe(true)
@@ -396,7 +395,7 @@ describe('shell navigation, projects and git platforms', () => {
   })
 
   it('starts the official GitHub or GitLab OAuth redirect and restores oauth results', async () => {
-    const { store, calls } = installHub({ store: storeWithProjects() })
+    const { calls } = installHub({ store: storeWithProjects() })
     const origin = window.location.origin
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-git-platforms"]')
