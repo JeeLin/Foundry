@@ -1,6 +1,6 @@
 use crate::{
     acp_client, bin_for_entry, lock, post_signed, session_reply, workspace, Config, DecisionTable,
-    Registry, NODE_EVENTS_PATH,
+    Registry,
 };
 use acp::SessionSummary;
 use identity::KeyPair;
@@ -8,8 +8,8 @@ use protocol::{
     GitCommandPayload, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
     COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH, COMMAND_GIT_SYNC,
     COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
-    COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, NODE_PERMISSION_PATH,
-    NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
+    COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, NODE_EVENTS_PATH,
+    NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
