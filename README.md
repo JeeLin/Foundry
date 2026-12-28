@@ -42,7 +42,7 @@ curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 FDJOIN_TOK
 
 Windows（amd64）从 Hub 下载 `http://<hub>:8080/api/node-binary?platform=windows&arch=amd64`（或 Release 的 `fdnode-windows-amd64.exe`），保存为 `fdnode.exe` 后启动。
 
-安装脚本只负责首次下载、校验、安装与本地自动启动；节点启动后会在心跳中比对 Hub 版本，发现新版本时自行下载、校验、替换二进制并重启。可用环境变量：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`（未设置时默认 `${FDNODE_DATA_DIR}/work`）、`FDHUB_URL`、`FDJOIN_TOKEN`（仅首次接入需要，之后节点凭本地密钥签名重连）；容器或自定义托管可设 `FDNODE_SERVICE=none` 跳过服务注册。Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` 提供安装脚本。
+安装脚本只负责首次下载、校验、安装与本地自动启动；节点启动后会在心跳中比对 Hub 版本，发现新版本时自行下载、校验、替换二进制并重启。可用环境变量：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`（未设置时默认 `${FDNODE_DATA_DIR}/work`）、`FDHUB_URL`、`FDJOIN_TOKEN`（仅首次接入需要，之后节点凭本地密钥签名重连）、`FOUNDRY_INSTALL_DIR`（root 默认 `/usr/local/bin`，普通用户默认 `~/.local/bin`，保证节点可自行替换二进制）；容器或自定义托管可设 `FDNODE_SERVICE=none` 跳过服务注册。Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` 提供安装脚本。
 
 Git 平台支持跳转 GitHub / GitLab 官方 OAuth 授权并自动保存加密 Token。使用前在 Hub 环境变量中配置对应 OAuth App：
 

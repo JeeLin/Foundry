@@ -7,7 +7,7 @@
 #   curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 FDJOIN_TOKEN=... sh
 #
 # 可覆盖：FDHUB_URL（必填）、FDJOIN_TOKEN、FDNODE_NAME、FDNODE_DATA_DIR、FDNODE_WORK_DIR、
-#         FDNODE_SERVICE=auto|systemd|launchd|none、FOUNDRY_INSTALL_DIR（默认 /usr/local/bin）。
+#         FDNODE_SERVICE=auto|systemd|launchd|none、FOUNDRY_INSTALL_DIR（root 默认 /usr/local/bin，普通用户默认 ~/.local/bin）。
 set -eu
 
 base="${FDHUB_URL:-}"
@@ -57,7 +57,13 @@ fi
 }
 chmod 0755 "$tmp/fdnode"
 
-install_dir="${FOUNDRY_INSTALL_DIR:-/usr/local/bin}"
+if [ -n "${FOUNDRY_INSTALL_DIR:-}" ]; then
+    install_dir="$FOUNDRY_INSTALL_DIR"
+elif [ "$(id -u)" = "0" ]; then
+    install_dir=/usr/local/bin
+else
+    install_dir="${HOME:?HOME is required when FOUNDRY_INSTALL_DIR is unset}/.local/bin"
+fi
 target="$install_dir/fdnode"
 staged="$install_dir/.fdnode.new.$$"
 mkdir -p "$install_dir" 2>/dev/null || true
@@ -70,6 +76,7 @@ elif command -v sudo >/dev/null 2>&1; then
     sudo cp "$tmp/fdnode" "$staged"
     sudo chmod 0755 "$staged"
     sudo mv -f "$staged" "$target"
+    echo "fdnode: warning: $install_dir is not writable by $(id -un); fdnode cannot self-upgrade in place" >&2
 else
     echo "fdnode: $install_dir is not writable and sudo is missing; set FOUNDRY_INSTALL_DIR" >&2
     exit 1
@@ -77,6 +84,10 @@ fi
 
 "$target" --version
 echo "fdnode installed to $target"
+case ":$PATH:" in
+    *":$install_dir:"*) ;;
+    *) echo "note: add $install_dir to PATH to run fdnode directly" ;;
+esac
 
 quote_systemd() {
     printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')"
@@ -110,14 +121,18 @@ elif [ "$service_mode" = "launchd" ] && [ "$platform" != "darwin" ]; then
     echo "fdnode: launchd is only available on macOS; skipping service registration" >&2
     service_mode=none
 fi
-if [ "$service_mode" != "none" ] && [ -z "${FDJOIN_TOKEN:-}" ]; then
+data_dir="${FDNODE_DATA_DIR:-$HOME/.local/share/foundry/node}"
+case "$data_dir" in
+    /*) ;;
+    *) data_dir="$(pwd)/$data_dir" ;;
+esac
+if [ "$service_mode" != "none" ] && [ -z "${FDJOIN_TOKEN:-}" ] && [ ! -f "$data_dir/node.key" ]; then
     echo "fdnode: FDJOIN_TOKEN not set; skipping service registration"
     service_mode=none
 fi
 service_installed=0
 
 if [ "$service_mode" = "systemd" ]; then
-    data_dir="${FDNODE_DATA_DIR:-$HOME/.local/share/foundry/node}"
     mkdir -p "$data_dir"
     unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$unit_dir"
@@ -132,7 +147,9 @@ if [ "$service_mode" = "systemd" ]; then
         echo "Type=simple"
         echo "ExecStart=$(quote_systemd "$target")"
         echo "Environment=$(quote_systemd "FDHUB_URL=$base")"
-        echo "Environment=$(quote_systemd "FDJOIN_TOKEN=$FDJOIN_TOKEN")"
+        if [ -n "${FDJOIN_TOKEN:-}" ]; then
+            echo "Environment=$(quote_systemd "FDJOIN_TOKEN=$FDJOIN_TOKEN")"
+        fi
         echo "Environment=$(quote_systemd "FDNODE_NAME=${FDNODE_NAME:-$(hostname)}")"
         echo "Environment=$(quote_systemd "FDNODE_DATA_DIR=$data_dir")"
         if [ -n "${FDNODE_WORK_DIR:-}" ]; then
@@ -155,7 +172,6 @@ if [ "$service_mode" = "systemd" ]; then
         echo "  systemctl --user daemon-reload && systemctl --user enable --now fdnode.service" >&2
     fi
 elif [ "$service_mode" = "launchd" ]; then
-    data_dir="${FDNODE_DATA_DIR:-$HOME/.local/share/foundry/node}"
     mkdir -p "$data_dir"
     launch_dir="$HOME/Library/LaunchAgents"
     mkdir -p "$launch_dir"
@@ -172,7 +188,9 @@ elif [ "$service_mode" = "launchd" ]; then
         echo '  <key>EnvironmentVariables</key>'
         echo '  <dict>'
         echo "    <key>FDHUB_URL</key><string>$(xml_escape "$base")</string>"
-        echo "    <key>FDJOIN_TOKEN</key><string>$(xml_escape "$FDJOIN_TOKEN")</string>"
+        if [ -n "${FDJOIN_TOKEN:-}" ]; then
+            echo "    <key>FDJOIN_TOKEN</key><string>$(xml_escape "$FDJOIN_TOKEN")</string>"
+        fi
         echo "    <key>FDNODE_NAME</key><string>$(xml_escape "${FDNODE_NAME:-$(hostname)}")</string>"
         echo "    <key>FDNODE_DATA_DIR</key><string>$(xml_escape "$data_dir")</string>"
         if [ -n "${FDNODE_WORK_DIR:-}" ]; then
