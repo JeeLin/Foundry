@@ -243,6 +243,18 @@ describe('chat landing and rail', () => {
     wrapper.unmount()
   })
 
+  it('lists all environments in the rail resource group and keeps one settings entry', async () => {
+    installHub()
+    const wrapper = await mountApp()
+    await wrapper.get('[data-test="rail-resources-details"]').element.setAttribute('open', '')
+    expect(wrapper.get('[data-test="rail-resources-list"]').text()).toContain('work')
+    expect(wrapper.get('[data-test="rail-resources-list"]').text()).toContain('lab')
+    expect(wrapper.get('[data-test="rail-resource-empty-lab"]').text()).toContain('暂无资源')
+    expect(wrapper.findAll('[data-test="rail-settings"]').length).toBe(1)
+    expect(wrapper.find('[data-test="rail-settings-link"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('opens shortcut help with ?, closes overlays by clicking the scrim and jumps with single-key E', async () => {
     installHub({ store: makeStore({ sessions: [sessionFixture()] }) })
     const wrapper = await mountApp()

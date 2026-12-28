@@ -64,7 +64,7 @@ describe('shell navigation, projects and git platforms', () => {
     expect(wrapper.find('[data-test="view-projects"]').exists()).toBe(true)
     await clickTest(wrapper, '[data-test="rail-project-new"]')
     expect(wrapper.find('[data-test="project-form"]').exists()).toBe(true)
-    await clickTest(wrapper, '[data-test="rail-settings-link"]')
+    await clickTest(wrapper, '[data-test="rail-settings"]')
     expect(wrapper.find('[data-test="view-settings"]').exists()).toBe(true)
 
     // mobile drawer toggle and closing on navigation

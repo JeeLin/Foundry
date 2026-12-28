@@ -105,19 +105,15 @@ const unarchivedProjects = computed(() => projects.value.filter((project) => !pr
         <summary>资源</summary>
         <div class="rail-res-list" data-test="rail-resources-list">
           <template v-for="env in environments" :key="env.name">
-            <template v-if="env.resources.length">
-              <div class="rail-res-env">{{ env.name }}</div>
-              <button v-for="res in env.resources" :key="`${env.name}-${res.id}`" type="button" class="sess-item rail-res-item" :data-test="`rail-resource-${res.id}`" @click="openResourceFromRail(env.name, res)">
-                <span class="ico-mini">{{ res.fd_kind === 'SSH' ? 'S' : res.mcp ? 'M' : 'R' }}</span><span class="t">{{ res.name }}</span><span class="badge">{{ res.fd_kind }}</span>
-              </button>
-            </template>
+            <div class="rail-res-env">{{ env.name }}</div>
+            <button v-for="res in env.resources" :key="`${env.name}-${res.id}`" type="button" class="sess-item rail-res-item" :data-test="`rail-resource-${res.id}`" @click="openResourceFromRail(env.name, res)">
+              <span class="ico-mini">{{ res.fd_kind === 'SSH' ? 'S' : res.mcp ? 'M' : 'R' }}</span><span class="t">{{ res.name }}</span><span class="badge">{{ res.fd_kind }}</span>
+            </button>
+            <p v-if="!env.resources.length" class="hint rail-empty" :data-test="`rail-resource-empty-${env.name}`">暂无资源</p>
           </template>
-          <p v-if="!environments.some((env) => env.resources.length)" class="hint rail-empty">暂无资源</p>
+          <p v-if="!environments.length" class="hint rail-empty">暂无资源</p>
         </div>
       </details>
     </nav>
-    <div class="rail-foot">
-      <button type="button" class="nav-item" :class="{ 'is-active': view === 'settings' }" data-scene="settings" data-test="rail-settings-link" @click="show('settings')"><span class="ico">G</span><span class="t">设置</span></button>
-    </div>
   </aside>
 </template>

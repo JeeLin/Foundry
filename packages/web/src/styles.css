@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #15171c; --bg-sunken: #0f1115; --surface: #1e222b; --raised: #262a33; --raised2: #2e333f;
   --border: #363b47; --border-soft: rgba(255,255,255,.08); --border-strong: #4a5160;
   --text: #f7f8f8; --body: #d0d6e0; --muted: #9ba1ad; --faint: #737a87;
@@ -8,11 +9,17 @@
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg: #fbfbfc; --bg-sunken: #f2f3f5; --surface: #fff; --raised: #f6f7f9; --raised2: #eef0f3;
   --border: #e3e6ea; --border-soft: rgba(13,16,20,.07); --border-strong: #c4c9d0;
   --text: #0d1014; --body: #24282e; --muted: #6b7280; --faint: #98a0aa; --accent: #4f46e5; --accent-press: #4338ca; --accent-soft: rgba(79,70,229,.10);
 }
-* { box-sizing: border-box }
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent }
+::-webkit-scrollbar { width: 10px; height: 10px }
+::-webkit-scrollbar-track { background: transparent }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 6px; border: 2px solid transparent; background-clip: content-box }
+::-webkit-scrollbar-thumb:hover { background: var(--muted); background-clip: content-box }
+select option { background: var(--surface); color: var(--text) }
 html, body, #app { height: 100%; margin: 0 }
 body { background: var(--bg); color: var(--body); font: 13px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; text-align: left }
@@ -54,7 +61,6 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .topbar-item:hover { color: var(--text); background: var(--raised) }
 .topbar-item.is-active { color: var(--text); border-color: var(--accent); background: var(--accent-soft) }
 .topbar-item .ico { font: 10px var(--mono); color: var(--faint) }
-.rail-foot { flex: 0 0 auto; margin-top: auto; border-top: 1px solid var(--border-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 2px }
 
 /* shared */
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px }
