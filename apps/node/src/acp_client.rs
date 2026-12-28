@@ -466,6 +466,7 @@ impl AcpProcess {
 /// PIDs whose `ppid` chain (under `proc_root`) leads to `root_pid`.
 /// Linux agents like `opencode acp` spawn helper servers that call `setsid`,
 /// so killing only the direct child would orphan the grandchild forever.
+#[cfg(target_os = "linux")]
 fn descendant_pids(proc_root: &Path, root_pid: u32) -> Vec<u32> {
     let mut pairs = Vec::new();
     let Ok(entries) = std::fs::read_dir(proc_root) else {
@@ -508,6 +509,7 @@ fn descendant_pids(proc_root: &Path, root_pid: u32) -> Vec<u32> {
     found
 }
 
+#[cfg(target_os = "linux")]
 fn kill_descendants(root_pid: u32) {
     let descendants = descendant_pids(Path::new("/proc"), root_pid);
     for pid in descendants.iter().rev() {
@@ -1169,6 +1171,7 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn descendant_pids_finds_nested_children_and_skips_malformed_entries() {
         let root = std::env::temp_dir().join(format!("fdnode-proc-test-{}", std::process::id()));

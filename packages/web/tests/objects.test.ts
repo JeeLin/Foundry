@@ -209,6 +209,12 @@ describe('object pages and inbox', () => {
     expect(wrapper.findAll('[data-test="env-token-row"]').length).toBe(1)
     await clickTest(wrapper, '[data-test="token-copy"]')
     expect(wrapper.get('[data-test="toast"]').text()).toContain('接入命令已复制')
+    expect(wrapper.get('[data-test="admission-prompt"]').text()).toContain(`FDJOIN_TOKEN=${store.tokens[0].token}`)
+    expect(wrapper.get('[data-test="admission-prompt"]').text()).toContain(window.location.origin)
+    await clickTest(wrapper, '[data-test="copy-admission-prompt"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已复制接入提示词')
+    await clickTest(wrapper, '[data-test="token-copy-prompt"]')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已复制接入提示词')
     await clickTest(wrapper, '[data-test="token-revoke"]')
     expect(store.tokens[0].revoked).toBe(true)
 

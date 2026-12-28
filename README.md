@@ -22,7 +22,7 @@ docker build -t fdhub .
 docker run --rm -p 8080:8080 -v fdhub-data:/app/data fdhub
 ```
 
-CI 推送多架构镜像到 GHCR：`ghcr.io/jeelin/fdhub:<tag>`（稳定版同时更新 `:latest`）。镜像只打包预构建的静态 `fdhub`，前端已嵌入二进制。
+CI 推送多架构镜像到 GHCR：`ghcr.io/jeelin/fdhub:<tag>`（稳定版同时更新 `:latest`）。镜像打包预构建的静态 `fdhub` 与全部平台 / 架构的 `fdnode`（Linux amd64 / arm64、macOS amd64 / arm64、Windows amd64），由 Hub 按节点平台下发；前端已嵌入 `fdhub` 二进制。
 
 ## 发布与安装
 
@@ -32,15 +32,17 @@ CI 推送多架构镜像到 GHCR：`ghcr.io/jeelin/fdhub:<tag>`（稳定版同�
 git tag v0.1.11 && git push origin v0.1.11
 ```
 
-门禁全部通过后，流水线产出 Linux musl 静态二进制（amd64 / arm64）的 `fdhub` 与 `fdnode`、GHCR 多架构 Hub 镜像，以及 GitHub Release。Release 附件共 6 个：`fdhub-linux-amd64`、`fdhub-linux-arm64`、`fdnode-linux-amd64`、`fdnode-linux-arm64`、`install.sh`、`SHA256SUMS`。
+门禁全部通过后，流水线产出 Linux musl 静态 `fdhub`（amd64 / arm64）、全平台 `fdnode`（Linux / macOS / Windows）、GHCR 多架构 Hub 镜像，以及 GitHub Release。Release 附件共 9 个：`fdhub-linux-amd64`、`fdhub-linux-arm64`、`fdnode-linux-amd64`、`fdnode-linux-arm64`、`fdnode-darwin-amd64`、`fdnode-darwin-arm64`、`fdnode-windows-amd64.exe`、`install.sh`、`SHA256SUMS`。
 
-安装节点（Linux amd64 / arm64）：
+安装节点（Linux / macOS amd64 / arm64），直接从 Hub 下载与 Hub 同版本的 `fdnode`：
 
 ```bash
-curl -fsSL https://github.com/JeeLin/Foundry/releases/latest/download/install.sh | sh
+curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 sh
 ```
 
-安装后按环境变量启动：`FDHUB_URL`（默认 `http://127.0.0.1:8080`）、`FDJOIN_TOKEN`（必填）、`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`。`install.sh` 只安装并校验 `fdnode`，不注册系统服务；Windows / macOS 桌面构建与 Hub 托管 node 二进制下载留待后续里程碑。
+Windows（amd64）从 Hub 下载 `http://<hub>:8080/api/node-binary?platform=windows&arch=amd64`（或 Release 的 `fdnode-windows-amd64.exe`），保存为 `fdnode.exe` 后启动。
+
+安装后按环境变量启动：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`，以及 `FDHUB_URL`、`FDJOIN_TOKEN`（必填）。`scripts/install.sh` 只安装并校验 `fdnode`，不注册系统服务；Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` 提供安装脚本。
 
 ## CI 触发
 

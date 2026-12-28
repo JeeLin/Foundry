@@ -701,12 +701,18 @@ if workflow_text is not None:
             if (
                 "TARGETARCH" not in dockerfile_text
                 or "COPY dist/${TARGETARCH}/fdhub" not in dockerfile_text
+                or "COPY dist/nodes" not in dockerfile_text
+                or "COPY --from=bundle /build/nodes /app/nodes" not in dockerfile_text
             ):
                 offenders.append(
-                    "Dockerfile must contain TARGETARCH and COPY dist/${TARGETARCH}/fdhub"
+                    "Dockerfile must contain TARGETARCH, COPY dist/${TARGETARCH}/fdhub, COPY dist/nodes and COPY --from=bundle /build/nodes /app/nodes"
+                )
+            if "COPY dist/${TARGETARCH}/fdnode" in dockerfile_text:
+                offenders.append(
+                    "Dockerfile must copy all-platform dist/nodes, not a single-arch fdnode"
                 )
     if "install.sh" in workflow_text:
-        install_path = os.path.join(root, "install.sh")
+        install_path = os.path.join(root, "scripts", "install.sh")
         if not os.path.isfile(install_path):
             offenders.append("install.sh referenced by release.yml is missing")
         elif not os.access(install_path, os.X_OK):
@@ -1108,7 +1114,20 @@ for name in ("gate-static", "build-binaries"):
             "%s: job %s rust-cache must declare a shared-key" % (rel_wf, name)
         )
 
+node_only_targets = {
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+}
+required_targets = {
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+}
 targets = []
+fdhub_targets = set()
 strategy = build_binaries.get("strategy")
 if isinstance(strategy, dict):
     matrix = strategy.get("matrix")
@@ -1117,18 +1136,37 @@ if isinstance(strategy, dict):
         if isinstance(include, list):
             for item in include:
                 if isinstance(item, dict) and "target" in item:
-                    targets.append(str(item["target"]))
+                    target = str(item["target"])
+                    targets.append(target)
+                    bins = str(item.get("bins", "fdhub fdnode"))
+                    if "fdhub" in bins:
+                        fdhub_targets.add(target)
         if "target" in matrix:
-            targets.extend(as_str_list(matrix.get("target")))
+            for target in as_str_list(matrix.get("target")):
+                targets.append(target)
+                fdhub_targets.add(target)
 if not targets:
     offenders.append(
         "%s: build-binaries matrix must declare explicit target(s)" % rel_wf
     )
 for target in targets:
-    if not target.endswith("-musl"):
+    if target in fdhub_targets:
+        if not target.endswith("-linux-musl"):
+            offenders.append(
+                "%s: build-binaries target %r builds fdhub and must be linux-musl"
+                % (rel_wf, target)
+            )
+    elif not target.endswith("-linux-musl") and target not in node_only_targets:
         offenders.append(
-            "%s: build-binaries target %r must be a musl target" % (rel_wf, target)
+            "%s: build-binaries target %r must be linux-musl, apple-darwin, or windows-msvc"
+            % (rel_wf, target)
         )
+missing_targets = sorted(required_targets - set(targets))
+if missing_targets:
+    offenders.append(
+        "%s: build-binaries matrix is missing node targets: %s"
+        % (rel_wf, ", ".join(missing_targets))
+    )
 
 build_image = jobs.get("build-image")
 if isinstance(build_image, dict):
@@ -1169,7 +1207,7 @@ check_c10() {
     printf 'C10 FAIL: build efficiency / target policy violated:\n%s\n' "$hits"
     return 1
   fi
-  printf 'C10 PASS: single frontend build; embed-web on; musl targets; multi-arch lowercase GHCR image\n'
+  printf 'C10 PASS: single frontend build; embed-web on; linux-musl hub + all-platform node targets; multi-arch lowercase GHCR image\n'
   return 0
 }
 
@@ -1325,8 +1363,8 @@ fixture_copy() {
   cp "$root/.github/workflows/release.yml" "$dest/.github/workflows/release.yml"
   cp "$root/mise.toml" "$dest/mise.toml"
   cp "$root/Dockerfile" "$dest/Dockerfile"
-  cp "$root/install.sh" "$dest/install.sh"
-  chmod +x "$dest/install.sh"
+  cp "$root/scripts/install.sh" "$dest/scripts/install.sh"
+  chmod +x "$dest/scripts/install.sh"
   cp "$root/scripts/cov-gate.sh" "$dest/scripts/cov-gate.sh"
   cp "$root/packages/web/package.json" "$dest/packages/web/package.json"
 }
@@ -1384,9 +1422,24 @@ open(path, "w", encoding="utf-8").write(text.replace(old, "          echo skippe
 PY
 }
 
+neg_c7_arch_specific_node_dockerfile_setup() {
+  fixture_copy "$1"
+  python3 - "$1/Dockerfile" <<'PYINNER'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = "COPY dist/nodes /build/nodes"
+if old not in text:
+    raise SystemExit("fixture dist/nodes anchor missing")
+open(path, "w", encoding="utf-8").write(
+    text.replace(old, "COPY dist/${TARGETARCH}/fdnode /build/fdnode", 1)
+)
+PYINNER
+}
+
 neg_c7_non_executable_install_sh_setup() {
   fixture_copy "$1"
-  chmod 644 "$1/install.sh"
+  chmod 644 "$1/scripts/install.sh"
 }
 
 neg_c7_unfiltered_push_setup() {
@@ -1672,6 +1725,23 @@ open(path, "w", encoding="utf-8").write(
 PY
 }
 
+neg_c10_missing_windows_node_target_setup() {
+  fixture_copy "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PYINNER'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = """          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            suffix: windows-amd64.exe
+            bins: fdnode
+"""
+if old not in text:
+    raise SystemExit("fixture windows target anchor missing")
+open(path, "w", encoding="utf-8").write(text.replace(old, "", 1))
+PYINNER
+}
+
 neg_c10_missing_arm64_platform_setup() {
   fixture_copy "$1"
   python3 - "$1/.github/workflows/release.yml" <<'PY'
@@ -1738,6 +1808,7 @@ run_negative C4 'npm run in package.json scripts' check_c4 neg_c4_setup
 run_negative C7 'bare Dockerfile referenced by release.yml' check_c7 neg_c7_bare_dockerfile_setup
 run_negative C7 'unverified SHA256SUMS next to install.sh' check_c7 neg_c7_unverified_install_sh_setup
 run_negative C7 'non-executable install.sh' check_c7 neg_c7_non_executable_install_sh_setup
+run_negative C7 'single-arch fdnode in Dockerfile' check_c7 neg_c7_arch_specific_node_dockerfile_setup
 run_negative C7 'unfiltered push trigger' check_c7 neg_c7_unfiltered_push_setup
 run_negative C7 'pull_request trigger' check_c7 neg_c7_pull_request_setup
 run_negative C7 'checkout without env ref' check_c7 neg_c7_checkout_missing_ref_setup
@@ -1757,6 +1828,7 @@ run_negative C10 'duplicate bun run build' check_c10 neg_c10_duplicate_web_build
 run_negative C10 'missing embed-web feature' check_c10 neg_c10_missing_embed_web_setup
 run_negative C10 'missing rust-cache shared-key' check_c10 neg_c10_missing_shared_key_setup
 run_negative C10 'non-musl build target' check_c10 neg_c10_non_musl_target_setup
+run_negative C10 'missing windows node target' check_c10 neg_c10_missing_windows_node_target_setup
 run_negative C10 'image missing arm64 platform' check_c10 neg_c10_missing_arm64_platform_setup
 run_negative C11 'continue-on-error in workflow' check_c11 neg_c11_continue_on_error_setup
 run_negative C11 'cov-gate masked with || true' check_c11 neg_c11_cov_gate_bypass_setup

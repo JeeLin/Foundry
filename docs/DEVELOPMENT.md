@@ -268,14 +268,28 @@
   - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%，`mise run ci` 逐项记录。
 - **完成情况**：Git 平台 issue 列表与统一投影、`GET /api/projects/:id/issues` 快照端点、`issue_number` 创建会话与 `fd_issue_*` 元数据、项目页 Issues 面板与「开始处理」、对话页 issue chip 与看板编号、v2 原型 / E2E / 文档同步均已完成；顺手修复用户反馈的手机端快捷键提示与 HTTP 复制接入命令两个问题。
 
+### v0.1.13 缺陷修复、交互收口与桌面节点构建 🔄 当前
+- **核心功能**：修复 v0.1.12 发布后收集的用户反馈缺陷（对话事件实时回传、快捷键 / 命令面板 / 滚动交互、深色模式原生控件、新增编辑弹窗化、接入提示词与资源凭据、节点 agent 发现收口、审计日志详情），并补齐 Windows / macOS 桌面端 `fdnode` 构建与发布产物。
+- **承接阶段**：`docs/PRODUCT.md` 的对话 / 资源 / 节点 / 审计相关功能与 `docs/BUGS.md` 缺陷池。
+- **子任务预估**：9 个（对话事件实时回传、快捷键与滚动交互、深色控件与导航收口、表单弹窗化、接入提示词恢复、资源凭据、节点 agent 发现、审计日志详情、Windows / macOS 桌面端 `fdnode` 构建与发布产物）。
+- **依赖**：v0.1.12 完成态。
+- **版本类型**：minor
+- **版本号**：v0.1.13
+- **缺陷池 bug**：13 个（按 E 无法跳转到环境页（🟡）、快捷键提醒弹窗无入口（🟡）、新增/编辑表单应为弹窗而非页内展开（🟡）、「复制接入命令」缺少给 AI 的接入提示词（🟡）、节点只发现 opencode / opencode-v2，本机其他 agent 未出现在注册结果（🟡）、资源登记缺少账户/密码等凭据输入（🟡）、对话思考与工具调用未实时回传，需等整轮回复结束（🟡）、深色模式下浏览器原生控件（滚动条 / 下拉框）未适配（🟡）、命令面板点击外侧空白不关闭（🟡）、左侧栏资源分组不显示没有资源的环境（主环境）（🟡）、对话区向上翻看时自动回到底部（🟡）、审计日志信息过粗，看不出具体做了什么（🟡）、设置入口重复：左侧栏底部与右上角各有一个（🟢）——已由本步骤逐条写入新里程碑文档的 `## Bugs` 表，并在规划时从缺陷池删行）
+- **不在范围**：桌面端 agent 操作电脑的 computer use 能力（S2 边界仍待确认）；其余新增功能。
+- **完成判据**：
+  - `## Bugs` 表 14 条全部 [x]。
+  - Windows / macOS 桌面端 `fdnode` 构建通过并随 Release 发布。
+  - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%。
+
 ## 发布流程
 
 - 远端唯一 workflow 是 `.github/workflows/release.yml`：`push.tags: ['v*']` 或手动 `workflow_dispatch`（输入已存在的 tag）触发；PR 与 main 推送不触发。所有 checkout 共用 workflow 级 `RELEASE_TAG`（`github.event.inputs.tag || github.ref_name`）。
 - 门禁在产线内执行，步骤名逐项映射 `mise.toml [tasks.ci].depends`：`gate-static`（check / fmt / lint / test-doc）、`gate-web`（web-check / web-cov / web-build，产出唯一 `web-dist`）、`gate-coverage`（复用 `web-dist`，`bash scripts/cov-gate.sh` 100% 行覆盖）。CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise。
 - 门禁全绿后：`build-frontend` 校验 `web-dist`；`build-binaries` 在 `ubuntu-24.04` / `ubuntu-24.04-arm` 原生构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 静态非 PIE 的 `fdhub` / `fdnode`（显式 `--features foundry-hub/embed-web`）；`build-image` 推送 `ghcr.io/<lowercase owner>/fdhub:<tag>`（稳定版追加 `:latest`，支持 `linux/amd64,linux/arm64`）。
-- `release` 生成 6 个附件（`fdhub` / `fdnode` × `linux-amd64` / `linux-arm64`、`install.sh`、`SHA256SUMS`），生成后执行 `sha256sum -c SHA256SUMS`；Release body 从 `CHANGELOG.md` 当前版本段抽取，并用 REST 断言 `prerelease` 与 `releases/latest`。
+- `release` 生成 9 个附件（`fdhub` × `linux-amd64` / `linux-arm64`、`fdnode` × `linux` / `darwin` 双架构与 `windows-amd64.exe`、`install.sh`、`SHA256SUMS`），生成后执行 `sha256sum -c SHA256SUMS`；Release body 从 `CHANGELOG.md` 当前版本段抽取，并用 REST 断言 `prerelease` 与 `releases/latest`。
 - 本地日常守卫仍是 `mise run ci`，逐项记录命令 / 阈值 / 实际值；`scripts/check.sh` 额外守卫 C7（发布流水线策略）、C8（Rust 组件）、C9（`gh --json` 字段真实性）、C10（前端单点构建与目标策略）、C11（硬阻断）及负向自测。
-- 范围裁剪：不做 Windows / macOS 桌面构建与真机测试；不做 Hub 托管 node 二进制下载（`GET /api/node-binary`）；`install.sh` 只安装并校验 `fdnode`，不实现 `fdnode join` 或系统服务注册。
+- 镜像内置全部平台 / 架构的 `fdnode`，由 Hub 按节点平台下发；Windows / macOS 的 computer use 真机能力不在本项目范围（S2 待确认）；`install.sh` 只安装并校验 `fdnode`，不实现 `fdnode join` 或系统服务注册。
 
 ## 体验改进候选（待用户核对）
 
@@ -290,3 +304,10 @@
 ## 调研记录：蜂群模式（Swarm）
 
 2026-12-24 用户问「蜂群模式 Swarm 适合我们的场景吗？」，结论：**现在不做**，仅记录备查。Swarm 式 agent 编排与 Foundry 的主轴（项目 / 任务 / 环境）不直接匹配；若将来要做并行，也应是**任务级并行**（同一项目多任务并行派发），不是 agent 蜂群。详见记忆 `swarm-product-evaluation.md`。
+
+2026-12-28 用户看 DSH Go（https://go.chimneys.ai/）后裁定「蜂群（Hive / Swarm）」「跨端蜂巢图」记为 TODO（见下节），上段「现在不做」结论作废。
+
+## TODO（待规划，来源 DSH Go）
+
+- **蜂群（Hive / Swarm）**：**一个会话支持蜂群模式：多个 agent 协同处理同一个任务**（2026-12-28 用户裁定方向）。参考 DSH Go 的「跨设备蜂巢协作」（跨端蜂巢图、分工任务板、等你决定集中审批），但 Foundry 形态是**会话级**而非跨设备群。记为 TODO；规划前须先核对与已定边界的冲突（只接 ACP、Hub 不 spawn agent、node 管生命周期、会话固定工作目录 / worktree）。
+- **跨端蜂巢图**：节点 / agent 跨设备拓扑可视化。2026-12-28 用户裁定记为 TODO。

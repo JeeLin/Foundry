@@ -4,7 +4,7 @@ import { injectApp } from '../app-context'
 import AppDialog from '../components/AppDialog.vue'
 import { PROBE_READY } from '../model'
 
-const { environments, environmentTab, selectEnvironmentTab, runtimeNodes, approvalRules, tokens, settings, createEnvAction, deleteEnvAction, issueToken, revokeTokenAction, copyAdmission } = injectApp()
+const { environments, environmentTab, selectEnvironmentTab, runtimeNodes, approvalRules, tokens, settings, createEnvAction, deleteEnvAction, issueToken, revokeTokenAction, copyAdmission, admissionPrompt, copyAdmissionPrompt } = injectApp()
 const probeReady = PROBE_READY
 const name = ref('')
 const purpose = ref('')
@@ -23,6 +23,9 @@ function envNodes(env: string) {
 }
 function envTokens(env: string) {
   return tokens.value.filter((token) => token.environment === env)
+}
+function activeToken(env: string) {
+  return envTokens(env).find((token) => !token.revoked)
 }
 function envRules(env: string) {
   return approvalRules.value.filter((rule) => rule.environment === env)
@@ -67,11 +70,16 @@ function envRules(env: string) {
           <b style="font-size:12px">准入令牌</b>
           <table class="tbl">
             <thead><tr><th>令牌</th><th>状态</th><th></th></tr></thead><tbody>
-              <tr v-for="token in envTokens(env.name)" :key="token.id" data-test="env-token-row"><td class="mono">{{ token.revoked ? '••••' : token.token }}</td><td>{{ token.revoked ? '已撤销' : token.used ? '已使用' : '有效' }}</td><td><button v-if="!token.revoked" type="button" class="btn btn-sm" data-test="token-revoke" @click="revokeTokenAction(token.id)">撤销</button> <button type="button" class="btn btn-sm" data-test="token-copy" @click="copyAdmission(token)">复制接入命令</button></td></tr>
+              <tr v-for="token in envTokens(env.name)" :key="token.id" data-test="env-token-row"><td class="mono">{{ token.revoked ? '••••' : token.token }}</td><td>{{ token.revoked ? '已撤销' : token.used ? '已使用' : '有效' }}</td><td><button v-if="!token.revoked" type="button" class="btn btn-sm" data-test="token-revoke" @click="revokeTokenAction(token.id)">撤销</button> <button type="button" class="btn btn-sm" data-test="token-copy" @click="copyAdmission(token)">复制接入命令</button> <button type="button" class="btn btn-sm" data-test="token-copy-prompt" @click="copyAdmissionPrompt(token)">复制提示词</button></td></tr>
               <tr v-if="!envTokens(env.name).length"><td colspan="3">暂无准入令牌</td></tr>
             </tbody>
           </table>
           <button type="button" class="btn btn-sm" :data-test="`token-create-${env.name}`" @click="issueToken(env.name)">＋ 初始化新令牌</button>
+          <template v-if="activeToken(env.name)">
+            <div class="panel-head" style="margin-top:10px"><h3>接入提示词</h3><span class="sp"></span><button type="button" class="btn btn-sm" data-test="copy-admission-prompt" @click="copyAdmissionPrompt(activeToken(env.name)!)">复制提示词</button></div>
+            <p class="hint">令牌只在生成时完整显示；把下面这段话交给要接入的节点或 AI。</p>
+            <pre class="mono admission-prompt" data-test="admission-prompt">{{ admissionPrompt(activeToken(env.name)!) }}</pre>
+          </template>
         </div>
       </div>
       <p v-if="!environments.length" class="hint">暂无环境；点「新建环境」创建第一个环境。</p>

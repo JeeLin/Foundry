@@ -179,11 +179,7 @@ pub(crate) struct PromptContext {
     pub(crate) decisions: DecisionTable,
 }
 
-fn report_events_now(
-    ctx: &PromptContext,
-    session_id: &str,
-    events: &[SessionEventInput],
-) -> bool {
+fn report_events_now(ctx: &PromptContext, session_id: &str, events: &[SessionEventInput]) -> bool {
     let report = SessionEventReport {
         node_name: ctx.node.clone(),
         session_id: session_id.to_string(),
@@ -211,24 +207,23 @@ fn prompt_session(
     let mut events = Vec::new();
     let mut pending_agent = String::new();
     let mut report_failed = false;
-    let flush_agent = |pending: &mut String,
-                           buffered: &mut Vec<SessionEventInput>,
-                           failed: &mut bool| {
-        if pending.is_empty() {
-            return;
-        }
-        let item = SessionEventInput {
-            kind: "agent".to_string(),
-            body: std::mem::take(pending),
-            tool_name: String::new(),
-            tool_detail: String::new(),
-            fd_chat_session_id: hub_session_id.to_string(),
+    let flush_agent =
+        |pending: &mut String, buffered: &mut Vec<SessionEventInput>, failed: &mut bool| {
+            if pending.is_empty() {
+                return;
+            }
+            let item = SessionEventInput {
+                kind: "agent".to_string(),
+                body: std::mem::take(pending),
+                tool_name: String::new(),
+                tool_detail: String::new(),
+                fd_chat_session_id: hub_session_id.to_string(),
+            };
+            if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
+                *failed = true;
+            }
+            buffered.push(item);
         };
-        if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
-            *failed = true;
-        }
-        buffered.push(item);
-    };
     let outcome = process.session_prompt_with_plan(
         session_id,
         message,

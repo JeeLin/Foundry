@@ -7,6 +7,7 @@ mod environments;
 mod events;
 mod git_platforms;
 mod history;
+mod node_install;
 mod objects;
 mod permissions;
 mod preview;
@@ -340,6 +341,12 @@ fn build_app(
         .merge(auth_router)
         .merge(node_router)
         .merge(web_router)
+        .route("/install.sh", get(node_install::install_script))
+        .route("/api/node-binary", get(node_install::node_binary))
+        .route(
+            "/api/node-binary.sha256",
+            get(node_install::node_binary_sha256),
+        )
         .route("/health", get(health))
         .route("/", get(static_asset))
         .fallback(static_asset)
@@ -450,6 +457,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn node_install_routes_are_public() {
+        let app = test_app().await;
+        let script = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/install.sh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(script.status(), 200);
+        for path in ["/api/node-binary", "/api/node-binary.sha256"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                response.status() == 200 || response.status() == 400,
+                "{path} returned {}",
+                response.status()
+            );
+        }
     }
 
     #[cfg(feature = "embed-web")]

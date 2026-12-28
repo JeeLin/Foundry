@@ -979,6 +979,24 @@ export function useAppState() {
     toast(ok ? '接入命令已复制' : '复制失败，请手动复制', ok ? 'info' : 'error')
   }
 
+  function admissionPrompt(token: AdmissionToken): string {
+    return `请把一台电脑接入 Foundry Hub：
+1. 取得 fdnode：从 Hub 直接下载安装（与本 Hub 同一版本）：
+   curl -fsSL ${window.location.origin}/install.sh | FDHUB_URL=${window.location.origin} sh
+2. 在节点机器上启动（容器则用 -e 传同样的变量，并把数据目录挂成卷）：
+   FDHUB_URL=${window.location.origin}
+   FDJOIN_TOKEN=${token.token}
+   FDNODE_NAME=<节点名>
+   FDNODE_DATA_DIR=data/node fdnode
+3. 节点会主动外联 Hub；权限确认在会话内应答。
+4. 需要常驻时用 systemd / launchd / 计划任务托管进程；升级时替换二进制并重启。`
+  }
+
+  async function copyAdmissionPrompt(token: AdmissionToken): Promise<void> {
+    const ok = await copyText(admissionPrompt(token))
+    toast(ok ? '已复制接入提示词' : '复制失败，请手动选择提示词文本', ok ? 'info' : 'error')
+  }
+
   async function markAllRead(): Promise<void> {
     if (await callApi(() => readAllNotifications()) !== API_FAILED) {
       runtimeNotifications.value = runtimeNotifications.value.map((n) => ({ ...n, read: true }))
@@ -1471,6 +1489,8 @@ export function useAppState() {
     issueToken,
     revokeTokenAction,
     copyAdmission,
+    admissionPrompt,
+    copyAdmissionPrompt,
     markAllRead,
     setDefaultEnvironment,
     saveProviderAction,

@@ -245,10 +245,10 @@ jobs:
           ls -la packages/web/dist | head -20
 
   # ---------------------------------------------------------------------------
-  # 2. Linux musl 二进制（amd64 / arm64 两个原生 runner）
+  # 2. 跨平台二进制：Linux musl Hub+Node，macOS / Windows fdnode
   # ---------------------------------------------------------------------------
-  # 只编 musl：本仓 reqwest 是 rustls-tls，不链系统 OpenSSL，剩下 libc 由 musl
-  # 静态链解决。矩阵里每条都是原生编译，避免交叉编的架构错配。
+  # Linux 用 musl 静态链解决 libc；macOS / Windows 只编 fdnode（Hub 只在 Linux
+  # 发布）。矩阵里每条都是原生 runner 编译，避免交叉编的架构错配。
   build-binaries:
     needs: [gate-static, gate-coverage, gate-web, build-frontend]
     strategy:
@@ -258,10 +258,27 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             suffix: linux-amd64-musl
+            bins: fdhub fdnode
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             suffix: linux-arm64-musl
+            bins: fdhub fdnode
+          - target: x86_64-apple-darwin
+            os: macos-13
+            suffix: darwin-amd64
+            bins: fdnode
+          - target: aarch64-apple-darwin
+            os: macos-14
+            suffix: darwin-arm64
+            bins: fdnode
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            suffix: windows-amd64.exe
+            bins: fdnode
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
     steps:
@@ -305,31 +322,40 @@ jobs:
               ;;
           esac
 
-      - name: 取回前端产物
+      - name: 取回前端产物（仅 Linux Hub 构建需要）
+        if: contains(matrix.bins, 'fdhub')
         uses: actions/download-artifact@v7
         with:
           name: web-dist
           path: packages/web/dist
 
       - name: 校验 dist（include_dir! 的输入）
+        if: contains(matrix.bins, 'fdhub')
         run: |
           set -euo pipefail
           test -f packages/web/dist/index.html \
             || { echo "packages/web/dist/index.html 不在位，拒绝编出内嵌占位页的二进制" >&2; exit 1; }
 
-      # 编译整个 workspace；显式开启 embed-web，前端只从下载的 dist 嵌入。
-      - name: 编译 release 二进制
+      - name: 编译 Hub 与 Node（Linux musl）
+        if: contains(matrix.bins, 'fdhub')
         env:
           FD_WEB_DIST_DIR: ${{ github.workspace }}/packages/web/dist
         run: cargo build --release --workspace --features foundry-hub/embed-web --target ${{ matrix.target }}
 
-      # 自包含断言：判据是**静态且非 PIE**。ldd 说静态只是必要条件，PIE 产物
-      # ldd 同样报 "statically linked"，却带 interpreter 会在运行时段错误。
-      - name: 断言二进制自包含
+      - name: 编译 Node（macOS / Windows）
+        if: ${{ !contains(matrix.bins, 'fdhub') }}
+        run: cargo build --release -p fdnode --target ${{ matrix.target }}
+
+      # Linux musl 判据是静态且非 PIE；macOS / Windows 直接运行 --version 证明可执行。
+      - name: 断言二进制可用
         run: |
           set -euo pipefail
-          for bin in fdhub fdnode; do
-            f="target/${{ matrix.target }}/release/${bin}"
+          ext=""
+          case "${{ matrix.target }}" in
+            *windows*) ext=".exe" ;;
+          esac
+          for bin in ${{ matrix.bins }}; do
+            f="target/${{ matrix.target }}/release/${bin}${ext}"
             test -f "$f" || { echo "缺少产物 $f" >&2; exit 1; }
             case "${{ matrix.target }}" in
               *-linux-musl)
@@ -362,8 +388,8 @@ jobs:
                 echo "OK $f: 静态且非 PIE"
                 ;;
               *)
-                echo "FAIL 矩阵里出现了非 musl 目标：${{ matrix.target }}" >&2
-                exit 1
+                "$f" --version
+                echo "OK $f: 可执行"
                 ;;
             esac
           done
@@ -372,8 +398,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          for bin in fdhub fdnode; do
-            cp "target/${{ matrix.target }}/release/${bin}" \
+          ext=""
+          case "${{ matrix.target }}" in
+            *windows*) ext=".exe" ;;
+          esac
+          for bin in ${{ matrix.bins }}; do
+            cp "target/${{ matrix.target }}/release/${bin}${ext}" \
                "out/${bin}-${{ matrix.suffix }}"
           done
           ls -la out
@@ -386,7 +416,7 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 3. Hub 镜像：摄入 Linux musl 的 fdhub，推送到 GHCR（linux/amd64 + linux/arm64）
+  # 3. Hub 镜像：摄入 Linux musl 的 fdhub 与全部平台 fdnode，推送到 GHCR（linux/amd64 + linux/arm64）
   # ---------------------------------------------------------------------------
   build-image:
     needs: [gate-static, gate-coverage, gate-web, build-binaries]
@@ -413,7 +443,7 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      - name: 取回 Linux 二进制产物
+      - name: 取回全部二进制产物
         uses: actions/download-artifact@v7
         with:
           pattern: bin-*
@@ -423,13 +453,19 @@ jobs:
       - name: 归拢镜像输入
         run: |
           set -euo pipefail
-          mkdir -p dist/amd64 dist/arm64
+          mkdir -p dist/amd64 dist/arm64 dist/nodes
           cp staging/fdhub-linux-amd64-musl dist/amd64/fdhub
           cp staging/fdhub-linux-arm64-musl dist/arm64/fdhub
-          chmod +x dist/amd64/fdhub dist/arm64/fdhub
-          test -f dist/amd64/fdhub || { echo "缺少 dist/amd64/fdhub" >&2; exit 1; }
-          test -f dist/arm64/fdhub || { echo "缺少 dist/arm64/fdhub" >&2; exit 1; }
-          echo "OK Dockerfile 输入在位"
+          # Hub 镜像内置所有平台/架构的 node，由 Hub 按节点平台下发（不随镜像架构变化）。
+          for f in staging/fdnode-*; do
+            name=$(basename "$f")
+            cp "$f" "dist/nodes/${name%-musl}"
+          done
+          chmod +x dist/amd64/fdhub dist/arm64/fdhub dist/nodes/*
+          for f in             dist/amd64/fdhub dist/arm64/fdhub             dist/nodes/fdnode-linux-amd64 dist/nodes/fdnode-linux-arm64             dist/nodes/fdnode-darwin-amd64 dist/nodes/fdnode-darwin-arm64             dist/nodes/fdnode-windows-amd64.exe; do
+            test -f "$f" || { echo "缺少 $f" >&2; exit 1; }
+          done
+          echo "OK Dockerfile 输入在位（含全部平台 fdnode）"
 
       - name: 计算镜像 tags（稳定版追加 latest）
         run: |
@@ -499,17 +535,18 @@ jobs:
           set -euo pipefail
           cd dist
           mkdir -p ../out
-          # 附件清单写死：4 个 Linux musl 二进制（干净名去掉 -musl）。
+          # 附件清单写死：Linux musl Hub+Node，macOS / Windows fdnode。
           # 显式列出而不是通配，避免将来多出来的文件被误带进 Release。
           for f in \
             fdhub-linux-amd64-musl fdhub-linux-arm64-musl \
-            fdnode-linux-amd64-musl fdnode-linux-arm64-musl; do
+            fdnode-linux-amd64-musl fdnode-linux-arm64-musl \
+            fdnode-darwin-amd64 fdnode-darwin-arm64 fdnode-windows-amd64.exe; do
             test -f "$f" || { echo "缺少产物 $f" >&2; ls -la >&2; exit 1; }
             clean="${f%-musl}"
             cp "$f" "../out/$clean"
           done
           cd ../out
-          cp ../install.sh ./install.sh
+          cp ../scripts/install.sh ./install.sh
           chmod 0755 ./install.sh
           # 排序：sha256sum 的顺序依赖文件系统，不同 runner 上不稳定。
           sha256sum $(ls | sort) > SHA256SUMS
@@ -522,18 +559,18 @@ jobs:
           cd out
           # 白名单写死：多一个或少一个都要红。前端 dist 刻意不进 Release
           # （它已由 apps/hub/build.rs 编进 fdhub，单独发会出现两份真相源）。
-          extra=$(ls | grep -vE '^(fdhub-linux-(amd64|arm64)|fdnode-linux-(amd64|arm64)|install\.sh|SHA256SUMS)$' || true)
+          extra=$(ls | grep -vE '^(fdhub-linux-(amd64|arm64)|fdnode-linux-(amd64|arm64)|fdnode-darwin-(amd64|arm64)|fdnode-windows-amd64\.exe|install\.sh|SHA256SUMS)$' || true)
           if [ -n "$extra" ]; then
             echo "FAIL 附件里有预期之外的文件：$extra" >&2
             exit 1
           fi
           n=$(ls | wc -l)
-          if [ "$n" -ne 6 ]; then
-            echo "FAIL 期望 6 个附件（4 个二进制 + install.sh + SHA256SUMS），实际 $n 个：" >&2
+          if [ "$n" -ne 9 ]; then
+            echo "FAIL 期望 9 个附件（7 个二进制 + install.sh + SHA256SUMS），实际 $n 个：" >&2
             ls -la >&2
             exit 1
           fi
-          echo "OK 附件 = 4 个二进制 + install.sh + SHA256SUMS"
+          echo "OK 附件 = 7 个二进制 + install.sh + SHA256SUMS"
 
       # 从 CHANGELOG.md 抽当前版本段做 Release body。抽不到就 fail：
       # 空 body 的 Release 比没有 Release 更糟。

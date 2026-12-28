@@ -237,8 +237,8 @@ v0.1.12 新增 / 改造功能：
 - `[待规划]` 关闭再打开会话记住上次停靠资源与「agent 可用 / 仅你可见」标识完善
 - `[待规划]` 批准规则（如 push / 合入前确认）的可选拦截策略细化
 - `[待规划]` Resource workbench 真实执行层（SQL / SSH / S3 后端）
-- `[已规划]` Windows / macOS 桌面构建与真机测试（`fdnode` 跨平台）
-- `[待规划]` Hub 托管 node 二进制下载（`GET /api/node-binary`）与一键接入脚本
+- `[x]` Windows / macOS 桌面端 `fdnode` 构建与发布（`fdnode-windows-amd64.exe`、`fdnode-darwin-amd64`、`fdnode-darwin-arm64`；真机电脑操作能力仍待 S2 确认）
+- `[x]` Hub 托管 node 二进制下载（`GET /api/node-binary`、`GET /api/node-binary.sha256`，按平台 / 架构返回）与一键接入脚本（`GET /install.sh`）
 
 已放弃（`[已放弃]`）：
 

@@ -247,6 +247,7 @@ describe('chat landing and rail', () => {
     installHub()
     const wrapper = await mountApp()
     await wrapper.get('[data-test="rail-resources-details"]').element.setAttribute('open', '')
+    expect(wrapper.get('[data-test="rail-resources-toggle"]').attributes('title')).toBe('展开 / 收起资源')
     expect(wrapper.get('[data-test="rail-resources-list"]').text()).toContain('work')
     expect(wrapper.get('[data-test="rail-resources-list"]').text()).toContain('lab')
     expect(wrapper.get('[data-test="rail-resource-empty-lab"]').text()).toContain('暂无资源')

@@ -5,7 +5,7 @@
 # 1. gate-web -> packages/web/dist (uploaded as web-dist artifact)
 # 2. build-binaries -> static musl fdhub / fdnode for linux/amd64 and linux/arm64
 # 3. build-image -> dist/<arch>/fdhub with embedded web assets; pushes GHCR
-# 4. Docker image packages dist/<arch>/fdhub; no Rust or Bun toolchain in runtime image.
+# 4. Docker image packages dist/<arch>/fdhub + all dist/nodes/fdnode-*; no Rust or Bun toolchain in runtime image.
 #
 # The Hub does not open inbound connections to devices. Nodes actively connect
 # out to the Hub endpoint.
@@ -19,8 +19,9 @@ ARG TARGETARCH
 WORKDIR /build
 
 COPY dist/${TARGETARCH}/fdhub /build/fdhub
+COPY dist/nodes /build/nodes
 
-RUN chmod +x /build/fdhub
+RUN chmod +x /build/fdhub /build/nodes/*
 
 FROM alpine:3.21
 
@@ -36,6 +37,7 @@ RUN apk add --no-cache ca-certificates \
 WORKDIR /app
 
 COPY --from=bundle /build/fdhub /app/fdhub
+COPY --from=bundle /build/nodes /app/nodes
 
 ENV FDHUB_BIND=0.0.0.0:8080
 ENV FDHUB_DATA_DIR=/app/data

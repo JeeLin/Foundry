@@ -102,7 +102,7 @@ const unarchivedProjects = computed(() => projects.value.filter((project) => !pr
       </div>
 
       <details class="rail-details" data-test="rail-resources-details">
-        <summary>资源</summary>
+        <summary data-test="rail-resources-toggle" title="展开 / 收起资源">资源</summary>
         <div class="rail-res-list" data-test="rail-resources-list">
           <template v-for="env in environments" :key="env.name">
             <div class="rail-res-env">{{ env.name }}</div>

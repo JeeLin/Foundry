@@ -53,7 +53,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .sess-item.on { background: var(--accent-soft); color: var(--text) }
 .sess-item .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .rail-empty { padding: 4px 9px }
-.rail-res-env { font: 10px var(--mono); color: var(--faint); padding: 6px 9px 2px }
+.rail-res-env { font: 10px var(--mono); color: var(--muted); padding: 7px 9px 2px }
 .rail-res-item .ico-mini { width: 16px; text-align: center; font: 10px var(--mono); color: var(--faint) }
 .topbar { display: flex; align-items: center; gap: 4px; padding: 6px 14px; border-bottom: 1px solid var(--border-soft); background: var(--bg-sunken); flex: 0 0 auto; flex-wrap: wrap }
 .topbar .sp { flex: 1 }
@@ -86,6 +86,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .panel h2 { font-size: 13px; color: var(--text); margin: 0 0 10px; font-weight: 600 }
 .panel .desc { font-size: 11.5px; color: var(--muted); margin: 0 0 12px }
 .panel-head { display: flex; align-items: center; gap: 10px }
+.admission-prompt { white-space: pre-wrap; word-break: break-word; background: var(--bg-sunken); border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 11.5px; color: var(--body); margin: 8px 0 0 }
 .panel-head h2 { margin: 0 }
 .tbl { width: 100%; border-collapse: collapse; font-size: 12px }
 .tbl th { text-align: left; color: var(--faint); font-weight: 500; font-size: 10.5px; padding: 8px 10px; border-bottom: 1px solid var(--border) }
@@ -261,10 +262,12 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .inline-menu { position: absolute; right: 4px; top: 100%; z-index: 30; display: flex; flex-direction: column; min-width: 96px; background: var(--raised2); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: var(--shadow); padding: 4px }
 .inline-menu button { padding: 5px 8px; border-radius: 4px; font-size: 11.5px; color: var(--body) }
 .inline-menu button:hover { background: var(--raised); color: var(--text) }
-.rail-details summary { font: 10px var(--mono); color: var(--faint); padding: 10px 8px 3px; letter-spacing: .06em; cursor: pointer; list-style: none }
+.rail-details summary { display: flex; align-items: center; gap: 5px; font: 11px var(--mono); color: var(--muted); padding: 8px; letter-spacing: .06em; cursor: pointer; list-style: none; border-radius: 6px; user-select: none }
+.rail-details summary:hover { background: var(--raised); color: var(--text) }
+.rail-details summary:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px }
 .rail-details summary::-webkit-details-marker { display: none }
-.rail-details summary::before { content: "▸ " }
-.rail-details[open] summary::before { content: "▾ " }
+.rail-details summary::before { content: "▸"; display: inline-block; width: 12px; font-size: 13px; line-height: 1; color: var(--muted) }
+.rail-details[open] summary::before { content: "▾"; color: var(--accent) }
 .rail-proj-name { color: var(--faint); font-size: 10px; max-width: 64px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .topbar-inbox-mobile { display: none }
 .notice-bar { display: flex; align-items: center; gap: 8px; border: 1px solid var(--warning); background: rgba(245,166,35,.07); border-radius: var(--radius-sm); padding: 7px 10px; margin-bottom: 12px; font-size: 11.5px; color: var(--body) }
