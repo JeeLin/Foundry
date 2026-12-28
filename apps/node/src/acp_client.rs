@@ -1015,12 +1015,16 @@ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,{payload}}}"
         // The background sleep inherits the agent's stdout pipe and outlives
         // it; the printed line proves the grandchild is running.
         let path = script("#!/bin/sh\nsleep 10 &\necho started\nexit 0\n");
-        let process = AcpProcess::start(&path).unwrap();
+        let mut process = AcpProcess::start(&path).unwrap();
         let line = process
             .lines
             .recv_timeout(Duration::from_secs(5))
             .expect("the agent never started its grandchild");
         assert_eq!(line.trim(), "started");
+        // Let the agent shell exit first so the background sleep is reparented
+        // away from the direct child. Otherwise `kill_descendants` may kill it
+        // and the reader exits before the timeout, making this branch flaky.
+        assert!(process.child.wait().unwrap().success());
         let started = Instant::now();
         drop(process);
         assert!(

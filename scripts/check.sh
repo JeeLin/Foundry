@@ -291,6 +291,37 @@ def runs_of(job):
         if isinstance(step, dict) and step.get("run") is not None
     ]
 
+def container_image(job):
+    container = job.get("container") if isinstance(job, dict) else None
+    if isinstance(container, dict):
+        return str(container.get("image", ""))
+    return str(container) if container else ""
+
+def env_text_of(job):
+    parts = []
+    if isinstance(job, dict):
+        env = job.get("env")
+        if isinstance(env, dict):
+            parts.extend("%s=%s" % (k, v) for k, v in env.items())
+        for step in steps_of(job):
+            if not isinstance(step, dict):
+                continue
+            step_env = step.get("env")
+            if isinstance(step_env, dict):
+                parts.extend("%s=%s" % (k, v) for k, v in step_env.items())
+    return " ".join(parts)
+
+def has_download_web_dist(job):
+    for step in steps_of(job):
+        if not isinstance(step, dict):
+            continue
+        if not str(step.get("uses", "")).startswith("actions/download-artifact@"):
+            continue
+        with_block = step.get("with")
+        if isinstance(with_block, dict) and str(with_block.get("name")) == "web-dist":
+            return True
+    return False
+
 
 task_re = re.compile(r"（mise run ([a-z0-9-]+)）")
 
@@ -455,6 +486,17 @@ if workflow is not None:
 
     gate_static = jobs.get("gate-static")
     if isinstance(gate_static, dict):
+        if "gate-web" not in as_str_list(gate_static.get("needs")):
+            offenders.append(
+                "%s: gate-static must need gate-web (real dist for embed-web clippy)"
+                % rel_wf
+            )
+        static_env = env_text_of(gate_static)
+        if "FD_WEB_DIST_DIR" not in static_env or "packages/web/dist" not in static_env:
+            offenders.append(
+                "%s: gate-static must set FD_WEB_DIST_DIR to packages/web/dist"
+                % rel_wf
+            )
         static_runs = runs_of(gate_static)
         for command in (
             "scripts/check.sh",
@@ -611,18 +653,96 @@ if workflow is not None:
             % (rel_wf, upload_count)
         )
 
-    for name in ("build-frontend", "build-binaries", "build-image", "release"):
+    container_jobs = (
+        "gate-web",
+        "gate-static",
+        "gate-coverage",
+        "build-frontend",
+        "build-binaries",
+        "package-node-binaries",
+    )
+    for name in container_jobs:
+        job = jobs.get(name)
+        if not isinstance(job, dict):
+            continue
+        image = container_image(job)
+        if "debian" not in image.lower() and "buildpack-deps" not in image.lower():
+            offenders.append(
+                "%s: job %s must run in a Debian container (found %r)"
+                % (rel_wf, name, image)
+            )
+        for run in runs_of(job):
+            if re.search(r"(?:^|\n)\s*sudo\s+", run + "\n"):
+                offenders.append(
+                    "%s: job %s runs as root in a container and must not invoke sudo"
+                    % (rel_wf, name)
+                )
+
+    for name in ("gate-static", "gate-coverage", "build-frontend", "build-binaries"):
+        job = jobs.get(name)
+        if not isinstance(job, dict):
+            continue
+        if not has_download_web_dist(job):
+            offenders.append(
+                "%s: job %s must download the web-dist artifact" % (rel_wf, name)
+            )
+        if not any(
+            "packages/web/dist/index.html" in run for run in runs_of(job)
+        ):
+            offenders.append(
+                "%s: job %s must verify packages/web/dist/index.html"
+                % (rel_wf, name)
+            )
+
+    expected_needs = {
+        "build-frontend": expected_gate_jobs,
+        "build-binaries": expected_gate_jobs | {"build-frontend"},
+        "build-desktop": expected_gate_jobs,
+        "package-node-binaries": {
+            "build-frontend",
+            "build-binaries",
+            "build-desktop",
+        },
+        "build-image": {"package-node-binaries"},
+        "release": expected_gate_jobs
+        | {"build-frontend", "build-binaries", "build-desktop", "build-image"},
+    }
+    for name in sorted(expected_needs):
         job = jobs.get(name)
         if not isinstance(job, dict):
             offenders.append("%s: job %s is missing or invalid" % (rel_wf, name))
             continue
         needs = set(as_str_list(job.get("needs")))
-        missing = sorted(expected_gate_jobs - needs)
+        missing = sorted(expected_needs[name] - needs)
         if missing:
             offenders.append(
-                "%s: %s must need all gate jobs; missing %s"
-                % (rel_wf, name, missing)
+                "%s: %s must need %s; missing %s"
+                % (rel_wf, name, sorted(expected_needs[name]), missing)
             )
+
+    desktop_job = jobs.get("build-desktop")
+    if isinstance(desktop_job, dict):
+        if "build-frontend" in set(as_str_list(desktop_job.get("needs"))):
+            offenders.append(
+                "%s: build-desktop must not wait for build-frontend" % rel_wf
+            )
+
+    pkg_job = jobs.get("package-node-binaries")
+    if isinstance(pkg_job, dict):
+        pkg_runs = "\n".join(runs_of(pkg_job))
+        for path in (
+            "dist/amd64/fdhub",
+            "dist/arm64/fdhub",
+            "dist/nodes/fdnode-linux-amd64",
+            "dist/nodes/fdnode-linux-arm64",
+            "dist/nodes/fdnode-darwin-amd64",
+            "dist/nodes/fdnode-darwin-arm64",
+            "dist/nodes/fdnode-windows-amd64.exe",
+        ):
+            if path not in pkg_runs:
+                offenders.append(
+                    "%s: package-node-binaries must produce %s" % (rel_wf, path)
+                )
 
     release_job = jobs.get("release")
     if isinstance(release_job, dict):
@@ -1093,7 +1213,7 @@ else:
             % rel_wf
         )
 
-for name in ("gate-static", "build-binaries"):
+for name in ("gate-static", "build-binaries", "build-desktop"):
     job = jobs.get(name)
     if not isinstance(job, dict):
         continue
@@ -1114,57 +1234,88 @@ for name in ("gate-static", "build-binaries"):
             "%s: job %s rust-cache must declare a shared-key" % (rel_wf, name)
         )
 
-node_only_targets = {
-    "x86_64-apple-darwin",
-    "aarch64-apple-darwin",
-    "x86_64-pc-windows-msvc",
-}
-required_targets = {
+def matrix_targets(job):
+    result = []
+    if not isinstance(job, dict):
+        return result
+    strategy = job.get("strategy")
+    if not isinstance(strategy, dict):
+        return result
+    matrix = strategy.get("matrix")
+    if not isinstance(matrix, dict):
+        return result
+    include = matrix.get("include")
+    if isinstance(include, list):
+        for item in include:
+            if isinstance(item, dict) and "target" in item:
+                result.append(str(item["target"]))
+    if "target" in matrix:
+        result.extend(as_str_list(matrix.get("target")))
+    return result
+
+linux_targets = {
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
+}
+desktop_targets = {
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
 }
-targets = []
-fdhub_targets = set()
-strategy = build_binaries.get("strategy")
-if isinstance(strategy, dict):
-    matrix = strategy.get("matrix")
-    if isinstance(matrix, dict):
-        include = matrix.get("include")
-        if isinstance(include, list):
-            for item in include:
-                if isinstance(item, dict) and "target" in item:
-                    target = str(item["target"])
-                    targets.append(target)
-                    bins = str(item.get("bins", "fdhub fdnode"))
-                    if "fdhub" in bins:
-                        fdhub_targets.add(target)
-        if "target" in matrix:
-            for target in as_str_list(matrix.get("target")):
-                targets.append(target)
-                fdhub_targets.add(target)
-if not targets:
+
+bin_targets = matrix_targets(build_binaries)
+if not bin_targets:
     offenders.append(
         "%s: build-binaries matrix must declare explicit target(s)" % rel_wf
     )
-for target in targets:
-    if target in fdhub_targets:
-        if not target.endswith("-linux-musl"):
-            offenders.append(
-                "%s: build-binaries target %r builds fdhub and must be linux-musl"
-                % (rel_wf, target)
-            )
-    elif not target.endswith("-linux-musl") and target not in node_only_targets:
+for target in bin_targets:
+    if not target.endswith("-linux-musl"):
         offenders.append(
-            "%s: build-binaries target %r must be linux-musl, apple-darwin, or windows-msvc"
+            "%s: build-binaries target %r must be linux-musl" % (rel_wf, target)
+        )
+missing_linux = sorted(linux_targets - set(bin_targets))
+if missing_linux:
+    offenders.append(
+        "%s: build-binaries matrix is missing linux target(s): %s"
+        % (rel_wf, ", ".join(missing_linux))
+    )
+
+build_desktop = jobs.get("build-desktop")
+if not isinstance(build_desktop, dict):
+    offenders.append("%s: job build-desktop is missing or invalid" % rel_wf)
+    build_desktop = {}
+desktop_job_targets = matrix_targets(build_desktop)
+if not desktop_job_targets:
+    offenders.append(
+        "%s: build-desktop matrix must declare explicit target(s)" % rel_wf
+    )
+for target in desktop_job_targets:
+    if target not in desktop_targets:
+        offenders.append(
+            "%s: build-desktop target %r must be apple-darwin or windows-msvc"
             % (rel_wf, target)
         )
-missing_targets = sorted(required_targets - set(targets))
+missing_desktop = sorted(desktop_targets - set(desktop_job_targets))
+if missing_desktop:
+    offenders.append(
+        "%s: build-desktop matrix is missing node target(s): %s"
+        % (rel_wf, ", ".join(missing_desktop))
+    )
+desktop_runs = "\n".join(runs_of(build_desktop))
+if "-p fdnode" not in desktop_runs:
+    offenders.append(
+        "%s: build-desktop must build the fdnode package" % rel_wf
+    )
+if "fdhub" in desktop_runs or "--features foundry-hub/embed-web" in desktop_runs:
+    offenders.append(
+        "%s: build-desktop must build fdnode only (no fdhub / embed-web)" % rel_wf
+    )
+
+combined_targets = set(bin_targets) | set(desktop_job_targets)
+missing_targets = sorted((linux_targets | desktop_targets) - combined_targets)
 if missing_targets:
     offenders.append(
-        "%s: build-binaries matrix is missing node targets: %s"
+        "%s: build matrices are missing node target(s): %s"
         % (rel_wf, ", ".join(missing_targets))
     )
 
@@ -1590,11 +1741,98 @@ neg_c7_downstream_missing_gate_setup() {
 import sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
-old = "    needs: [gate-static, gate-coverage, gate-web, build-binaries]"
+old = "    needs: [gate-static, gate-coverage, gate-web, build-frontend]"
 if old not in text:
-    raise SystemExit("fixture build-image needs anchor missing")
+    raise SystemExit("fixture build-binaries needs anchor missing")
 open(path, "w", encoding="utf-8").write(
-    text.replace(old, "    needs: [gate-static, gate-coverage, build-binaries]", 1)
+    text.replace(old, "    needs: [gate-static, gate-web, build-frontend]", 1)
+)
+PY
+}
+
+neg_c7_gate_static_missing_gate_web_setup() {
+  fixture_copy "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = """  gate-static:
+    # 等 gate-web 是为了拿真实 dist：embed-web clippy 必须编译真实前端产物。
+    needs: [gate-web]
+"""
+if old not in text:
+    raise SystemExit("fixture gate-static needs anchor missing")
+open(path, "w", encoding="utf-8").write(
+    text.replace(old, "  gate-static:\n", 1)
+)
+PY
+}
+
+neg_c7_missing_web_dist_download_setup() {
+  fixture_copy "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = """      - name: 取回前端产物
+        uses: actions/download-artifact@v7
+        with:
+          name: web-dist
+          path: packages/web/dist
+"""
+if old not in text:
+    raise SystemExit("fixture web-dist download anchor missing")
+open(path, "w", encoding="utf-8").write(text.replace(old, "", 1))
+PY
+}
+
+neg_c7_non_debian_container_setup() {
+  fixture_copy "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = "    container: debian:trixie"
+if old not in text:
+    raise SystemExit("fixture debian container anchor missing")
+open(path, "w", encoding="utf-8").write(
+    text.replace(old, "    container: ubuntu:24.04", 1)
+)
+PY
+}
+
+neg_c7_sudo_in_container_setup() {
+  fixture_copy "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = "          DEBIAN_FRONTEND=noninteractive apt-get install"
+if old not in text:
+    raise SystemExit("fixture apt install anchor missing")
+open(path, "w", encoding="utf-8").write(
+    text.replace(old, "          sudo " + old.strip(), 1)
+)
+PY
+}
+
+neg_c7_desktop_waits_frontend_setup() {
+  fixture_copy "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = """  build-desktop:
+    needs: [gate-static, gate-coverage, gate-web]
+"""
+if old not in text:
+    raise SystemExit("fixture build-desktop needs anchor missing")
+open(path, "w", encoding="utf-8").write(
+    text.replace(
+        old,
+        "  build-desktop:\n    needs: [gate-static, gate-coverage, gate-web, build-frontend]\n",
+        1,
+    )
 )
 PY
 }
@@ -1733,11 +1971,28 @@ path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
 old = """          - target: x86_64-pc-windows-msvc
             os: windows-latest
-            suffix: windows-amd64.exe
-            bins: fdnode
+            suffix: windows-amd64
+            ext: .exe
 """
 if old not in text:
     raise SystemExit("fixture windows target anchor missing")
+open(path, "w", encoding="utf-8").write(text.replace(old, "", 1))
+PYINNER
+}
+
+neg_c10_missing_macos_intel_setup() {
+  fixture_copy "$1"
+  python3 - "$1/.github/workflows/release.yml" <<'PYINNER'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = """          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            suffix: darwin-amd64
+            ext: ""
+"""
+if old not in text:
+    raise SystemExit("fixture macos intel target anchor missing")
 open(path, "w", encoding="utf-8").write(text.replace(old, "", 1))
 PYINNER
 }
@@ -1820,6 +2075,11 @@ run_negative C7 'mise invocation in workflow run step' check_c7 neg_c7_workflow_
 run_negative C7 'mise exec in cov-gate script' check_c7 neg_c7_cov_gate_script_uses_mise_setup
 run_negative C7 'missing gate task in release.yml' check_c7 neg_c7_missing_gate_task_setup
 run_negative C7 'downstream job missing a gate dependency' check_c7 neg_c7_downstream_missing_gate_setup
+run_negative C7 'gate-static missing gate-web dependency' check_c7 neg_c7_gate_static_missing_gate_web_setup
+run_negative C7 'job missing web-dist download' check_c7 neg_c7_missing_web_dist_download_setup
+run_negative C7 'Linux job not on Debian container' check_c7 neg_c7_non_debian_container_setup
+run_negative C7 'sudo used inside root container' check_c7 neg_c7_sudo_in_container_setup
+run_negative C7 'build-desktop waits for build-frontend' check_c7 neg_c7_desktop_waits_frontend_setup
 run_negative C7 'existing release body not updated' check_c7 neg_c7_release_edit_missing_notes_setup
 run_negative C8 'missing rustfmt component' check_c8 neg_c8_missing_rustfmt_setup
 run_negative C8 'missing llvm-tools-preview component' check_c8 neg_c8_missing_llvm_tools_setup
@@ -1829,6 +2089,7 @@ run_negative C10 'missing embed-web feature' check_c10 neg_c10_missing_embed_web
 run_negative C10 'missing rust-cache shared-key' check_c10 neg_c10_missing_shared_key_setup
 run_negative C10 'non-musl build target' check_c10 neg_c10_non_musl_target_setup
 run_negative C10 'missing windows node target' check_c10 neg_c10_missing_windows_node_target_setup
+run_negative C10 'missing macos intel node target' check_c10 neg_c10_missing_macos_intel_setup
 run_negative C10 'image missing arm64 platform' check_c10 neg_c10_missing_arm64_platform_setup
 run_negative C11 'continue-on-error in workflow' check_c11 neg_c11_continue_on_error_setup
 run_negative C11 'cov-gate masked with || true' check_c11 neg_c11_cov_gate_bypass_setup

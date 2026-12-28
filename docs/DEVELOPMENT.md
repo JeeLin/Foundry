@@ -286,10 +286,12 @@
 ## 发布流程
 
 - 远端唯一 workflow 是 `.github/workflows/release.yml`：`push.tags: ['v*']` 或手动 `workflow_dispatch`（输入已存在的 tag）触发；PR 与 main 推送不触发。所有 checkout 共用 workflow 级 `RELEASE_TAG`（`github.event.inputs.tag || github.ref_name`）。
-- 门禁在产线内执行，步骤名逐项映射 `mise.toml [tasks.ci].depends`：`gate-static`（check / fmt / lint / test-doc）、`gate-web`（web-check / web-cov / web-build，产出唯一 `web-dist`）、`gate-coverage`（复用 `web-dist`，`bash scripts/cov-gate.sh` 100% 行覆盖）。CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise。
-- 门禁全绿后：`build-frontend` 校验 `web-dist`；`build-binaries` 在 `ubuntu-24.04` / `ubuntu-24.04-arm` 原生构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 静态非 PIE 的 `fdhub` / `fdnode`（显式 `--features foundry-hub/embed-web`）；`build-image` 推送 `ghcr.io/<lowercase owner>/fdhub:<tag>`（稳定版追加 `:latest`，支持 `linux/amd64,linux/arm64`）。
+- Linux 门禁与构建任务统一在 Debian 13（trixie）容器 `debian:trixie` 里执行（`runs-on` 只是 GitHub 宿主标签，GitHub 没有原生 Debian runner）；按需 `apt-get` 安装 git / gcc / make / python3 / file / readelf / `zstd` / `musl-tools`，不再执行 ubuntu runner 的「腾磁盘」。`build-image` 需要 Docker daemon、`release` 预装 gh，两者仍留在 `ubuntu-24.04` host。
+- 门禁在产线内执行，步骤名逐项映射 `mise.toml [tasks.ci].depends`：`gate-web` 先产出唯一 `web-dist`（含 `bun install` 缓存）；`gate-static` 与 `gate-coverage` 都 `needs: [gate-web]` 并下载真实 dist（`gate-static` 的 embed-web clippy 不再吃占位页，`gate-coverage` 用 `bash scripts/cov-gate.sh` 守 100% 行覆盖）。CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise。
+- 门禁全绿后：`build-frontend` 校验 `web-dist`；`build-binaries` 在 `ubuntu-24.04` / `ubuntu-24.04-arm` 容器内原生构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 静态非 PIE 的 `fdhub` / `fdnode`（显式 `--features foundry-hub/embed-web`）；`build-desktop` 在 `macos-15-intel` 上构建 darwin-amd64 并交叉编译 darwin-arm64（避免 GitHub arm64 runner 排队取消），在 `windows-latest` 构建 windows-amd64.exe；只 `needs` 门禁、不等 `build-frontend`，原生产物用 `--version` 冒烟、交叉产物校验 Mach-O 架构。
+- `package-node-binaries` 归拢 `dist/amd64/fdhub`、`dist/arm64/fdhub` 与 `dist/nodes/fdnode-*`（全部平台）；`build-image` 推送 `ghcr.io/<lowercase owner>/fdhub:<tag>`（稳定版追加 `:latest`，支持 `linux/amd64,linux/arm64`）。macOS / Windows 暂不跑 `fdnode` 全量测试：`apps/node` 的测试 fixture 含 POSIX shell 脚本，尚未适配 Windows。
 - `release` 生成 9 个附件（`fdhub` × `linux-amd64` / `linux-arm64`、`fdnode` × `linux` / `darwin` 双架构与 `windows-amd64.exe`、`install.sh`、`SHA256SUMS`），生成后执行 `sha256sum -c SHA256SUMS`；Release body 从 `CHANGELOG.md` 当前版本段抽取，并用 REST 断言 `prerelease` 与 `releases/latest`。
-- 本地日常守卫仍是 `mise run ci`，逐项记录命令 / 阈值 / 实际值；`scripts/check.sh` 额外守卫 C7（发布流水线策略）、C8（Rust 组件）、C9（`gh --json` 字段真实性）、C10（前端单点构建与目标策略）、C11（硬阻断）及负向自测。
+- 本地日常守卫仍是 `mise run ci`，逐项记录命令 / 阈值 / 实际值；`scripts/check.sh` 额外守卫 C7（发布流水线策略、Debian 容器与下游依赖）、C8（Rust 组件）、C9（`gh --json` 字段真实性）、C10（前端单点构建、Linux musl 与桌面目标拆分）、C11（硬阻断）及负向自测。
 - 镜像内置全部平台 / 架构的 `fdnode`，由 Hub 按节点平台下发；Windows / macOS 的 computer use 真机能力不在本项目范围（S2 待确认）；`install.sh` 负责下载、校验、安装并注册用户级常驻服务（systemd user / launchd），后续版本升级由 `fdnode` 自己向 Hub 比对版本、下载校验并替换重启。
 
 ## 体验改进候选（待用户核对）

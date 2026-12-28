@@ -1,11 +1,16 @@
 # Foundry 发布通路：打 tag（`v*`）或手动 `workflow_dispatch` 即产出二进制、Hub 镜像与 GitHub Release。
 #
-# **这是本仓唯一的 workflow**（`ci.yml` 已删除）：门禁就在产线里，`gate-static` /
-# `gate-web` / `gate-coverage` 三个 job 的步骤名逐项映射到 `mise run ci` 的 depends；
+# **这是本仓唯一的 workflow**：门禁就在产线里，`gate-static` / `gate-web` /
+# `gate-coverage` 三个 job 的步骤名逐项映射 `mise.toml [tasks.ci].depends`；
 # CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise。任何一条红，下游全部 skip。
 #
 # 覆盖率门槛是 **100% 行级**（Rust 与前端都适用）：Rust 走 `bash scripts/cov-gate.sh`，
 # 前端走 `bun run test:coverage`。工具链版本只从 `mise.toml [tools]` 读，不在此写死。
+#
+# Linux 任务统一在 Debian 13（trixie）容器 `debian:trixie` 里执行：`runs-on`
+# 只是 GitHub 提供的宿主标签（GitHub 没有原生 Debian runner），所有 run 步骤都跑在
+# Debian 容器内，按需 apt-get 装工具链，不再执行 ubuntu runner 的「腾磁盘」。
+# `build-image` 需要 Docker daemon、`release` 预装 gh，两者留在 ubuntu host。
 name: Release
 
 on:
@@ -18,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '要发布的 tag（已存在，如 v0.1.11）'
+        description: '要发布的 tag（已存在，如 v0.1.13）'
         required: true
         type: string
 
@@ -37,16 +42,30 @@ env:
   # 发布 ref 的唯一真相源：tag 推送用 ref_name，手动补发用输入的 tag。
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
+# container job 默认是 sh；统一用 bash（GitHub 的 bash shell 已自带 -eo pipefail，
+# 不再在每个 run 里重复写 set 命令）。
+defaults:
+  run:
+    shell: bash
+
 jobs:
   # ---------------------------------------------------------------------------
   # 0. 门禁：产线自己等门禁，不靠「tag 只在本地全绿后才打」这条人工纪律。
-  #    三个 gate job 的步骤名逐项映射到 mise.toml [tasks.ci].depends；CI 不调用 mise。
+  #    gate-web 先产出唯一一份 web-dist；gate-static / gate-coverage 都依赖它，
+  #    这样 embed-web clippy 与覆盖率测试都吃真实前端产物，而不是占位页。
   # ---------------------------------------------------------------------------
-  gate-static:
+  gate-web:
     runs-on: ubuntu-24.04
+    container: debian:trixie
     permissions:
       contents: read
     steps:
+      - name: 装容器依赖
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl git unzip xz-utils zstd
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.RELEASE_TAG }}
@@ -54,7 +73,99 @@ jobs:
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
         run: |
-          set -euo pipefail
+          for t in node bun; do
+            v=$(sed -nE "s/^${t} = \"([^\"]+)\".*/\1/p" mise.toml | head -1)
+            [ -n "$v" ] || { echo "mise.toml 里读不到 $t 的版本" >&2; exit 1; }
+            echo "$t=$v" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: 装 Node ${{ steps.tools.outputs.node }}
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+          # setup-node v5 起若 package.json 里有 `packageManager` 就自动开缓存；
+          # 本仓用 bun，npm 缓存格式不通用，显式关掉。
+          package-manager-cache: false
+
+      - name: 装 Bun ${{ steps.tools.outputs.bun }}
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.tools.outputs.bun }}
+
+      - name: 缓存 Bun 依赖（packages/web/bun.lock 键控）
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/web/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: 前端依赖
+        working-directory: packages/web
+        run: bun install --frozen-lockfile
+
+      - name: web-check（mise run web-check）
+        working-directory: packages/web
+        run: bun run type-check && bun run lint
+
+      - name: web-cov（mise run web-cov）
+        working-directory: packages/web
+        run: bun run test:coverage
+
+      - name: web-build（mise run web-build）
+        working-directory: packages/web
+        run: bun run build
+
+      # 全 run 唯一一次前端构建/上传：gate-static、gate-coverage、build-frontend
+      # 与 build-binaries 都复用。
+      - name: 校验 dist 非空
+        working-directory: packages/web
+        run: |
+          test -f dist/index.html \
+            || { echo "dist/index.html 不存在，前端构建产物是空的" >&2; exit 1; }
+          ls -la dist | head -20
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: web-dist
+          path: packages/web/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  gate-static:
+    # 等 gate-web 是为了拿真实 dist：embed-web clippy 必须编译真实前端产物。
+    needs: [gate-web]
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    permissions:
+      contents: read
+    env:
+      FD_WEB_DIST_DIR: ${{ github.workspace }}/packages/web/dist
+    steps:
+      - name: 装容器依赖
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential ca-certificates curl git python3 python3-yaml zstd
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: 取回前端产物
+        uses: actions/download-artifact@v7
+        with:
+          name: web-dist
+          path: packages/web/dist
+
+      - name: 校验 dist（embed-web clippy 的输入）
+        run: |
+          test -f packages/web/dist/index.html \
+            || { echo "packages/web/dist/index.html 不在位" >&2; exit 1; }
+
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
+        run: |
           for t in node bun rust; do
             v=$(sed -nE "s/^${t} = \"([^\"]+)\".*/\1/p" mise.toml | head -1)
             [ -n "$v" ] || { echo "mise.toml 里读不到 $t 的版本" >&2; exit 1; }
@@ -86,81 +197,24 @@ jobs:
       - name: test-doc（mise run test-doc）
         run: bash scripts/test-doc.sh
 
-  gate-web:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
-        id: tools
-        run: |
-          set -euo pipefail
-          for t in node bun; do
-            v=$(sed -nE "s/^${t} = \"([^\"]+)\".*/\1/p" mise.toml | head -1)
-            [ -n "$v" ] || { echo "mise.toml 里读不到 $t 的版本" >&2; exit 1; }
-            echo "$t=$v" >> "$GITHUB_OUTPUT"
-          done
-
-      - name: 装 Node ${{ steps.tools.outputs.node }}
-        uses: actions/setup-node@v5
-        with:
-          node-version: ${{ steps.tools.outputs.node }}
-          # setup-node v5 起若 package.json 里有 `packageManager` 就自动开缓存；
-          # 本仓用 bun，npm 缓存格式不通用，显式关掉。
-          package-manager-cache: false
-
-      - name: 装 Bun ${{ steps.tools.outputs.bun }}
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ steps.tools.outputs.bun }}
-
-      - name: 前端依赖
-        working-directory: packages/web
-        run: bun install --frozen-lockfile
-
-      - name: web-check（mise run web-check）
-        working-directory: packages/web
-        run: bun run type-check && bun run lint
-
-      - name: web-cov（mise run web-cov）
-        working-directory: packages/web
-        run: bun run test:coverage
-
-      - name: web-build（mise run web-build）
-        working-directory: packages/web
-        run: bun run build
-
-      # 全 run 唯一一次前端构建/上传：覆盖率、build-frontend、build-binaries 都复用。
-      - name: 校验 dist 非空
-        working-directory: packages/web
-        run: |
-          set -euo pipefail
-          test -f dist/index.html \
-            || { echo "dist/index.html 不存在，前端构建产物是空的" >&2; exit 1; }
-          ls -la dist | head -20
-
-      - uses: actions/upload-artifact@v6
-        with:
-          name: web-dist
-          path: packages/web/dist
-          if-no-files-found: error
-          retention-days: 7
-
   gate-coverage:
+    # 覆盖率门禁与本地同态：复用 gate-web 唯一一次构建的 dist，不重复编前端。
     needs: [gate-web]
     runs-on: ubuntu-24.04
+    container: debian:trixie
     permissions:
       contents: read
     steps:
+      - name: 装容器依赖
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential ca-certificates curl git procps python3 zstd
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      # 覆盖率门禁与本地同态：复用 gate-web 唯一一次构建的 dist，不重复编前端。
       - name: 取回前端产物
         uses: actions/download-artifact@v7
         with:
@@ -169,14 +223,12 @@ jobs:
 
       - name: 校验 dist（覆盖率与本地同态）
         run: |
-          set -euo pipefail
           test -f packages/web/dist/index.html \
             || { echo "packages/web/dist/index.html 不在位" >&2; exit 1; }
 
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
         run: |
-          set -euo pipefail
           v=$(sed -nE 's/^rust = "([^"]+)".*/\1/p' mise.toml | head -1)
           [ -n "$v" ] || { echo "mise.toml 里读不到 rust 的版本" >&2; exit 1; }
           echo "rust=$v" >> "$GITHUB_OUTPUT"
@@ -190,16 +242,10 @@ jobs:
       - name: 装 cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      # 全量插桩 + 链接峰值需要充足空闲磁盘；runner 默认镜像里的 .NET / GHC /
-      # Android 体积大，先清掉。旧产线同一步已验证有效。
-      - name: 腾磁盘
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
-          df -h /
-
       - name: 装工具链版本缓存（cargo 编译产物按 Cargo.lock 键控）
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-gate-coverage
           # cov-gate builds in its own target dir, so caching target/ here only
           # slows the job down; the cargo registry cache is what helps.
           cache-targets: false
@@ -223,9 +269,16 @@ jobs:
   build-frontend:
     needs: [gate-static, gate-coverage, gate-web]
     runs-on: ubuntu-24.04
+    container: debian:trixie
     permissions:
       contents: read
     steps:
+      - name: 装容器依赖
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates git
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.RELEASE_TAG }}
@@ -239,16 +292,15 @@ jobs:
 
       - name: 校验 dist 非空
         run: |
-          set -euo pipefail
           test -f packages/web/dist/index.html \
             || { echo "packages/web/dist/index.html 不存在，构建产物是空的" >&2; exit 1; }
           ls -la packages/web/dist | head -20
 
   # ---------------------------------------------------------------------------
-  # 2. 跨平台二进制：Linux musl Hub+Node，macOS / Windows fdnode
+  # 2. Linux musl 二进制（amd64 / arm64 两个原生 runner）
   # ---------------------------------------------------------------------------
-  # Linux 用 musl 静态链解决 libc；macOS / Windows 只编 fdnode（Hub 只在 Linux
-  # 发布）。矩阵里每条都是原生 runner 编译，避免交叉编的架构错配。
+  # 只编 musl：本仓 reqwest 是 rustls-tls，不链系统 OpenSSL，剩下 libc 由 musl
+  # 静态链解决。矩阵里每条都是原生编译，避免交叉编的架构错配。
   build-binaries:
     needs: [gate-static, gate-coverage, gate-web, build-frontend]
     strategy:
@@ -258,30 +310,20 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             suffix: linux-amd64-musl
-            bins: fdhub fdnode
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             suffix: linux-arm64-musl
-            bins: fdhub fdnode
-          - target: x86_64-apple-darwin
-            os: macos-13
-            suffix: darwin-amd64
-            bins: fdnode
-          - target: aarch64-apple-darwin
-            os: macos-14
-            suffix: darwin-arm64
-            bins: fdnode
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            suffix: windows-amd64.exe
-            bins: fdnode
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
+    container: debian:trixie
     permissions:
       contents: read
     steps:
+      - name: 装容器依赖
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            binutils build-essential ca-certificates curl file git musl-tools python3 zstd
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.RELEASE_TAG }}
@@ -289,7 +331,6 @@ jobs:
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
         run: |
-          set -euo pipefail
           v=$(sed -nE 's/^rust = "([^"]+)".*/\1/p' mise.toml | head -1)
           [ -n "$v" ] || { echo "mise.toml 里读不到 rust 的版本" >&2; exit 1; }
           echo "rust=$v" >> "$GITHUB_OUTPUT"
@@ -306,104 +347,72 @@ jobs:
           shared-key: build-${{ matrix.target }}
           save-if: true
 
-      # musl 目标的链接器（musl-gcc）不在 runner 镜像里，按目标装。
-      # `binutils` 提供 readelf；下面 PIE 判据依赖它，不能靠 gcc 的隐式依赖。
-      - name: 装目标链接器
+      # musl-gcc 不在 debian 镜像里，装 musl-tools 后显式指定链接器，
+      # 并关 PIE：Rust 的 linux-musl 默认产 PIE，带 interpreter 会在运行时找系统
+      # musl loader，版本不匹配直接段错误。
+      - name: 配置 musl 链接器
         run: |
-          set -euo pipefail
-          case "${{ matrix.target }}" in
-            *-musl)
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq musl-tools binutils
-              echo "CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_LINKER=musl-gcc" >> "$GITHUB_ENV"
-              # 必须关 PIE：Rust 的 linux-musl 目标默认产 PIE，带 interpreter
-              # 会在运行时找系统 musl loader，版本不匹配直接段错误。
-              echo "RUSTFLAGS=-C relocation-model=static -C link-arg=-no-pie" >> "$GITHUB_ENV"
-              ;;
-          esac
+          echo "CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C relocation-model=static -C link-arg=-no-pie" >> "$GITHUB_ENV"
 
-      - name: 取回前端产物（仅 Linux Hub 构建需要）
-        if: contains(matrix.bins, 'fdhub')
+      - name: 取回前端产物
         uses: actions/download-artifact@v7
         with:
           name: web-dist
           path: packages/web/dist
 
       - name: 校验 dist（include_dir! 的输入）
-        if: contains(matrix.bins, 'fdhub')
         run: |
-          set -euo pipefail
           test -f packages/web/dist/index.html \
             || { echo "packages/web/dist/index.html 不在位，拒绝编出内嵌占位页的二进制" >&2; exit 1; }
 
-      - name: 编译 Hub 与 Node（Linux musl）
-        if: contains(matrix.bins, 'fdhub')
+      # 编译整个 workspace；这一步对应 `mise run build` 的 Rust 部分。
+      - name: 编译 release 二进制
         env:
           FD_WEB_DIST_DIR: ${{ github.workspace }}/packages/web/dist
         run: cargo build --release --workspace --features foundry-hub/embed-web --target ${{ matrix.target }}
 
-      - name: 编译 Node（macOS / Windows）
-        if: ${{ !contains(matrix.bins, 'fdhub') }}
-        run: cargo build --release -p fdnode --target ${{ matrix.target }}
-
-      # Linux musl 判据是静态且非 PIE；macOS / Windows 直接运行 --version 证明可执行。
-      - name: 断言二进制可用
+      # 自包含断言：判据是**静态且非 PIE**。ldd 说静态只是必要条件，PIE 产物
+      # ldd 同样报 "statically linked"，却带 interpreter 会在运行时段错误。
+      - name: 断言二进制自包含 / 不依赖 OpenSSL
         run: |
-          set -euo pipefail
-          ext=""
-          case "${{ matrix.target }}" in
-            *windows*) ext=".exe" ;;
-          esac
-          for bin in ${{ matrix.bins }}; do
-            f="target/${{ matrix.target }}/release/${bin}${ext}"
+          for bin in fdhub fdnode; do
+            f="target/${{ matrix.target }}/release/${bin}"
             test -f "$f" || { echo "缺少产物 $f" >&2; exit 1; }
-            case "${{ matrix.target }}" in
-              *-linux-musl)
-                # 不看 ldd 的退出码：静态二进制 ldd 返回 rc=1，写成
-                # `ldd || exit 1` 会把正确产物判成失败。
-                ldd_out=$(ldd "$f" 2>&1 || true)
-                case "$ldd_out" in
-                  *"not a dynamic executable"*|*"statically linked"*)
-                    echo "OK $f: 静态"
-                    ;;
-                  *)
-                    echo "FAIL $f: musl 目标必须静态，ldd 实际输出:" >&2
-                    echo "$ldd_out" | head -5 >&2
-                    exit 1
-                    ;;
-                esac
-                # ldd 说静态还不够：直接查 ELF 有没有 PT_INTERP。
-                command -v readelf >/dev/null \
-                  || { echo "readelf 缺失（binutils 未装），PIE 判据无法执行" >&2; exit 1; }
-                if readelf -l "$f" | grep -q 'interpreter'; then
-                  echo "FAIL $f: musl 产物带 interpreter（PIE 未关），运行时会段错误" >&2
-                  readelf -l "$f" | grep 'interpreter' >&2
-                  exit 1
-                fi
-                if file "$f" | grep -q 'pie executable'; then
-                  echo "FAIL $f: musl 产物仍是 PIE" >&2
-                  file "$f" >&2
-                  exit 1
-                fi
-                echo "OK $f: 静态且非 PIE"
+            # 不看 ldd 的退出码：静态二进制 ldd 返回 rc=1，写成
+            # `ldd || exit 1` 会把正确产物判成失败。
+            ldd_out=$(ldd "$f" 2>&1 || true)
+            case "$ldd_out" in
+              *"not a dynamic executable"*|*"statically linked"*)
+                echo "OK $f: 静态"
                 ;;
               *)
-                "$f" --version
-                echo "OK $f: 可执行"
+                echo "FAIL $f: musl 目标必须静态，ldd 实际输出:" >&2
+                echo "$ldd_out" | head -5 >&2
+                exit 1
                 ;;
             esac
+            # ldd 说静态还不够：直接查 ELF 有没有 PT_INTERP。
+            command -v readelf >/dev/null \
+              || { echo "readelf 缺失（binutils 未装），PIE 判据无法执行" >&2; exit 1; }
+            if readelf -l "$f" | grep -q 'interpreter'; then
+              echo "FAIL $f: musl 产物带 interpreter（PIE 未关），运行时会段错误" >&2
+              readelf -l "$f" | grep 'interpreter' >&2
+              exit 1
+            fi
+            if file "$f" | grep -q 'pie executable'; then
+              echo "FAIL $f: musl 产物仍是 PIE" >&2
+              file "$f" >&2
+              exit 1
+            fi
+            echo "OK $f: 静态且非 PIE"
           done
 
       - name: 收集产物（按平台后缀命名）
         run: |
-          set -euo pipefail
           mkdir -p out
-          ext=""
-          case "${{ matrix.target }}" in
-            *windows*) ext=".exe" ;;
-          esac
-          for bin in ${{ matrix.bins }}; do
-            cp "target/${{ matrix.target }}/release/${bin}${ext}" \
+          for bin in fdhub fdnode; do
+            cp "target/${{ matrix.target }}/release/${bin}" \
                "out/${bin}-${{ matrix.suffix }}"
           done
           ls -la out
@@ -416,10 +425,153 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 3. Hub 镜像：摄入 Linux musl 的 fdhub 与全部平台 fdnode，推送到 GHCR（linux/amd64 + linux/arm64）
+  # 2.5 桌面端 fdnode（macOS 双架构 / Windows amd64）
+  # ---------------------------------------------------------------------------
+  # 不等 build-frontend：前端 dist 是 `apps/hub/build.rs` 的编译期输入，这里只编
+  # `fdnode`，多等一个 job 只会拖慢并混淆排错方向。
+  build-desktop:
+    needs: [gate-static, gate-coverage, gate-web]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            suffix: darwin-amd64
+            ext: ""
+          - target: aarch64-apple-darwin
+            # GitHub 的 macos-15 arm64 runner 经常排队到被取消；在 Intel runner
+            # 上交叉编译，产物同样是 arm64 Mach-O。
+            os: macos-15-intel
+            suffix: darwin-arm64
+            ext: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            suffix: windows-amd64
+            ext: .exe
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: 读工具链版本（mise.toml [tools] 是唯一出处）
+        id: tools
+        run: |
+          v=$(sed -nE 's/^rust = "([^"]+)".*/\1/p' mise.toml | head -1)
+          [ -n "$v" ] || { echo "mise.toml 里读不到 rust 的版本" >&2; exit 1; }
+          echo "rust=$v" >> "$GITHUB_OUTPUT"
+
+      - name: 装 Rust ${{ steps.tools.outputs.rust }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+          targets: ${{ matrix.target }}
+
+      - name: 装工具链版本缓存（cargo 编译产物按 Cargo.lock 键控）
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-${{ matrix.target }}
+          save-if: true
+
+      - name: 编译 fdnode（release）
+        run: cargo build --release -p fdnode --bin fdnode --target ${{ matrix.target }}
+
+      # 产物存在性单独断言：cargo build 因 cfg 没产出 bin 时，报错应指向
+      # 「目标没产出」而不是后面的 copy 步骤；顺手跑一次 --version 证明可执行。
+      - name: 断言 fdnode 产物在位且可执行
+        run: |
+          f="target/${{ matrix.target }}/release/fdnode${{ matrix.ext }}"
+          test -f "$f" || { echo "缺少产物 $f" >&2; ls -la "target/${{ matrix.target }}/release" >&2; exit 1; }
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ] && [ "$(uname -m)" != "arm64" ]; then
+            # Cross-compiled on the Intel runner: verify the Mach-O architecture
+            # instead of executing it.
+            file "$f" | grep -q 'arm64' || { echo "FAIL $f 不是 arm64 产物" >&2; file "$f" >&2; exit 1; }
+          else
+            "$f" --version
+          fi
+          echo "OK $f"
+
+      - name: 收集产物（按平台后缀命名）
+        run: |
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/fdnode${{ matrix.ext }}" \
+             "out/fdnode-${{ matrix.suffix }}${{ matrix.ext }}"
+          ls -la out
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bin-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 3. 归拢镜像输入：复用 build-binaries / build-desktop 产物，不重复编译
+  # ---------------------------------------------------------------------------
+  package-node-binaries:
+    needs: [build-frontend, build-binaries, build-desktop]
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    permissions:
+      contents: read
+    steps:
+      - name: 装容器依赖
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates git
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: 取回全部二进制产物
+        uses: actions/download-artifact@v7
+        with:
+          pattern: bin-*
+          path: staging
+          merge-multiple: true
+
+      - name: 归拢 dist/amd64、dist/arm64 与全部平台 dist/nodes
+        run: |
+          mkdir -p dist/amd64 dist/arm64 dist/nodes
+          cp staging/fdhub-linux-amd64-musl dist/amd64/fdhub
+          cp staging/fdhub-linux-arm64-musl dist/arm64/fdhub
+          # Hub 镜像内置所有平台/架构的 node，由 Hub 按节点平台下发（不随镜像架构变化）。
+          cp staging/fdnode-linux-amd64-musl dist/nodes/fdnode-linux-amd64
+          cp staging/fdnode-linux-arm64-musl dist/nodes/fdnode-linux-arm64
+          cp staging/fdnode-darwin-amd64 dist/nodes/fdnode-darwin-amd64
+          cp staging/fdnode-darwin-arm64 dist/nodes/fdnode-darwin-arm64
+          cp staging/fdnode-windows-amd64.exe dist/nodes/fdnode-windows-amd64.exe
+          chmod +x dist/amd64/fdhub dist/arm64/fdhub dist/nodes/*
+          for f in \
+            dist/amd64/fdhub \
+            dist/arm64/fdhub \
+            dist/nodes/fdnode-linux-amd64 \
+            dist/nodes/fdnode-linux-arm64 \
+            dist/nodes/fdnode-darwin-amd64 \
+            dist/nodes/fdnode-darwin-arm64 \
+            dist/nodes/fdnode-windows-amd64.exe; do
+            test -f "$f" || { echo "缺少 $f" >&2; exit 1; }
+          done
+          find dist -type f | sort
+          echo "OK Dockerfile 输入在位（含全部平台 fdnode）"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hub-image-inputs
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 3.5 Hub 镜像：摄入 dist/amd64、dist/arm64 与 dist/nodes，推送到 GHCR
   # ---------------------------------------------------------------------------
   build-image:
-    needs: [gate-static, gate-coverage, gate-web, build-binaries]
+    needs: [package-node-binaries]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -435,7 +587,6 @@ jobs:
         env:
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          set -euo pipefail
           owner_lower="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_NAME=${owner_lower}/fdhub" >> "$GITHUB_ENV"
 
@@ -443,33 +594,31 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      - name: 取回全部二进制产物
+      - name: 取回镜像输入（fdhub + 全部平台 nodes）
         uses: actions/download-artifact@v7
         with:
-          pattern: bin-*
-          path: staging
-          merge-multiple: true
+          name: hub-image-inputs
+          # upload-artifact 以 path: dist/ 的 LCA 为根，归档内存的是 amd64/、
+          # arm64/、nodes/（不含 dist/ 前缀）；下载到 dist 才与校验步骤的
+          # dist/amd64/... 及 Dockerfile 的 COPY dist/... 对齐。
+          path: dist
 
-      - name: 归拢镜像输入
+      - name: 校验镜像输入
         run: |
-          set -euo pipefail
-          mkdir -p dist/amd64 dist/arm64 dist/nodes
-          cp staging/fdhub-linux-amd64-musl dist/amd64/fdhub
-          cp staging/fdhub-linux-arm64-musl dist/arm64/fdhub
-          # Hub 镜像内置所有平台/架构的 node，由 Hub 按节点平台下发（不随镜像架构变化）。
-          for f in staging/fdnode-*; do
-            name=$(basename "$f")
-            cp "$f" "dist/nodes/${name%-musl}"
-          done
-          chmod +x dist/amd64/fdhub dist/arm64/fdhub dist/nodes/*
-          for f in             dist/amd64/fdhub dist/arm64/fdhub             dist/nodes/fdnode-linux-amd64 dist/nodes/fdnode-linux-arm64             dist/nodes/fdnode-darwin-amd64 dist/nodes/fdnode-darwin-arm64             dist/nodes/fdnode-windows-amd64.exe; do
+          for f in \
+            dist/amd64/fdhub \
+            dist/arm64/fdhub \
+            dist/nodes/fdnode-linux-amd64 \
+            dist/nodes/fdnode-linux-arm64 \
+            dist/nodes/fdnode-darwin-amd64 \
+            dist/nodes/fdnode-darwin-arm64 \
+            dist/nodes/fdnode-windows-amd64.exe; do
             test -f "$f" || { echo "缺少 $f" >&2; exit 1; }
           done
-          echo "OK Dockerfile 输入在位（含全部平台 fdnode）"
+          echo "OK Dockerfile 输入在位"
 
       - name: 计算镜像 tags（稳定版追加 latest）
         run: |
-          set -euo pipefail
           tags="${REGISTRY}/${IMAGE_NAME}:${RELEASE_TAG}"
           if [[ "$RELEASE_TAG" != *-* ]]; then
             tags="${tags},${REGISTRY}/${IMAGE_NAME}:latest"
@@ -513,6 +662,7 @@ jobs:
       - gate-web
       - build-frontend
       - build-binaries
+      - build-desktop
       - build-image
     runs-on: ubuntu-24.04
     permissions:
@@ -525,14 +675,13 @@ jobs:
       - name: 取回全部二进制
         uses: actions/download-artifact@v7
         with:
-          # 只要 bin-*，不要把 web-dist 也拉进发布包
+          # 只要 bin-*，不要把 web-dist / hub-image-inputs 也拉进发布包
           pattern: bin-*
           path: dist
           merge-multiple: true
 
       - name: 生成 SHA256SUMS
         run: |
-          set -euo pipefail
           cd dist
           mkdir -p ../out
           # 附件清单写死：Linux musl Hub+Node，macOS / Windows fdnode。
@@ -550,15 +699,12 @@ jobs:
           chmod 0755 ./install.sh
           # 排序：sha256sum 的顺序依赖文件系统，不同 runner 上不稳定。
           sha256sum $(ls | sort) > SHA256SUMS
-          cat SHA256SUMS
           sha256sum -c SHA256SUMS
 
-      - name: 断言附件清单与写死的白名单完全一致
+      - name: 校验附件集合（9 个，含 install.sh 与 SHA256SUMS）
         run: |
-          set -euo pipefail
           cd out
-          # 白名单写死：多一个或少一个都要红。前端 dist 刻意不进 Release
-          # （它已由 apps/hub/build.rs 编进 fdhub，单独发会出现两份真相源）。
+          # 前端 dist 不单独发（它已由 apps/hub/build.rs 编进 fdhub，单独发会出现两份真相源）。
           extra=$(ls | grep -vE '^(fdhub-linux-(amd64|arm64)|fdnode-linux-(amd64|arm64)|fdnode-darwin-(amd64|arm64)|fdnode-windows-amd64\.exe|install\.sh|SHA256SUMS)$' || true)
           if [ -n "$extra" ]; then
             echo "FAIL 附件里有预期之外的文件：$extra" >&2
@@ -577,8 +723,7 @@ jobs:
       - name: 从 CHANGELOG 抽 Release body
         id: notes
         run: |
-          set -euo pipefail
-          # `v0.1.11` → `0.1.11`
+          # `v0.1.13` → `0.1.13`
           ver="${RELEASE_TAG#v}"
           body=$(awk -v v="$ver" '
             $0 ~ "^## \\[" v "\\]" { inside = 1; next }
@@ -603,7 +748,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
           # 预发判据：tag 里带 `-` 即预发（semver 预发段可以是任意标识符）。
           if [[ "$RELEASE_TAG" == *-* ]]; then
             stable=false
@@ -643,7 +787,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
           # 发布完再读回来核一遍，从 REST API 问两个独立事实：
           #   ① 预发标记 → releases/tags/<tag> 的 prerelease 布尔；
           #   ② Latest 归属 → releases/latest 的 tag_name。

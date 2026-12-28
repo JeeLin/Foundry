@@ -53,7 +53,7 @@
 - 里程碑里的每条 finding / bug 都必须真正修复并用可失败命令复验；禁止仅把 `[x]` 或写「用户裁定不修」当作关闭依据。只有用户明确说过「不修」才能跳过，并要在描述里保留原话与理由。
 - 远端 CI / 发布只有一个 `.github/workflows/release.yml`：仅 `v*` tag 与 `workflow_dispatch` 触发，不接 PR / main 推送；门禁步骤名逐项映射 `mise.toml [tasks.ci].depends`，CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise。
 - 发布产物固定为 Linux musl 双架构静态 `fdhub`、Linux / macOS / Windows 的 `fdnode`、GHCR 多架构镜像（镜像内置全部平台 `fdnode`）与 GitHub Release 的 9 个附件（含 `install.sh` 与 `SHA256SUMS`）；`scripts/check.sh` 的 C7–C11 与负向自测守卫这套策略，改动流水线必须同步并跑 `mise run check`。
-- 提交信息（subject 与 body）一律用英文 ASCII，不用中文、emoji 或非 ASCII 标点；`Co-Authored-By` trailer 原样保留，其余 trailer 遵循已有历史。
+- 提交信息（subject 与 body）一律用英文 ASCII，不用中文、emoji 或非 ASCII 标点；不要添加 `Co-Authored-By` trailer，其余 trailer 遵循已有历史。
 
 ## 流程要求（用户明确裁定）
 
