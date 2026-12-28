@@ -81,6 +81,7 @@ describe('object pages and inbox', () => {
     expect(wrapper.get('[data-test="provider-credential"]').text()).toContain('已保存')
     expect(wrapper.get('[data-test="view-providers"]').html()).not.toContain('super-secret')
 
+    await clickTest(wrapper, '[data-test="provider-new"]')
     await wrapper.get('[data-test="provider-name-input"]').setValue('Ollama')
     await wrapper.get('[data-test="provider-endpoint-input"]').setValue('http://devbox:11434')
     await wrapper.get('[data-test="provider-default-input"]').setValue('qwen3')
@@ -112,6 +113,7 @@ describe('object pages and inbox', () => {
     const { store } = installHub()
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-skills"]')
+    await clickTest(wrapper, '[data-test="skill-new"]')
     await wrapper.get('[data-test="skill-name-input"]').setValue('sql-review')
     await wrapper.get('[data-test="skill-body-input"]').setValue('只读评审')
     await clickTest(wrapper, '[data-test="skill-save"]')
@@ -128,6 +130,7 @@ describe('object pages and inbox', () => {
     expect(store.settings.default_environment).toBe('lab')
 
     // add pref (disabled when blank -> test after typing)
+    await clickTest(wrapper, '[data-test="pref-new"]')
     await wrapper.get('[data-test="pref-tag-input"]').setValue('提交')
     await wrapper.get('[data-test="pref-text-input"]').setValue('英文 ASCII')
     await clickTest(wrapper, '[data-test="pref-add"]')
@@ -185,6 +188,7 @@ describe('object pages and inbox', () => {
     expect(wrapper.get('[data-test="view-nodes"]').text()).toContain('fdnode --hub')
     expect(wrapper.findAll('[data-test="node-row"]').at(0)?.text()).toContain('work')
 
+    await clickTest(wrapper, '[data-test="bin-new"]')
     await wrapper.get('[data-test="bin-input"]').setValue('/usr/local/bin/my-agent')
     await clickTest(wrapper, '[data-test="bin-add"]')
     expect(wrapper.get('[data-test="toast"]').text()).toContain('已添加手填 bin')
@@ -230,6 +234,50 @@ describe('object pages and inbox', () => {
     extra.unmount()
   })
 
+  it('opens create forms in dialogs and closes them with Escape or cancel', async () => {
+    installHub()
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-environments"]')
+    expect(wrapper.find('[data-test="env-form"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="env-name-input"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="env-new"]')
+    expect(wrapper.find('[data-test="env-name-input"]').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="env-form"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="env-new"]')
+    await clickTest(wrapper, '[data-test="env-cancel"]')
+    expect(wrapper.find('[data-test="env-form"]').exists()).toBe(false)
+
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-new"]')
+    await clickTest(wrapper, '[data-test="resource-cancel"]')
+    expect(wrapper.find('[data-test="resource-form"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="resource-new"]')
+    await wrapper.get('[data-test="dialog-scrim"]').trigger('click')
+    expect(wrapper.find('[data-test="resource-form"]').exists()).toBe(false)
+
+    await clickTest(wrapper, '[data-test="rail-settings"]')
+    await clickTest(wrapper, '[data-test="pref-new"]')
+    await clickTest(wrapper, '[data-test="pref-cancel"]')
+    expect(wrapper.find('[data-test="pref-form"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="pref-new"]')
+    await wrapper.get('[data-test="dialog-close"]').trigger('click')
+    expect(wrapper.find('[data-test="pref-form"]').exists()).toBe(false)
+
+    await clickTest(wrapper, '[data-test="rail-nodes"]')
+    await clickTest(wrapper, '[data-test="bin-new"]')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="bin-form"]').exists()).toBe(false)
+    await clickTest(wrapper, '[data-test="bin-new"]')
+    await wrapper.get('[data-test="bin-input"]').setValue('/usr/local/bin/agent')
+    await clickTest(wrapper, '[data-test="bin-add"]')
+    await flushPromises()
+    expect(wrapper.find('[data-test="bin-form"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('manages environments tabs, creation, deletion and resources CRUD', async () => {
     const { store } = installHub()
     const wrapper = await mountApp()
@@ -241,6 +289,7 @@ describe('object pages and inbox', () => {
     expect(wrapper.find('[data-test="env-pane-work"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="env-tab-all"]').exists()).toBe(false)
 
+    await clickTest(wrapper, '[data-test="env-new"]')
     await wrapper.get('[data-test="env-name-input"]').setValue('prod')
     await wrapper.get('[data-test="env-purpose-input"]').setValue('生产')
     await clickTest(wrapper, '[data-test="env-create"]')
@@ -274,6 +323,7 @@ describe('object pages and inbox', () => {
     await clickTest(res, '[data-test="workbench-back"]')
     expect(res.find('[data-test="view-resources"]').exists()).toBe(true)
 
+    await clickTest(res, '[data-test="resource-new"]')
     await res.get('[data-test="resource-name-input"]').setValue('redis-1')
     await res.get('[data-test="resource-address-input"]').setValue('127.0.0.1:6379')
     await clickTest(res, '[data-test="resource-save"]')

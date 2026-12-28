@@ -1,13 +1,23 @@
 <script setup lang="ts">
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 import { injectApp } from '../app-context'
+import AppDialog from '../components/AppDialog.vue'
 import { MCP_READ_ONLY, resourceKinds } from '../model'
 
 const { environments, environmentTab, selectEnvironmentTab, addResourceAction, removeResourceAction, openWorkbench, openResourceInSession } = injectApp()
 const form = reactive({ name: '', address: '', fd_kind: 'SQL', mcp: true, mode: MCP_READ_ONLY })
+const resourceOpen = ref(false)
 
 function currentEnv() {
   return environmentTab.value
+}
+
+async function submitResource() {
+  if (await addResourceAction(currentEnv(), form)) {
+    form.name = ''
+    form.address = ''
+    resourceOpen.value = false
+  }
 }
 
 function paneEnvs() {
@@ -17,7 +27,7 @@ function paneEnvs() {
 
 <template>
   <div class="view-inner" data-test="view-resources">
-    <div class="page-head"><h1>资源 / MCP</h1><span class="sub">按环境分组；会话落在哪个环境，就只能用那个环境的资源</span></div>
+    <div class="page-head"><h1>资源 / MCP</h1><span class="sub">按环境分组；会话落在哪个环境，就只能用那个环境的资源</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="resource-new" @click="resourceOpen = true">＋ 登记资源</button></div>
     <div class="tabs" role="tablist" aria-label="环境">
       <button v-for="env in environments" :key="env.name" type="button" class="tab" :class="{ on: currentEnv() === env.name }" :data-test="`resource-tab-${env.name}`" @click="selectEnvironmentTab(env.name)">{{ env.name }}</button>
     </div>
@@ -31,15 +41,17 @@ function paneEnvs() {
         </table>
       </div>
       <p class="hint">三种打开方式：事件流里的 tool 行（点开看返回）、会话内右侧停靠面板、资源整页工作台（无需开会话）。手动打开 ≠ agent 可用。</p>
-      <div class="panel">
-        <h2>登记资源</h2>
+      <AppDialog :open="resourceOpen" title="登记资源" test="resource-form" @close="resourceOpen = false">
         <div class="field"><label>所属环境</label><input class="inline-input" :value="currentEnv()" disabled data-test="resource-add-env" /></div>
         <div class="field"><label>名称</label><input v-model="form.name" data-test="resource-name-input" /></div>
         <div class="field"><label>类型</label><select v-model="form.fd_kind" class="inline-input" data-test="resource-kind-input"><option v-for="kind in resourceKinds" :key="kind">{{ kind }}</option></select></div>
         <div class="field"><label>地址</label><input v-model="form.address" data-test="resource-address-input" /></div>
         <div class="field"><label>模式</label><select v-model="form.mode" class="inline-input" data-test="resource-mode-input"><option>只读</option><option>可写</option></select></div>
-        <button type="button" class="btn btn-primary btn-sm" data-test="resource-save" :disabled="!form.name.trim() || !currentEnv()" @click="addResourceAction(currentEnv(), form)">登记资源</button>
-      </div>
+        <template #actions>
+          <button type="button" class="btn" data-test="resource-cancel" @click="resourceOpen = false">取消</button>
+          <button type="button" class="btn btn-primary" data-test="resource-save" :disabled="!form.name.trim() || !currentEnv()" @click="submitResource">登记资源</button>
+        </template>
+      </AppDialog>
     </div>
   </div>
 </template>

@@ -318,7 +318,7 @@ describe('shell navigation, projects and git platforms', () => {
     expect(created?.clone_protocol).toBe('ssh')
     expect(wrapper.get('[data-test="view-git-platforms"]').text()).not.toContain('glpat-super-secret')
     expect(wrapper.get('[data-test="view-git-platforms"]').text()).toContain('tok-…masked')
-    expect((wrapper.get('[data-test="git-platform-credential-input"]').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.find('[data-test="git-platform-form"]').exists()).toBe(false)
     expect(calls.find((call) => call.method === 'POST' && call.url === '/api/git-platforms')?.body.kind).toBe('gitlab')
 
     // edit without token keeps previous hint
@@ -333,7 +333,7 @@ describe('shell navigation, projects and git platforms', () => {
     await wrapper.get('[data-test="git-platform-credential-input"]').setValue('glpat-new-secret')
     await clickTest(wrapper, '[data-test="git-platform-save"]')
     expect(store.gitPlatforms.find((platform) => platform.id === 'g2')?.credential_hint).toBe('tok-…masked')
-    expect((wrapper.get('[data-test="git-platform-credential-input"]').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.find('[data-test="git-platform-form"]').exists()).toBe(false)
 
     // delete requires inline confirmation
     await clickTest(wrapper, '[data-test="git-platform-delete-g2"]')

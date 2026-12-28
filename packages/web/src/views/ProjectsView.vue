@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { injectApp } from '../app-context'
+import AppDialog from '../components/AppDialog.vue'
 import type { Project, ProjectInput } from '../api'
 
 const {
@@ -149,8 +150,7 @@ async function submit(): Promise<void> {
           </tbody>
         </table>
       </div>
-      <div v-if="projectFormOpen" class="panel" data-test="project-form">
-        <div class="panel-head"><h2>{{ editingProjectId ? `编辑项目 ${editingName}` : '新建项目' }}</h2></div>
+      <AppDialog :open="projectFormOpen" :title="editingProjectId ? `编辑项目 ${editingName}` : '新建项目'" test="project-form" @close="closeProjectForm">
         <div class="grid2">
           <div class="field"><label>名称（全局唯一）</label><input v-model="form.name" data-test="project-name-input" /></div>
           <div class="field">
@@ -176,11 +176,11 @@ async function submit(): Promise<void> {
           <div class="field"><label>默认技能</label><input v-model="form.skills" data-test="project-default-skills" /></div>
         </div>
         <p v-if="formError" class="err" data-test="project-form-error">{{ formError }}</p>
-        <div class="sel-row">
-          <button type="button" class="btn btn-primary btn-sm" data-test="project-save" @click="submit">保存项目</button>
-          <button type="button" class="btn btn-sm" data-test="project-cancel" @click="closeProjectForm">取消</button>
-        </div>
-      </div>
+        <template #actions>
+          <button type="button" class="btn" data-test="project-cancel" @click="closeProjectForm">取消</button>
+          <button type="button" class="btn btn-primary" data-test="project-save" @click="submit">保存项目</button>
+        </template>
+      </AppDialog>
     </div>
   </div>
 </template>

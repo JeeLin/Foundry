@@ -1,20 +1,28 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
 import { injectApp } from '../app-context'
+import AppDialog from '../components/AppDialog.vue'
 
 const { skills, saveSkillAction, deleteSkillAction } = injectApp()
 const editing = ref<string | undefined>(undefined)
+const formOpen = ref(false)
 const form = reactive({ name: '', body: '' })
 
 function edit(skill?: { name: string; body: string }) {
   editing.value = skill?.name
   form.name = skill?.name ?? ''
   form.body = skill?.body ?? ''
+  formOpen.value = true
+}
+
+function closeForm() {
+  formOpen.value = false
+  editing.value = undefined
 }
 
 async function submit() {
   const ok = await saveSkillAction({ name: form.name.trim(), body: form.body }, editing.value)
-  if (ok) edit()
+  if (ok) closeForm()
 }
 </script>
 
@@ -30,12 +38,14 @@ async function submit() {
           </tbody>
         </table>
       </div>
-      <div class="panel">
-        <h2>{{ editing ? `编辑技能 ${editing}` : '新建技能' }}</h2>
+      <AppDialog :open="formOpen" :title="editing ? `编辑技能 ${editing}` : '新建技能'" test="skill-form" @close="closeForm">
         <div class="field"><label>技能名</label><input v-model="form.name" data-test="skill-name-input" /></div>
         <div class="field"><label>正文</label><textarea v-model="form.body" data-test="skill-body-input"></textarea></div>
-        <button type="button" class="btn btn-primary btn-sm" data-test="skill-save" :disabled="!form.name.trim()" @click="submit">保存技能</button>
-      </div>
+        <template #actions>
+          <button type="button" class="btn" data-test="skill-cancel" @click="closeForm">取消</button>
+          <button type="button" class="btn btn-primary" data-test="skill-save" :disabled="!form.name.trim()" @click="submit">保存技能</button>
+        </template>
+      </AppDialog>
     </div>
   </div>
 </template>

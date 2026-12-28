@@ -89,6 +89,7 @@ describe('remaining UI coverage branches', () => {
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
 
     await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-new"]')
     await wrapper.get('[data-test="resource-add-env"]').setValue('work')
     await wrapper.get('[data-test="resource-kind-input"]').setValue('SSH')
     await wrapper.get('[data-test="resource-mode-input"]').setValue('可写')
@@ -176,7 +177,7 @@ describe('callback coverage', () => {
     // preferences: edit input v-model, save, then delete (filter over existing prefs)
     await clickTest(wrapper, '[data-test="rail-settings"]')
     await clickTest(wrapper, '[data-test="pref-edit-1"]')
-    await wrapper.findAll('[data-test="pref-row"] input').at(0)?.setValue('改后文本')
+    await wrapper.get('[data-test="pref-text-input"]').setValue('改后文本')
     await clickTest(wrapper, '[data-test="pref-save-1"]')
     await clickTest(wrapper, '[data-test="pref-del-2"]')
 
@@ -184,12 +185,15 @@ describe('callback coverage', () => {
     failRefresh = true
     await clickTest(wrapper, '[data-test="rail-environments"]')
     await clickTest(wrapper, '[data-test="rail-providers"]')
+    await clickTest(wrapper, '[data-test="provider-new"]')
     await wrapper.get('[data-test="provider-name-input"]').setValue('p2')
     await clickTest(wrapper, '[data-test="provider-save"]')
     await clickTest(wrapper, '[data-test="rail-skills"]')
+    await clickTest(wrapper, '[data-test="skill-new"]')
     await wrapper.get('[data-test="skill-name-input"]').setValue('k2')
     await clickTest(wrapper, '[data-test="skill-save"]')
     await clickTest(wrapper, '[data-test="rail-settings"]')
+    await clickTest(wrapper, '[data-test="pref-new"]')
     await wrapper.get('[data-test="pref-text-input"]').setValue('偏好 2')
     await clickTest(wrapper, '[data-test="pref-add"]')
 

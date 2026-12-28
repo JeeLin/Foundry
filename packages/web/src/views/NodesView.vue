@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { injectApp } from '../app-context'
+import AppDialog from '../components/AppDialog.vue'
 import { PROBE_FAILED, PROBE_NOT_FOUND, PROBE_READY } from '../model'
 
 const { runtimeNodes, runtimeRegistry, scanRegistry, refreshRegistryAction, addBin, show } = injectApp()
 const binText = ref('')
+const binOpen = ref(false)
 
 function readyAgents(node: (typeof runtimeNodes.value)[number]): string[] {
   return node.agents.filter((agent) => agent.status === PROBE_READY).map((agent) => agent.name)
@@ -26,7 +28,10 @@ function unavailableSummary(node: (typeof runtimeNodes.value)[number]): string {
 }
 
 function addBinNow() {
-  void addBin(binText.value).then(() => { binText.value = '' })
+  void addBin(binText.value).then(() => {
+    binText.value = ''
+    binOpen.value = false
+  })
 }
 </script>
 
@@ -60,10 +65,12 @@ function addBinNow() {
         </table>
       </div>
       <div class="panel">
-        <h2>手填 bin</h2>
+        <div class="panel-head"><h2>手填 bin</h2><span class="sp"></span><button type="button" class="btn btn-sm" data-test="bin-new" @click="binOpen = true">＋ 添加 bin</button></div>
         <p class="desc">2s initialize 握手判三态：没找到 / 起不来 / 能用。不代装、不查安装环境。</p>
-        <div class="sel-row"><input v-model="binText" class="inline-input" data-test="bin-input" placeholder="agent 可执行文件路径或命令名" /><button type="button" class="btn btn-sm" data-test="bin-add" @click="addBinNow">添加并扫描</button></div>
       </div>
+      <AppDialog :open="binOpen" title="手填 bin" test="bin-form" @close="binOpen = false">
+        <div class="sel-row"><input v-model="binText" class="inline-input" data-test="bin-input" placeholder="agent 可执行文件路径或命令名" /><button type="button" class="btn btn-primary btn-sm" data-test="bin-add" :disabled="!binText.trim()" @click="addBinNow">添加并扫描</button></div>
+      </AppDialog>
     </div>
   </div>
 </template>

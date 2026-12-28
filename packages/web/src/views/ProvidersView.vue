@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
 import { injectApp } from '../app-context'
+import AppDialog from '../components/AppDialog.vue'
 
 const { providers, saveProviderAction, deleteProviderAction } = injectApp()
 const editing = ref<string | undefined>(undefined)
+const formOpen = ref(false)
 const form = reactive({ name: '', endpoint: '', default_model: '', modelsText: '', credential: '' })
 
 function edit(provider?: { name: string; endpoint: string; default_model: string; models: string[] }) {
@@ -13,12 +15,18 @@ function edit(provider?: { name: string; endpoint: string; default_model: string
   form.default_model = provider?.default_model ?? ''
   form.modelsText = provider ? provider.models.join(', ') : ''
   form.credential = ''
+  formOpen.value = true
+}
+
+function closeForm() {
+  formOpen.value = false
+  editing.value = undefined
 }
 
 async function submit() {
   const models = form.modelsText.split(/[,，\s]+/).filter(Boolean)
   const ok = await saveProviderAction({ name: form.name.trim(), endpoint: form.endpoint.trim(), default_model: form.default_model.trim(), models, ...(form.credential ? { credential: form.credential } : {}) }, editing.value)
-  if (ok) edit()
+  if (ok) closeForm()
 }
 </script>
 
@@ -34,16 +42,18 @@ async function submit() {
           </tbody>
         </table>
       </div>
-      <div class="panel">
-        <h2>{{ editing ? `编辑提供商 ${editing}` : '添加提供商' }}</h2>
+      <p class="hint">凭据不下发到不相关的节点；下发给 agent 后不写日志、不在通知 / 审计里回显。</p>
+      <AppDialog :open="formOpen" :title="editing ? `编辑提供商 ${editing}` : '添加提供商'" test="provider-form" @close="closeForm">
         <div class="field"><label>名称</label><input v-model="form.name" data-test="provider-name-input" /></div>
         <div class="field"><label>端点</label><input v-model="form.endpoint" data-test="provider-endpoint-input" placeholder="https://api.example.com/v1" /></div>
         <div class="field"><label>默认模型</label><input v-model="form.default_model" data-test="provider-default-input" /></div>
         <div class="field"><label>模型列表（逗号分隔）</label><input v-model="form.modelsText" data-test="provider-models-input" /></div>
         <div class="field"><label>凭据（留空表示不修改；只写不回显）</label><input v-model="form.credential" type="password" data-test="provider-credential-input" autocomplete="off" /></div>
-        <button type="button" class="btn btn-primary btn-sm" data-test="provider-save" :disabled="!form.name.trim()" @click="submit">保存提供商</button>
-      </div>
-      <p class="hint">凭据不下发到不相关的节点；下发给 agent 后不写日志、不在通知 / 审计里回显。</p>
+        <template #actions>
+          <button type="button" class="btn" data-test="provider-cancel" @click="closeForm">取消</button>
+          <button type="button" class="btn btn-primary" data-test="provider-save" :disabled="!form.name.trim()" @click="submit">保存提供商</button>
+        </template>
+      </AppDialog>
     </div>
   </div>
 </template>

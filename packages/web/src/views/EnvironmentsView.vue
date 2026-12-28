@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { injectApp } from '../app-context'
+import AppDialog from '../components/AppDialog.vue'
 import { PROBE_READY } from '../model'
 
 const { environments, environmentTab, selectEnvironmentTab, runtimeNodes, approvalRules, tokens, settings, createEnvAction, deleteEnvAction, issueToken, revokeTokenAction, copyAdmission } = injectApp()
 const probeReady = PROBE_READY
 const name = ref('')
 const purpose = ref('')
+const envOpen = ref(false)
 
 async function submit() {
   if (await createEnvAction(name.value.trim(), purpose.value)) {
     name.value = ''
     purpose.value = ''
+    envOpen.value = false
   }
 }
 
@@ -28,7 +31,7 @@ function envRules(env: string) {
 
 <template>
   <div class="view-inner" data-test="view-environments">
-    <div class="page-head"><h1>环境</h1><span class="sub">只做归属和隔离：节点、资源 / MCP、批准规则、默认环境</span></div>
+    <div class="page-head"><h1>环境</h1><span class="sub">只做归属和隔离：节点、资源 / MCP、批准规则、默认环境</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="env-new" @click="envOpen = true">＋ 新建环境</button></div>
     <div class="pad">
       <div class="tabs" role="tablist" aria-label="环境">
         <button v-for="env in environments" :key="env.name" type="button" class="tab" :class="{ on: environmentTab === env.name }" role="tab" :data-test="`env-tab-${env.name}`" @click="selectEnvironmentTab(env.name)">{{ env.name }}<span v-if="settings.default_environment === env.name" class="chip">默认</span></button>
@@ -71,14 +74,16 @@ function envRules(env: string) {
           <button type="button" class="btn btn-sm" :data-test="`token-create-${env.name}`" @click="issueToken(env.name)">＋ 初始化新令牌</button>
         </div>
       </div>
-      <p v-if="!environments.length" class="hint">暂无环境；先在下面创建第一个环境。</p>
-      <div class="panel">
-        <h2>新建环境</h2>
+      <p v-if="!environments.length" class="hint">暂无环境；点「新建环境」创建第一个环境。</p>
+      <p class="hint">环境不再有配置同步、提供商 / 技能清单、项目绑定。</p>
+      <AppDialog :open="envOpen" title="新建环境" test="env-form" @close="envOpen = false">
         <div class="field"><label>环境名</label><input v-model="name" data-test="env-name-input" placeholder="work" /></div>
         <div class="field"><label>用途</label><input v-model="purpose" data-test="env-purpose-input" placeholder="日常工作机环境" /></div>
-        <button type="button" class="btn btn-primary btn-sm" data-test="env-create" :disabled="!name.trim()" @click="submit">创建环境</button>
-      </div>
-      <p class="hint">环境不再有配置同步、提供商 / 技能清单、项目绑定。</p>
+        <template #actions>
+          <button type="button" class="btn" data-test="env-cancel" @click="envOpen = false">取消</button>
+          <button type="button" class="btn btn-primary" data-test="env-create" :disabled="!name.trim()" @click="submit">创建环境</button>
+        </template>
+      </AppDialog>
     </div>
   </div>
 </template>

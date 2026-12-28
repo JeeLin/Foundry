@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onUnmounted, watch } from 'vue'
 
 type DialogKind = 'info' | 'warning' | 'confirm' | 'danger'
 
@@ -13,6 +13,16 @@ const props = withDefaults(defineProps<{
 }>(), { title: '', note: '', kind: 'info', test: undefined, closeTest: 'dialog-close' })
 
 const emit = defineEmits<{ close: [] }>()
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') emit('close')
+}
+
+watch(() => props.open, (open) => {
+  if (open) window.addEventListener('keydown', onKeydown)
+  else window.removeEventListener('keydown', onKeydown)
+}, { immediate: true })
+onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
 // The mark is decorative; the variant color and the container border carry the
 // same meaning for users who cannot see the glyph.

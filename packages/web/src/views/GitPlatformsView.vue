@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
 import { injectApp } from '../app-context'
+import AppDialog from '../components/AppDialog.vue'
 import type { GitPlatform } from '../api'
 
 const { gitPlatforms, saveGitPlatformAction, deleteGitPlatformAction } = injectApp()
 const editingId = ref('')
 const confirmDeleteId = ref('')
+const formOpen = ref(false)
 const form = reactive({ name: '', kind: 'github', base_url: '', clone_protocol: 'https', credential: '' })
 
 function resetForm(): void {
@@ -15,19 +17,19 @@ function resetForm(): void {
   form.base_url = ''
   form.clone_protocol = 'https'
   form.credential = ''
+  formOpen.value = false
 }
 
 function edit(platform?: GitPlatform): void {
-  if (!platform) {
-    resetForm()
-    return
+  resetForm()
+  if (platform) {
+    editingId.value = platform.id
+    form.name = platform.name
+    form.kind = platform.kind
+    form.base_url = platform.base_url
+    form.clone_protocol = platform.clone_protocol
   }
-  editingId.value = platform.id
-  form.name = platform.name
-  form.kind = platform.kind
-  form.base_url = platform.base_url
-  form.clone_protocol = platform.clone_protocol
-  form.credential = ''
+  formOpen.value = true
 }
 
 async function submit(): Promise<void> {
@@ -79,8 +81,7 @@ async function confirmDelete(id: string): Promise<void> {
           </tbody>
         </table>
       </div>
-      <div class="panel">
-        <h2>{{ editingId ? '编辑 Git 平台' : '新建 Git 平台' }}</h2>
+      <AppDialog :open="formOpen" :title="editingId ? '编辑 Git 平台' : '新建 Git 平台'" test="git-platform-form" @close="resetForm">
         <div class="grid2">
           <div class="field"><label>名称</label><input v-model="form.name" data-test="git-platform-name-input" /></div>
           <div class="field"><label>类型</label><select v-model="form.kind" data-test="git-platform-kind-select"><option value="github">github</option><option value="gitlab">gitlab</option></select></div>
@@ -88,12 +89,12 @@ async function confirmDelete(id: string): Promise<void> {
           <div class="field"><label>克隆协议</label><select v-model="form.clone_protocol" data-test="git-platform-protocol-select"><option value="https">https</option><option value="ssh">ssh</option></select></div>
           <div class="field"><label>Token（留空表示不修改；只写不回显）</label><input v-model="form.credential" type="password" autocomplete="off" data-test="git-platform-credential-input" /></div>
         </div>
-        <div class="sel-row">
-          <button type="button" class="btn btn-primary btn-sm" data-test="git-platform-save" :disabled="!form.name.trim()" @click="submit">保存 Git 平台</button>
-          <button v-if="editingId" type="button" class="btn btn-sm" data-test="git-platform-cancel" @click="resetForm">取消编辑</button>
-        </div>
         <p class="hint">平台用于建 PR/MR 与查询合并状态；Token 不进节点环境变量，不写 .git/config。</p>
-      </div>
+        <template #actions>
+          <button type="button" class="btn" data-test="git-platform-cancel" @click="resetForm">取消</button>
+          <button type="button" class="btn btn-primary" data-test="git-platform-save" :disabled="!form.name.trim()" @click="submit">保存 Git 平台</button>
+        </template>
+      </AppDialog>
     </div>
   </div>
 </template>

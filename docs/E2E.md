@@ -187,6 +187,8 @@ VITE_PORT=3003 FDHUB_PROXY_TARGET=http://127.0.0.1:8081 bun run dev
 
 ### P1–P4. 表单与错误反馈
 
+统一约定：环境、项目、提供商、技能、Git 平台、资源、节点 bin、用户偏好的新增 / 编辑都在弹窗内完成，页面只保留「新建 / 编辑」按钮；弹窗支持确认 / 取消、Esc 或点击遮罩关闭，提交成功后自动关闭。
+
 P1 新建项目：「新建项目」弹窗字段 `form-name / form-environment / form-cancel / form-submit`。✅
 
 P2 重复环境：在「新建环境」中提交已存在的环境名「服务器」。
