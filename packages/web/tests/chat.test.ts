@@ -234,11 +234,15 @@ describe('chat landing and rail', () => {
     await flushPromises()
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
 
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
     const input = document.createElement('input')
     document.body.appendChild(input)
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
     input.remove()
+    await flushPromises()
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
     wrapper.unmount()
   })
@@ -256,7 +260,7 @@ describe('chat landing and rail', () => {
     wrapper.unmount()
   })
 
-  it('opens shortcut help with ?, closes overlays by clicking the scrim and jumps with single-key E', async () => {
+  it('opens shortcut help with ?, closes overlays by clicking the scrim and jumps with the g e chord', async () => {
     installHub({ store: makeStore({ sessions: [sessionFixture()] }) })
     const wrapper = await mountApp()
 
@@ -275,6 +279,10 @@ describe('chat landing and rail', () => {
     await wrapper.get('[data-test="command-scrim"]').trigger('click')
     expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(false)
 
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(false)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
     await flushPromises()
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)

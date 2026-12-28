@@ -17,7 +17,7 @@ const { commandOpen, commandText, commandItems, shortcutsOpen } = injectApp()
   <div v-if="shortcutsOpen" class="cmd-scrim" data-test="shortcuts-scrim" @click.self="shortcutsOpen = false">
     <section class="cmd-dialog" role="dialog" aria-label="快捷键">
       <p class="cmd-item">Ctrl+K 命令面板 · ? 快捷键 · Esc 关闭浮层</p>
-      <p class="cmd-item">E 环境 · g c 新对话 · g i 收件箱 · g p 项目 · g e 环境 · g n 节点 · g t Git 平台</p>
+      <p class="cmd-item">g c 新对话 · g i 收件箱 · g p 项目 · g e 环境 · g n 节点 · g t Git 平台</p>
     </section>
   </div>
 </template>
