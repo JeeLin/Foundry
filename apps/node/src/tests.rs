@@ -1212,8 +1212,8 @@ fn upgrade_only_moves_to_a_strictly_newer_version() {
     assert!(!upgrade::is_newer("0.1.13", "0.1.13"));
     assert!(!upgrade::is_newer("0.1.13", "0.1.12"));
     assert!(!upgrade::is_newer("0.2.0", "0.1.99"));
-    // Unparseable versions fall back to inequality, which is still safer
-    // than silently treating an unknown Hub version as current.
+    // Unparseable versions fail closed: is_newer returns false, so an
+    // unknown Hub version never triggers a node upgrade.
     assert!(!upgrade::is_newer("dev", "0.1.13"));
     assert!(!upgrade::is_newer("dev", "dev"));
     assert!(!upgrade::is_newer("0.1.13", ""));
