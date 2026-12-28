@@ -3,7 +3,9 @@ mod session;
 mod workspace;
 
 #[cfg(test)]
-use protocol::{SessionCommand, COMMAND_PERMISSION_DECISION, NODE_PERMISSION_PATH};
+use protocol::{
+    SessionCommand, COMMAND_PERMISSION_DECISION, NODE_EVENTS_PATH, NODE_PERMISSION_PATH,
+};
 use session::*;
 
 use acp::{AgentProbe, RegistryEntry, SessionSummary};
@@ -12,7 +14,7 @@ use protocol::{
     AgentReportRequest, CommandResult, CommandResultRequest, HeartbeatRequest, HeartbeatResponse,
     JoinRequest, NodeCommand, SessionReportRequest, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
     COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, NODE_AGENTS_PATH, NODE_COMMANDS_PATH,
-    NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH, NODE_KEY_HEADER,
+    NODE_HEARTBEAT_PATH, NODE_JOIN_PATH, NODE_KEY_HEADER,
     NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH, NODE_SESSIONS_PATH, NODE_SIGNATURE_HEADER,
     SESSION_RESUME,
 };
@@ -800,7 +802,7 @@ pub async fn run(
                             fd_work_branch: outcome.fd_work_branch.clone(),
                         }],
                     };
-                    let result_posted = match post_signed(
+                    if let Err(error) = post_signed(
                         &client,
                         &format!("{}{NODE_COMMANDS_PATH}", config.hub),
                         &result,
@@ -808,37 +810,14 @@ pub async fn run(
                     )
                     .await
                     {
-                        Ok(()) => true,
-                        Err(error) => {
-                            // The Hub only tracks the commands it saw a result
-                            // for, so a lost result must be visible in the exit
-                            // status instead of leaving the command delivered.
-                            tracing::warn!(%error, "command report failed; continuing");
-                            report_failed = true;
-                            false
-                        }
-                    };
-                    if result_posted
-                        && outcome.ok
-                        && session_command
-                        && !outcome.events.is_empty()
-                    {
-                        // The Hub links the agent session id from the
-                        // command result above, so events must follow it.
-                        let agent_session = outcome.fd_agent_session_id.as_deref().unwrap_or_default();
-                        if let Err(error) = report_events(
-                            &client,
-                            &config.hub,
-                            &config.name,
-                            &key,
-                            agent_session,
-                            &outcome.events,
-                        )
-                        .await
-                        {
-                            tracing::warn!(%error, "event report failed; continuing");
-                            report_failed = true;
-                        }
+                        // The Hub only tracks the commands it saw a result
+                        // for, so a lost result must be visible in the exit
+                        // status instead of leaving the command delivered.
+                        tracing::warn!(%error, "command report failed; continuing");
+                        report_failed = true;
+                    }
+                    if outcome.events_failed {
+                        report_failed = true;
                     }
                     if outcome.ok && session_command {
                         // The Hub's session list is a projection of these

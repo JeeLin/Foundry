@@ -1724,8 +1724,8 @@ async fn run_executes_hub_commands() {
         .position(|call| call == "POST /api/nodes/events")
         .unwrap();
     assert!(
-        commands_at < events_at,
-        "session events must follow the command result: {calls:?}"
+        events_at < commands_at,
+        "session events must stream before the command result: {calls:?}"
     );
     // Each report replaces the Hub's whole list: the initial scan reports
     // nothing, and every session command reports the rows it just started
@@ -2215,7 +2215,7 @@ async fn stub_hub_survives_a_client_that_disconnects_mid_request() {
 }
 
 #[tokio::test]
-async fn events_are_reported_only_after_the_session_start_succeeded() {
+async fn events_are_streamed_while_the_session_starts() {
     let (hub, calls) = stub_hub(|path, _body| match path {
         NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
         NODE_REGISTRY_PATH => StubReply::ok(
@@ -2255,9 +2255,8 @@ async fn events_are_reported_only_after_the_session_start_succeeded() {
     assert!(outcome.ok, "{}", outcome.detail);
     assert!(outcome.detail.contains("new-s1"), "{}", outcome.detail);
     assert_eq!(outcome.fd_agent_session_id.as_deref(), Some("new-s1"));
-    assert!(!outcome.events.is_empty());
-    assert!(outcome.events.iter().any(|event| !event.body.is_empty()));
-    assert!(!calls
+    assert!(!outcome.events_failed);
+    assert!(calls
         .lock()
         .unwrap()
         .iter()
@@ -2266,7 +2265,169 @@ async fn events_are_reported_only_after_the_session_start_succeeded() {
 }
 
 #[tokio::test]
-async fn resume_prompt_error_fails_the_command_without_reporting_events() {
+async fn prompt_events_reach_the_hub_before_the_turn_ends() {
+    let release_dir = temp_dir("stream-release");
+    let release = release_dir.join("go");
+    let release_str = serde_json::to_string(&release.to_string_lossy().as_ref()).unwrap();
+    let script = node_script(&format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize':
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'protocolVersion':1}}}}), flush=True)
+    elif method == 'session/new':
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'sessionId':'new-s1'}}}}), flush=True)
+    elif method == 'session/prompt':
+        print(json.dumps({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionUpdate':'tool_call','title':'working','status':'in_progress'}}}}), flush=True)
+        deadline = time.time() + 3
+        while not os.path.exists({release_str}) and time.time() < deadline:
+            time.sleep(0.02)
+        if not os.path.exists({release_str}):
+            sys.exit(1)
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'stopReason':'end_turn'}}}}), flush=True)
+"#
+    ));
+    let agent = script.clone();
+    let release_for_hub = release.clone();
+    let (hub, _calls) = stub_hub(move |path, body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json("agent", &agent.to_string_lossy())]).to_string(),
+        ),
+        NODE_EVENTS_PATH => {
+            let posted: serde_json::Value = serde_json::from_slice(body).unwrap();
+            if posted["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["tool_name"] == "working")
+            {
+                std::fs::write(&release_for_hub, "go").unwrap();
+            }
+            StubReply::ok("{}")
+        }
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("stream-prompt"));
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let start = NodeCommand {
+        id: 1,
+        kind: "启动会话".to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-1",
+            "title": "t",
+            "agent": "agent",
+            "fd_message": "开始"
+        })
+        .to_string(),
+    };
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let outcome = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(!outcome.events_failed);
+    std::fs::remove_dir_all(config.base).unwrap();
+    std::fs::remove_dir_all(release_dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_event_report_does_not_break_the_prompt() {
+    let script = node_script(
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':1}}), flush=True)
+    elif method == 'session/new':
+        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'sessionId':'new-s1'}}), flush=True)
+    elif method == 'session/prompt':
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'a'}}}), flush=True)
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionUpdate':'tool_call','title':'read','status':'in_progress'}}), flush=True)
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'b'}}}), flush=True)
+        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'stopReason':'end_turn'}}), flush=True)
+"#,
+    );
+    let broken = agent_with_prompt_error();
+    let script_text = script.to_string_lossy().to_string();
+    let broken_text = broken.to_string_lossy().to_string();
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([
+                registry_entry_json("agent", &script_text),
+                registry_entry_json("broken", &broken_text)
+            ])
+            .to_string(),
+        ),
+        NODE_EVENTS_PATH => StubReply::error(500, "events down"),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("stream-report-fail"));
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let mut sessions = Vec::new();
+    let start = NodeCommand {
+        id: 1,
+        kind: "启动会话".to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-1",
+            "title": "t",
+            "agent": "agent",
+            "fd_message": "你好"
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.events_failed);
+    let failing = NodeCommand {
+        id: 2,
+        kind: "启动会话".to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-2",
+            "title": "t",
+            "agent": "broken",
+            "fd_message": "开始"
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(
+        &failing,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(!outcome.ok, "{}", outcome.detail);
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
+async fn resume_prompt_error_streams_partial_output_then_fails_the_command() {
     let (hub, calls) = stub_hub(|path, _body| match path {
         NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
         NODE_REGISTRY_PATH => StubReply::ok(
@@ -2312,8 +2473,7 @@ async fn resume_prompt_error_fails_the_command_without_reporting_events() {
         outcome.detail
     );
     assert!(sessions.is_empty());
-    assert!(outcome.events.is_empty());
-    assert!(!calls
+    assert!(calls
         .lock()
         .unwrap()
         .iter()
@@ -2466,8 +2626,8 @@ async fn resume_with_a_message_sends_the_prompt_and_reports_events() {
     assert!(outcome.ok, "{}", outcome.detail);
     assert!(outcome.detail.contains("已恢复"), "{}", outcome.detail);
     assert_eq!(outcome.fd_agent_session_id.as_deref(), Some("s1"));
-    assert!(!outcome.events.is_empty());
-    assert!(!calls
+    assert!(!outcome.events_failed);
+    assert!(calls
         .lock()
         .unwrap()
         .iter()
@@ -2940,7 +3100,9 @@ for line in sys.stdin:
     );
     let script_path = node_script(&script_body);
     let agent_script = script_path.clone();
-    let (hub, _calls) = stub_hub(move |path, _body| match path {
+    let event_reports = Arc::new(Mutex::new(Vec::new()));
+    let captured_events = event_reports.clone();
+    let (hub, _calls) = stub_hub(move |path, body| match path {
         NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
         NODE_REGISTRY_PATH => StubReply::ok(
             serde_json::json!([registry_entry_json(
@@ -2949,6 +3111,13 @@ for line in sys.stdin:
             )])
             .to_string(),
         ),
+        NODE_EVENTS_PATH => {
+            let posted: serde_json::Value = serde_json::from_slice(body).unwrap();
+            for event in posted["events"].as_array().unwrap() {
+                captured_events.lock().unwrap().push(event.clone());
+            }
+            StubReply::ok("{}")
+        }
         other => StubReply::error(404, format!("unexpected {other}")),
     })
     .await;
@@ -2976,12 +3145,13 @@ for line in sys.stdin:
     .await;
     assert!(first.ok, "{}", first.detail);
     assert_eq!(sessions.len(), 1);
-    assert_eq!(first.events.len(), 3, "{:?}", first.events);
-    assert_eq!(first.events[0].kind, "agent");
-    assert_eq!(first.events[0].body, "pong");
-    assert_eq!(first.events[0].fd_chat_session_id, "hub-1");
-    assert_eq!(first.events[1].kind, "tool");
-    assert_eq!(first.events[1].fd_chat_session_id, "hub-1");
+    let streamed = event_reports.lock().unwrap().clone();
+    assert_eq!(streamed.len(), 3, "{streamed:?}");
+    assert_eq!(streamed[0]["kind"], "agent");
+    assert_eq!(streamed[0]["body"], "pong");
+    assert_eq!(streamed[0]["fd_chat_session_id"], "hub-1");
+    assert_eq!(streamed[1]["kind"], "tool");
+    assert_eq!(streamed[1]["fd_chat_session_id"], "hub-1");
 
     let resume = NodeCommand {
         id: 2,
@@ -3006,9 +3176,10 @@ for line in sys.stdin:
         "resume must not spawn a second agent process"
     );
     assert_eq!(second.fd_agent_session_id.as_deref(), Some("agent-s1"));
-    assert_eq!(second.events.len(), 3);
-    assert_eq!(second.events[0].body, "pong");
-    assert_eq!(second.events[2].body, "!");
+    let streamed = event_reports.lock().unwrap().clone();
+    assert_eq!(streamed.len(), 6, "{streamed:?}");
+    assert_eq!(streamed[3]["body"], "pong");
+    assert_eq!(streamed[5]["body"], "!");
 
     std::fs::remove_dir_all(config.base).unwrap();
     std::fs::remove_dir_all(marker_dir).unwrap();

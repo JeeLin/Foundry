@@ -166,9 +166,11 @@ pub(crate) fn session_summary(
     }
 }
 
-/// Sends one prompt and collects the projected events the agent produced. An
-/// agent-level prompt error becomes an error event and a failed command so the
-/// Hub shows it; the events collected before the error are still returned.
+/// Sends one prompt and streams the projected events to the Hub as the agent
+/// produces them, so thinking and tool calls show up while the turn is still
+/// running. An agent-level prompt error becomes an error event and a failed
+/// command so the Hub shows it. Report failures are remembered so the node's
+/// exit status can flag a lost event without aborting the turn.
 pub(crate) struct PromptContext {
     pub(crate) client: reqwest::Client,
     pub(crate) hub: String,
@@ -177,34 +179,76 @@ pub(crate) struct PromptContext {
     pub(crate) decisions: DecisionTable,
 }
 
+fn report_events_now(
+    ctx: &PromptContext,
+    session_id: &str,
+    events: &[SessionEventInput],
+) -> bool {
+    let report = SessionEventReport {
+        node_name: ctx.node.clone(),
+        session_id: session_id.to_string(),
+        events: events.to_vec(),
+    };
+    let url = format!("{}{NODE_EVENTS_PATH}", ctx.hub);
+    match tokio::runtime::Handle::current()
+        .block_on(async { post_signed(&ctx.client, &url, &report, &ctx.key).await })
+    {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "event report failed; continuing");
+            false
+        }
+    }
+}
+
 fn prompt_session(
     process: &mut acp_client::AcpProcess,
     session_id: &str,
     message: &str,
     hub_session_id: &str,
     ctx: &PromptContext,
-) -> (Result<(), String>, Vec<SessionEventInput>) {
+) -> (Result<(), String>, Vec<SessionEventInput>, bool) {
     let mut events = Vec::new();
+    let mut pending_agent = String::new();
+    let mut report_failed = false;
+    let flush_agent = |pending: &mut String,
+                           buffered: &mut Vec<SessionEventInput>,
+                           failed: &mut bool| {
+        if pending.is_empty() {
+            return;
+        }
+        let item = SessionEventInput {
+            kind: "agent".to_string(),
+            body: std::mem::take(pending),
+            tool_name: String::new(),
+            tool_detail: String::new(),
+            fd_chat_session_id: hub_session_id.to_string(),
+        };
+        if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
+            *failed = true;
+        }
+        buffered.push(item);
+    };
     let outcome = process.session_prompt_with_plan(
         session_id,
         message,
         &mut |event| {
             if event.kind == "agent" {
-                if let Some(last) = events
-                    .last_mut()
-                    .filter(|item: &&mut SessionEventInput| item.kind == "agent")
-                {
-                    last.body.push_str(&event.body);
-                    return;
-                }
+                pending_agent.push_str(&event.body);
+                return;
             }
-            events.push(SessionEventInput {
+            flush_agent(&mut pending_agent, &mut events, &mut report_failed);
+            let item = SessionEventInput {
                 kind: event.kind,
                 body: event.body,
                 tool_name: event.tool_name,
                 tool_detail: event.tool_detail,
                 fd_chat_session_id: hub_session_id.to_string(),
-            });
+            };
+            if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
+                report_failed = true;
+            }
+            events.push(item);
         },
         &mut |rpc_id, params| match ask_permission(ctx, session_id, hub_session_id, rpc_id, params)
         {
@@ -224,23 +268,28 @@ fn prompt_session(
             }
         },
     );
+    flush_agent(&mut pending_agent, &mut events, &mut report_failed);
     let result = match outcome {
         Ok(response) => match response.error {
             Some(error) => {
-                events.push(SessionEventInput {
+                let item = SessionEventInput {
                     kind: "error".to_string(),
                     body: error.message.clone(),
                     tool_name: String::new(),
                     tool_detail: String::new(),
                     fd_chat_session_id: hub_session_id.to_string(),
-                });
+                };
+                if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
+                    report_failed = true;
+                }
+                events.push(item);
                 Err(format!("session/prompt failed: {}", error.message))
             }
             None => Ok(()),
         },
         Err(error) => Err(format!("session/prompt failed: {error}")),
     };
-    (result, events)
+    (result, events, report_failed)
 }
 
 /// Reports the agent's full plan snapshot to the Hub while the prompt turn is
@@ -295,7 +344,7 @@ pub(crate) struct CommandOutcome {
     pub(crate) fd_work_dir: Option<String>,
     pub(crate) fd_base_commit: Option<String>,
     pub(crate) fd_work_branch: Option<String>,
-    pub(crate) events: Vec<SessionEventInput>,
+    pub(crate) events_failed: bool,
 }
 
 pub(crate) async fn execute_session_command(
@@ -363,7 +412,7 @@ pub(crate) async fn execute_session_command(
         )
         .await;
         match result {
-            Ok((process, setup, events)) => {
+            Ok((process, setup, events_failed)) => {
                 live.process = process;
                 live.models = setup.models;
                 live.model_option_id = setup.model_option_id;
@@ -381,7 +430,7 @@ pub(crate) async fn execute_session_command(
                     fd_work_dir: Some(work_dir),
                     fd_base_commit: (!base_commit.is_empty()).then_some(base_commit),
                     fd_work_branch: (!work_branch.is_empty()).then_some(work_branch),
-                    events,
+                    events_failed,
                 });
             }
             Err(reason) => {
@@ -392,7 +441,7 @@ pub(crate) async fn execute_session_command(
                     fd_work_dir: None,
                     fd_base_commit: None,
                     fd_work_branch: None,
-                    events: Vec::new(),
+                    events_failed: false,
                 });
             }
         }
@@ -474,7 +523,7 @@ pub(crate) async fn execute_session_command(
     .await;
 
     match result {
-        Ok((process, setup, events)) => {
+        Ok((process, setup, events_failed)) => {
             let agent_session = setup.agent_session;
             let cwd = setup.cwd;
             let summary =
@@ -502,7 +551,7 @@ pub(crate) async fn execute_session_command(
                 fd_base_commit: (!base_commit.is_empty()).then_some(base_commit),
                 fd_work_branch: (!work_branch.is_empty()).then_some(work_branch),
                 fd_agent_session_id: Some(agent_session),
-                events,
+                events_failed,
             })
         }
         Err(reason) => Ok(CommandOutcome {
@@ -512,7 +561,7 @@ pub(crate) async fn execute_session_command(
             fd_work_dir: None,
             fd_base_commit: None,
             fd_work_branch: None,
-            events: Vec::new(),
+            events_failed: false,
         }),
     }
 }
@@ -632,15 +681,15 @@ async fn run_prompt_blocking<Setup>(
     hub_session_id: String,
     ctx: PromptContext,
     setup: Setup,
-) -> Result<(acp_client::AcpProcess, SessionSetup, Vec<SessionEventInput>), String>
+) -> Result<(acp_client::AcpProcess, SessionSetup, bool), String>
 where
     Setup: FnOnce(&mut acp_client::AcpProcess) -> Result<SessionSetup, String> + Send + 'static,
 {
     let blocking = tokio::task::spawn_blocking(move || {
         let setup = setup(&mut process)?;
-        let mut events = Vec::new();
+        let mut events_failed = false;
         if !message.is_empty() {
-            let (outcome, mut prompt_events) = prompt_session(
+            let (outcome, _events, failed) = prompt_session(
                 &mut process,
                 &setup.agent_session,
                 &message,
@@ -648,9 +697,9 @@ where
                 &ctx,
             );
             outcome?;
-            events.append(&mut prompt_events);
+            events_failed = failed;
         }
-        Ok((process, setup, events))
+        Ok((process, setup, events_failed))
     })
     .await;
     blocking.map_err(|error| format!("session task failed: {error}"))?
@@ -675,7 +724,7 @@ fn apply_git_sync(payload: &str) -> Result<CommandOutcome, Box<dyn std::error::E
         fd_work_dir: None,
         fd_base_commit: None,
         fd_work_branch: None,
-        events: Vec::new(),
+        events_failed: false,
     })
 }
 
@@ -687,7 +736,7 @@ fn git_command_outcome(detail: String) -> CommandOutcome {
         fd_work_dir: None,
         fd_base_commit: None,
         fd_work_branch: None,
-        events: Vec::new(),
+        events_failed: false,
     }
 }
 
@@ -887,7 +936,7 @@ async fn execute_switch_model_command(
                         fd_work_dir: Some(work_dir),
                         fd_base_commit: (!base_commit.is_empty()).then_some(base_commit),
                         fd_work_branch: (!work_branch.is_empty()).then_some(work_branch),
-                        events: Vec::new(),
+                        events_failed: false,
                     });
                 }
                 Err(reason) => {
@@ -1031,7 +1080,7 @@ pub(crate) async fn execute_command(
                 fd_work_dir: None,
                 fd_base_commit: None,
                 fd_work_branch: None,
-                events: Vec::new(),
+                events_failed: false,
             }),
         ),
         COMMAND_GIT_SYNC => ("git sync failed", apply_git_sync(&command.payload)),
@@ -1058,7 +1107,7 @@ pub(crate) async fn execute_command(
             fd_work_dir: None,
             fd_base_commit: None,
             fd_work_branch: None,
-            events: Vec::new(),
+            events_failed: false,
         },
     }
 }
