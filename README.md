@@ -34,15 +34,22 @@ git tag v0.1.11 && git push origin v0.1.11
 
 门禁全部通过后，流水线产出 Linux musl 静态 `fdhub`（amd64 / arm64）、全平台 `fdnode`（Linux / macOS / Windows）、GHCR 多架构 Hub 镜像，以及 GitHub Release。Release 附件共 9 个：`fdhub-linux-amd64`、`fdhub-linux-arm64`、`fdnode-linux-amd64`、`fdnode-linux-arm64`、`fdnode-darwin-amd64`、`fdnode-darwin-arm64`、`fdnode-windows-amd64.exe`、`install.sh`、`SHA256SUMS`。
 
-安装节点（Linux / macOS amd64 / arm64），直接从 Hub 下载与 Hub 同版本的 `fdnode`：
+安装节点（Linux / macOS amd64 / arm64）：从 Hub 下载与 Hub 同版本的 `fdnode`，校验 SHA256，并在传入 `FDJOIN_TOKEN` 时自动注册并启动用户级常驻服务（Linux systemd user / macOS LaunchAgent）：
 
 ```bash
-curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 sh
+curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 FDJOIN_TOKEN=<令牌> FDNODE_NAME=<节点名> sh
 ```
 
 Windows（amd64）从 Hub 下载 `http://<hub>:8080/api/node-binary?platform=windows&arch=amd64`（或 Release 的 `fdnode-windows-amd64.exe`），保存为 `fdnode.exe` 后启动。
 
-安装后按环境变量启动：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`（未设置时默认 `${FDNODE_DATA_DIR}/work`），以及 `FDHUB_URL`、`FDJOIN_TOKEN`（必填）。`scripts/install.sh` 只安装并校验 `fdnode`，不注册系统服务；Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` 提供安装脚本。
+安装脚本只负责首次下载、校验、安装与本地自动启动；节点启动后会在心跳中比对 Hub 版本，发现新版本时自行下载、校验、替换二进制并重启。可用环境变量：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`（未设置时默认 `${FDNODE_DATA_DIR}/work`）、`FDHUB_URL`、`FDJOIN_TOKEN`；容器或自定义托管可设 `FDNODE_SERVICE=none` 跳过服务注册。Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` 提供安装脚本。
+
+Git 平台支持跳转 GitHub / GitLab 官方 OAuth 授权并自动保存加密 Token。使用前在 Hub 环境变量中配置对应 OAuth App：
+
+- GitHub OAuth App：`FDGITHUB_CLIENT_ID`、`FDGITHUB_CLIENT_SECRET`，回调地址填 `http(s)://<hub>/api/git-platforms/oauth/callback`
+- GitLab Application：`FDGITLAB_CLIENT_ID`、`FDGITLAB_CLIENT_SECRET`，回调地址同上，scope 勾选 `api`
+
+未配置时仍可在页面手动填写 Personal Access Token。
 
 ## CI 触发
 

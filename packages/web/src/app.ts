@@ -62,6 +62,7 @@ import {
   createGitPlatform,
   updateGitPlatform,
   deleteGitPlatform,
+  startGitOAuth,
   type GitPlatform,
   type GitPlatformInput,
   type ProjectInput,
@@ -305,6 +306,20 @@ export function useAppState() {
       }
       await loadObjects()
       applyLastChoices()
+      const params = new URLSearchParams(window.location.search)
+      const gitOAuth = params.get('git_oauth')
+      if (gitOAuth) {
+        params.delete('git_oauth')
+        params.delete('git_platform')
+        const rest = params.toString()
+        window.history.replaceState({}, '', `${window.location.pathname}${rest ? `?${rest}` : ''}${window.location.hash}`)
+        if (gitOAuth === 'ok') {
+          show('git-platforms')
+          toast('Git 平台已接入')
+        } else {
+          toast('Git 平台接入失败，请重试', 'error')
+        }
+      }
     } catch (error) {
       if (isUnauthorized(error)) {
         renewOpen.value = true
@@ -985,15 +1000,11 @@ export function useAppState() {
 
   function admissionPrompt(token: AdmissionToken): string {
     return `请把一台电脑接入 Foundry Hub：
-1. 取得 fdnode：从 Hub 直接下载安装（与本 Hub 同一版本）：
-   curl -fsSL ${window.location.origin}/install.sh | FDHUB_URL=${window.location.origin} sh
-2. 在节点机器上启动（容器则用 -e 传同样的变量，并把数据目录挂成卷）：
-   FDHUB_URL=${window.location.origin}
-   FDJOIN_TOKEN=${token.token}
-   FDNODE_NAME=<节点名>
-   FDNODE_DATA_DIR=data/node fdnode
-3. 节点会主动外联 Hub；权限确认在会话内应答。
-4. 需要常驻时用 systemd / launchd / 计划任务托管进程；升级时替换二进制并重启。`
+1. 安装并启动 fdnode（Linux 自动注册 systemd 用户服务，macOS 自动注册 LaunchAgent；之后的版本升级由 fdnode 自己完成）：
+   curl -fsSL ${window.location.origin}/install.sh | FDHUB_URL=${window.location.origin} FDJOIN_TOKEN=${token.token} FDNODE_NAME=<节点名> sh
+2. 节点会主动外联 Hub；权限确认在会话内应答。
+3. 容器或不希望注册系统服务时，设置 FDNODE_SERVICE=none 后手动启动（数据目录挂成卷）：
+   FDHUB_URL=${window.location.origin} FDJOIN_TOKEN=${token.token} FDNODE_DATA_DIR=data/node fdnode`
   }
 
   async function copyAdmissionPrompt(token: AdmissionToken): Promise<void> {
@@ -1203,6 +1214,12 @@ export function useAppState() {
     await callApi(refreshObjectOptions)
     await callApi(refreshSessions)
     toast('项目已恢复')
+  }
+
+  async function startGitOAuthAction(input: { name: string; kind: string; base_url: string; clone_protocol: string }): Promise<string | null> {
+    const result = await callApi(() => startGitOAuth({ ...input, redirect_uri: `${window.location.origin}/api/git-platforms/oauth/callback` }))
+    if (result === API_FAILED) return null
+    return result.authorize_url
   }
 
   async function saveGitPlatformAction(input: GitPlatformInput, id = ''): Promise<boolean> {
@@ -1416,6 +1433,7 @@ export function useAppState() {
     askArchiveProject,
     confirmArchiveProject,
     restoreProjectAction,
+    startGitOAuthAction,
     saveGitPlatformAction,
     deleteGitPlatformAction,
     providers,

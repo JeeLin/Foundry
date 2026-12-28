@@ -8,6 +8,9 @@ const {
   projects,
   environments,
   gitPlatforms,
+  providers,
+  skills,
+  sessionOptions,
   showArchivedProjects,
   openProject,
   openProjectForm,
@@ -21,6 +24,15 @@ const {
 
 const showArchived = showArchivedProjects
 const formError = ref('')
+const agentOptions = computed(() => sessionOptions.value?.agents ?? [])
+const selectedSkills = computed(() => form.skills.split(',').map((item) => item.trim()).filter(Boolean))
+const modelOptions = computed(() => {
+  const selected = providers.value.find((provider) => provider.name === form.provider)
+  const names = selected ? selected.models : providers.value.flatMap((provider) => provider.models)
+  const list = [...names]
+  if (form.model && !list.includes(form.model)) list.push(form.model)
+  return list
+})
 const form = reactive({
   name: '',
   environments: [] as string[],
@@ -76,6 +88,17 @@ watch([projectFormOpen, editingProjectId, projects], () => {
 
 function toggleEnv(name: string): void {
   form.environments = form.environments.includes(name) ? form.environments.filter((env) => env !== name) : [...form.environments, name]
+}
+
+function toggleSkill(name: string): void {
+  const next = selectedSkills.value.includes(name)
+    ? selectedSkills.value.filter((item) => item !== name)
+    : [...selectedSkills.value, name]
+  form.skills = next.join(', ')
+}
+
+function onProviderChange(): void {
+  if (form.model && !modelOptions.value.includes(form.model)) form.model = ''
 }
 
 function startNew(): void {
@@ -170,10 +193,18 @@ async function submit(): Promise<void> {
           <div class="field"><label>Git 仓库</label><input v-model="form.git_repo" data-test="project-git-repo-input" placeholder="owner/repo" /></div>
           <div class="field"><label>基线分支</label><input v-model="form.base_branch" data-test="project-base-branch-input" /></div>
           <div class="field"><label>合入方式</label><select v-model="form.merge_strategy" data-test="project-merge-strategy-select"><option value="pr_manual">pr_manual（手动合并 PR）</option><option value="pr_auto">pr_auto（自动合并 PR）</option><option value="local_merge">local_merge（本地直接合入并推送）</option></select></div>
-          <div class="field"><label>默认 Agent</label><input v-model="form.agent" data-test="project-default-agent" /></div>
-          <div class="field"><label>默认提供商</label><input v-model="form.provider" data-test="project-default-provider" /></div>
-          <div class="field"><label>默认模型</label><input v-model="form.model" data-test="project-default-model" /></div>
-          <div class="field"><label>默认技能</label><input v-model="form.skills" data-test="project-default-skills" /></div>
+          <div class="field"><label>默认 Agent</label><select v-model="form.agent" data-test="project-default-agent"><option value="">不指定</option><option v-for="agent in agentOptions" :key="agent" :value="agent">{{ agent }}</option></select></div>
+          <div class="field"><label>默认提供商</label><select v-model="form.provider" data-test="project-default-provider" @change="onProviderChange"><option value="">不指定</option><option v-for="provider in providers" :key="provider.name" :value="provider.name">{{ provider.name }}</option></select></div>
+          <div class="field"><label>默认模型</label><select v-model="form.model" data-test="project-default-model"><option value="">不指定</option><option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option></select></div>
+          <div class="field">
+            <label>默认技能（多选）</label>
+            <div class="sel-row" data-test="project-default-skills">
+              <span v-if="!skills.length" class="hint">暂无技能；可先在「技能」页创建</span>
+              <label v-for="skill in skills" :key="skill.name" class="chip" :class="{ accent: selectedSkills.includes(skill.name) }">
+                <input type="checkbox" :checked="selectedSkills.includes(skill.name)" :data-test="`project-default-skill-${skill.name}`" @change="toggleSkill(skill.name)" /> {{ skill.name }}
+              </label>
+            </div>
+          </div>
         </div>
         <p v-if="formError" class="err" data-test="project-form-error">{{ formError }}</p>
         <template #actions>

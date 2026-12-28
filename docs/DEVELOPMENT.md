@@ -289,7 +289,7 @@
 - 门禁全绿后：`build-frontend` 校验 `web-dist`；`build-binaries` 在 `ubuntu-24.04` / `ubuntu-24.04-arm` 原生构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 静态非 PIE 的 `fdhub` / `fdnode`（显式 `--features foundry-hub/embed-web`）；`build-image` 推送 `ghcr.io/<lowercase owner>/fdhub:<tag>`（稳定版追加 `:latest`，支持 `linux/amd64,linux/arm64`）。
 - `release` 生成 9 个附件（`fdhub` × `linux-amd64` / `linux-arm64`、`fdnode` × `linux` / `darwin` 双架构与 `windows-amd64.exe`、`install.sh`、`SHA256SUMS`），生成后执行 `sha256sum -c SHA256SUMS`；Release body 从 `CHANGELOG.md` 当前版本段抽取，并用 REST 断言 `prerelease` 与 `releases/latest`。
 - 本地日常守卫仍是 `mise run ci`，逐项记录命令 / 阈值 / 实际值；`scripts/check.sh` 额外守卫 C7（发布流水线策略）、C8（Rust 组件）、C9（`gh --json` 字段真实性）、C10（前端单点构建与目标策略）、C11（硬阻断）及负向自测。
-- 镜像内置全部平台 / 架构的 `fdnode`，由 Hub 按节点平台下发；Windows / macOS 的 computer use 真机能力不在本项目范围（S2 待确认）；`install.sh` 只安装并校验 `fdnode`，不实现 `fdnode join` 或系统服务注册。
+- 镜像内置全部平台 / 架构的 `fdnode`，由 Hub 按节点平台下发；Windows / macOS 的 computer use 真机能力不在本项目范围（S2 待确认）；`install.sh` 负责下载、校验、安装并注册用户级常驻服务（systemd user / launchd），后续版本升级由 `fdnode` 自己向 Hub 比对版本、下载校验并替换重启。
 
 ## 体验改进候选（待用户核对）
 

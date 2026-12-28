@@ -621,6 +621,7 @@ impl RuntimeState {
             ok: true,
             scan_epoch: scan_epoch as u64,
             commands,
+            hub_version: env!("CARGO_PKG_VERSION").to_string(),
         })
     }
 

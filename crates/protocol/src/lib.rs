@@ -237,6 +237,10 @@ pub struct HeartbeatResponse {
     pub scan_epoch: u64,
     #[serde(default)]
     pub commands: Vec<NodeCommand>,
+    /// Version of the Hub serving this heartbeat. The node compares it with
+    /// its own version and updates itself from the Hub when they differ.
+    #[serde(default)]
+    pub hub_version: String,
 }
 
 /// One unit of work delivered to a node on its heartbeat. The node executes it

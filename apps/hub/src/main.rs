@@ -5,6 +5,7 @@ mod crypto;
 mod db;
 mod environments;
 mod events;
+mod git_oauth;
 mod git_platforms;
 mod history;
 mod node_install;
@@ -257,6 +258,19 @@ fn build_app(
         .with_state(project_store);
     let git_platform_store =
         git_platforms::GitPlatformStore::new(runtime.pool().clone(), objects.cipher());
+    let git_oauth_state = git_oauth::GitOAuthState::new(
+        git_platform_store.clone(),
+        git_oauth::OAuthConfig::from_env(),
+    );
+    let git_oauth_router = Router::new()
+        .route("/api/git-platforms/oauth/start", post(git_oauth::start))
+        .with_state(git_oauth_state.clone());
+    let git_oauth_callback_router = Router::new()
+        .route(
+            "/api/git-platforms/oauth/callback",
+            get(git_oauth::callback),
+        )
+        .with_state(git_oauth_state);
     let git_platform_router = Router::new()
         .route(
             "/api/git-platforms",
@@ -333,6 +347,7 @@ fn build_app(
     let web_router = Router::new()
         .merge(runtime_router)
         .merge(git_platform_router)
+        .merge(git_oauth_router)
         .merge(project_router)
         .merge(object_router)
         .merge(environment_router)
@@ -340,6 +355,7 @@ fn build_app(
     Router::new()
         .merge(auth_router)
         .merge(node_router)
+        .merge(git_oauth_callback_router)
         .merge(web_router)
         .route("/install.sh", get(node_install::install_script))
         .route("/api/node-binary", get(node_install::node_binary))

@@ -55,7 +55,7 @@ pub struct GitPlatformStore {
     cipher: CredentialCipher,
 }
 
-fn normalize_base_url(raw: &str) -> Result<String, AppError> {
+pub(crate) fn normalize_base_url(raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim().trim_end_matches('/');
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err(bad("base_url 必须以 http:// 或 https:// 开头"));
@@ -63,7 +63,7 @@ fn normalize_base_url(raw: &str) -> Result<String, AppError> {
     Ok(trimmed.to_string())
 }
 
-fn validate_kind(raw: &str) -> Result<&str, AppError> {
+pub(crate) fn validate_kind(raw: &str) -> Result<&str, AppError> {
     match raw.trim() {
         "github" => Ok("github"),
         "gitlab" => Ok("gitlab"),
@@ -71,7 +71,7 @@ fn validate_kind(raw: &str) -> Result<&str, AppError> {
     }
 }
 
-fn validate_protocol(raw: &str) -> Result<&str, AppError> {
+pub(crate) fn validate_protocol(raw: &str) -> Result<&str, AppError> {
     match raw.trim() {
         "" | "https" => Ok("https"),
         "ssh" => Ok("ssh"),

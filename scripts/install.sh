@@ -1,10 +1,13 @@
 #!/bin/sh
 # 安装 fdnode：从当前 Foundry Hub 下载与 Hub 同版本的 node 二进制，
 # 校验 SHA256，chmod +x 装进 PATH，最后真跑一次 `fdnode --version`。
+# 带上 FDJOIN_TOKEN 时会注册用户级常驻服务（Linux systemd user / macOS launchd）。
+# 后续由 fdnode 自己向 Hub 比对版本、下载校验并替换自身二进制后重启。
 #
-#   curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 sh
+#   curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 FDJOIN_TOKEN=... sh
 #
-# 可覆盖：FDHUB_URL（必填）、FOUNDRY_INSTALL_DIR（默认 /usr/local/bin）。
+# 可覆盖：FDHUB_URL（必填）、FDJOIN_TOKEN、FDNODE_NAME、FDNODE_DATA_DIR、FDNODE_WORK_DIR、
+#         FDNODE_SERVICE=auto|systemd|launchd|none、FOUNDRY_INSTALL_DIR（默认 /usr/local/bin）。
 set -eu
 
 base="${FDHUB_URL:-}"
@@ -27,7 +30,7 @@ case "$os:$machine" in
         ;;
 esac
 
-for tool in curl install awk; do
+for tool in curl awk; do
     command -v "$tool" >/dev/null 2>&1 || { echo "fdnode: $tool is required" >&2; exit 1; }
 done
 
@@ -55,17 +58,132 @@ fi
 chmod 0755 "$tmp/fdnode"
 
 install_dir="${FOUNDRY_INSTALL_DIR:-/usr/local/bin}"
+target="$install_dir/fdnode"
+staged="$install_dir/.fdnode.new.$$"
 mkdir -p "$install_dir" 2>/dev/null || true
 if [ -w "$install_dir" ]; then
-    install -m 0755 "$tmp/fdnode" "$install_dir/fdnode"
+    cp "$tmp/fdnode" "$staged"
+    chmod 0755 "$staged"
+    mv -f "$staged" "$target"
 elif command -v sudo >/dev/null 2>&1; then
     sudo mkdir -p "$install_dir"
-    sudo install -m 0755 "$tmp/fdnode" "$install_dir/fdnode"
+    sudo cp "$tmp/fdnode" "$staged"
+    sudo chmod 0755 "$staged"
+    sudo mv -f "$staged" "$target"
 else
     echo "fdnode: $install_dir is not writable and sudo is missing; set FOUNDRY_INSTALL_DIR" >&2
     exit 1
 fi
 
-"$install_dir/fdnode" --version
-echo "fdnode installed to $install_dir/fdnode"
-echo "start it with: FDHUB_URL=$base FDJOIN_TOKEN=... $install_dir/fdnode"
+"$target" --version
+echo "fdnode installed to $target"
+
+quote_systemd() {
+    printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')"
+}
+
+xml_escape() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
+service_mode="${FDNODE_SERVICE:-auto}"
+if [ "$service_mode" = "auto" ]; then
+    if [ "$platform" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+        service_mode=systemd
+    elif [ "$platform" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
+        service_mode=launchd
+    else
+        service_mode=none
+    fi
+fi
+if [ "$service_mode" != "none" ] && [ -z "${FDJOIN_TOKEN:-}" ]; then
+    echo "fdnode: FDJOIN_TOKEN not set; skipping service registration"
+    service_mode=none
+fi
+
+if [ "$service_mode" = "systemd" ]; then
+    data_dir="${FDNODE_DATA_DIR:-$HOME/.local/share/foundry/node}"
+    mkdir -p "$data_dir"
+    unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$unit_dir"
+    unit_file="$unit_dir/fdnode.service"
+    tmp_unit="$unit_file.tmp.$$"
+    {
+        echo "[Unit]"
+        echo "Description=Foundry node (fdnode)"
+        echo "After=network-online.target"
+        echo ""
+        echo "[Service]"
+        echo "Type=simple"
+        echo "ExecStart=$(quote_systemd "$target")"
+        echo "Environment=$(quote_systemd "FDHUB_URL=$base")"
+        echo "Environment=$(quote_systemd "FDJOIN_TOKEN=$FDJOIN_TOKEN")"
+        echo "Environment=$(quote_systemd "FDNODE_NAME=${FDNODE_NAME:-$(hostname)}")"
+        echo "Environment=$(quote_systemd "FDNODE_DATA_DIR=$data_dir")"
+        if [ -n "${FDNODE_WORK_DIR:-}" ]; then
+            echo "Environment=$(quote_systemd "FDNODE_WORK_DIR=$FDNODE_WORK_DIR")"
+        fi
+        echo "Restart=always"
+        echo "RestartSec=3"
+        echo ""
+        echo "[Install]"
+        echo "WantedBy=default.target"
+    } > "$tmp_unit"
+    chmod 0600 "$tmp_unit"
+    mv -f "$tmp_unit" "$unit_file"
+    if systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable fdnode.service >/dev/null 2>&1 && systemctl --user restart fdnode.service >/dev/null 2>&1; then
+        echo "fdnode service installed and started (systemd user unit: $unit_file)"
+        echo "tip: run 'loginctl enable-linger $USER' to keep it running after logout"
+    else
+        echo "fdnode: wrote $unit_file but systemctl --user could not start it; run manually:" >&2
+        echo "  systemctl --user daemon-reload && systemctl --user enable --now fdnode.service" >&2
+    fi
+elif [ "$service_mode" = "launchd" ] && [ "$platform" = "darwin" ]; then
+    data_dir="${FDNODE_DATA_DIR:-$HOME/.local/share/foundry/node}"
+    mkdir -p "$data_dir"
+    launch_dir="$HOME/Library/LaunchAgents"
+    mkdir -p "$launch_dir"
+    plist="$launch_dir/com.foundry.fdnode.plist"
+    tmp_plist="$plist.tmp.$$"
+    {
+        echo '<?xml version="1.0" encoding="UTF-8"?>'
+        echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+        echo '<plist version="1.0">'
+        echo '<dict>'
+        echo '  <key>Label</key><string>com.foundry.fdnode</string>'
+        echo '  <key>ProgramArguments</key>'
+        echo "  <array><string>$(xml_escape "$target")</string></array>"
+        echo '  <key>EnvironmentVariables</key>'
+        echo '  <dict>'
+        echo "    <key>FDHUB_URL</key><string>$(xml_escape "$base")</string>"
+        echo "    <key>FDJOIN_TOKEN</key><string>$(xml_escape "$FDJOIN_TOKEN")</string>"
+        echo "    <key>FDNODE_NAME</key><string>$(xml_escape "${FDNODE_NAME:-$(hostname)}")</string>"
+        echo "    <key>FDNODE_DATA_DIR</key><string>$(xml_escape "$data_dir")</string>"
+        if [ -n "${FDNODE_WORK_DIR:-}" ]; then
+            echo "    <key>FDNODE_WORK_DIR</key><string>$(xml_escape "$FDNODE_WORK_DIR")</string>"
+        fi
+        echo '  </dict>'
+        echo '  <key>RunAtLoad</key><true/>'
+        echo '  <key>KeepAlive</key><true/>'
+        echo "  <key>StandardOutPath</key><string>$(xml_escape "$data_dir/fdnode.log")</string>"
+        echo "  <key>StandardErrorPath</key><string>$(xml_escape "$data_dir/fdnode.log")</string>"
+        echo '</dict>'
+        echo '</plist>'
+    } > "$tmp_plist"
+    chmod 0600 "$tmp_plist"
+    mv -f "$tmp_plist" "$plist"
+    uid=$(id -u)
+    launchctl bootout "gui/$uid/com.foundry.fdnode" >/dev/null 2>&1 || true
+    if launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1; then
+        echo "fdnode service installed and started (launchd agent: $plist)"
+    else
+        echo "fdnode: wrote $plist but launchctl could not start it; load manually:" >&2
+        echo "  launchctl bootstrap gui/$uid $plist" >&2
+    fi
+fi
+
+if [ "$service_mode" = "none" ]; then
+    echo "start it with: FDHUB_URL=$base FDJOIN_TOKEN=... FDNODE_DATA_DIR=data/node $target"
+else
+    echo "the service keeps running; fdnode upgrades itself when the Hub has a new version"
+fi

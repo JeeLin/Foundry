@@ -930,6 +930,7 @@ mod tests {
             hub: "http://127.0.0.1:1".to_string(),
             name: "devbox".to_string(),
             work_dir: root.to_path_buf(),
+            bin_path: root.join("fdnode"),
             base: root.to_path_buf(),
             token: String::new(),
             resume_session: None,

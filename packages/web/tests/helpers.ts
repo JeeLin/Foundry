@@ -456,6 +456,9 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       return json(found)
     }
 
+    if (path === '/api/git-platforms/oauth/start' && method === 'POST') {
+      return json({ authorize_url: `https://${String(body.kind ?? 'github')}.example/oauth/authorize?state=test-state` })
+    }
     if (path === '/api/git-platforms' && method === 'GET') return json(store.gitPlatforms)
     if (path === '/api/git-platforms' && method === 'POST') {
       const row: GitPlatform = {

@@ -1,22 +1,28 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { injectApp } from '../app-context'
 import AppDialog from '../components/AppDialog.vue'
 import type { GitPlatform } from '../api'
 
-const { gitPlatforms, saveGitPlatformAction, deleteGitPlatformAction } = injectApp()
+const { gitPlatforms, startGitOAuthAction, saveGitPlatformAction, deleteGitPlatformAction } = injectApp()
 const editingId = ref('')
 const confirmDeleteId = ref('')
 const formOpen = ref(false)
+const formError = ref('')
+const oauthBusy = ref(false)
 const form = reactive({ name: '', kind: 'github', base_url: '', clone_protocol: 'https', credential: '' })
+const defaultBaseUrl = computed(() => (form.kind === 'github' ? 'https://github.com' : 'https://gitlab.com'))
+const providerLabel = computed(() => (form.kind === 'github' ? 'GitHub' : 'GitLab'))
 
 function resetForm(): void {
   editingId.value = ''
   form.name = ''
   form.kind = 'github'
-  form.base_url = ''
+  form.base_url = 'https://github.com'
   form.clone_protocol = 'https'
   form.credential = ''
+  formError.value = ''
+  oauthBusy.value = false
   formOpen.value = false
 }
 
@@ -32,8 +38,36 @@ function edit(platform?: GitPlatform): void {
   formOpen.value = true
 }
 
+function onKindChange(): void {
+  if (!form.base_url || form.base_url === 'https://github.com' || form.base_url === 'https://gitlab.com') {
+    form.base_url = defaultBaseUrl.value
+  }
+}
+
+async function startOAuth(): Promise<void> {
+  if (!form.name.trim()) {
+    formError.value = '请先填写平台名称'
+    return
+  }
+  formError.value = ''
+  oauthBusy.value = true
+  const url = await startGitOAuthAction({
+    name: form.name.trim(),
+    kind: form.kind,
+    base_url: form.base_url.trim() || defaultBaseUrl.value,
+    clone_protocol: form.clone_protocol,
+  })
+  oauthBusy.value = false
+  if (!url) return
+  window.location.href = url
+}
+
 async function submit(): Promise<void> {
-  if (!form.name.trim()) return
+  if (!form.name.trim()) {
+    formError.value = '请填写平台名称'
+    return
+  }
+  formError.value = ''
   const ok = await saveGitPlatformAction({
     name: form.name.trim(),
     kind: form.kind,
@@ -53,7 +87,7 @@ async function confirmDelete(id: string): Promise<void> {
 
 <template>
   <div class="view-inner" data-test="view-git-platforms">
-    <div class="page-head"><h1>Git 平台</h1><span class="sub">GitHub / GitLab 实例与 Token；Token 加密存储，只回显掩码</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="git-platform-new" @click="edit()">＋ 新建 Git 平台</button></div>
+    <div class="page-head"><h1>Git 平台</h1><span class="sub">GitHub / GitLab 实例与 Token；支持官方 OAuth 跳转接入，Token 加密存储，只回显掩码</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="git-platform-new" @click="edit()">＋ 新建 Git 平台</button></div>
     <div class="pad">
       <div class="panel">
         <div class="panel-head"><h2>全部平台</h2></div>
@@ -84,15 +118,25 @@ async function confirmDelete(id: string): Promise<void> {
       <AppDialog :open="formOpen" :title="editingId ? '编辑 Git 平台' : '新建 Git 平台'" test="git-platform-form" @close="resetForm">
         <div class="grid2">
           <div class="field"><label>名称</label><input v-model="form.name" data-test="git-platform-name-input" /></div>
-          <div class="field"><label>类型</label><select v-model="form.kind" data-test="git-platform-kind-select"><option value="github">github</option><option value="gitlab">gitlab</option></select></div>
-          <div class="field"><label>Base URL</label><input v-model="form.base_url" data-test="git-platform-base-url-input" placeholder="https://gitlab.example.com" /></div>
+          <div class="field"><label>类型</label><select v-model="form.kind" data-test="git-platform-kind-select" @change="onKindChange"><option value="github">github</option><option value="gitlab">gitlab</option></select></div>
+          <div class="field"><label>Base URL</label><input v-model="form.base_url" data-test="git-platform-base-url-input" :placeholder="defaultBaseUrl" /></div>
           <div class="field"><label>克隆协议</label><select v-model="form.clone_protocol" data-test="git-platform-protocol-select"><option value="https">https</option><option value="ssh">ssh</option></select></div>
-          <div class="field"><label>Token（留空表示不修改；只写不回显）</label><input v-model="form.credential" type="password" autocomplete="off" data-test="git-platform-credential-input" /></div>
+          <div v-if="!editingId" class="field" style="grid-column:1/-1">
+            <label>官方授权接入</label>
+            <div class="sel-row">
+              <button type="button" class="btn btn-primary btn-sm" data-test="git-oauth-start" :disabled="oauthBusy" @click="startOAuth">
+                {{ oauthBusy ? '正在准备…' : `跳转到 ${providerLabel} 授权` }}
+              </button>
+              <span class="hint">跳转到 {{ providerLabel }} 官方授权页，完成后自动创建平台并加密保存 Token。</span>
+            </div>
+          </div>
+          <div class="field" style="grid-column:1/-1"><label>{{ editingId ? '更新 Token（留空表示不修改；只写不回显）' : '或手动填写 Token（高级；只写不回显）' }}</label><input v-model="form.credential" type="password" autocomplete="off" data-test="git-platform-credential-input" /></div>
         </div>
-        <p class="hint">平台用于建 PR/MR 与查询合并状态；Token 不进节点环境变量，不写 .git/config。</p>
+        <p v-if="formError" class="err" data-test="git-platform-form-error">{{ formError }}</p>
+        <p class="hint" data-test="git-platform-token-help">平台用于建 PR/MR、查询合并状态与 issue 同步；OAuth 或 Token 都只加密保存在 Hub，不进节点环境变量，不写 .git/config。官方 OAuth 需要 Hub 配置对应平台的 client id / secret。</p>
         <template #actions>
           <button type="button" class="btn" data-test="git-platform-cancel" @click="resetForm">取消</button>
-          <button type="button" class="btn btn-primary" data-test="git-platform-save" :disabled="!form.name.trim()" @click="submit">保存 Git 平台</button>
+          <button type="button" class="btn btn-primary" data-test="git-platform-save" @click="submit">保存平台</button>
         </template>
       </AppDialog>
     </div>

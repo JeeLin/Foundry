@@ -1,5 +1,6 @@
 mod acp_client;
 mod session;
+mod upgrade;
 mod workspace;
 
 #[cfg(test)]
@@ -49,6 +50,7 @@ pub struct Config {
     pub name: String,
     pub base: PathBuf,
     pub work_dir: PathBuf,
+    pub bin_path: PathBuf,
     pub resume_session: Option<String>,
     pub resume_bin: Option<PathBuf>,
     pub heartbeat_interval: Duration,
@@ -88,12 +90,14 @@ impl Config {
                 dir
             }
         };
+        let bin_path = std::env::current_exe()?;
         Ok(Self {
             hub,
             token,
             name,
             base,
             work_dir,
+            bin_path,
             resume_session: std::env::var("FDRESUME_SESSION").ok(),
             resume_bin: std::env::var("FDRESUME_BIN").ok().map(PathBuf::from),
             heartbeat_interval: heartbeat_interval(),
@@ -384,6 +388,8 @@ pub enum HeartbeatEvent {
     /// The Hub announced a new scan epoch: rescan the registry.
     Scan(u64),
     Command(NodeCommand),
+    /// The Hub is running a different version than this node.
+    Upgrade(String),
 }
 
 /// Decisions already applied on this node for the current run: lets an
@@ -525,6 +531,7 @@ pub async fn run_heartbeat_loop(
     let mut interval = tokio::time::interval(interval_duration);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut backoff = interval_duration;
+    let mut upgrade_requested = false;
     loop {
         // The first tick is immediate, so the node reports in right after
         // joining; later ticks wait one period each.
@@ -565,6 +572,14 @@ pub async fn run_heartbeat_loop(
                 .await
                 .is_err()
             {
+                return;
+            }
+        }
+        if !upgrade_requested && upgrade::is_newer(upgrade::NODE_VERSION, &response.hub_version) {
+            upgrade_requested = true;
+            let version = response.hub_version.clone();
+            tracing::info!(hub_version = %version, node_version = %upgrade::NODE_VERSION, "Hub version differs; scheduling node self-upgrade");
+            if events.send(HeartbeatEvent::Upgrade(version)).await.is_err() {
                 return;
             }
         }
@@ -687,6 +702,23 @@ fn stop_heartbeat(
     }
 }
 
+/// Returned by `run` after the executable on disk was replaced: `main`
+/// re-execs the new binary in place so a service manager keeps the same PID.
+#[derive(Debug)]
+pub struct RestartRequired(pub PathBuf);
+
+impl std::fmt::Display for RestartRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "restart required after upgrading {}",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for RestartRequired {}
+
 /// Reports the node lost on the way out: the Hub only moves a command out of
 /// delivered when it sees a result, so the exit status must say one was lost.
 #[derive(Debug)]
@@ -711,6 +743,7 @@ pub async fn run(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let key = load_or_create_key(&config.base)?;
+    upgrade::cleanup_leftovers(&config.bin_path);
     let client = hub_client(HUB_CONNECT_TIMEOUT, HUB_READ_TIMEOUT, HUB_REQUEST_TIMEOUT)?;
     let mut shutdown = std::pin::pin!(shutdown);
     let Some(()) = join_hub(&client, &config, &key, &mut shutdown).await else {
@@ -808,6 +841,22 @@ pub async fn run(
                     };
                     scan_done.record(outcome);
                 }
+                HeartbeatEvent::Upgrade(version) => {
+                    tracing::info!(%version, "upgrading fdnode from the Hub");
+                    // Live agents belong to the old binary; drop them before
+                    // replacing it. New sessions start on the upgraded node.
+                    sessions.clear();
+                    match upgrade::self_upgrade(&client, &config.hub, &config.bin_path).await {
+                        Ok(()) => {
+                            tracing::info!(%version, "fdnode upgraded; restarting");
+                            heartbeat.abort();
+                            return Err(Box::new(RestartRequired(config.bin_path.clone())));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "node self-upgrade failed; continuing on the current version");
+                        }
+                    }
+                }
                 HeartbeatEvent::Command(command) => {
                     reap_sessions(&mut sessions);
                     let session_command = matches!(
@@ -890,12 +939,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let config = Config::from_env()?;
     let _log = logging::init("node", &config.base)?;
-    run(config, async {
+    let result = run(config, async {
         if let Err(error) = tokio::signal::ctrl_c().await {
             tracing::error!(%error, "failed to listen for shutdown signal");
         }
     })
-    .await
+    .await;
+    match result {
+        Err(error) => {
+            if let Some(restart) = error.downcast_ref::<RestartRequired>() {
+                restart_process(&restart.0)?;
+                return Ok(());
+            }
+            Err(error)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+#[cfg(not(test))]
+fn restart_process(binary: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(binary).args(args).exec();
+        Err(format!("failed to restart {}: {error}", binary.display()).into())
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new(binary).args(args).spawn()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

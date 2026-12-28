@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { clickTest, installHub, makeStore, mountApp, resetDom, sessionFixture, type HubStore } from './helpers'
+import { clickTest, installHub, json, makeStore, mountApp, resetDom, sessionFixture, type HubStore } from './helpers'
 
 function storeWithProjects(overrides: Partial<HubStore> = {}): HubStore {
   return makeStore({
@@ -170,15 +170,17 @@ describe('shell navigation, projects and git platforms', () => {
     await wrapper.get('[data-test="project-merge-strategy-select"]').setValue('pr_auto')
     await wrapper.get('[data-test="project-default-agent"]').setValue('opencode')
     await wrapper.get('[data-test="project-default-provider"]').setValue('Anthropic')
-    await wrapper.get('[data-test="project-default-model"]').setValue('sonnet')
-    await wrapper.get('[data-test="project-default-skills"]').setValue('rust-review')
+    await wrapper.get('[data-test="project-default-model"]').setValue('claude-sonnet-4.5')
+    await wrapper.get('[data-test="project-default-skill-rust-review"]').setValue(true)
+    await wrapper.get('[data-test="project-default-skill-rust-review"]').setValue(false)
+    await wrapper.get('[data-test="project-default-skill-rust-review"]').setValue(true)
     await clickTest(wrapper, '[data-test="project-save"]')
     const created = store.projects.find((project) => project.name === 'Infra')
     expect(created?.environments).toEqual(['lab'])
     expect(created?.git_platform_id).toBe('g1')
     expect(created?.git_repo).toBe('acme/infra')
     expect(created?.merge_strategy).toBe('pr_auto')
-    expect(created?.defaults).toEqual({ agent: 'opencode', provider: 'Anthropic', model: 'sonnet', skills: 'rust-review' })
+    expect(created?.defaults).toEqual({ agent: 'opencode', provider: 'Anthropic', model: 'claude-sonnet-4.5', skills: 'rust-review' })
     expect(wrapper.find('[data-test="project-row-' + created?.id + '"]').exists()).toBe(true)
 
     // edit existing project
@@ -300,6 +302,7 @@ describe('shell navigation, projects and git platforms', () => {
 
   it('manages git platforms with masked credentials, inline delete confirmation and edit semantics', async () => {
     const { store, calls } = installHub({ store: storeWithProjects() })
+    const origin = window.location.origin
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-git-platforms"]')
     expect(wrapper.find('[data-test="view-git-platforms"]').exists()).toBe(true)
@@ -390,5 +393,60 @@ describe('shell navigation, projects and git platforms', () => {
       'DELETE /api/git-platforms/g2',
     ])
     expect(store.gitPlatforms.some((platform) => platform.id === 'g2')).toBe(false)
+  })
+
+  it('starts the official GitHub or GitLab OAuth redirect and restores oauth results', async () => {
+    const { store, calls } = installHub({ store: storeWithProjects() })
+    const origin = window.location.origin
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-git-platforms"]')
+    await clickTest(wrapper, '[data-test="git-platform-new"]')
+    expect((wrapper.get('[data-test="git-platform-base-url-input"]').element as HTMLInputElement).value).toBe('https://github.com')
+    await wrapper.get('[data-test="git-platform-kind-select"]').setValue('gitlab')
+    expect((wrapper.get('[data-test="git-platform-base-url-input"]').element as HTMLInputElement).value).toBe('https://gitlab.com')
+    await wrapper.get('[data-test="git-platform-base-url-input"]').setValue('https://gitlab.example.com')
+    await wrapper.get('[data-test="git-platform-kind-select"]').setValue('github')
+    expect((wrapper.get('[data-test="git-platform-base-url-input"]').element as HTMLInputElement).value).toBe('https://gitlab.example.com')
+
+    await clickTest(wrapper, '[data-test="git-oauth-start"]')
+    expect(wrapper.find('[data-test="git-platform-form-error"]').exists()).toBe(true)
+
+    await wrapper.get('[data-test="git-platform-name-input"]').setValue('OAuth GitHub')
+    await clickTest(wrapper, '[data-test="git-oauth-start"]')
+    expect(calls.some((call) => call.method === 'POST' && call.url === '/api/git-platforms/oauth/start' && call.body.redirect_uri === `${origin}/api/git-platforms/oauth/callback`)).toBe(true)
+    expect(window.location.href).toBe('https://github.example/oauth/authorize?state=test-state')
+    window.location.href = origin
+
+    const failed = installHub({
+      store: storeWithProjects(),
+      intercept: (url) => url.pathname === '/api/git-platforms/oauth/start' ? json({ error: '未配置 OAuth App' }, 400) : undefined,
+    })
+    const errorWrapper = await mountApp()
+    await clickTest(errorWrapper, '[data-test="rail-git-platforms"]')
+    await clickTest(errorWrapper, '[data-test="git-platform-new"]')
+    await errorWrapper.get('[data-test="git-platform-name-input"]').setValue('OAuth GitHub')
+    await clickTest(errorWrapper, '[data-test="git-oauth-start"]')
+    expect(failed.store.gitPlatforms.length).toBe(2)
+    errorWrapper.unmount()
+
+    window.history.replaceState({}, '', '/?git_oauth=ok&git_platform=g1')
+    installHub({ store: storeWithProjects() })
+    const ok = await mountApp()
+    expect(ok.find('[data-test="view-git-platforms"]').exists()).toBe(true)
+    expect(ok.get('[data-test="toast"]').text()).toContain('Git 平台已接入')
+    expect(window.location.search).toBe('')
+    ok.unmount()
+
+    window.history.replaceState({}, '', '/?git_oauth=error')
+    installHub({ store: storeWithProjects() })
+    const bad = await mountApp()
+    expect(bad.get('[data-test="toast"]').text()).toContain('Git 平台接入失败')
+    bad.unmount()
+
+    await wrapper.get('[data-test="git-platform-name-input"]').setValue('')
+    await clickTest(wrapper, '[data-test="git-platform-save"]')
+    expect(wrapper.find('[data-test="git-platform-form-error"]').exists()).toBe(true)
+    wrapper.unmount()
+    window.history.replaceState({}, '', '/')
   })
 })
