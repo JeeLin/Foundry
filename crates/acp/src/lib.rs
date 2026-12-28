@@ -324,7 +324,14 @@ pub fn project_update(update: &serde_json::Value) -> Option<AcpEvent> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
     {
-        "agent_message_chunk" => Some(line("agent", text_of(update), String::new(), String::new())),
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            let text = text_of(update);
+            if text.is_empty() {
+                None
+            } else {
+                Some(line("agent", text, String::new(), String::new()))
+            }
+        }
         "tool_call" | "tool_call_update" => {
             let title = text_field("title");
             let name = if title.is_empty() {
@@ -451,10 +458,13 @@ mod tests {
         assert_eq!(event.kind, "tool");
         assert_eq!(event.tool_name, "读取文件");
         assert_eq!(event.tool_detail, "in_progress");
-        // Internal reasoning is not part of the visible reply stream.
         let thought =
             serde_json::json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"想"}});
-        assert!(project_update(&thought).is_none());
+        let event = project_update(&thought).unwrap();
+        assert_eq!(event.kind, "agent");
+        assert_eq!(event.body, "想");
+        let empty = serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":""}});
+        assert!(project_update(&empty).is_none());
         let unnamed = serde_json::json!({"sessionUpdate":"tool_call_update","kind":"read"});
         let event = project_update(&unnamed).unwrap();
         assert_eq!(event.tool_name, "read");

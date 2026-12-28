@@ -3468,7 +3468,7 @@ done
 }
 
 #[tokio::test]
-async fn follow_up_reuses_live_process_aggregates_chunks_and_reads_nested_updates() {
+async fn follow_up_reuses_live_process_streams_chunks_and_reads_nested_updates() {
     let marker_dir = temp_dir("reuse-marker");
     std::fs::create_dir_all(&marker_dir).unwrap();
     let marker_path = marker_dir.join("prompts.log");
@@ -3545,12 +3545,15 @@ for line in sys.stdin:
     assert!(first.ok, "{}", first.detail);
     assert_eq!(sessions.len(), 1);
     let streamed = event_reports.lock().unwrap().clone();
-    assert_eq!(streamed.len(), 3, "{streamed:?}");
+    assert_eq!(streamed.len(), 5, "{streamed:?}");
     assert_eq!(streamed[0]["kind"], "agent");
-    assert_eq!(streamed[0]["body"], "pong");
+    assert_eq!(streamed[0]["body"], "p");
     assert_eq!(streamed[0]["fd_chat_session_id"], "hub-1");
-    assert_eq!(streamed[1]["kind"], "tool");
-    assert_eq!(streamed[1]["fd_chat_session_id"], "hub-1");
+    assert_eq!(streamed[1]["body"], "on");
+    assert_eq!(streamed[2]["body"], "g");
+    assert_eq!(streamed[3]["kind"], "tool");
+    assert_eq!(streamed[3]["fd_chat_session_id"], "hub-1");
+    assert_eq!(streamed[4]["body"], "!");
 
     let resume = NodeCommand {
         id: 2,
@@ -3576,9 +3579,12 @@ for line in sys.stdin:
     );
     assert_eq!(second.fd_agent_session_id.as_deref(), Some("agent-s1"));
     let streamed = event_reports.lock().unwrap().clone();
-    assert_eq!(streamed.len(), 6, "{streamed:?}");
-    assert_eq!(streamed[3]["body"], "pong");
-    assert_eq!(streamed[5]["body"], "!");
+    assert_eq!(streamed.len(), 10, "{streamed:?}");
+    assert_eq!(streamed[5]["body"], "p");
+    assert_eq!(streamed[6]["body"], "on");
+    assert_eq!(streamed[7]["body"], "g");
+    assert_eq!(streamed[8]["kind"], "tool");
+    assert_eq!(streamed[9]["body"], "!");
 
     std::fs::remove_dir_all(config.base).unwrap();
     std::fs::remove_dir_all(marker_dir).unwrap();

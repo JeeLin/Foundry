@@ -234,32 +234,11 @@ fn prompt_session(
     hub_session_id: &str,
     ctx: &PromptContext,
 ) -> (Result<(), String>, bool) {
-    let mut pending_agent = String::new();
     let mut report_failed = false;
-    let flush_agent = |pending: &mut String, failed: &mut bool| {
-        if pending.is_empty() {
-            return;
-        }
-        let item = SessionEventInput {
-            kind: "agent".to_string(),
-            body: std::mem::take(pending),
-            tool_name: String::new(),
-            tool_detail: String::new(),
-            fd_chat_session_id: hub_session_id.to_string(),
-        };
-        if !report_events_now(ctx, session_id, std::slice::from_ref(&item)) {
-            *failed = true;
-        }
-    };
     let outcome = process.session_prompt_with_plan(
         session_id,
         message,
         &mut |event| {
-            if event.kind == "agent" {
-                pending_agent.push_str(&event.body);
-                return;
-            }
-            flush_agent(&mut pending_agent, &mut report_failed);
             let item = SessionEventInput {
                 kind: event.kind,
                 body: event.body,
@@ -289,7 +268,6 @@ fn prompt_session(
             }
         },
     );
-    flush_agent(&mut pending_agent, &mut report_failed);
     let result = match outcome {
         Ok(response) => match response.error {
             Some(error) => {
