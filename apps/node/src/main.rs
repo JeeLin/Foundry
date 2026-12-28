@@ -64,9 +64,6 @@ impl Config {
                 .unwrap_or_else(|_| format!("http://127.0.0.1:{}", protocol::DEFAULT_HUB_PORT)),
         );
         let token = std::env::var("FDJOIN_TOKEN").unwrap_or_default();
-        if token.is_empty() {
-            return Err("FDJOIN_TOKEN is required".into());
-        }
         let name = std::env::var("FDNODE_NAME").unwrap_or_else(|_| "fdnode".to_string());
         // `base` stores the node's key, log and skills; `work_dir` is what
         // agents receive as their cwd. ACP agents reject relative cwd, so
@@ -74,6 +71,12 @@ impl Config {
         let base = std::path::absolute(PathBuf::from(
             std::env::var("FDNODE_DATA_DIR").unwrap_or_else(|_| "data/node".to_string()),
         ))?;
+        // The admission token is consumed on the first join. A node that
+        // already has its identity key re-joins with a signature, so the
+        // token is no longer required after that.
+        if token.is_empty() && !identity_key_path(&base).is_file() {
+            return Err("FDJOIN_TOKEN is required for the first join".into());
+        }
         let work_dir = match std::env::var("FDNODE_WORK_DIR") {
             Ok(value) => {
                 let dir = std::path::absolute(PathBuf::from(value))?;

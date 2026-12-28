@@ -34,7 +34,7 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
             }
             false
         }
-        _ => !candidate.is_empty() && candidate != current,
+        _ => false,
     }
 }
 

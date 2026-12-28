@@ -1000,7 +1000,7 @@ export function useAppState() {
 
   function admissionPrompt(token: AdmissionToken): string {
     return `请把一台电脑接入 Foundry Hub：
-1. 安装并启动 fdnode（Linux 自动注册 systemd 用户服务，macOS 自动注册 LaunchAgent；之后的版本升级由 fdnode 自己完成）：
+1. 安装并启动 fdnode（FDJOIN_TOKEN 仅首次接入需要；Linux 自动注册 systemd 用户服务，macOS 自动注册 LaunchAgent；之后的版本升级由 fdnode 自己完成）：
    curl -fsSL ${window.location.origin}/install.sh | FDHUB_URL=${window.location.origin} FDJOIN_TOKEN=${token.token} FDNODE_NAME=<节点名> sh
 2. 节点会主动外联 Hub；权限确认在会话内应答。
 3. 容器或不希望注册系统服务时，设置 FDNODE_SERVICE=none 后手动启动（数据目录挂成卷）：

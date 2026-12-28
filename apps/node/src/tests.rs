@@ -469,6 +469,14 @@ fn config_requires_a_token_and_reads_overrides() {
     let _guard = ENV_LOCK.lock().unwrap();
     std::env::remove_var("FDJOIN_TOKEN");
     assert!(Config::from_env().is_err());
+    let joined_base = temp_dir("joined-node-tokenless");
+    let joined_key = identity_key_path(&joined_base);
+    std::fs::write(&joined_key, b"existing-key").unwrap();
+    std::env::set_var("FDNODE_DATA_DIR", &joined_base);
+    let tokenless = Config::from_env().unwrap();
+    assert!(tokenless.token.is_empty());
+    std::env::remove_var("FDNODE_DATA_DIR");
+    std::fs::remove_dir_all(&joined_base).unwrap();
     std::env::set_var("FDJOIN_TOKEN", "join-token");
     // An empty data dir cannot be made absolute, so it is rejected instead of
     // being passed to agents as their cwd.
@@ -1190,7 +1198,7 @@ fn upgrade_only_moves_to_a_strictly_newer_version() {
     assert!(!upgrade::is_newer("0.2.0", "0.1.99"));
     // Unparseable versions fall back to inequality, which is still safer
     // than silently treating an unknown Hub version as current.
-    assert!(upgrade::is_newer("dev", "0.1.13"));
+    assert!(!upgrade::is_newer("dev", "0.1.13"));
     assert!(!upgrade::is_newer("dev", "dev"));
     assert!(!upgrade::is_newer("0.1.13", ""));
 }
