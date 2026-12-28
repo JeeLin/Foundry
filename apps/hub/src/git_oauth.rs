@@ -389,9 +389,9 @@ mod tests {
             "FDGITLAB_CLIENT_ID",
             "FDGITLAB_CLIENT_SECRET",
         ];
-        let saved: Vec<(String, String)> = keys
+        let saved: Vec<(String, Option<String>)> = keys
             .iter()
-            .map(|key| ((*key).to_string(), std::env::var(key).unwrap_or_default()))
+            .map(|key| ((*key).to_string(), std::env::var(key).ok()))
             .collect();
         for (key, value) in
             keys.iter()
@@ -401,7 +401,10 @@ mod tests {
         }
         let cfg = OAuthConfig::from_env();
         for (key, value) in saved {
-            std::env::set_var(&key, value);
+            match value {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
         }
         assert_eq!(cfg.github_client_id, "gh-id-env");
         assert_eq!(cfg.github_client_secret, "gh-secret-env");
