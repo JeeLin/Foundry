@@ -242,6 +242,31 @@ describe('chat landing and rail', () => {
     expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
     wrapper.unmount()
   })
+
+  it('opens shortcut help with ?, closes overlays by clicking the scrim and jumps with single-key E', async () => {
+    installHub({ store: makeStore({ sessions: [sessionFixture()] }) })
+    const wrapper = await mountApp()
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="shortcuts-scrim"]').exists()).toBe(true)
+    await wrapper.get('[data-test="shortcuts-scrim"]').trigger('click')
+    expect(wrapper.find('[data-test="shortcuts-scrim"]').exists()).toBe(false)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="shortcuts-scrim"]').exists()).toBe(false)
+
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    await wrapper.get('[data-test="command-scrim"]').trigger('click')
+    expect(wrapper.find('[data-test="command-dialog"]').exists()).toBe(false)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-test="view-environments"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })
 
 describe('chat landing environment and mobile rail drawer', () => {

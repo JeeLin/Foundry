@@ -46,6 +46,15 @@ export function useKeyboard(deps: {
       if (route) deps.show(route)
       return
     }
+    if (event.key === '?') {
+      event.preventDefault()
+      deps.shortcutsOpen.value = true
+      return
+    }
+    if (event.key.toLowerCase() === 'e') {
+      deps.show('environments')
+      return
+    }
     if (event.key === 'g') {
       chord = 'g'
       chordTimer = setTimeout(clearChord, CHORD_MS)

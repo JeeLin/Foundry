@@ -64,6 +64,7 @@ const {
 } = injectApp()
 
 const streamEls = ref<Record<number, HTMLElement | null>>({})
+const streamAtBottom = ref<Record<number, boolean>>({})
 const cleanupTarget = ref('')
 const handoffOpen = ref(false)
 const handoffSourceId = ref('')
@@ -235,7 +236,16 @@ async function submitSwitchAgent(): Promise<void> {
 }
 
 function setStreamEl(paneId: number, el: unknown): void {
-  if (el instanceof HTMLElement) streamEls.value[paneId] = el
+  if (!(el instanceof HTMLElement)) return
+  streamEls.value[paneId] = el
+  if (streamAtBottom.value[paneId] === undefined) streamAtBottom.value[paneId] = true
+}
+
+function onStreamScroll(paneId: number): void {
+  const el = streamEls.value[paneId]
+  if (!el) return
+  const gap = el.scrollHeight - el.scrollTop - el.clientHeight
+  streamAtBottom.value[paneId] = gap <= 24
 }
 
 function scrollPane(paneId: number): void {
@@ -248,7 +258,9 @@ watch(() => panes.value.map((pane) => {
   return tab ? eventsFor(tab.sessionId).length : 0
 }), async () => {
   await nextTick()
-  for (const pane of panes.value) scrollPane(pane.id)
+  for (const pane of panes.value) {
+    if (streamAtBottom.value[pane.id] !== false) scrollPane(pane.id)
+  }
 })
 </script>
 
@@ -320,7 +332,7 @@ watch(() => panes.value.map((pane) => {
                   <div v-for="step in stepsFor(tabSessionId(pane))" :key="step.seq" class="step" data-test="step-item"><span class="st" :class="stepClass(step.status)">{{ step.status }}<template v-if="step.attempt > 1"> ×{{ step.attempt }}</template></span><span class="t">{{ step.title }}</span><span class="tm">{{ step.started_at ? formatClock(step.started_at) : '—' }} – {{ step.finished_at ? formatClock(step.finished_at) : '—' }}</span></div>
                 </div>
               </div>
-              <div :ref="(el) => setStreamEl(pane.id, el)" class="events" data-test="events">
+              <div :ref="(el) => setStreamEl(pane.id, el)" class="events" data-test="events" @scroll="onStreamScroll(pane.id)">
                 <div v-for="event in eventsFor(tabSessionId(pane))" :key="event.id" class="ev" :class="event.kind" data-test="event-item">
                   <span class="who">{{ event.kind }}</span>
                   <div class="body">

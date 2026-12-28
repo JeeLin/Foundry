@@ -249,6 +249,41 @@ describe('permission hub integration failures', () => {
     wrapper.unmount()
   })
 
+  it('only auto-scrolls the event stream when the user is at the bottom', async () => {
+    vi.useFakeTimers()
+    const store = makeStore({
+      sessions: [sessionFixture({ status: '在跑' })],
+      events: { s1: [ev(1, 'user', '开始')] },
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    const el = wrapper.get('[data-test="events"]').element as HTMLElement
+    let scrollTop = 0
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, value: 600 })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, value: 300 })
+    Object.defineProperty(el, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value },
+    })
+    scrollTop = 0
+    el.dispatchEvent(new Event('scroll'))
+    store.events.s1 = [ev(1, 'user', '开始'), ev(2, 'agent', '新回复')]
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(wrapper.get('[data-test="events"]').text()).toContain('新回复')
+    expect(scrollTop).toBe(0)
+
+    scrollTop = 300
+    el.dispatchEvent(new Event('scroll'))
+    store.events.s1 = [ev(1, 'user', '开始'), ev(2, 'agent', '新回复'), ev(3, 'agent', '再来一条')]
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(scrollTop).toBe(600)
+    wrapper.unmount()
+  })
+
   it('polls active conversation for new events and permission requests', async () => {
     vi.useFakeTimers()
     const store = makeStore({
