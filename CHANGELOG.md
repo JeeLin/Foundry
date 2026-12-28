@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-28
+
+### Added
+- Windows and macOS desktop `fdnode` builds in the release workflow, with all-platform node binaries baked into the Hub Docker image and served by `GET /api/node-binary` / `GET /api/node-binary.sha256`; `scripts/install.sh` registers systemd user / launchd services and `fdnode` self-upgrades against the Hub version.
+- Resource registration account / credential fields and a `GET /api/environments/:name/resources/:id/workbench` access projection: the Hub decrypts stored credentials for the workbench path and only returns the username, masked hint and readiness, never plaintext.
+- Official GitHub / GitLab OAuth authorization-code flow for Git platforms with public callback, encrypted token storage and manual token fallback.
+- Node agent discovery deduplication by binary path and readable not-found guidance (ACP wrapper or manual bin).
+- Audit record `detail` column and UI column; conversation event stream jump-to-bottom button.
+
+### Changed
+- Create / edit forms for environments, projects, providers, skills, Git platforms, resources, node bins and settings preferences are now dialogs instead of inline panels.
+- Model provider configuration is passed to agents through ACP `session/new` / `session/resume` `_meta` instead of `FD_PROVIDER_*` process environment variables.
+- Local node work directory defaults to `${FDNODE_DATA_DIR}/work`; join tokens are one-time only and tokenless restarts reuse the local key.
+- Agent registry probe noise (`not found`) no longer floods the audit log.
+- Dark theme sets `color-scheme`, custom scrollbar colors and readable `select option` styling across native controls.
+
+### Fixed
+- Session text, thinking and tool events are reported to the Hub as they are produced instead of being buffered for the whole turn; `agent_thought_chunk` is projected instead of dropped.
+- Conversation stream no longer jumps back to the bottom while the user is reading history.
+- Command palette and shortcuts overlay close on outside click; shortcuts dialog has a top-bar entry and `?` shortcut; `g e` navigates to environments.
+- Restored the AI admission prompt copy action alongside the admission command.
+- Resource rail lists environments with no resources and shows an explicit empty state; collapsible resource groups have clear affordances; duplicate settings entry removed.
+- Initial setup guide can be reopened after navigating to the first environment.
+- `session/resume` audit details record message length instead of message content.
+- Rust and frontend line coverage kept at 100%.
+
 ## [0.1.12] - 2026-12-28
 
 ### Added

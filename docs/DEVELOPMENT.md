@@ -5,7 +5,7 @@
 ## 开发基线
 
 - 当前 `main` 已实现对话优先的 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`）：新对话、会话事件流、权限经 Hub 应答与 bypass、模型提供商 / 技能 / 偏好、环境作用域与资源工作台、Registry 在线缓存均已落地。
-- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前无进行中里程碑（`v0.1.12` Git 平台 issue 同步已完成，下一里程碑待规划）。
+- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前无进行中里程碑（`v0.1.13` 缺陷修复、交互收口与桌面节点构建已完成，下一里程碑待规划）。
 - 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-v2/index.html`，操作路径真相源是 `docs/design-prototype-v2/README.md`；旧原型 `docs/design-prototype-final/` 已删除。v2 原型已按 `docs/CONFIRMATIONS.md` §32 更新，UI 子任务以更新后的 `index.html` 与 `README.md` 为比对基准。
 - 2026-12-24 §31 确认对话优先入口与环境 / 节点作用域；**2026-12-25 §32 重新拍板「项目回归、标签退役」**：项目按 `project_id` 归属会话（0 或 1 个），绑定多环境候选（至少 1 个）、可选 Git 平台仓库与合入方式、默认做法；只归档 / 恢复不删除；「任务」即项目会话，不恢复 `project_tasks` 表与静态任务抽屉；新增全局「Git 平台」对象；工作目录固定于 node `${FDNODE_WORK_DIR}` 并按需使用 `git worktree`；Foundry 托管会话的步骤状态以 Hub DB（ACP `plan` 上报）为唯一真相源，不读不写仓库 `.mdflow/` 文件。
 - **代码与 SQL 均不兼容旧版（未发布阶段，用户 2026-12-24 与 2026-12-25 两次裁定）**：schema 直接重写初始建表脚本，不保留迁移链 / `ALTER` 回填 / 兼容视图 / 双写；旧 `tags` 表、标签 API、标签前端视图与测试直接删除，不留弃用层或兼容开关。
@@ -268,7 +268,7 @@
   - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%，`mise run ci` 逐项记录。
 - **完成情况**：Git 平台 issue 列表与统一投影、`GET /api/projects/:id/issues` 快照端点、`issue_number` 创建会话与 `fd_issue_*` 元数据、项目页 Issues 面板与「开始处理」、对话页 issue chip 与看板编号、v2 原型 / E2E / 文档同步均已完成；顺手修复用户反馈的手机端快捷键提示与 HTTP 复制接入命令两个问题。
 
-### v0.1.13 缺陷修复、交互收口与桌面节点构建 🔄 当前
+### v0.1.13 缺陷修复、交互收口与桌面节点构建 ✅ 已完成
 - **核心功能**：修复 v0.1.12 发布后收集的用户反馈缺陷（对话事件实时回传、快捷键 / 命令面板 / 滚动交互、深色模式原生控件、新增编辑弹窗化、接入提示词与资源凭据、节点 agent 发现收口、审计日志详情），并补齐 Windows / macOS 桌面端 `fdnode` 构建与发布产物。
 - **承接阶段**：`docs/PRODUCT.md` 的对话 / 资源 / 节点 / 审计相关功能与 `docs/BUGS.md` 缺陷池。
 - **子任务预估**：9 个（对话事件实时回传、快捷键与滚动交互、深色控件与导航收口、表单弹窗化、接入提示词恢复、资源凭据、节点 agent 发现、审计日志详情、Windows / macOS 桌面端 `fdnode` 构建与发布产物）。
@@ -281,6 +281,7 @@
   - `## Bugs` 表 14 条全部 [x]。
   - Windows / macOS 桌面端 `fdnode` 构建通过并随 Release 发布。
   - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%。
+- **完成情况**：9 个子任务全部完成；14 条用户反馈与 7 条第 1 轮审查发现、7 条第 2 轮复核全部关闭（Bugs 表 30 条全部 [x]），Windows / macOS / Linux 全平台 `fdnode` 构建、Hub 托管二进制下载、安装脚本服务注册与自升级落地；`mise run ci` 逐项通过（Rust 行覆盖率 20109/20109 = 100%，前端 Lines 100% 1695/1695），`scripts/check.sh` failed_gates=0。
 
 ## 发布流程
 
