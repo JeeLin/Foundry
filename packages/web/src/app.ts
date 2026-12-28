@@ -27,6 +27,7 @@ import {
   type SessionOptions,
   type Skill,
   type Project,
+  type WorkbenchAccess,
   addRegistryBin,
   createEnvironment,
   createSession,
@@ -74,6 +75,7 @@ import {
   readAllNotifications,
   refreshRegistry,
   removeResource,
+  resourceWorkbenchAccess,
   requestRegistryScan,
   resumeSession,
   revokeToken,
@@ -197,6 +199,9 @@ export function useAppState() {
   const toolOpen = reactive<Record<string, boolean>>({})
   const environmentTab = ref('')
   const workbenchResource = ref<{ environment: string; resource: Resource } | null>(null)
+  const workbenchAccess = ref<WorkbenchAccess | null>(null)
+  const workbenchAccessFailed = ref(false)
+  let workbenchAccessRequest = 0
 
   type WorkspaceTab =
     | { key: string; kind: 'session'; sessionId: string; title: string }
@@ -1286,9 +1291,16 @@ export function useAppState() {
     return true
   }
 
-  function openWorkbench(environment: string, resource: Resource): void {
+  async function openWorkbench(environment: string, resource: Resource): Promise<void> {
     workbenchResource.value = { environment, resource }
+    workbenchAccess.value = null
+    workbenchAccessFailed.value = false
     show('workbench')
+    const request = ++workbenchAccessRequest
+    const access = await callApi(() => resourceWorkbenchAccess(environment, resource.id))
+    if (request !== workbenchAccessRequest) return
+    workbenchAccess.value = access === API_FAILED ? null : access
+    workbenchAccessFailed.value = access === API_FAILED
   }
 
   async function openResourceInSession(environment: string, resource: Resource): Promise<void> {
@@ -1317,7 +1329,7 @@ export function useAppState() {
       else toast(`资源 ${resource.name} 仅你可见；agent 不可用`, 'error')
       return
     }
-    openWorkbench(environment, resource)
+    await openWorkbench(environment, resource)
   }
 
   async function removeResourceAction(envName: string, id: number): Promise<void> {
@@ -1515,6 +1527,8 @@ export function useAppState() {
     addResourceAction,
     removeResourceAction,
     workbenchResource,
+    workbenchAccess,
+    workbenchAccessFailed,
     openWorkbench,
     openResourceInSession,
     openResourceFromRail,

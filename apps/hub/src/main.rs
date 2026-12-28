@@ -343,6 +343,10 @@ fn build_app(
             "/api/environments/:name/resources/:id/access",
             get(environments::resource_access),
         )
+        .route(
+            "/api/environments/:name/resources/:id/workbench",
+            get(environments::resource_workbench_access),
+        )
         .with_state(environments);
     let web_router = Router::new()
         .merge(runtime_router)
@@ -1124,10 +1128,34 @@ mod tests {
                 "POST",
                 "/api/environments/renamed/resources",
                 &cookie,
-                Some(r#"{"name":"db","address":"mysql://db"}"#)
+                Some(r#"{"name":"db","address":"mysql://db","fd_username":"reader","fd_credential_ref":"secret-pass"}"#)
             )
             .await,
             200
+        );
+        let (status, workbench): (u16, serde_json::Value) = send_json(
+            &app,
+            "GET",
+            "/api/environments/renamed/resources/1/workbench",
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(workbench["fd_username"], "reader");
+        assert_eq!(workbench["fd_credential_ready"], true);
+        assert_eq!(workbench["fd_credential_hint"], "sec… 已保存");
+        assert!(!workbench.to_string().contains("secret-pass"));
+        assert_eq!(
+            send(
+                &app,
+                "GET",
+                "/api/environments/renamed/resources/999/workbench",
+                &cookie,
+                None
+            )
+            .await,
+            400
         );
         assert_eq!(
             send(

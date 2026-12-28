@@ -38,6 +38,11 @@ export type Environment = {
   nodes: string[]
   agents: string[]
 }
+export type WorkbenchAccess = {
+  fd_username: string
+  fd_credential_hint: string
+  fd_credential_ready: boolean
+}
 type RuntimeAgent = { id: string; name: string; status: string; fd_node?: string; fd_reason?: string | null }
 export type RuntimeNode = {
   name: string
@@ -495,6 +500,10 @@ export function grantSessionResource(sessionId: string, resourceId: number): Pro
 
 export function removeResource(environment: string, id: number): Promise<unknown> {
   return jsonBody('DELETE', `${apiPaths.environments}/${segment(environment)}/resources/${id}`)
+}
+
+export function resourceWorkbenchAccess(environment: string, id: number): Promise<WorkbenchAccess> {
+  return request<WorkbenchAccess>(`${apiPaths.environments}/${segment(environment)}/resources/${id}/workbench`)
 }
 
 export function updateSettings(defaultEnvironment: string): Promise<HubSettings> {

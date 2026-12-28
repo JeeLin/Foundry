@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { clickTest, installHub, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
+import { clickTest, installHub, json, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
 
 describe('object pages and inbox', () => {
   beforeEach(() => vi.restoreAllMocks())
@@ -325,6 +325,8 @@ describe('object pages and inbox', () => {
     expect(res.get('[data-test="workbench-title"]').text()).toBe('staging-mysql')
     expect(res.get('[data-test="workbench-env"]').text()).toBe('work')
     expect(res.get('[data-test="workbench-visible"]').text()).toContain('仅你可见')
+    expect(res.get('[data-test="workbench-account"]').text()).toBe('账户未设置')
+    expect(res.get('[data-test="workbench-credential"]').text()).toBe('未设置凭据')
     expect(res.get('[data-test="view-workbench"]').text()).toContain('不经 agent')
     await clickTest(res, '[data-test="workbench-back"]')
     expect(res.find('[data-test="view-resources"]').exists()).toBe(true)
@@ -342,6 +344,12 @@ describe('object pages and inbox', () => {
     expect(JSON.stringify(added)).not.toContain('super-secret-password')
     expect(res.text()).toContain('redis-user')
     expect(res.text()).toContain('已保存')
+
+    await clickTest(res, '[data-test="resource-open-2"]')
+    expect(res.get('[data-test="workbench-account"]').text()).toContain('redis-user')
+    expect(res.get('[data-test="workbench-credential"]').text()).toContain('凭据已加载')
+    expect(res.get('[data-test="view-workbench"]').html()).not.toContain('super-secret-password')
+    await clickTest(res, '[data-test="workbench-back"]')
 
     // remove resource id 1
     await clickTest(res, '[data-test="resource-del-1"]')
@@ -403,6 +411,51 @@ describe('object pages and inbox', () => {
     await clickTest(direct, '[data-test="rail-resource-1"]')
     expect(direct.find('[data-test="view-workbench"]').exists()).toBe(true)
     direct.unmount()
+
+    // a failed access lookup keeps the workbench usable and reports the error
+    installHub({
+      store: makeStore(),
+      intercept: (url) => (url.pathname.endsWith('/workbench') ? json({ error: '凭据读取失败' }, 500) : undefined),
+    })
+    const failed = await mountApp()
+    await clickTest(failed, '[data-test="rail-resource-1"]')
+    expect(failed.get('[data-test="workbench-credential"]').text()).toBe('凭据状态读取失败')
+    expect(failed.get('[data-test="toast"]').text()).toContain('操作失败')
+    failed.unmount()
+  })
+
+  it('ignores a stale workbench access response after opening another resource', async () => {
+    let releaseFirst: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const store = makeStore()
+    store.environments[0].resources = [
+      { ...store.environments[0].resources[0], id: 1, name: 'first-db', fd_username: 'first-user', fd_credential_hint: 'fir… 已保存' },
+      { ...store.environments[0].resources[0], id: 2, name: 'second-db', fd_username: 'second-user', fd_credential_hint: 'sec… 已保存' },
+    ]
+    installHub({
+      store,
+      intercept: async (url) => {
+        if (url.pathname === '/api/environments/work/resources/1/workbench') {
+          await gate
+          return json({ fd_username: 'first-user', fd_credential_hint: 'fir… 已保存', fd_credential_ready: true })
+        }
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-open-1"]')
+    await clickTest(wrapper, '[data-test="workbench-back"]')
+    await clickTest(wrapper, '[data-test="resource-open-2"]')
+    expect(wrapper.get('[data-test="workbench-account"]').text()).toBe('账户 second-user')
+    expect(wrapper.get('[data-test="workbench-credential"]').text()).toContain('凭据已加载')
+    releaseFirst?.()
+    await flushPromises()
+    expect(wrapper.get('[data-test="workbench-account"]').text()).toBe('账户 second-user')
+    expect(wrapper.get('[data-test="workbench-credential"]').text()).toContain('凭据已加载')
+    wrapper.unmount()
   })
 
   it('renders audit view rows', async () => {

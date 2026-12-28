@@ -46,6 +46,16 @@ pub struct EnvironmentResource {
     pub resource: Resource,
 }
 
+/// Safe projection for opening a resource workbench: the Hub decrypts the
+/// stored credential for its own access path, but only tells the page whether
+/// a credential is ready and the masked hint. Plaintext never leaves the Hub.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WorkbenchAccess {
+    pub fd_username: String,
+    pub fd_credential_hint: String,
+    pub fd_credential_ready: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Environment {
     pub name: String,
@@ -136,15 +146,18 @@ impl EnvironmentState {
         self
     }
 
+    fn cipher(&self) -> Result<&CredentialCipher, AppError> {
+        self.cipher
+            .as_ref()
+            .ok_or_else(|| crate::api::internal_error("credential encryption is not configured"))
+    }
+
     fn seal_credential(&self, input: &str) -> Result<(String, String), AppError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Ok((String::new(), String::new()));
         }
-        let cipher = self
-            .cipher
-            .as_ref()
-            .ok_or_else(|| crate::api::internal_error("credential encryption is not configured"))?;
+        let cipher = self.cipher()?;
         Ok((cipher.encrypt(trimmed)?, credential_hint(trimmed)))
     }
 
@@ -541,6 +554,40 @@ impl EnvironmentState {
         }
     }
 
+    /// Decrypts the stored credential for the workbench access path. The
+    /// plaintext stays inside the Hub; callers only learn whether it is ready
+    /// along with the username and masked hint.
+    pub async fn workbench_access(
+        &self,
+        environment: &str,
+        id: u64,
+    ) -> Result<WorkbenchAccess, AppError> {
+        let row = sqlx::query(
+            "SELECT fd_username, fd_credential_enc, fd_credential_hint FROM resources WHERE environment = ?1 AND id = ?2",
+        )
+        .bind(environment)
+        .bind(id as i64)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Err(AppError::InvalidRequest(RESOURCE_NOT_FOUND.to_string()));
+        };
+        let fd_username: String = row.get(0);
+        let encrypted: String = row.get(1);
+        let fd_credential_hint: String = row.get(2);
+        let fd_credential_ready = if encrypted.is_empty() {
+            false
+        } else {
+            let decrypted = self.cipher()?.decrypt(&encrypted)?;
+            !decrypted.trim().is_empty()
+        };
+        Ok(WorkbenchAccess {
+            fd_username,
+            fd_credential_hint,
+            fd_credential_ready,
+        })
+    }
+
     pub async fn update_resource(
         &self,
         environment: &str,
@@ -765,6 +812,13 @@ pub async fn resource_access(
     Ok(Json(serde_json::json!({ "allowed": allowed })))
 }
 
+pub async fn resource_workbench_access(
+    State(state): State<EnvironmentState>,
+    axum::extract::Path((name, id)): axum::extract::Path<(String, u64)>,
+) -> Result<Json<WorkbenchAccess>, AppError> {
+    Ok(Json(state.workbench_access(&name, id).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +878,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.fd_credential_hint, "env… 已保存");
+
+        let access = state.workbench_access("work", created.id).await.unwrap();
+        assert_eq!(access.fd_username, "reader");
+        assert_eq!(access.fd_credential_hint, "env… 已保存");
+        assert!(access.fd_credential_ready);
+        let encoded = serde_json::to_string(&access).unwrap();
+        assert!(!encoded.contains("env:MYSQL_PASSWORD"));
+        assert!(!encoded.contains("MYSQL_PASSWORD"));
+
+        let plain = state
+            .add_resource(
+                "work",
+                ResourceRequest {
+                    name: "no-secret".to_string(),
+                    fd_username: String::new(),
+                    fd_credential_ref: String::new(),
+                    ..request()
+                },
+            )
+            .await
+            .unwrap();
+        let access = state.workbench_access("work", plain.id).await.unwrap();
+        assert!(!access.fd_credential_ready);
+        assert_eq!(access.fd_username, "");
+        assert!(state.workbench_access("work", 999).await.is_err());
+        let no_cipher = EnvironmentState::from_pool(state.pool.clone());
+        let error = no_cipher
+            .workbench_access("work", created.id)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("credential encryption is not configured"));
 
         let no_cipher = EnvironmentState::from_pool(crate::db::open_in_memory().await.unwrap());
         no_cipher.create(create_request("work")).await.unwrap();

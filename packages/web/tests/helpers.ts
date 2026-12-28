@@ -387,6 +387,16 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       if (env) env.resources = env.resources.filter((r) => r.id !== Number(parts[4]))
       return json({ ok: true })
     }
+    if (parts[1] === 'environments' && parts[3] === 'resources' && parts[5] === 'workbench' && method === 'GET') {
+      const env = store.environments.find((e) => e.name === parts[2])
+      const found = env?.resources.find((r) => r.id === Number(parts[4]))
+      if (!found) return json({ error: 'resource not found' }, 400)
+      return json({
+        fd_username: found.fd_username,
+        fd_credential_hint: found.fd_credential_hint,
+        fd_credential_ready: Boolean(found.fd_credential_hint),
+      })
+    }
 
     if (path === '/api/projects' && method === 'GET') return json(store.projects)
     if (path === '/api/projects' && method === 'POST') {

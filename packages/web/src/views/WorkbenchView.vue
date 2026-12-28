@@ -2,10 +2,20 @@
 import { computed } from 'vue'
 import { injectApp } from '../app-context'
 
-const { workbenchResource, show } = injectApp()
+const { workbenchResource, workbenchAccess, workbenchAccessFailed, show } = injectApp()
 
 const resource = computed(() => workbenchResource.value?.resource ?? null)
 const environment = computed(() => workbenchResource.value?.environment ?? '')
+const credentialLabel = computed(() => {
+  if (workbenchAccessFailed.value) return '凭据状态读取失败'
+  if (!workbenchAccess.value) return '检查凭据…'
+  return workbenchAccess.value.fd_credential_ready ? '凭据已加载（仅 Hub 内部使用）' : '未设置凭据'
+})
+const accountLabel = computed(() => {
+  if (workbenchAccessFailed.value) return '账户状态未知'
+  const username = workbenchAccess.value?.fd_username ?? ''
+  return username ? `账户 ${username}` : '账户未设置'
+})
 const pane = computed(() => {
   const kind = resource.value?.fd_kind ?? ''
   if (kind === 'SSH') return 'ssh'
@@ -26,6 +36,8 @@ const mcpLabel = computed(() => (resource.value?.mcp ? 'MCP：' + mode.value : '
       <span class="chip accent" data-test="workbench-env">{{ environment }}</span>
       <span class="chip bad" data-test="workbench-mode">{{ mode }}</span>
       <span class="chip" data-test="workbench-visible">仅你可见</span>
+      <span class="chip" data-test="workbench-account">{{ accountLabel }}</span>
+      <span class="chip" data-test="workbench-credential">{{ credentialLabel }}</span>
       <span class="sp"></span>
       <span class="hint">直接打开 · 没有会话 · 不经 agent</span>
     </div>
