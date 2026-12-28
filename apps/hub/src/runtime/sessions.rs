@@ -2147,9 +2147,9 @@ impl RuntimeState {
             "页面",
             OUTCOME_OK,
             &format!(
-                "节点={} 消息={}",
+                "节点={} 消息长度={}",
                 node,
-                truncate_chars(&request.fd_message, 60)
+                request.fd_message.chars().count()
             ),
         )
         .await?;

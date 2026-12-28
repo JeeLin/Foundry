@@ -2954,7 +2954,7 @@ mod coverage_edges {
                 session_id: created.session.id.clone(),
                 fd_node: "devbox".to_string(),
                 fd_agent: "opencode".to_string(),
-                fd_message: "继续".to_string(),
+                fd_message: "sk-secret-123".to_string(),
             })
             .await
             .unwrap();
@@ -2968,6 +2968,14 @@ mod coverage_edges {
         .unwrap();
         let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(payload["fd_agent_session_id"], "agent-linked");
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM audit WHERE action = 'session/resume' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert!(detail.contains("消息长度=13"), "{detail}");
+        assert!(!detail.contains("sk-secret-123"), "{detail}");
     }
 
     #[tokio::test]
