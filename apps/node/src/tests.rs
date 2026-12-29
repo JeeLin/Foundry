@@ -5660,12 +5660,27 @@ fn scan_dirs_include_user_tool_locations() {
 #[test]
 fn scan_dirs_handle_nested_and_direct_layouts() {
     let home = std::env::temp_dir().join(format!("foundry-scan-layout-{}", std::process::id()));
-    let nvm_bin = home.join(".nvm/versions/node/v24/bin");
+    let nvm_bin = home.join(".nvm/versions/node/22.0.0/bin");
     let direct_bin = home.join(".local/share/mise/installs/direct/bin");
+    let loose_file = home.join(".local/share/mise/installs/loose-file");
+    let empty_base = home.join(".local/share/mise/installs/empty-base");
+    let nested_without_bin = home.join(".local/share/mise/installs/plugin/no-bin");
     std::fs::create_dir_all(&nvm_bin).unwrap();
     std::fs::create_dir_all(&direct_bin).unwrap();
+    std::fs::create_dir_all(&empty_base).unwrap();
+    std::fs::create_dir_all(&nested_without_bin).unwrap();
+    std::fs::write(&loose_file, b"").unwrap();
+    std::fs::write(nvm_bin.join("nvm-agent"), b"").unwrap();
+    std::fs::write(direct_bin.join("direct-agent"), b"").unwrap();
     let dirs = scan_dirs(None, Some(&home));
-    assert!(dirs.contains(&nvm_bin));
-    assert!(dirs.contains(&direct_bin));
+    assert_eq!(
+        find_in_scan_dirs("nvm-agent", &dirs),
+        Some(nvm_bin.join("nvm-agent"))
+    );
+    assert_eq!(
+        find_in_scan_dirs("direct-agent", &dirs),
+        Some(direct_bin.join("direct-agent"))
+    );
+    assert!(find_in_scan_dirs("no-bin-agent", &dirs).is_none());
     std::fs::remove_dir_all(home).unwrap();
 }
