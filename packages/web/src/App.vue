@@ -11,7 +11,6 @@ import ConversationView from './views/ConversationView.vue'
 import InboxView from './views/InboxView.vue'
 import EnvironmentsView from './views/EnvironmentsView.vue'
 import ResourcesView from './views/ResourcesView.vue'
-import WorkbenchView from './views/WorkbenchView.vue'
 import NodesView from './views/NodesView.vue'
 import ProvidersView from './views/ProvidersView.vue'
 import SkillsView from './views/SkillsView.vue'
@@ -24,7 +23,7 @@ import GitPlatformsView from './views/GitPlatformsView.vue'
 
 export default defineComponent({
   name: 'App',
-  components: { AuthScenes, RailNav, CommandOverlay, AppDialogs, RailMenuToast, ChatView, ConversationView, InboxView, ProjectsView, ProjectView, GitPlatformsView, EnvironmentsView, ResourcesView, WorkbenchView, NodesView, ProvidersView, SkillsView, SettingsView, AuditView, SessionsView },
+  components: { AuthScenes, RailNav, CommandOverlay, AppDialogs, RailMenuToast, ChatView, ConversationView, InboxView, ProjectsView, ProjectView, GitPlatformsView, EnvironmentsView, ResourcesView, NodesView, ProvidersView, SkillsView, SettingsView, AuditView, SessionsView },
   setup: useAppState,
 })
 </script>
@@ -60,7 +59,6 @@ export default defineComponent({
         <GitPlatformsView v-else-if="view === 'git-platforms'" />
         <EnvironmentsView v-else-if="view === 'environments'" />
         <ResourcesView v-else-if="view === 'resources'" />
-        <WorkbenchView v-else-if="view === 'workbench'" />
         <NodesView v-else-if="view === 'nodes'" />
         <ProvidersView v-else-if="view === 'providers'" />
         <SkillsView v-else-if="view === 'skills'" />

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const INSTALL_SCRIPT: &str = include_str!("../../../scripts/install.sh");
+const INSTALL_PS1: &str = include_str!("../../../scripts/install.ps1");
 const PLATFORMS: &[&str] = &["linux", "darwin", "windows"];
 const ARCHES: &[&str] = &["amd64", "arm64"];
 
@@ -143,6 +144,13 @@ pub async fn install_script() -> impl IntoResponse {
     )
 }
 
+pub async fn install_ps1() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        INSTALL_PS1,
+    )
+}
+
 pub async fn node_binary(
     State(state): State<NodeInstallState>,
     Query(query): Query<NodeBinaryQuery>,
@@ -224,6 +232,17 @@ mod tests {
         );
         let body = to_bytes(script.into_body(), usize::MAX).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains("FDHUB_URL"));
+
+        let ps1 = install_ps1().await.into_response();
+        assert_eq!(ps1.status(), StatusCode::OK);
+        assert_eq!(
+            ps1.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        let body = to_bytes(ps1.into_body(), usize::MAX).await.unwrap();
+        let ps1_text = String::from_utf8_lossy(&body);
+        assert!(ps1_text.contains("FDHUB_URL"));
+        assert!(ps1_text.contains("Get-FileHash"));
 
         let binary = node_binary(
             State(state.clone()),

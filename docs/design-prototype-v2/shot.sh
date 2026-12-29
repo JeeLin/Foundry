@@ -26,6 +26,5 @@ shot skills 09-skills.png
 shot settings 10-settings.png
 shot login 11-login.png
 shot setup 12-setup.png
-shot workbench 13-workbench.png
 shot project 14-project.png
 shot git-platforms 15-git-platforms.png

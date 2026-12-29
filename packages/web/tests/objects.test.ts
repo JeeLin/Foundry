@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { clickTest, installHub, json, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
+import { clickTest, installHub, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
 
 describe('object pages and inbox', () => {
   beforeEach(() => vi.restoreAllMocks())
@@ -320,16 +320,16 @@ describe('object pages and inbox', () => {
     expect(res.findAll('[data-test="resource-row"]').length).toBe(1)
 
     await clickTest(res, '[data-test="resource-open-1"]')
-    expect(res.find('[data-test="view-workbench"]').exists()).toBe(true)
+    expect(res.find('[data-test="view-conversation"]').exists()).toBe(true)
+    expect(res.find('[data-test="dock"]').exists()).toBe(true)
     expect(res.find('[data-test="workbench-pane-sql"]').exists()).toBe(true)
-    expect(res.get('[data-test="workbench-title"]').text()).toBe('staging-mysql')
-    expect(res.get('[data-test="workbench-env"]').text()).toBe('work')
-    expect(res.get('[data-test="workbench-visible"]').text()).toContain('仅你可见')
-    expect(res.get('[data-test="workbench-account"]').text()).toBe('账户未设置')
-    expect(res.get('[data-test="workbench-credential"]').text()).toBe('未设置凭据')
-    expect(res.get('[data-test="view-workbench"]').text()).toContain('不经 agent')
-    await clickTest(res, '[data-test="workbench-back"]')
-    expect(res.find('[data-test="view-resources"]').exists()).toBe(true)
+    expect(res.get('[data-test="dock-head"]').text()).toContain('staging-mysql')
+    expect(res.get('[data-test="dock-head"]').text()).toContain('仅你可见')
+    expect(res.get('[data-test="resource-workbench-panel"]').text()).toContain('work')
+    expect(res.get('[data-test="resource-workbench-panel"]').text()).toContain('只读')
+    await clickTest(res, '[data-test="pane-tab-close"]')
+    expect(res.find('[data-test="pane-empty"]').exists()).toBe(true)
+    await clickTest(res, '[data-test="rail-resources"]')
 
     await clickTest(res, '[data-test="resource-new"]')
     await res.get('[data-test="resource-name-input"]').setValue('redis-1')
@@ -346,10 +346,11 @@ describe('object pages and inbox', () => {
     expect(res.text()).toContain('已保存')
 
     await clickTest(res, '[data-test="resource-open-2"]')
-    expect(res.get('[data-test="workbench-account"]').text()).toContain('redis-user')
-    expect(res.get('[data-test="workbench-credential"]').text()).toContain('凭据已加载')
-    expect(res.get('[data-test="view-workbench"]').html()).not.toContain('super-secret-password')
-    await clickTest(res, '[data-test="workbench-back"]')
+    expect(res.find('[data-test="view-conversation"]').exists()).toBe(true)
+    expect(res.get('[data-test="dock"]').text()).toContain('redis-1')
+    expect(res.get('[data-test="view-conversation"]').html()).not.toContain('super-secret-password')
+    await clickTest(res, '[data-test="pane-tab-close"]')
+    await clickTest(res, '[data-test="rail-resources"]')
 
     // remove resource id 1
     await clickTest(res, '[data-test="resource-del-1"]')
@@ -365,7 +366,7 @@ describe('object pages and inbox', () => {
     empty.unmount()
   })
 
-  it('workbench renders ssh and s3 panes and opens resources in sessions', async () => {
+  it('opens ssh, s3 and sql resources as workspace tabs and in sessions', async () => {
     const store = makeStore()
     store.environments[0].resources = [
       { ...store.environments[0].resources[0], id: 1, name: 'staging-mysql', fd_kind: 'SQL' },
@@ -377,15 +378,18 @@ describe('object pages and inbox', () => {
     const wrapper = await mountApp()
     await clickTest(wrapper, '[data-test="rail-resources"]')
     await clickTest(wrapper, '[data-test="resource-open-2"]')
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="workbench-pane-ssh"]').exists()).toBe(true)
-    expect(wrapper.get('[data-test="view-workbench"]').text()).toContain('重新连接')
-    await clickTest(wrapper, '[data-test="workbench-back"]')
+    expect(wrapper.get('[data-test="dock"]').text()).toContain('重新连接')
+    expect(wrapper.findAll('[data-test="pane-tab-resource"]').length).toBe(1)
+    await clickTest(wrapper, '[data-test="rail-resources"]')
     await clickTest(wrapper, '[data-test="resource-open-3"]')
     expect(wrapper.find('[data-test="workbench-pane-s3"]').exists()).toBe(true)
-    expect(wrapper.get('[data-test="workbench-mode"]').text()).toBe('只读')
-    await clickTest(wrapper, '[data-test="workbench-back"]')
+    expect(wrapper.get('[data-test="dock-head"]').text()).toContain('只读')
+    expect(wrapper.findAll('[data-test="pane-tab-resource"]').length).toBe(2)
 
     // 在会话中打开：exists only for MCP resources
+    await clickTest(wrapper, '[data-test="rail-resources"]')
     expect(wrapper.find('[data-test="resource-session-2"]').exists()).toBe(false)
     await clickTest(wrapper, '[data-test="resource-session-1"]')
     expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
@@ -397,7 +401,7 @@ describe('object pages and inbox', () => {
     expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
     wrapper.unmount()
 
-    // no session in that environment -> error toast
+    // no session in that environment -> error toast for the explicit session entry
     installHub({ store: makeStore() })
     const empty = await mountApp()
     await clickTest(empty, '[data-test="rail-resources"]')
@@ -405,57 +409,15 @@ describe('object pages and inbox', () => {
     expect(empty.get('[data-test="toast"]').text()).toContain('这个环境还没有会话')
     empty.unmount()
 
-    // clicking a rail resource without any session opens the workbench instead
+    // clicking a rail resource without any session opens a workspace resource tab directly
     installHub({ store: makeStore() })
     const direct = await mountApp()
     await clickTest(direct, '[data-test="rail-resource-1"]')
-    expect(direct.find('[data-test="view-workbench"]').exists()).toBe(true)
+    expect(direct.find('[data-test="view-conversation"]').exists()).toBe(true)
+    expect(direct.find('[data-test="dock"]').exists()).toBe(true)
+    expect(direct.find('[data-test="resource-workbench-panel"]').exists()).toBe(true)
+    expect(direct.findAll('[data-test="pane-tab-resource"]').length).toBe(1)
     direct.unmount()
-
-    // a failed access lookup keeps the workbench usable and reports the error
-    installHub({
-      store: makeStore(),
-      intercept: (url) => (url.pathname.endsWith('/workbench') ? json({ error: '凭据读取失败' }, 500) : undefined),
-    })
-    const failed = await mountApp()
-    await clickTest(failed, '[data-test="rail-resource-1"]')
-    expect(failed.get('[data-test="workbench-credential"]').text()).toBe('凭据状态读取失败')
-    expect(failed.get('[data-test="toast"]').text()).toContain('操作失败')
-    failed.unmount()
-  })
-
-  it('ignores a stale workbench access response after opening another resource', async () => {
-    let releaseFirst: (() => void) | undefined
-    const gate = new Promise<void>((resolve) => {
-      releaseFirst = resolve
-    })
-    const store = makeStore()
-    store.environments[0].resources = [
-      { ...store.environments[0].resources[0], id: 1, name: 'first-db', fd_username: 'first-user', fd_credential_hint: 'fir… 已保存' },
-      { ...store.environments[0].resources[0], id: 2, name: 'second-db', fd_username: 'second-user', fd_credential_hint: 'sec… 已保存' },
-    ]
-    installHub({
-      store,
-      intercept: async (url) => {
-        if (url.pathname === '/api/environments/work/resources/1/workbench') {
-          await gate
-          return json({ fd_username: 'first-user', fd_credential_hint: 'fir… 已保存', fd_credential_ready: true })
-        }
-        return undefined
-      },
-    })
-    const wrapper = await mountApp()
-    await clickTest(wrapper, '[data-test="rail-resources"]')
-    await clickTest(wrapper, '[data-test="resource-open-1"]')
-    await clickTest(wrapper, '[data-test="workbench-back"]')
-    await clickTest(wrapper, '[data-test="resource-open-2"]')
-    expect(wrapper.get('[data-test="workbench-account"]').text()).toBe('账户 second-user')
-    expect(wrapper.get('[data-test="workbench-credential"]').text()).toContain('凭据已加载')
-    releaseFirst?.()
-    await flushPromises()
-    expect(wrapper.get('[data-test="workbench-account"]').text()).toBe('账户 second-user')
-    expect(wrapper.get('[data-test="workbench-credential"]').text()).toContain('凭据已加载')
-    wrapper.unmount()
   })
 
   it('renders audit view rows', async () => {

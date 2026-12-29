@@ -1,6 +1,6 @@
 use crate::{
-    acp_client, bin_for_entry, lock, post_signed, session_reply, workspace, Config, DecisionTable,
-    Registry,
+    acp_client, launch_for_entry, lock, post_signed, session_reply, workspace, Config,
+    DecisionTable, Registry,
 };
 use acp::SessionSummary;
 use identity::KeyPair;
@@ -30,7 +30,7 @@ pub(crate) async fn agent_bin(
         registry
             .entries
             .iter()
-            .find(|entry| bin_for_entry(entry, &registry.manual_bins).is_some())
+            .find(|entry| launch_for_entry(entry, &registry.manual_bins).is_some())
     } else {
         registry
             .entries
@@ -38,9 +38,9 @@ pub(crate) async fn agent_bin(
             .find(|entry| entry.id == agent || entry.name == agent)
     };
     let entry = entry.ok_or_else(|| format!("agent {agent} not found"))?;
-    let bin = bin_for_entry(entry, &registry.manual_bins)
+    let launch = launch_for_entry(entry, &registry.manual_bins)
         .ok_or_else(|| format!("agent {} has no binary", entry.id))?;
-    Ok((bin, entry.fd_args.clone(), entry.id.clone()))
+    Ok((launch.bin, launch.args, entry.id.clone()))
 }
 
 /// Builds the environment for the agent process started for one session.

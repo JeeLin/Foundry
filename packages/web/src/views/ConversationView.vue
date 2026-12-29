@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { injectApp } from '../app-context'
 import AppDialog from '../components/AppDialog.vue'
+import ResourceWorkbenchPanel from '../components/ResourceWorkbenchPanel.vue'
 import { NODE_ONLINE, PROBE_READY, SESSION_DONE, SESSION_PENDING_DECISION, SESSION_RUNNING } from '../model'
 import type { ChatSession } from '../api'
 
@@ -65,6 +66,10 @@ const {
 
 const streamEls = ref<Record<number, HTMLElement | null>>({})
 const streamAtBottom = ref<Record<number, boolean>>({})
+
+function nodesForEnv(environment?: string): string[] {
+  return environments.value.find((env) => env.name === environment)?.nodes ?? []
+}
 const cleanupTarget = ref('')
 const handoffOpen = ref(false)
 const handoffSourceId = ref('')
@@ -255,6 +260,14 @@ function scrollPane(paneId: number): void {
   streamAtBottom.value[paneId] = true
 }
 
+function scrollToEvent(paneId: number, eventId: number): void {
+  const root = streamEls.value[paneId]
+  if (!root) return
+  const target = Array.from(root.querySelectorAll<HTMLElement>('[data-event-id]')).find((node) => Number(node.dataset.eventId) === eventId)
+  if (!target) return
+  target.scrollIntoView({ block: 'center' })
+}
+
 watch(() => panes.value.map((pane) => {
   const tab = sessionTab(pane)
   return tab ? eventsFor(tab.sessionId).length : 0
@@ -335,7 +348,7 @@ watch(() => panes.value.map((pane) => {
                 </div>
               </div>
               <div :ref="(el) => setStreamEl(pane.id, el)" class="events" data-test="events" @scroll="onStreamScroll(pane.id)">
-                <div v-for="event in eventsFor(tabSessionId(pane))" :key="event.id" class="ev" :class="event.kind" data-test="event-item">
+                <div v-for="event in eventsFor(tabSessionId(pane))" :key="event.id" class="ev" :class="event.kind" :data-event-id="event.id" data-test="event-item">
                   <span class="who">{{ event.kind }}</span>
                   <div class="body">
                     <div v-if="event.kind === 'tool'" class="toolcard" :class="{ open: toolOpenFor(tabSessionId(pane), event.id) }" data-test="toolcard">
@@ -375,31 +388,45 @@ watch(() => panes.value.map((pane) => {
                 </div>
               </div>
             </div>
+            <aside v-if="panes.length === 1" class="conv-outline" data-test="conv-outline" aria-label="已输入内容">
+              <div class="conv-outline-title">已输入</div>
+              <button
+                v-for="event in eventsFor(tabSessionId(pane)).filter((item) => item.kind === 'user')"
+                :key="event.id"
+                type="button"
+                class="conv-outline-item"
+                data-test="conv-outline-item"
+                :title="event.body"
+                @click.stop="scrollToEvent(pane.id, event.id)"
+              >{{ event.body }}</button>
+              <p v-if="!eventsFor(tabSessionId(pane)).some((item) => item.kind === 'user')" class="hint" data-test="conv-outline-empty">还没有已输入内容</p>
+            </aside>
           </div>
           <div v-else class="pane-empty" data-test="session-loading"><p>正在打开会话…</p></div>
         </template>
         <template v-else-if="resourceTab(pane)">
-          <div v-if="tabSession(pane)" class="dock-body" data-test="dock">
-            <div class="dock-tabs">
-              <button type="button" class="dock-tab" :class="{ on: resourceTab(pane)?.tabKind === 'sql' }" data-test="dock-tab-sql" @click.stop="openPaneResource(pane.id, 'sql')"><span class="dot dot-on"></span>sql: {{ resourceTab(pane)?.resource?.name || tabSession(pane)?.environment }} ×</button>
-              <button type="button" class="dock-tab" :class="{ on: resourceTab(pane)?.tabKind === 'term' }" data-test="dock-tab-term" @click.stop="openPaneResource(pane.id, 'term')"><span class="dot dot-on"></span>ssh: {{ tabSession(pane)?.node }} ×</button>
+          <div class="dock-body" data-test="dock">
+            <div v-if="tabSession(pane)" class="dock-tabs">
+              <button type="button" class="dock-tab" :class="{ on: resourceTab(pane)?.tabKind === 'sql' }" data-test="dock-tab-sql" @click.stop="openPaneResource(pane.id, 'sql')"><span class="dot dot-on"></span>sql: {{ resourceTab(pane)?.resource?.name || resourceTab(pane)?.environment }} ×</button>
+              <button type="button" class="dock-tab" :class="{ on: resourceTab(pane)?.tabKind === 'term' }" data-test="dock-tab-term" @click.stop="openPaneResource(pane.id, 'term')"><span class="dot dot-on"></span>ssh: {{ tabSession(pane)?.node || resourceTab(pane)?.resource?.name || resourceTab(pane)?.environment }} ×</button>
               <span class="sp"></span>
               <button type="button" class="btn btn-ghost btn-sm" data-test="dock-close" title="收起" @click.stop="panes.length > 1 ? closePane(pane.id) : closeActiveTab(pane.id)">✕</button>
             </div>
-            <div v-if="resourceTab(pane)?.resource" class="dock-head">
+            <div v-if="resourceTab(pane)?.resource" class="dock-head" data-test="dock-head">
               {{ resourceTab(pane)?.resource?.name }}<span class="chip bad">{{ resourceTab(pane)?.resource?.mode }}</span><span class="chip">仅你可见</span>
-              <span v-if="resourceTab(pane)?.resource?.mcp" class="chip" :class="{ bad: !tabResourceGranted(pane) }" data-test="dock-grant-chip">MCP：{{ resourceTab(pane)?.resource?.mode }} · {{ tabResourceGranted(pane) ? '已授权本会话' : '未授权' }}</span>
-              <button v-if="resourceTab(pane)?.resource?.mcp && !tabResourceGranted(pane)" type="button" class="btn btn-sm" data-test="dock-grant" @click.stop="grantDockResourceFor(pane.id)">授权本会话</button>
+              <span v-if="resourceTab(pane)?.resource?.mcp && tabSession(pane)" class="chip" :class="{ bad: !tabResourceGranted(pane) }" data-test="dock-grant-chip">MCP：{{ resourceTab(pane)?.resource?.mode }} · {{ tabResourceGranted(pane) ? '已授权本会话' : '未授权' }}</span>
+              <button v-if="resourceTab(pane)?.resource?.mcp && tabSession(pane) && !tabResourceGranted(pane)" type="button" class="btn btn-sm" data-test="dock-grant" @click.stop="grantDockResourceFor(pane.id)">授权本会话</button>
             </div>
-            <div v-if="resourceTab(pane)?.tabKind === 'sql'">
-              <div class="sql-editor">SELECT id, user_id, created_at FROM orders WHERE user_id = 1041 ORDER BY created_at DESC LIMIT 20;</div>
-              <p class="hint hint-block">只读模式：执行层拒绝写 SQL 与多语句；敏感资源仍需会话授权。</p>
-            </div>
-            <div v-else>
-              <div class="term">{{ tabSession(pane)?.node }} · 会话 {{ tabSession(pane)?.id }}</div>
-            </div>
+            <ResourceWorkbenchPanel
+              v-if="resourceTab(pane)?.resource"
+              :environment="resourceTab(pane)?.environment || tabSession(pane)?.environment || ''"
+              :resource="resourceTab(pane)!.resource!"
+              :session-id="tabSession(pane)?.id || ''"
+              :nodes="nodesForEnv(resourceTab(pane)?.environment || tabSession(pane)?.environment)"
+              embedded
+            />
+            <div v-else class="term" data-test="dock-term-placeholder">{{ tabSession(pane)?.node || resourceTab(pane)?.environment }} · 会话 {{ tabSession(pane)?.id || '无' }}</div>
           </div>
-          <div v-else class="pane-empty" data-test="session-loading"><p>正在打开会话…</p></div>
         </template>
         <div v-else class="pane-empty" data-test="pane-empty">
           <p>还没有打开的会话</p>

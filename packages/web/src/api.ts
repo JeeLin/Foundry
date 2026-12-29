@@ -17,8 +17,20 @@ async function apiError(response: Response): Promise<ApiError> {
 
 type AuthState = { needs_setup: boolean; authenticated: boolean }
 export type AdmissionToken = { id: number; token: string; environment: string; revoked: boolean; used: boolean }
+export type ResourceConfig = {
+  port?: number
+  database?: string
+  path?: string
+  dialect?: string
+  bucket?: string
+  region?: string
+  endpoint?: string
+  auth_mode?: string
+  db?: number
+}
 export type Resource = {
   id: number
+  environment: string
   name: string
   address: string
   mcp: boolean
@@ -28,20 +40,22 @@ export type Resource = {
   fd_kind: string
   fd_username: string
   fd_credential_hint: string
+  fd_config: ResourceConfig
+  fd_node: string
+}
+export type AvailableResource = {
+  resource: Resource
+  enabled: boolean
 }
 export type Environment = {
   name: string
   purpose: string
   admission: string
   resources: Resource[]
+  available_resources: AvailableResource[]
   next_resource_id: number
   nodes: string[]
   agents: string[]
-}
-export type WorkbenchAccess = {
-  fd_username: string
-  fd_credential_hint: string
-  fd_credential_ready: boolean
 }
 type RuntimeAgent = { id: string; name: string; status: string; fd_node?: string; fd_reason?: string | null }
 export type RuntimeNode = {
@@ -245,6 +259,7 @@ type RuntimeData = {
   notifications: Notification[]
   audit: AuditRecord[]
   environments: Environment[]
+  resources: Resource[]
   sessionOptions: SessionOptions
   settings: HubSettings
 }
@@ -260,6 +275,7 @@ export async function loadRuntimeData(): Promise<RuntimeData> {
     apiPaths.environments,
     apiPaths.sessionOptions,
     apiPaths.settings,
+    '/api/resources',
   ]
   const results = await Promise.allSettled(paths.map((path) => request<unknown>(path)))
   const failures: string[] = []
@@ -285,6 +301,7 @@ export async function loadRuntimeData(): Promise<RuntimeData> {
     environments: runtimeArray<Environment>(values[6], 'environments'),
     sessionOptions: values[7] as SessionOptions,
     settings: values[8] as HubSettings,
+    resources: runtimeArray<Resource>(values[9], 'resources'),
   }
 }
 
@@ -486,24 +503,24 @@ export function deleteEnvironment(name: string): Promise<unknown> {
   return jsonBody('DELETE', `${apiPaths.environments}/${segment(name)}`)
 }
 
-export type ResourceInput = Omit<Resource, 'id' | 'fd_session_grants' | 'fd_credential_hint'> & {
+export type ResourceInput = Omit<Resource, 'id' | 'fd_sensitive' | 'fd_session_grants' | 'fd_credential_hint'> & {
   fd_credential_ref: string
 }
 
-export function addResource(environment: string, resource: ResourceInput): Promise<Resource> {
-  return jsonBody('POST', `${apiPaths.environments}/${segment(environment)}/resources`, resource)
+export function addResource(resource: ResourceInput): Promise<Resource> {
+  return jsonBody('POST', '/api/resources', resource)
+}
+
+export function setAvailableResources(environment: string, resourceIds: number[]): Promise<AvailableResource[]> {
+  return jsonBody('PUT', `${apiPaths.environments}/${segment(environment)}/available-resources`, { resource_ids: resourceIds })
 }
 
 export function grantSessionResource(sessionId: string, resourceId: number): Promise<Resource> {
   return jsonBody('POST', `/api/sessions/${segment(sessionId)}/resources/${resourceId}/grant`)
 }
 
-export function removeResource(environment: string, id: number): Promise<unknown> {
-  return jsonBody('DELETE', `${apiPaths.environments}/${segment(environment)}/resources/${id}`)
-}
-
-export function resourceWorkbenchAccess(environment: string, id: number): Promise<WorkbenchAccess> {
-  return request<WorkbenchAccess>(`${apiPaths.environments}/${segment(environment)}/resources/${id}/workbench`)
+export function removeResource(id: number): Promise<unknown> {
+  return jsonBody('DELETE', `/api/resources/${id}`)
 }
 
 export function updateSettings(defaultEnvironment: string): Promise<HubSettings> {
@@ -536,4 +553,75 @@ export function addRegistryBin(bin: string): Promise<unknown> {
 
 export function readAllNotifications(): Promise<unknown> {
   return jsonBody('POST', '/api/notifications/read-all')
+}
+
+export type WorkbenchOpenRequest = {
+  environment: string
+  resource_id: number
+  node?: string
+  session_id?: string
+}
+export type WorkbenchOpenResponse = { channel_id: string; kind: string; node: string }
+export type SqlQueryResult = {
+  columns: string[]
+  rows: unknown[][]
+  affected_rows?: number
+  truncated?: boolean
+}
+export type WorkbenchObject = {
+  key: string
+  name?: string
+  size: number
+  modified_at?: number | string | null
+  is_dir: boolean
+}
+export type WorkbenchObjectList = { objects: WorkbenchObject[]; truncated?: boolean }
+export type WorkbenchRedisKeyList = { keys: string[]; truncated?: boolean }
+export type WorkbenchRedisValue = { key: string; kind: string; value: unknown }
+
+export function openWorkbenchChannel(body: WorkbenchOpenRequest): Promise<WorkbenchOpenResponse> {
+  return jsonBody('POST', '/api/workbench/open', body)
+}
+
+export function workbenchSqlQuery(channelId: string, sql: string): Promise<SqlQueryResult> {
+  return jsonBody('POST', '/api/workbench/sql/query', { channel_id: channelId, sql })
+}
+
+export function workbenchS3Objects(channelId: string, prefix = ''): Promise<WorkbenchObjectList> {
+  const query = new URLSearchParams({ channel_id: channelId, prefix })
+  return request<WorkbenchObjectList>(`/api/workbench/s3/objects?${query.toString()}`)
+}
+
+export function workbenchS3DownloadUrl(channelId: string, key: string): string {
+  const query = new URLSearchParams({ channel_id: channelId, key })
+  return `/api/workbench/s3/download?${query.toString()}`
+}
+
+export function workbenchSftpList(channelId: string, path: string): Promise<WorkbenchObjectList> {
+  return jsonBody('POST', '/api/workbench/sftp/list', { channel_id: channelId, path })
+}
+
+export function workbenchSftpDownload(channelId: string, path: string): Promise<{ data: string }> {
+  return jsonBody('POST', '/api/workbench/sftp/download', { channel_id: channelId, path })
+}
+
+export function workbenchSftpUpload(channelId: string, path: string, data: string): Promise<unknown> {
+  return jsonBody('POST', '/api/workbench/sftp/upload', { channel_id: channelId, path, data })
+}
+
+export function workbenchRedisKeys(channelId: string, pattern: string): Promise<WorkbenchRedisKeyList> {
+  return jsonBody('POST', '/api/workbench/redis/keys', { channel_id: channelId, pattern })
+}
+
+export function workbenchRedisGet(channelId: string, key: string): Promise<WorkbenchRedisValue> {
+  return jsonBody('POST', '/api/workbench/redis/get', { channel_id: channelId, key })
+}
+
+export function closeWorkbenchChannel(channelId: string): Promise<unknown> {
+  return jsonBody('POST', '/api/workbench/close', { channel_id: channelId })
+}
+
+export function workbenchSshWsUrl(channelId: string): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}/api/workbench/ssh/ws?channel_id=${segment(channelId)}`
 }

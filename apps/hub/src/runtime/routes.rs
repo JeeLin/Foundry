@@ -2,15 +2,17 @@ use super::state::*;
 use crate::api::{AppError, OkResponse};
 use acp::RegistryEntry;
 use axum::body::Bytes;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method};
+use axum::response::IntoResponse;
 use axum::Json;
 use protocol::{NODE_KEY_HEADER, NODE_SIGNATURE_HEADER};
 
 /// The exact string a node signs: path plus query, matching the node's
 /// `request_target`. Signing only the path would leave the query unsigned and
 /// reject every signed URL that carries one.
-fn request_target(uri: &axum::http::Uri) -> &str {
+pub(crate) fn request_target(uri: &axum::http::Uri) -> &str {
     uri.path_and_query()
         .map_or(uri.path(), |target| target.as_str())
 }
@@ -21,7 +23,7 @@ fn request_target(uri: &axum::http::Uri) -> &str {
 /// raw body; registry reads have no body, so they sign the empty slice and the
 /// request target alone binds the request. The Hub never trusts a fingerprint
 /// from the payload.
-fn verified_node(
+pub(crate) fn verified_node(
     headers: &HeaderMap,
     method: &Method,
     target: &str,
@@ -75,6 +77,26 @@ pub async fn nodes(
     State(state): State<RuntimeState>,
 ) -> Result<Json<Vec<NodeProjection>>, AppError> {
     Ok(Json(state.nodes().await?))
+}
+
+/// Node-initiated outbound tunnel. The node signs a GET and keeps the socket
+/// open; resource workbench channels are multiplexed over it. The Hub never
+/// dials a node, so this keeps the no-inbound-port decision intact.
+pub async fn tunnel(
+    ws: WebSocketUpgrade,
+    State(state): State<RuntimeState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Result<impl IntoResponse, AppError> {
+    let fingerprint = verified_node(&headers, &Method::GET, request_target(&uri), b"")?;
+    let name = state
+        .node_name_for_fingerprint(&fingerprint)
+        .await?
+        .ok_or(AppError::Unauthorized("unknown node"))?;
+    let tunnels = state.tunnels().clone();
+    Ok(ws.on_upgrade(move |socket| async move {
+        tunnels.attach(name, socket).await;
+    }))
 }
 
 pub async fn join(

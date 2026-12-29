@@ -364,7 +364,7 @@ fn key_staging_is_owner_only_when_the_write_fails() {
 }
 
 #[test]
-fn bin_for_entry_prefers_real_file_and_matches_manual_bins() {
+fn launch_for_entry_prefers_real_file_and_matches_manual_bins() {
     let dir = std::env::temp_dir().join(format!("foundry-bin-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let direct = dir.join("direct-bin");
@@ -382,19 +382,22 @@ fn bin_for_entry_prefers_real_file_and_matches_manual_bins() {
         distribution: direct.to_string_lossy().to_string(),
         auth_methods: Vec::new(),
         fd_bin: String::new(),
-        fd_args: Vec::new(),
+        fd_args: vec!["acp".to_string()],
     };
     let manual_bins = vec![manual.to_string_lossy().to_string()];
-    assert_eq!(bin_for_entry(&entry, &manual_bins), Some(direct.clone()));
+    let launch = launch_for_entry(&entry, &manual_bins).unwrap();
+    assert_eq!(launch.bin, direct);
+    assert_eq!(launch.args, vec!["acp"]);
     entry.distribution = "missing".to_string();
-    assert_eq!(bin_for_entry(&entry, &manual_bins), Some(manual.clone()));
+    let launch = launch_for_entry(&entry, &manual_bins).unwrap();
+    assert_eq!(launch.bin, manual);
     entry.id = "unknown".to_string();
-    assert_eq!(bin_for_entry(&entry, &manual_bins), None);
+    assert!(launch_for_entry(&entry, &manual_bins).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn bin_for_entry_uses_registry_binary_name_from_path() {
+fn launch_for_entry_uses_registry_binary_name_from_path() {
     let entry = RegistryEntry {
         id: "sh".to_string(),
         name: "Shell".to_string(),
@@ -408,15 +411,157 @@ fn bin_for_entry_uses_registry_binary_name_from_path() {
         fd_bin: "sh".to_string(),
         fd_args: vec!["-c".to_string(), "true".to_string()],
     };
-    let resolved = bin_for_entry(&entry, &[]).expect("sh should be found on PATH");
-    assert!(resolved.is_file());
+    let launch = launch_for_entry(&entry, &[]).expect("sh should be found on PATH");
+    assert!(launch.bin.is_file());
+    assert_eq!(launch.args, vec!["-c", "true"]);
     let dir = std::env::temp_dir().join(format!("foundry-path-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("present");
     std::fs::write(&file, b"").unwrap();
-    assert_eq!(find_in_path_var("present", dir.as_os_str()), Some(file));
+    assert_eq!(
+        find_in_path_var("present", dir.as_os_str()),
+        Some(file.clone())
+    );
     assert_eq!(find_in_path_var("absent", dir.as_os_str()), None);
+    assert_eq!(
+        find_in_scan_dirs_with_extensions(
+            "present",
+            std::slice::from_ref(&dir),
+            &[".cmd", ".exe", ""]
+        ),
+        Some(file)
+    );
+    assert_eq!(
+        find_in_scan_dirs_with_extensions("present", std::slice::from_ref(&dir), &[".cmd"]),
+        None
+    );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn launch_for_entry_runs_npx_and_uvx_packages_through_their_launchers() {
+    let dir = std::env::temp_dir().join(format!("foundry-launcher-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["npx", "uvx"] {
+        std::fs::write(dir.join(name), b"#!/bin/sh\n").unwrap();
+    }
+    let mut entry = RegistryEntry {
+        id: "auggie".to_string(),
+        name: "Auggie".to_string(),
+        version: String::new(),
+        description: String::new(),
+        repository: String::new(),
+        license: String::new(),
+        icon: String::new(),
+        distribution: "npx @augmentcode/auggie@1.3.1".to_string(),
+        auth_methods: Vec::new(),
+        fd_bin: String::new(),
+        fd_args: vec!["--acp".to_string()],
+    };
+    let dirs = vec![dir.clone()];
+    assert_eq!(
+        launcher_for(&entry.distribution),
+        Some(("npx", "@augmentcode/auggie@1.3.1"))
+    );
+    let npx = find_in_scan_dirs_with_extensions("npx", &dirs, &[""]).unwrap();
+    let mut args = vec!["-y".to_string(), "@augmentcode/auggie@1.3.1".to_string()];
+    args.extend(entry.fd_args.clone());
+    assert_eq!(
+        AgentLaunch {
+            bin: npx,
+            args,
+            key: "npx @augmentcode/auggie@1.3.1".to_string()
+        },
+        launcher_launch("npx", "@augmentcode/auggie@1.3.1", &entry.fd_args, &dirs).unwrap()
+    );
+    assert_eq!(launcher_for("npx"), None);
+    assert_eq!(launcher_for("uvx "), None);
+    assert_eq!(launcher_for("binary"), None);
+    assert_eq!(launcher_for("pip some-package"), None);
+    assert_eq!(
+        launcher_for("uvx fast-agent-acp==0.10.66"),
+        Some(("uvx", "fast-agent-acp==0.10.66"))
+    );
+    // An entry with a local manual bin never falls back to a launcher.
+    let manual = vec![dir.join("auggie").to_string_lossy().to_string()];
+    assert!(unprobed_launcher(&entry, &manual).is_none());
+    assert_eq!(unprobed_launcher(&entry, &[]), Some("npx"));
+    assert_eq!(
+        scan_launcher_probe(&entry, &[], "devbox", &dirs)
+            .unwrap()
+            .status,
+        protocol::PROBE_READY
+    );
+    let missing_dir = dir.join("missing");
+    let missing =
+        scan_launcher_probe(&entry, &[], "devbox", std::slice::from_ref(&missing_dir)).unwrap();
+    assert_eq!(missing.status, protocol::PROBE_NOT_FOUND);
+    assert!(missing.fd_reason.as_deref().unwrap().contains("未找到 npx"));
+    // A local binary entry is not a launcher probe: it must go through the
+    // real ACP handshake.
+    let local = RegistryEntry {
+        distribution: dir.join("local-agent").to_string_lossy().to_string(),
+        ..entry.clone()
+    };
+    assert!(scan_launcher_probe(&local, &[], "devbox", &dirs).is_none());
+    entry.distribution = "uvx fast-agent-acp==0.10.66".to_string();
+    let uvx = find_in_scan_dirs_with_extensions("uvx", &dirs, &[""]).unwrap();
+    assert_eq!(
+        launcher_launch("uvx", "fast-agent-acp==0.10.66", &entry.fd_args, &dirs)
+            .unwrap()
+            .bin,
+        uvx
+    );
+    // The launcher binary is used when the launcher exists; without it the
+    // entry resolves to nothing so the probe reports "没找到".
+    assert!(launch_for_entry_in(&entry, &[], std::slice::from_ref(&missing_dir)).is_none());
+    assert_eq!(
+        launch_for_entry_in(&entry, &[], &dirs).unwrap().args,
+        vec!["fast-agent-acp==0.10.66", "--acp"]
+    );
+    // A bare distribution name resolves like a registry binary name.
+    std::fs::write(dir.join("bare"), b"#!/bin/sh\n").unwrap();
+    let bare = RegistryEntry {
+        id: "bare".to_string(),
+        distribution: "bare".to_string(),
+        fd_bin: String::new(),
+        ..entry.clone()
+    };
+    let launch = launch_for_entry_in(&bare, &[], &dirs).unwrap();
+    assert_eq!(launch.bin, dir.join("bare"));
+    assert_eq!(launch.key, launch.bin.display().to_string());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn home_and_scan_dirs_cover_windows_locations() {
+    assert_eq!(
+        home_from_values(None, Some(std::ffi::OsString::from("C:\\Users\\me"))),
+        Some(PathBuf::from("C:\\Users\\me"))
+    );
+    assert_eq!(
+        home_from_values(
+            Some(std::ffi::OsString::from("")),
+            Some(std::ffi::OsString::from("C:\\Users\\me"))
+        ),
+        Some(PathBuf::from("C:\\Users\\me"))
+    );
+    assert_eq!(
+        home_from_values(Some(std::ffi::OsString::from("")), None),
+        None
+    );
+    let home = std::env::temp_dir().join(format!("foundry-win-scan-{}", std::process::id()));
+    let only_path = scan_dirs(Some(std::ffi::OsStr::new("/tmp")), None);
+    assert_eq!(only_path, vec![PathBuf::from("/tmp")]);
+    let dirs = scan_dirs(None, Some(&home));
+    for relative in [
+        "AppData/Roaming/npm",
+        "AppData/Local/Programs",
+        "AppData/Local/Microsoft/WindowsApps",
+        "AppData/Local/mise/shims",
+    ] {
+        assert!(dirs.contains(&home.join(relative)), "missing {relative}");
+    }
 }
 
 #[tokio::test]
@@ -892,6 +1037,37 @@ async fn a_scan_round_reports_agents_and_sessions() {
             "POST /api/nodes/sessions",
         ]
     );
+}
+
+#[tokio::test]
+async fn launcher_entries_are_reported_ready_without_spawning() {
+    let dir = std::env::temp_dir().join(format!("foundry-launch-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("npx"), b"#!/bin/sh\n").unwrap();
+    let (hub, _calls) = stub_hub(|path, _| match path {
+        "/api/nodes/registry/bins" => StubReply::ok("[]"),
+        "/api/nodes/registry" => StubReply::ok(format!(
+            "[{}]",
+            registry_entry_json("auggie", "npx @augmentcode/auggie@1.3.1")
+        )),
+        "/api/nodes/agents" | "/api/nodes/sessions" => StubReply::ok("{}"),
+        _ => StubReply::error(404, "unexpected path"),
+    })
+    .await;
+    let report = super::scan_and_report_in(
+        &reqwest::Client::new(),
+        &hub,
+        "devbox",
+        &KeyPair::from_bytes([1u8; 32]),
+        "/work",
+        &[],
+        std::slice::from_ref(&dir),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.probes.len(), 1);
+    assert_eq!(report.probes[0].status, protocol::PROBE_READY);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A refused agent report stops the round with the reason attached: the
@@ -5353,4 +5529,143 @@ done
         outcome.detail
     );
     std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[derive(Debug)]
+struct LeafError;
+
+impl std::fmt::Display for LeafError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "leaf")
+    }
+}
+
+impl std::error::Error for LeafError {}
+
+#[derive(Debug)]
+struct MiddleError(LeafError);
+
+impl std::fmt::Display for MiddleError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "middle")
+    }
+}
+
+impl std::error::Error for MiddleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[derive(Debug)]
+struct OuterError(MiddleError);
+
+impl std::fmt::Display for OuterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "outer")
+    }
+}
+
+impl std::error::Error for OuterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[test]
+fn error_chain_includes_every_cause() {
+    let error = OuterError(MiddleError(LeafError));
+    assert_eq!(error_chain(&error), "outer: middle: leaf");
+}
+
+#[test]
+fn jittered_backoff_stays_within_twenty_percent() {
+    let base = Duration::from_secs(10);
+    for _ in 0..64 {
+        let jittered = jittered_backoff(base);
+        assert!(jittered >= Duration::from_secs(8), "{jittered:?}");
+        assert!(jittered <= Duration::from_secs(12), "{jittered:?}");
+    }
+    assert!(jittered_backoff(Duration::from_millis(0)) >= Duration::from_millis(1));
+}
+
+#[tokio::test]
+async fn heartbeat_loop_logs_recovery_after_a_failure() {
+    let calls_count = Arc::new(AtomicU64::new(0));
+    let handler_calls = calls_count.clone();
+    let (hub, calls) = stub_hub(move |_, _body| {
+        let seen = handler_calls.fetch_add(1, Ordering::SeqCst);
+        if seen == 0 {
+            StubReply::error(500, "hub down")
+        } else {
+            StubReply::ok(r#"{"ok":true,"scan_epoch":0,"hub_version":""}"#)
+        }
+    })
+    .await;
+    let (scan, _scan_receiver) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(run_heartbeat_loop(
+        reqwest::Client::new(),
+        hub,
+        HeartbeatRequest {
+            node_name: "n".to_string(),
+            last_scan_epoch: 0,
+            tags: Vec::new(),
+        },
+        KeyPair::from_bytes([1u8; 32]),
+        scan,
+        scan_done(),
+        Duration::from_millis(10),
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while calls.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        calls.lock().unwrap().len() >= 2,
+        "the heartbeat did not recover after a hub error"
+    );
+    assert!(!task.is_finished(), "recovery ended the heartbeat loop");
+    task.abort();
+}
+
+#[test]
+fn scan_dirs_include_user_tool_locations() {
+    let home = std::env::temp_dir().join(format!("foundry-scan-home-{}", std::process::id()));
+    let mise_bin = home.join(".local/share/mise/installs/opencode/1.0/bin");
+    let npm_bin = home.join(".npm-global/bin");
+    std::fs::create_dir_all(&mise_bin).unwrap();
+    std::fs::create_dir_all(&npm_bin).unwrap();
+    std::fs::write(mise_bin.join("opencode"), b"").unwrap();
+    std::fs::write(npm_bin.join("amp-acp"), b"").unwrap();
+    let path = std::ffi::OsString::from("/usr/bin");
+    let dirs = scan_dirs(Some(&path), Some(&home));
+    assert!(dirs.contains(&std::path::PathBuf::from("/usr/bin")));
+    assert!(dirs.contains(&npm_bin));
+    assert_eq!(
+        find_in_scan_dirs("amp-acp", &dirs),
+        Some(npm_bin.join("amp-acp"))
+    );
+    assert_eq!(
+        find_in_scan_dirs("opencode", &dirs),
+        Some(mise_bin.join("opencode"))
+    );
+    assert!(find_in_scan_dirs("absent", &dirs).is_none());
+    // Missing roots and duplicate entries must not break discovery.
+    let empty = home.join("missing-home");
+    let dirs = scan_dirs(None, Some(&empty));
+    assert!(!dirs.is_empty());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn scan_dirs_handle_nested_and_direct_layouts() {
+    let home = std::env::temp_dir().join(format!("foundry-scan-layout-{}", std::process::id()));
+    let nvm_bin = home.join(".nvm/versions/node/v24/bin");
+    let direct_bin = home.join(".local/share/mise/installs/direct/bin");
+    std::fs::create_dir_all(&nvm_bin).unwrap();
+    std::fs::create_dir_all(&direct_bin).unwrap();
+    let dirs = scan_dirs(None, Some(&home));
+    assert!(dirs.contains(&nvm_bin));
+    assert!(dirs.contains(&direct_bin));
+    std::fs::remove_dir_all(home).unwrap();
 }

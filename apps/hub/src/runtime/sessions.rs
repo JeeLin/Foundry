@@ -659,24 +659,23 @@ impl RuntimeState {
                 .into_iter()
                 .map(|(name, body)| SkillSettings { name, body })
                 .collect();
-        let rows = sqlx::query(&format!(
-            "SELECT {} FROM resources WHERE environment = ?1 AND mcp = 1 ORDER BY id",
-            crate::environments::RESOURCE_COLUMNS,
-        ))
+        let rows = sqlx::query(
+            "SELECT name, address, fd_sensitive, fd_session_grants FROM resources WHERE (environment = '' OR environment = ?1) AND mcp = 1 AND NOT EXISTS (SELECT 1 FROM environment_resources er WHERE er.environment = ?1 AND er.resource_id = resources.id AND er.enabled = 0) ORDER BY id",
+        )
         .bind(environment)
         .fetch_all(&self.pool)
         .await?;
         let fd_mcp_servers = rows
             .into_iter()
             .filter(|row| {
-                let sensitive = row.get::<i64, _>(5) == 1;
-                let grants = row.get::<String, _>(6);
+                let sensitive = row.get::<i64, _>(2) == 1;
+                let grants = row.get::<String, _>(3);
                 !sensitive
                     || crate::environments::EnvironmentState::grant_list(&grants).contains(&id)
             })
             .map(|row| McpServerSettings {
-                name: row.get(1),
-                command: row.get(2),
+                name: row.get(0),
+                command: row.get(1),
                 args: Vec::new(),
             })
             .collect();

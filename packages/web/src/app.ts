@@ -27,7 +27,6 @@ import {
   type SessionOptions,
   type Skill,
   type Project,
-  type WorkbenchAccess,
   addRegistryBin,
   createEnvironment,
   createSession,
@@ -75,7 +74,6 @@ import {
   readAllNotifications,
   refreshRegistry,
   removeResource,
-  resourceWorkbenchAccess,
   requestRegistryScan,
   resumeSession,
   revokeToken,
@@ -84,6 +82,7 @@ import {
   saveSkill,
   sessionEvents,
   sessionSteps,
+  setAvailableResources,
   updateSettings,
 } from './api'
 import {
@@ -143,6 +142,7 @@ export function useAppState() {
   const runtimeNotifications = ref<Notification[]>([])
   const runtimeAudit = ref<AuditRecord[]>([])
   const environments = ref<Environment[]>([])
+  const allResources = ref<Resource[]>([])
   const tokens = ref<AdmissionToken[]>([])
   const settings = ref<HubSettings>({ default_environment: '', last_choices: { agent: '', provider: '', model: '', project_id: '', node: '' } })
   const sessionOptions = ref<SessionOptions | null>(null)
@@ -198,14 +198,9 @@ export function useAppState() {
   const railOpen = ref(false)
   const toolOpen = reactive<Record<string, boolean>>({})
   const environmentTab = ref('')
-  const workbenchResource = ref<{ environment: string; resource: Resource } | null>(null)
-  const workbenchAccess = ref<WorkbenchAccess | null>(null)
-  const workbenchAccessFailed = ref(false)
-  let workbenchAccessRequest = 0
-
   type WorkspaceTab =
     | { key: string; kind: 'session'; sessionId: string; title: string }
-    | { key: string; kind: 'resource'; tabKind: 'sql' | 'term'; resource: Resource | null; sessionId: string; title: string }
+    | { key: string; kind: 'resource'; tabKind: 'sql' | 'term'; resource: Resource | null; environment: string; sessionId: string; title: string }
   type WorkspacePane = { id: number; tabs: WorkspaceTab[]; active: number }
   const panes = ref<WorkspacePane[]>([{ id: 1, tabs: [], active: 0 }])
   const activePaneId = ref(1)
@@ -303,6 +298,7 @@ export function useAppState() {
       runtimeNotifications.value = data.notifications
       runtimeAudit.value = data.audit
       environments.value = data.environments
+      allResources.value = data.resources
       tokens.value = data.tokens
       settings.value = data.settings
       sessionOptions.value = data.sessionOptions
@@ -547,26 +543,31 @@ export function useAppState() {
 
   async function openPaneResource(paneId: number, tab: 'sql' | 'term' = 'sql'): Promise<void> {
     const pane = panes.value.find((item) => item.id === paneId)
-    const session = pane ? tabSession(pane) : null
-    if (!pane || !session) return
-    activePaneId.value = paneId
-    activeSession.value = session
+    if (!pane) return
+    const session = tabSession(pane)
     const current = resourceTab(pane)
-    const resource = current?.tabKind === tab ? current.resource : sessionResourceFor(session, tab)
+    if (!session && !current) return
+    const environment = session?.environment ?? current?.environment ?? ''
+    if (!environment) return
+    activePaneId.value = paneId
+    if (session) activeSession.value = session
+    const resource = current?.tabKind === tab ? current.resource : (session ? sessionResourceFor(session, tab) : null)
     if (tab === 'sql' && !resource) {
       toast('这个环境还没有可用的 MCP 资源', 'error')
       return
     }
     if (current) {
-      const fallback = tab === 'term' ? session.node : session.environment
-      current.key = resource ? `resource-${resource.id}` : `resource-${tab}-${session.id}`
+      const fallback = tab === 'term' ? session?.node ?? current.resource?.name ?? environment : environment
+      current.key = resource ? `resource-${resource.id}` : `resource-${tab}-${environment}-${session?.id ?? 'direct'}`
       current.tabKind = tab
       current.resource = resource
+      current.environment = environment
+      current.sessionId = session?.id ?? ''
       current.title = `${tab === 'term' ? 'ssh' : 'sql'}: ${resource?.name || fallback}`
       dockOpen.value = true
       return
     }
-    openResourceTab(tab, resource, session)
+    openResourceTab(tab, resource, environment, session)
   }
 
   function sessionById(id: string): ChatSession | null {
@@ -787,7 +788,7 @@ export function useAppState() {
       return
     }
     dockOpen.value = true
-    const session = sessionById(tab.sessionId)
+    const session = tab.sessionId ? sessionById(tab.sessionId) : null
     if (session) activeSession.value = session
   }
 
@@ -808,21 +809,29 @@ export function useAppState() {
     }
   }
 
-  function openResourceTab(tabKind: 'sql' | 'term', resource: Resource | null, session = activeSession.value): void {
-    if (!session) return
-    const fallback = tabKind === 'term' ? session.node : session.environment
+  function openResourceTab(tabKind: 'sql' | 'term', resource: Resource | null, environment: string, session: ChatSession | null = activeSession.value): void {
+    const targetEnv = environment || session?.environment || ''
+    const fallback = tabKind === 'term' ? session?.node ?? targetEnv : targetEnv
     const title = `${tabKind === 'term' ? 'ssh' : 'sql'}: ${resource?.name || fallback}`
-    const key = resource ? `resource-${resource.id}` : `resource-${tabKind}-${session.id}`
+    const key = resource ? `resource-${resource.id}` : `resource-${tabKind}-${targetEnv}-${session?.id ?? 'direct'}`
     const existing = findTab(key)
     if (existing) {
+      const tab = existing.pane.tabs[existing.index]
+      if (tab.kind === 'resource') {
+        tab.environment = targetEnv
+        tab.sessionId = session?.id ?? ''
+        if (session) tab.title = title
+      }
       activePaneId.value = existing.pane.id
       existing.pane.active = existing.index
+      if (session) activeSession.value = session
       dockOpen.value = true
       return
     }
     const pane = activePane.value
-    pane.tabs.push({ key, kind: 'resource', tabKind, resource, sessionId: session.id, title })
+    pane.tabs.push({ key, kind: 'resource', tabKind, resource, environment: targetEnv, sessionId: session?.id ?? '', title })
     pane.active = pane.tabs.length - 1
+    if (session) activeSession.value = session
     dockOpen.value = true
   }
 
@@ -929,7 +938,7 @@ export function useAppState() {
 
 
   const commandItems = computed(() => {
-    const pageCommands = (Object.keys(pageRoutes) as ViewName[]).filter((name) => name !== 'conversation' && name !== 'workbench' && name !== 'project').map((name) => ({ key: `page-${name}`, label: `页面：${pageRoutes[name]}`, run: () => show(name) }))
+    const pageCommands = (Object.keys(pageRoutes) as ViewName[]).filter((name) => name !== 'conversation' && name !== 'project').map((name) => ({ key: `page-${name}`, label: `页面：${pageRoutes[name]}`, run: () => show(name) }))
     const sessionCommands = sessions.value.map((s) => ({ key: `session-${s.id}`, label: `会话：${s.title}`, run: () => void openSession(s) }))
     const keyword = commandText.value.trim().toLowerCase()
     const all = [...pageCommands, ...sessionCommands]
@@ -1283,27 +1292,36 @@ export function useAppState() {
     }
   }
 
-  async function addResourceAction(envName: string, form: { name: string; address: string; fd_kind: string; mcp: boolean; mode: string; fd_username: string; fd_credential_ref: string }): Promise<boolean> {
-    const created = await callApi(() => addResource(envName, { ...form, fd_sensitive: false }))
+  async function addResourceAction(form: import('./api').ResourceInput): Promise<boolean> {
+    const created = await callApi(() => addResource(form))
     if (created === API_FAILED) return false
     await loadRuntime()
     toast(`已登记资源 ${created.name}`)
     return true
   }
 
-  async function openWorkbench(environment: string, resource: Resource): Promise<void> {
-    workbenchResource.value = { environment, resource }
-    workbenchAccess.value = null
-    workbenchAccessFailed.value = false
-    show('workbench')
-    const request = ++workbenchAccessRequest
-    const access = await callApi(() => resourceWorkbenchAccess(environment, resource.id))
-    if (request !== workbenchAccessRequest) return
-    workbenchAccess.value = access === API_FAILED ? null : access
-    workbenchAccessFailed.value = access === API_FAILED
+  async function setAvailableResourcesAction(envName: string, resourceIds: number[]): Promise<void> {
+    if ((await callApi(() => setAvailableResources(envName, resourceIds))) !== API_FAILED) {
+      await loadRuntime()
+      toast(`已更新 ${envName} 可用资源`)
+    }
+  }
+
+  function openResourceWorkspace(environment: string, resource: Resource): void {
+    if (!environment) {
+      toast('请先创建环境，再在环境里打开资源', 'error')
+      return
+    }
+    const session = activeSession.value && activeSession.value.environment === environment ? activeSession.value : null
+    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, environment, session)
+    show('conversation')
   }
 
   async function openResourceInSession(environment: string, resource: Resource): Promise<void> {
+    if (!environment) {
+      toast('请先创建环境，再打开资源', 'error')
+      return
+    }
     const session = sessions.value.find((item) => item.environment === environment)
     if (!session) {
       toast('这个环境还没有会话；先在「新对话」里开始一个会话', 'error')
@@ -1311,29 +1329,21 @@ export function useAppState() {
     }
     if (!activeSession.value || activeSession.value.id !== session.id) await openSession(session)
     else show('conversation')
-    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, session)
+    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, environment, session)
     const granted = resource.fd_session_grants.split(',').map((item) => item.trim()).includes(session.id)
     if (granted && resource.mcp) toast(`资源 ${resource.name} 已授权本会话`)
     else toast(`资源 ${resource.name} 仅你可见；agent 不可用`, 'error')
   }
 
-  async function openResourceFromRail(environment: string, resource: Resource): Promise<void> {
+  function openResourceFromRail(environment: string, resource: Resource): void {
     const current = activeSession.value
-    const target = current && current.environment === environment ? current : sessions.value.find((session) => session.environment === environment)
-    if (target) {
-      if (!activeSession.value || activeSession.value.id !== target.id) await openSession(target)
-      else show('conversation')
-      openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, target)
-      const granted = resource.fd_session_grants.split(',').map((item) => item.trim()).includes(target.id)
-      if (granted && resource.mcp) toast(`资源 ${resource.name} 已授权本会话`)
-      else toast(`资源 ${resource.name} 仅你可见；agent 不可用`, 'error')
-      return
-    }
-    await openWorkbench(environment, resource)
+    const session = current && current.environment === environment ? current : null
+    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, environment, session)
+    show('conversation')
   }
 
-  async function removeResourceAction(envName: string, id: number): Promise<void> {
-    if ((await callApi(() => removeResource(envName, id))) !== API_FAILED) {
+  async function removeResourceAction(id: number): Promise<void> {
+    if ((await callApi(() => removeResource(id))) !== API_FAILED) {
       await loadRuntime()
       toast('已移除资源')
     }
@@ -1407,6 +1417,7 @@ export function useAppState() {
     runtimeRegistry,
     runtimeAudit,
     environments,
+    allResources,
     environmentTab,
     tokens,
     settings,
@@ -1526,10 +1537,8 @@ export function useAppState() {
     deleteEnvAction,
     addResourceAction,
     removeResourceAction,
-    workbenchResource,
-    workbenchAccess,
-    workbenchAccessFailed,
-    openWorkbench,
+    setAvailableResourcesAction,
+    openResourceWorkspace,
     openResourceInSession,
     openResourceFromRail,
     objectNav,

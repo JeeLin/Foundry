@@ -85,8 +85,10 @@ impl<'de> Deserialize<'de> for RegistryEntry {
 ///
 /// A plain string is kept as-is. The registry's object form becomes the kind
 /// and package it describes, preferring `binary`, then `npx`, then `uvx`:
-/// `binary`, `npx @scope/package`, `uvx package`. Nothing here installs or
-/// upgrades anything; the string is metadata for display and discovery.
+/// `binary`, `npx @scope/package`, `uvx package`. Launcher entries keep their
+/// registry-provided arguments in `fd_args` (`npx -y <package> <args...>` /
+/// `uvx <package> <args...>`). Nothing here installs or upgrades anything; the
+/// string is metadata for display, discovery and an explicit launch.
 pub fn project_distribution(
     value: &serde_json::Value,
 ) -> Result<(String, String, Vec<String>), String> {
@@ -104,7 +106,7 @@ pub fn project_distribution(
                     let (binary, args) = if kind == "binary" {
                         project_binary_launch(inner)
                     } else {
-                        (String::new(), Vec::new())
+                        (String::new(), project_launcher_args(inner))
                     };
                     return Ok((distribution, binary, args));
                 }
@@ -113,6 +115,23 @@ pub fn project_distribution(
         }
         _ => Err("distribution 必须是字符串或 binary / npx / uvx 对象".to_string()),
     }
+}
+
+/// Arguments a launcher distribution (`npx` / `uvx`) passes to the package.
+/// The package itself lives in the projected `distribution` string, so only
+/// the trailing arguments belong in `fd_args`.
+fn project_launcher_args(inner: &serde_json::Value) -> Vec<String> {
+    inner
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn project_binary_launch(inner: &serde_json::Value) -> (String, Vec<String>) {
@@ -393,8 +412,10 @@ mod tests {
         assert_eq!(entries[0].fd_args, vec!["acp"]);
         assert_eq!(entries[1].distribution, "npx @augmentcode/auggie@1.3.1");
         assert!(entries[1].fd_bin.is_empty());
+        assert_eq!(entries[1].fd_args, vec!["--acp"]);
         assert_eq!(entries[1].auth_methods, vec!["browser", "token"]);
         assert_eq!(entries[2].distribution, "uvx fast-agent-acp==0.10.66");
+        assert!(entries[2].fd_args.is_empty());
         assert!(entries[2].auth_methods.is_empty());
         let named = serde_json::json!({"id":"t","name":"T","distribution":"","authMethods":[{"name":"OAuth"}]});
         let entry: RegistryEntry = serde_json::from_value(named).unwrap();

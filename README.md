@@ -32,7 +32,7 @@ CI 推送多架构镜像到 GHCR：`ghcr.io/jeelin/fdhub:<tag>`（稳定版同�
 git tag v0.1.11 && git push origin v0.1.11
 ```
 
-门禁全部通过后，流水线产出 Linux musl 静态 `fdhub`（amd64 / arm64）、全平台 `fdnode`（Linux / macOS / Windows）、GHCR 多架构 Hub 镜像，以及 GitHub Release。Release 附件共 9 个：`fdhub-linux-amd64`、`fdhub-linux-arm64`、`fdnode-linux-amd64`、`fdnode-linux-arm64`、`fdnode-darwin-amd64`、`fdnode-darwin-arm64`、`fdnode-windows-amd64.exe`、`install.sh`、`SHA256SUMS`。
+门禁全部通过后，流水线产出 Linux musl 静态 `fdhub`（amd64 / arm64）、全平台 `fdnode`（Linux / macOS / Windows）、GHCR 多架构 Hub 镜像，以及 GitHub Release。Release 附件共 10 个：`fdhub-linux-amd64`、`fdhub-linux-arm64`、`fdnode-linux-amd64`、`fdnode-linux-arm64`、`fdnode-darwin-amd64`、`fdnode-darwin-arm64`、`fdnode-windows-amd64.exe`、`install.sh`、`install.ps1`、`SHA256SUMS`。
 
 安装节点（Linux / macOS amd64 / arm64）：从 Hub 下载与 Hub 同版本的 `fdnode`，校验 SHA256，并在传入 `FDJOIN_TOKEN` 时自动注册并启动用户级常驻服务（Linux systemd user / macOS LaunchAgent）：
 
@@ -40,9 +40,15 @@ git tag v0.1.11 && git push origin v0.1.11
 curl -fsSL http://<hub>:8080/install.sh | FDHUB_URL=http://<hub>:8080 FDJOIN_TOKEN=<令牌> FDNODE_NAME=<节点名> sh
 ```
 
-Windows（amd64）从 Hub 下载 `http://<hub>:8080/api/node-binary?platform=windows&arch=amd64`（或 Release 的 `fdnode-windows-amd64.exe`），保存为 `fdnode.exe` 后启动。
+Windows（amd64）在 PowerShell 中运行 Hub 提供的一键脚本，下载与 Hub 同版本的 `fdnode.exe`、校验 SHA256、安装到用户 PATH 并按需注册登录计划任务：
 
-安装脚本只负责首次下载、校验、安装与本地自动启动；节点启动后会在心跳中比对 Hub 版本，发现新版本时自行下载、校验、替换二进制并重启。可用环境变量：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`（未设置时默认 `${FDNODE_DATA_DIR}/work`）、`FDHUB_URL`、`FDJOIN_TOKEN`（仅首次接入需要，之后节点凭本地密钥签名重连）、`FOUNDRY_INSTALL_DIR`（root 默认 `/usr/local/bin`，普通用户默认 `~/.local/bin`，保证节点可自行替换二进制）；容器或自定义托管可设 `FDNODE_SERVICE=none` 跳过服务注册。Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` 提供安装脚本。
+```powershell
+$env:FDHUB_URL="http://<hub>:8080"; $env:FDJOIN_TOKEN="<令牌>"; $env:FDNODE_NAME="<节点名>"; iwr -useb http://<hub>:8080/install.ps1 | iex
+```
+
+也可手动下载 `http://<hub>:8080/api/node-binary?platform=windows&arch=amd64`（或 Release 的 `fdnode-windows-amd64.exe`），保存为 `fdnode.exe` 后启动。
+
+安装脚本只负责首次下载、校验、安装与本地自动启动；节点启动后会在心跳中比对 Hub 版本，发现新版本时自行下载、校验、替换二进制并重启。可用环境变量：`FDNODE_NAME`、`FDNODE_DATA_DIR`、`FDNODE_WORK_DIR`（未设置时默认 `${FDNODE_DATA_DIR}/work`）、`FDHUB_URL`、`FDJOIN_TOKEN`（仅首次接入需要，之后节点凭本地密钥签名重连）、`FOUNDRY_INSTALL_DIR`（root 默认 `/usr/local/bin`，普通用户默认 `~/.local/bin`，保证节点可自行替换二进制）；容器或自定义托管可设 `FDNODE_SERVICE=none` 跳过服务注册。Hub 通过 `GET /api/node-binary` 与 `GET /api/node-binary.sha256` 提供二进制与校验值，`GET /install.sh` / `GET /install.ps1` 提供 Linux / macOS 与 Windows 安装脚本。
 
 Git 平台支持跳转 GitHub / GitLab 官方 OAuth 授权并自动保存加密 Token。使用前在 Hub 环境变量中配置对应 OAuth App：
 

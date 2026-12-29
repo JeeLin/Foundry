@@ -24,6 +24,33 @@ import type {
   GitIssue,
 } from '../src/api'
 
+
+export class FakeWebSocket {
+  static OPEN = 1
+  static CLOSED = 3
+  static instances: FakeWebSocket[] = []
+  readyState = FakeWebSocket.OPEN
+  binaryType = 'blob'
+  onopen: ((event: Event) => void) | null = null
+  onmessage: ((event: MessageEvent) => void) | null = null
+  onclose: (() => void) | null = null
+  sent: Array<string | Uint8Array> = []
+  constructor(public url: string) {
+    FakeWebSocket.instances.push(this)
+    queueMicrotask(() => this.onopen?.({} as Event))
+  }
+  send(data: string | Uint8Array): void {
+    this.sent.push(data)
+  }
+  close(): void {
+    this.readyState = FakeWebSocket.CLOSED
+    this.onclose?.()
+  }
+  emit(data: unknown): void {
+    this.onmessage?.({ data } as MessageEvent)
+  }
+}
+
 export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 }
@@ -31,6 +58,7 @@ export function json(body: unknown, status = 200): Response {
 export type HubStore = {
   auth: { needs_setup: boolean; authenticated: boolean }
   environments: Environment[]
+  resources?: Environment['resources']
   nodes: RuntimeNode[]
   sessions: ChatSession[]
   importable: ImportableSession[]
@@ -89,16 +117,17 @@ export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSessio
 }
 
 export function resourceFixture(id: number, name: string, overrides: Partial<Environment['resources'][number]> = {}) {
-  return { id, name, address: '127.0.0.1:3306', mcp: true, mode: '只读', fd_sensitive: false, fd_session_grants: '', fd_kind: 'SQL', fd_username: '', fd_credential_hint: '', ...overrides }
+  return { id, environment: 'work', name, address: '127.0.0.1:3306', mcp: true, mode: '只读', fd_sensitive: false, fd_session_grants: '', fd_kind: 'SQL', fd_username: '', fd_credential_hint: '', fd_config: {}, fd_node: '', ...overrides }
 }
 
 export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
   return {
     auth: { needs_setup: false, authenticated: true },
     environments: [
-      { name: 'work', purpose: '日常环境', admission: '一次性令牌', resources: [resourceFixture(1, 'staging-mysql')], next_resource_id: 2, nodes: ['devbox'], agents: ['opencode'] },
-      { name: 'lab', purpose: '实验环境', admission: '一次性令牌', resources: [], next_resource_id: 1, nodes: [], agents: [] },
+      { name: 'work', purpose: '日常环境', admission: '一次性令牌', resources: [resourceFixture(1, 'staging-mysql')], available_resources: [{ resource: resourceFixture(1, 'staging-mysql'), enabled: true }], next_resource_id: 2, nodes: ['devbox'], agents: ['opencode'] },
+      { name: 'lab', purpose: '实验环境', admission: '一次性令牌', resources: [], available_resources: [], next_resource_id: 1, nodes: [], agents: [] },
     ],
+    resources: [resourceFixture(1, 'staging-mysql')],
     nodes: [
       { name: 'devbox', fingerprint: 'fp-devbox', environment: 'work', status: '在线', last_seen: 1_700_000_000, agents: [{ id: 'opencode', name: 'opencode', status: '能用' }, { id: 'missing-agent', name: 'missing-agent', status: '没找到' }], tags: ['linux'], current: '' },
       { name: 'mac-mini', fingerprint: 'fp-mac', environment: 'lab', status: '离线', last_seen: 1_699_000_000, agents: [{ id: 'goose', name: 'goose', status: '起不来' }], tags: ['gpu'], current: '任务 #1' },
@@ -139,6 +168,8 @@ function pathOf(url: URL): string {
 }
 
 export function installHub(options: MockOptions = {}): { store: HubStore; calls: CallRecord[] } {
+  FakeWebSocket.instances = []
+  vi.stubGlobal('WebSocket', FakeWebSocket)
   const store = options.store ?? makeStore()
   const calls: CallRecord[] = []
   let nextToken = 10
@@ -347,7 +378,7 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
 
     if (path === '/api/environments' && method === 'GET') return json(store.environments)
     if (path === '/api/environments' && method === 'POST') {
-      const env: Environment = { name: String(body.name), purpose: String(body.purpose ?? ''), admission: String(body.admission ?? '一次性令牌'), resources: [], next_resource_id: 1, nodes: [], agents: [] }
+      const env: Environment = { name: String(body.name), purpose: String(body.purpose ?? ''), admission: String(body.admission ?? '一次性令牌'), resources: [], available_resources: [], next_resource_id: 1, nodes: [], agents: [] }
       store.environments = [...store.environments, env]
       return json(env)
     }
@@ -355,21 +386,63 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       store.environments = store.environments.filter((env) => env.name !== parts[2])
       return json({ ok: true })
     }
-    if (parts[1] === 'environments' && parts[3] === 'resources' && parts.length === 4 && method === 'POST') {
+    if (parts[1] === 'environments' && parts[3] === 'available-resources' && parts.length === 4 && method === 'PUT') {
       const env = store.environments.find((e) => e.name === parts[2])
+      if (!env) return json({ error: 'environment not found' }, 400)
+      const ids = new Set(Array.isArray(body.resource_ids) ? body.resource_ids.map(Number) : [])
+      env.available_resources = env.available_resources.map((item) => ({ ...item, enabled: ids.has(item.resource.id) }))
+      env.resources = env.available_resources.filter((item) => item.enabled).map((item) => item.resource)
+      return json(env.available_resources)
+    }
+    if (parts[1] === 'environments' && parts[3] === 'available-resources' && parts.length === 4 && method === 'GET') {
+      const env = store.environments.find((e) => e.name === parts[2])
+      return env ? json(env.available_resources) : json({ error: 'environment not found' }, 400)
+    }
+    if (path === '/api/resources' && method === 'GET') {
+      const byId = new Map<number, Environment['resources'][number]>()
+      for (const env of store.environments) {
+        for (const resource of env.resources) byId.set(resource.id, { ...resource, environment: resource.environment || env.name })
+      }
+      for (const resource of store.resources ?? []) byId.set(resource.id, resource)
+      return json([...byId.values()])
+    }
+    if (path === '/api/resources' && method === 'POST') {
       const input = body as Record<string, unknown>
       const secret = typeof input.fd_credential_ref === 'string' ? input.fd_credential_ref.trim() : ''
       delete input.fd_credential_ref
+      const environment = typeof input.environment === 'string' ? input.environment : ''
+      const knownIds = [
+        ...(store.resources ?? []).map((item) => item.id),
+        ...store.environments.flatMap((item) => item.resources.map((resource) => resource.id)),
+      ]
       const resource = {
-        ...resourceFixture(env ? env.next_resource_id : 1, String(body.name)),
+        ...resourceFixture(Math.max(0, ...knownIds) + 1, String(body.name)),
         ...input,
+        environment,
         fd_credential_hint: secret ? `${secret.slice(0, 3)}… 已保存` : '',
       } as Environment['resources'][number]
-      if (env) {
+      store.resources = [...(store.resources ?? []), resource]
+      const env = store.environments.find((e) => e.name === environment)
+      if (!environment) {
+        for (const item of store.environments) {
+          if (!item.available_resources.some((entry) => entry.resource.id === resource.id)) item.available_resources = [...item.available_resources, { resource, enabled: true }]
+          if (!item.resources.some((entry) => entry.id === resource.id)) item.resources = [...item.resources, resource]
+        }
+      } else if (env) {
+        env.available_resources = [...env.available_resources, { resource, enabled: true }]
         env.resources = [...env.resources, resource]
         env.next_resource_id += 1
       }
       return json(resource)
+    }
+    if (parts[0] === 'api' && parts[1] === 'resources' && parts.length === 3 && method === 'DELETE') {
+      const id = Number(parts[2])
+      store.resources = (store.resources ?? []).filter((resource) => resource.id !== id)
+      for (const env of store.environments) {
+        env.resources = env.resources.filter((resource) => resource.id !== id)
+        env.available_resources = env.available_resources.filter((item) => item.resource.id !== id)
+      }
+      return json({ ok: true })
     }
     if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'resources' && parts[5] === 'grant' && method === 'POST') {
       const session = store.sessions.find((row) => row.id === parts[2])
@@ -382,11 +455,6 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       env!.resources = env!.resources.map((item) => (item.id === updated.id ? updated : item))
       return json(updated)
     }
-    if (parts[1] === 'environments' && parts[3] === 'resources' && parts.length === 5 && method === 'DELETE') {
-      const env = store.environments.find((e) => e.name === parts[2])
-      if (env) env.resources = env.resources.filter((r) => r.id !== Number(parts[4]))
-      return json({ ok: true })
-    }
     if (parts[1] === 'environments' && parts[3] === 'resources' && parts[5] === 'workbench' && method === 'GET') {
       const env = store.environments.find((e) => e.name === parts[2])
       const found = env?.resources.find((r) => r.id === Number(parts[4]))
@@ -395,8 +463,35 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         fd_username: found.fd_username,
         fd_credential_hint: found.fd_credential_hint,
         fd_credential_ready: Boolean(found.fd_credential_hint),
+        fd_kind: found.fd_kind,
+        fd_config: found.fd_config,
+        fd_node: found.fd_node,
+        fd_node_online: true,
       })
     }
+    if (path === '/api/workbench/open' && method === 'POST') {
+      const env = store.environments.find((e) => e.name === body.environment)
+      const found = env?.resources.find((r) => r.id === Number(body.resource_id))
+      if (!found) return json({ error: 'resource not found' }, 400)
+      return json({ channel_id: `ch-${found.id}`, kind: found.fd_kind, node: String(body.node || store.nodes.find((n) => n.environment === env?.name)?.name || 'devbox') })
+    }
+    if (path === '/api/workbench/close' && method === 'POST') return json({ ok: true })
+    if (path === '/api/workbench/sql/query' && method === 'POST') {
+      return json({ columns: ['id', 'name'], rows: [[1, 'alpha'], [2, null]], affected_rows: 0, truncated: false })
+    }
+    if (path === '/api/workbench/s3/objects' && method === 'GET') {
+      return json({ objects: [{ key: `${url.searchParams.get('prefix') ?? ''}notes.md`, size: 2048, modified_at: '2026-12-24', is_dir: false }], truncated: false })
+    }
+    if (path === '/api/workbench/s3/download' && method === 'GET') {
+      return new Response(new Blob(['file-bytes']), { status: 200 })
+    }
+    if (path === '/api/workbench/sftp/list' && method === 'POST') {
+      return json({ objects: [{ key: '/etc/hosts', name: 'hosts', size: 1024, modified_at: 1_700_000_000, is_dir: false }, { key: '/etc/ssh', name: 'ssh', size: 0, modified_at: null, is_dir: true }] })
+    }
+    if (path === '/api/workbench/sftp/download' && method === 'POST') return json({ data: btoa('hello') })
+    if (path === '/api/workbench/sftp/upload' && method === 'POST') return json({ ok: true })
+    if (path === '/api/workbench/redis/keys' && method === 'POST') return json({ keys: ['user:1', 'session:2'], truncated: false })
+    if (path === '/api/workbench/redis/get' && method === 'POST') return json({ key: String(body.key), kind: 'string', value: 'value' })
 
     if (path === '/api/projects' && method === 'GET') return json(store.projects)
     if (path === '/api/projects' && method === 'POST') {

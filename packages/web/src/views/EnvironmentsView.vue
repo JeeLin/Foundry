@@ -4,7 +4,7 @@ import { injectApp } from '../app-context'
 import AppDialog from '../components/AppDialog.vue'
 import { PROBE_READY } from '../model'
 
-const { environments, environmentTab, selectEnvironmentTab, runtimeNodes, approvalRules, tokens, settings, createEnvAction, deleteEnvAction, issueToken, revokeTokenAction, copyAdmission, admissionPrompt, copyAdmissionPrompt } = injectApp()
+const { environments, environmentTab, selectEnvironmentTab, runtimeNodes, approvalRules, tokens, settings, createEnvAction, deleteEnvAction, issueToken, revokeTokenAction, copyAdmission, admissionPrompt, copyAdmissionPrompt, setAvailableResourcesAction } = injectApp()
 const probeReady = PROBE_READY
 const name = ref('')
 const purpose = ref('')
@@ -30,6 +30,15 @@ function activeToken(env: string) {
 function envRules(env: string) {
   return approvalRules.value.filter((rule) => rule.environment === env)
 }
+
+async function toggleAvailable(envName: string, resourceId: number, enabled: boolean) {
+  const env = environments.value.find((item) => item.name === envName)
+  if (!env) return
+  const ids = env.available_resources
+    .filter((item) => (item.resource.id === resourceId ? enabled : item.enabled))
+    .map((item) => item.resource.id)
+  await setAvailableResourcesAction(envName, ids)
+}
 </script>
 
 <template>
@@ -49,11 +58,11 @@ function envRules(env: string) {
           </tbody>
         </table>
         <div style="margin-top:10px">
-          <b style="font-size:12px">资源 / MCP</b>
+          <b style="font-size:12px">可用资源</b>
           <table class="tbl">
-            <thead><tr><th>资源</th><th>类型</th><th>作为 MCP</th><th>模式</th></tr></thead><tbody>
-              <tr v-for="r in env.resources" :key="r.id" data-test="env-resource-row"><td>{{ r.name }}</td><td>{{ r.fd_kind }}</td><td>{{ r.mcp ? '是' : '否' }}</td><td>{{ r.mode }}</td></tr>
-              <tr v-if="!env.resources.length"><td colspan="4">暂无资源</td></tr>
+            <thead><tr><th>启用</th><th>资源</th><th>来源</th><th>类型</th><th>作为 MCP</th></tr></thead><tbody>
+              <tr v-for="item in env.available_resources" :key="item.resource.id" data-test="env-resource-row"><td><input type="checkbox" :checked="item.enabled" :data-test="`env-resource-toggle-${item.resource.id}`" @change="toggleAvailable(env.name, item.resource.id, ($event.target as HTMLInputElement).checked)" /></td><td>{{ item.resource.name }}</td><td>{{ item.resource.environment ? '本环境' : '全局' }}</td><td>{{ item.resource.fd_kind }}</td><td>{{ item.resource.mcp ? '是' : '否' }}</td></tr>
+              <tr v-if="!env.available_resources.length"><td colspan="5">暂无资源</td></tr>
             </tbody>
           </table>
         </div>

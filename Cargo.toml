@@ -3,29 +3,41 @@ members = ["apps/hub", "apps/node", "crates/acp", "crates/identity", "crates/log
 resolver = "2"
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.100"
 
 [workspace.dependencies]
-axum = "0.7"
+async-trait = "0.1"
+axum = { version = "0.7", features = ["ws"] }
+base64 = "0.22"
+chrono = "0.4"
 ed25519-dalek = "2"
+futures-util = "0.3"
+hmac = "0.12"
 hex = "0.4"
 include_dir = "0.7"
 libc = "0.2"
 pbkdf2 = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rand = "0.8"
+quick-xml = "0.42"
+russh = "0.62"
+russh-sftp = "2.3"
 ring = "0.17"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "mysql", "postgres", "tls-rustls-ring", "migrate", "macros", "chrono", "json", "uuid"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tiberius = { version = "0.12", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
+url = "2"
 tower = { version = "0.4", features = ["util"] }
 acp = { package = "fd-acp", path = "crates/acp" }
 identity = { package = "fd-identity", path = "crates/identity" }

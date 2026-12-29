@@ -28,6 +28,7 @@ describe('conversation detail', () => {
           purpose: '日常环境',
           admission: '一次性令牌',
           resources: [resourceFixture(1, 'staging-mysql', { fd_sensitive: true, fd_session_grants: '' })],
+          available_resources: [{ resource: resourceFixture(1, 'staging-mysql', { fd_sensitive: true, fd_session_grants: '' }), enabled: true }],
           next_resource_id: 2,
           nodes: ['devbox'],
           agents: ['opencode'],
@@ -152,7 +153,7 @@ describe('conversation detail', () => {
     await clickTest(wrapper, '[data-test="dock-tab-term"]')
     expect(wrapper.get('.term').text()).toContain('devbox')
     await clickTest(wrapper, '[data-test="dock-tab-sql"]')
-    expect(wrapper.get('.sql-editor').text()).toContain('SELECT id, user_id, created_at FROM orders')
+    expect(wrapper.get('[data-test="sql-input"]').text()).toContain('SELECT')
     expect(wrapper.get('[data-test="dock-tab-sql"]').text()).toContain('staging-mysql')
     expect(wrapper.get('[data-test="dock-grant-chip"]').text()).toContain('未授权')
     await clickTest(wrapper, '[data-test="dock-grant"]')
@@ -425,7 +426,7 @@ describe('multi-pane workspace', () => {
     await clickTest(wrapper, '[data-test="dock-tab-term"]')
     expect(wrapper.get('.term').text()).toContain('devbox')
     await clickTest(wrapper, '[data-test="dock-tab-sql"]')
-    expect(wrapper.get('.sql-editor').text()).toContain('SELECT id')
+    expect(wrapper.get('[data-test="sql-input"]').text()).toContain('SELECT')
 
     // close the resource tab, session tab stays
     await clickTest(wrapper, '[data-test="pane-tab-close"]')
@@ -892,4 +893,63 @@ describe('session model and agent switching', () => {
     expect(wrapper.find('[data-test="conv-switch-chip"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('lists user inputs in the outline and scrolls to the selected event', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture({ status: '在跑' })],
+      events: {
+        s1: [
+          ev(1, 'user', '查一下慢查询'),
+          ev(2, 'tool', 'SELECT 1', { tool_name: 'sql.query', tool_detail: 'completed' }),
+          ev(3, 'agent', '写好迁移脚本'),
+          ev(4, 'user', '再看下索引'),
+        ],
+      },
+    })
+    installHub({ store })
+    const scrollIntoView = vi.fn()
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      const wrapper = await mountApp()
+      await clickTest(wrapper, '[data-test="rail-session-s1"]')
+      const items = wrapper.findAll('[data-test="conv-outline-item"]')
+      expect(items.map((item) => item.text())).toEqual(['查一下慢查询', '再看下索引'])
+      await items[1].trigger('click')
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+      const target = scrollIntoView.mock.instances[0] as HTMLElement
+      expect(target.dataset.eventId).toBe('4')
+      wrapper.unmount()
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+    }
+  })
+
+  it('shows an empty outline hint when the conversation has no user input yet', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture({ status: '在跑' })],
+      events: { s1: [ev(1, 'agent', '正在准备')] },
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.findAll('[data-test="conv-outline-item"]')).toHaveLength(0)
+    expect(wrapper.get('[data-test="conv-outline-empty"]').text()).toContain('还没有已输入内容')
+    wrapper.unmount()
+  })
+
+  it('hides the outline when the workspace is split into multiple panes', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture({ status: '在跑' })],
+      events: { s1: [ev(1, 'user', '查一下慢查询')] },
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.find('[data-test="conv-outline"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="new-pane"]')
+    expect(wrapper.find('[data-test="conv-outline"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
 })

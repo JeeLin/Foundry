@@ -20,7 +20,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 use std::time::Duration;
 
-const OFFLINE_AFTER: Duration = Duration::from_secs(30);
+pub(crate) const OFFLINE_AFTER: Duration = Duration::from_secs(30);
 /// How many pending commands one heartbeat delivers. The same bound marks
 /// them delivered, so it must be one named value rather than a literal.
 const COMMAND_BATCH: i64 = 20;
@@ -330,11 +330,24 @@ pub struct RuntimeState {
     pub(super) cipher: Option<CredentialCipher>,
     pub(super) registry_client: reqwest::Client,
     pub(super) registry_url: String,
+    pub(super) tunnels: crate::workbench::TunnelHub,
 }
 
 impl RuntimeState {
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub fn tunnels(&self) -> &crate::workbench::TunnelHub {
+        &self.tunnels
+    }
+
+    pub async fn node_name_for_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<String>, AppError> {
+        let mut connection = self.pool.acquire().await?;
+        node_name_for(&mut connection, fingerprint).await
     }
 
     pub fn from_pool(pool: SqlitePool) -> Self {
@@ -343,6 +356,7 @@ impl RuntimeState {
             cipher: None,
             registry_client: reqwest::Client::new(),
             registry_url: crate::registry::REGISTRY_URL.to_string(),
+            tunnels: crate::workbench::TunnelHub::default(),
         }
     }
 
@@ -1212,7 +1226,7 @@ impl RuntimeState {
     }
 }
 
-pub(super) fn online(last_seen: u64, now: u64) -> bool {
+pub(crate) fn online(last_seen: u64, now: u64) -> bool {
     // Saturating subtraction keeps a future timestamp (clock skew) online.
     now.saturating_sub(last_seen) < OFFLINE_AFTER.as_secs()
 }

@@ -16,12 +16,13 @@ mod projects;
 mod registry;
 mod runtime;
 mod status;
+mod workbench;
 
 use api::{AppError, OkResponse};
 use auth::{AppState, PasswordRequest};
 #[cfg(feature = "embed-web")]
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
@@ -32,7 +33,7 @@ use include_dir::{include_dir, Dir};
 use protocol::{
     NODE_AGENTS_PATH, NODE_COMMANDS_PATH, NODE_EVENTS_PATH, NODE_HEARTBEAT_PATH, NODE_JOIN_PATH,
     NODE_PERMISSION_PATH, NODE_PLAN_PATH, NODE_REGISTRY_BINS_PATH, NODE_REGISTRY_PATH,
-    NODE_SESSIONS_PATH,
+    NODE_SESSIONS_PATH, NODE_TUNNEL_PATH,
 };
 use runtime::RuntimeState;
 use std::net::SocketAddr;
@@ -172,6 +173,7 @@ fn build_app(
         .route(NODE_EVENTS_PATH, post(runtime::report_events))
         .route(NODE_PLAN_PATH, post(runtime::report_plan))
         .route(NODE_PERMISSION_PATH, post(runtime::report_permission))
+        .route(NODE_TUNNEL_PATH, get(runtime::tunnel))
         .route(NODE_REGISTRY_PATH, get(runtime::node_registry))
         .route(NODE_REGISTRY_BINS_PATH, get(runtime::node_manual_bins))
         .with_state(runtime.clone());
@@ -321,6 +323,26 @@ fn build_app(
             get(objects::get_settings).put(objects::update_settings),
         )
         .with_state(objects);
+    let workbench_state = workbench::WorkbenchState::new(runtime.clone(), environments.clone());
+    let workbench_router = Router::new()
+        .route("/api/workbench/open", post(workbench::open))
+        .route("/api/workbench/sql/query", post(workbench::sql_query))
+        .route("/api/workbench/s3/objects", get(workbench::s3_objects))
+        .route("/api/workbench/s3/download", get(workbench::s3_download))
+        .route("/api/workbench/sftp/list", post(workbench::sftp_list))
+        .route(
+            "/api/workbench/sftp/download",
+            post(workbench::sftp_download),
+        )
+        .route(
+            "/api/workbench/sftp/upload",
+            post(workbench::sftp_upload).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/api/workbench/redis/keys", post(workbench::redis_keys))
+        .route("/api/workbench/redis/get", post(workbench::redis_get))
+        .route("/api/workbench/ssh/ws", get(workbench::ssh_ws))
+        .route("/api/workbench/close", post(workbench::close))
+        .with_state(workbench_state);
     let environment_router = Router::new()
         .route(
             "/api/environments",
@@ -331,14 +353,17 @@ fn build_app(
             axum::routing::put(environments::rename).delete(environments::delete),
         )
         .route(
-            "/api/environments/:name/resources",
-            post(environments::add_resource),
+            "/api/environments/:name/available-resources",
+            get(environments::available_resources).put(environments::set_available_resources),
         )
         .route(
-            "/api/environments/:name/resources/:id",
+            "/api/resources",
+            get(environments::list_resources).post(environments::add_resource),
+        )
+        .route(
+            "/api/resources/:id",
             axum::routing::put(environments::update_resource).delete(environments::remove_resource),
         )
-        .route("/api/resources", get(environments::list_resources))
         .route(
             "/api/environments/:name/resources/:id/access",
             get(environments::resource_access),
@@ -355,6 +380,7 @@ fn build_app(
         .merge(project_router)
         .merge(object_router)
         .merge(environment_router)
+        .merge(workbench_router)
         .layer(from_fn_with_state(state.clone(), AppState::require_login));
     Router::new()
         .merge(auth_router)
@@ -362,6 +388,7 @@ fn build_app(
         .merge(git_oauth_callback_router)
         .merge(web_router)
         .route("/install.sh", get(node_install::install_script))
+        .route("/install.ps1", get(node_install::install_ps1))
         .merge(node_install::node_install_router(
             node_install::NodeInstallState::from_env(),
         ))
@@ -484,17 +511,14 @@ mod tests {
     #[tokio::test]
     async fn node_install_routes_are_public() {
         let app = test_app().await;
-        let script = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/install.sh")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(script.status(), 200);
+        for path in ["/install.sh", "/install.ps1"] {
+            let script = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(script.status(), 200, "{path}");
+        }
         for path in ["/api/node-binary", "/api/node-binary.sha256"] {
             let response = app
                 .clone()
@@ -1124,9 +1148,53 @@ mod tests {
             send(
                 &app,
                 "POST",
-                "/api/environments/renamed/resources",
+                "/api/resources",
                 &cookie,
-                Some(r#"{"name":"db","address":"mysql://db","fd_username":"reader","fd_credential_ref":"secret-pass"}"#)
+                Some(r#"{"environment":"renamed","name":"db","address":"mysql://db","fd_username":"reader","fd_credential_ref":"secret-pass"}"#)
+            )
+            .await,
+            200
+        );
+        let (status, available): (u16, serde_json::Value) = send_json(
+            &app,
+            "GET",
+            "/api/environments/renamed/available-resources",
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(available.as_array().map(Vec::len), Some(1));
+        assert_eq!(available[0]["enabled"], true);
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                "/api/environments/renamed/available-resources",
+                &cookie,
+                Some(r#"{"resource_ids":[]}"#)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send(
+                &app,
+                "GET",
+                "/api/environments/renamed/resources/1/workbench",
+                &cookie,
+                None
+            )
+            .await,
+            400
+        );
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                "/api/environments/renamed/available-resources",
+                &cookie,
+                Some(r#"{"resource_ids":[1]}"#)
             )
             .await,
             200
@@ -1159,9 +1227,9 @@ mod tests {
             send(
                 &app,
                 "PUT",
-                "/api/environments/renamed/resources/1",
+                "/api/resources/1",
                 &cookie,
-                Some(r#"{"name":"db2","address":"mysql://db2","fd_sensitive":true}"#)
+                Some(r#"{"environment":"renamed","name":"db2","address":"mysql://db2","fd_sensitive":true}"#)
             )
             .await,
             200
@@ -1180,9 +1248,9 @@ mod tests {
             send(
                 &app,
                 "PUT",
-                "/api/environments/renamed/resources/1",
+                "/api/resources/1",
                 &cookie,
-                Some(r#"{"name":"db2","address":"mysql://db2","fd_sensitive":true,"fd_session_grants":"s1"}"#)
+                Some(r#"{"environment":"renamed","name":"db2","address":"mysql://db2","fd_sensitive":true,"fd_session_grants":"s1"}"#)
             )
             .await,
             200
@@ -1207,36 +1275,15 @@ mod tests {
         .await;
         assert_eq!(denied["allowed"], false);
         assert_eq!(
-            send(
-                &app,
-                "DELETE",
-                "/api/environments/renamed/resources/1",
-                &cookie,
-                None
-            )
-            .await,
+            send(&app, "DELETE", "/api/resources/1", &cookie, None).await,
             200
         );
         assert_eq!(
-            send(
-                &app,
-                "DELETE",
-                "/api/environments/renamed/resources/1",
-                &cookie,
-                None
-            )
-            .await,
+            send(&app, "DELETE", "/api/resources/1", &cookie, None).await,
             400
         );
         assert_eq!(
-            send(
-                &app,
-                "DELETE",
-                "/api/environments/missing/resources/1",
-                &cookie,
-                None
-            )
-            .await,
+            send(&app, "DELETE", "/api/resources/999", &cookie, None).await,
             400
         );
         assert_eq!(
@@ -1281,9 +1328,9 @@ mod tests {
             send(
                 &app,
                 "POST",
-                "/api/environments/主环境/resources",
+                "/api/resources",
                 &cookie,
-                Some(r#"{"name":"db","address":"mysql://db","fd_sensitive":true}"#)
+                Some(r#"{"environment":"主环境","name":"db","address":"mysql://db","fd_sensitive":true}"#)
             )
             .await,
             200
@@ -1292,9 +1339,9 @@ mod tests {
             send(
                 &app,
                 "POST",
-                "/api/environments/other/resources",
+                "/api/resources",
                 &cookie,
-                Some(r#"{"name":"far","address":"mysql://far","fd_sensitive":true}"#)
+                Some(r#"{"environment":"other","name":"far","address":"mysql://far","fd_sensitive":true}"#)
             )
             .await,
             200
@@ -1488,6 +1535,27 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn workbench_sftp_upload_accepts_bodies_larger_than_axum_default() {
+        let (app, cookie) = authenticated_app().await;
+        let data = "A".repeat(3 * 1024 * 1024 * 4 / 3);
+        let body = serde_json::json!({
+            "channel_id": "missing",
+            "path": "/big.bin",
+            "data": data
+        })
+        .to_string();
+        let status = send(
+            &app,
+            "POST",
+            "/api/workbench/sftp/upload",
+            &cookie,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, 400);
     }
 }
 

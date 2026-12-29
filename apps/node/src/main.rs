@@ -1,6 +1,7 @@
 mod acp_client;
 mod session;
 mod upgrade;
+mod workbench;
 mod workspace;
 
 #[cfg(test)]
@@ -232,6 +233,28 @@ pub async fn post_signed_json<T: serde::Serialize, R: serde::de::DeserializeOwne
     )?)
 }
 
+/// Formats an error together with its source chain. `reqwest`'s display text
+/// omits the connect/timeout/DNS cause, which is exactly what a node operator
+/// needs when a Hub endpoint stops answering.
+pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        text.push_str(": ");
+        text.push_str(&source.to_string());
+        current = source.source();
+    }
+    text
+}
+
+/// Adds up to ±20% jitter so nodes that lost the same Hub do not reconnect in
+/// lockstep. The returned duration is always positive.
+pub fn jittered_backoff(base: Duration) -> Duration {
+    let millis = base.as_millis() as f64;
+    let factor = 0.8 + rand::random::<f64>() * 0.4;
+    Duration::from_millis((millis * factor).max(1.0) as u64)
+}
+
 pub fn parse_hub_url(hub: &str) -> String {
     hub.trim_end_matches('/').to_string()
 }
@@ -326,28 +349,187 @@ impl Registry {
     }
 }
 
-pub fn bin_for_entry(entry: &RegistryEntry, manual_bins: &[String]) -> Option<PathBuf> {
-    if Path::new(&entry.distribution).is_file() {
-        return Some(PathBuf::from(&entry.distribution));
+/// How one registry entry is launched on this node: the executable to spawn,
+/// the arguments that follow it, and a dedupe key that keeps distinct launcher
+/// packages (for example two different `npx` agents) from collapsing into one
+/// entry just because they share the `npx` binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentLaunch {
+    pub bin: PathBuf,
+    pub args: Vec<String>,
+    pub key: String,
+}
+
+fn launcher_for(distribution: &str) -> Option<(&'static str, &str)> {
+    let trimmed = distribution.trim();
+    let (kind, package) = trimmed.split_once(' ')?;
+    let package = package.trim();
+    match kind {
+        "npx" => Some(("npx", package)),
+        "uvx" => Some(("uvx", package)),
+        _ => None,
     }
-    let manual = manual_bins.iter().find(|bin| {
-        let name = Path::new(bin).file_name().and_then(|name| name.to_str());
-        name == Some(entry.id.as_str())
-            || (!entry.fd_bin.is_empty() && name == Some(entry.fd_bin.as_str()))
-    });
-    if let Some(bin) = manual {
-        return Some(PathBuf::from(bin));
+}
+
+/// Resolves the command for a registry entry. A binary entry runs the file
+/// directly; an `npx <package>` / `uvx <package>` entry runs the launcher that
+/// is actually installed on this node (`npx -y <package> <fd_args...>` or
+/// `uvx <package> <fd_args...>`). Discovery never runs the launcher, so no
+/// package is installed or upgraded just by scanning.
+pub fn launch_for_entry(entry: &RegistryEntry, manual_bins: &[String]) -> Option<AgentLaunch> {
+    launch_for_entry_in(entry, manual_bins, &search_dirs())
+}
+
+fn launch_for_entry_in(
+    entry: &RegistryEntry,
+    manual_bins: &[String],
+    dirs: &[PathBuf],
+) -> Option<AgentLaunch> {
+    if Path::new(&entry.distribution).is_file() {
+        return Some(AgentLaunch {
+            bin: PathBuf::from(&entry.distribution),
+            args: entry.fd_args.clone(),
+            key: entry.distribution.clone(),
+        });
+    }
+    if let Some(bin) = manual_bin_for_entry(entry, manual_bins) {
+        let key = format!("manual:{}", bin.display());
+        return Some(AgentLaunch {
+            bin,
+            args: entry.fd_args.clone(),
+            key,
+        });
     }
     if !entry.fd_bin.is_empty() {
-        return find_in_path(&entry.fd_bin);
+        let bin = find_in_scan_dirs(&entry.fd_bin, dirs)?;
+        return Some(AgentLaunch {
+            key: bin.display().to_string(),
+            bin,
+            args: entry.fd_args.clone(),
+        });
     }
-    if entry.distribution.is_empty() || entry.distribution == "binary" {
-        return find_in_path(&entry.id);
+    if let Some((launcher, package)) = launcher_for(&entry.distribution) {
+        return launcher_launch(launcher, package, &entry.fd_args, dirs);
     }
-    if !entry.distribution.contains('/') && !entry.distribution.contains('\\') {
-        return find_in_path(&entry.distribution);
+    let fallback = if entry.distribution.is_empty() || entry.distribution == "binary" {
+        entry.id.as_str()
+    } else if !entry.distribution.contains('/')
+        && !entry.distribution.contains('\\')
+        && !is_bare_launcher(&entry.distribution)
+    {
+        entry.distribution.as_str()
+    } else {
+        return None;
+    };
+    let bin = find_in_scan_dirs(fallback, dirs)?;
+    Some(AgentLaunch {
+        key: bin.display().to_string(),
+        bin,
+        args: entry.fd_args.clone(),
+    })
+}
+
+/// `npx` / `uvx` without a package name is malformed registry metadata, not a
+/// command to run: spawning bare `npx` would both fail and touch the network.
+fn is_bare_launcher(distribution: &str) -> bool {
+    matches!(distribution.trim(), "npx" | "uvx")
+}
+
+/// A manual bin configured by the user for this entry. It wins over the
+/// registry distribution, so a user who already installed the agent locally
+/// never goes through `npx` / `uvx`.
+fn manual_bin_for_entry(entry: &RegistryEntry, manual_bins: &[String]) -> Option<PathBuf> {
+    manual_bins
+        .iter()
+        .find(|bin| {
+            let name = Path::new(bin).file_name().and_then(|name| name.to_str());
+            name == Some(entry.id.as_str())
+                || (!entry.fd_bin.is_empty() && name == Some(entry.fd_bin.as_str()))
+        })
+        .map(PathBuf::from)
+}
+
+/// The launcher distribution of an entry that has no local override. Such an
+/// entry must not be spawned during discovery: `npx` / `uvx` would fetch the
+/// package from the network, which Stage 0 decision 5 forbids for scans.
+fn unprobed_launcher(entry: &RegistryEntry, manual_bins: &[String]) -> Option<&'static str> {
+    if Path::new(&entry.distribution).is_file()
+        || !entry.fd_bin.is_empty()
+        || manual_bin_for_entry(entry, manual_bins).is_some()
+    {
+        return None;
     }
-    None
+    launcher_for(&entry.distribution).map(|(launcher, _package)| launcher)
+}
+
+/// The probe verdict for a launcher distribution, or `None` when the entry is
+/// launched as a normal binary and must go through the real ACP handshake.
+/// A launcher entry is never spawned here, so discovery cannot trigger a
+/// network install.
+fn scan_launcher_probe(
+    entry: &RegistryEntry,
+    manual_bins: &[String],
+    node: &str,
+    dirs: &[PathBuf],
+) -> Option<AgentProbe> {
+    let launcher = unprobed_launcher(entry, manual_bins)?;
+    Some(launcher_probe_in(entry, launcher, node, dirs))
+}
+
+fn search_dirs() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH");
+    let home = user_home();
+    scan_dirs(path.as_deref(), home.as_deref())
+}
+
+/// Resolves a launcher distribution to the exact command that will be spawned:
+/// `npx -y <package> <args...>` or `uvx <package> <args...>`. The launcher must
+/// already be installed; nothing here downloads it.
+fn launcher_launch(
+    launcher: &str,
+    package: &str,
+    fd_args: &[String],
+    dirs: &[PathBuf],
+) -> Option<AgentLaunch> {
+    let bin = find_in_scan_dirs(launcher, dirs)?;
+    let mut args = Vec::new();
+    if launcher == "npx" {
+        args.push("-y".to_string());
+    }
+    args.push(package.to_string());
+    args.extend(fd_args.iter().cloned());
+    Some(AgentLaunch {
+        key: format!("{launcher} {package}"),
+        bin,
+        args,
+    })
+}
+
+fn launcher_probe_in(
+    entry: &RegistryEntry,
+    launcher: &str,
+    node: &str,
+    dirs: &[PathBuf],
+) -> AgentProbe {
+    if find_in_scan_dirs(launcher, dirs).is_some() {
+        AgentProbe {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            status: protocol::PROBE_READY.to_string(),
+            fd_node: node.to_string(),
+            fd_reason: None,
+        }
+    } else {
+        AgentProbe {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            status: protocol::PROBE_NOT_FOUND.to_string(),
+            fd_node: node.to_string(),
+            fd_reason: Some(format!(
+                "节点未找到 {launcher}（npx / uvx 分发的 agent 需要装有 {launcher}）"
+            )),
+        }
+    }
 }
 
 /// Registry entries can share one real binary (for example an old `-v2` id and
@@ -360,26 +542,132 @@ pub fn dedupe_entries_by_bin(
     let mut seen = Vec::new();
     let mut unique = Vec::new();
     for entry in entries {
-        if let Some(bin) = bin_for_entry(&entry, manual_bins) {
-            if seen.contains(&bin) {
+        if let Some(launch) = launch_for_entry(&entry, manual_bins) {
+            if seen.contains(&launch.key) {
                 continue;
             }
-            seen.push(bin);
+            seen.push(launch.key);
         }
         unique.push(entry);
     }
     unique
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    find_in_path_var(name, &path)
+/// Executable suffixes probed when a name has no extension. Windows agents are
+/// installed as `.cmd` / `.bat` shims or `.exe` files, while Unix commands have
+/// no suffix. Keeping this as data lets Linux tests exercise the Windows search
+/// without compiling a platform-only branch.
+#[cfg(windows)]
+fn executable_extensions() -> &'static [&'static str] {
+    &[".exe", ".cmd", ".bat", ".com", ""]
 }
 
+#[cfg(not(windows))]
+fn executable_extensions() -> &'static [&'static str] {
+    &[""]
+}
+
+#[cfg(test)]
 fn find_in_path_var(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file())
+    find_in_scan_dirs(name, &std::env::split_paths(path).collect::<Vec<_>>())
+}
+
+fn find_in_scan_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    find_in_scan_dirs_with_extensions(name, dirs, executable_extensions())
+}
+
+fn find_in_scan_dirs_with_extensions(
+    name: &str,
+    dirs: &[PathBuf],
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    for directory in dirs {
+        for extension in extensions {
+            let candidate = directory.join(format!("{name}{extension}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// The user's home directory. `HOME` is the Unix convention; a Windows service
+/// or scheduled task usually exposes `USERPROFILE` instead, and a node started
+/// by systemd with a stripped environment may have neither, so fall back to the
+/// account database on Unix.
+fn user_home() -> Option<PathBuf> {
+    home_from_values(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+fn home_from_values(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    [home, userprofile]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Directories probed for agent executables. Nodes installed as a service get
+/// a minimal `PATH` from systemd/launchd, which hides agents installed under
+/// the user's home (mise, npm global, nvm, bun, ...). Adding these locations
+/// keeps discovery consistent with an interactive shell.
+fn scan_dirs(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = path
+        .map(std::env::split_paths)
+        .map(|paths| paths.collect())
+        .unwrap_or_default();
+    if let Some(home) = home {
+        for relative in [
+            ".local/bin",
+            ".npm-global/bin",
+            ".bin",
+            "bin",
+            ".cargo/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            "AppData/Roaming/npm",
+            "AppData/Local/Programs",
+            "AppData/Local/Microsoft/WindowsApps",
+            "AppData/Local/mise/shims",
+        ] {
+            dirs.push(home.join(relative));
+        }
+        for root in [
+            home.join(".local/share/mise/installs"),
+            home.join(".nvm/versions/node"),
+            home.join("AppData/Local/mise/installs"),
+        ] {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let base = entry.path();
+                let direct = base.join("bin");
+                if direct.is_dir() {
+                    dirs.push(direct);
+                    continue;
+                }
+                let Ok(versions) = std::fs::read_dir(&base) else {
+                    continue;
+                };
+                for version in versions.flatten() {
+                    let bin = version.path().join("bin");
+                    if bin.is_dir() {
+                        dirs.push(bin);
+                    }
+                }
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 pub fn heartbeat_interval() -> Duration {
@@ -551,6 +839,7 @@ pub async fn run_heartbeat_loop(
     let mut interval = tokio::time::interval(interval_duration);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut backoff = interval_duration;
+    let mut had_failure = false;
     let mut upgrade_requested = false;
     loop {
         // The first tick is immediate, so the node reports in right after
@@ -570,17 +859,23 @@ pub async fn run_heartbeat_loop(
         // Send, and this loop runs as a spawned task.
         let outcome = post_signed_json(&client, &url, &request, &key)
             .await
-            .map_err(|error| format!("heartbeat request failed: {error}"));
+            .map_err(|error| format!("heartbeat request failed: {}", error_chain(&*error)));
         let response: HeartbeatResponse = match outcome {
             Ok(response) => {
+                if had_failure {
+                    tracing::info!("heartbeat recovered");
+                    had_failure = false;
+                }
                 backoff = interval_duration;
                 response
             }
             Err(reason) => {
                 // One failed heartbeat must not end the node: the Hub may be
                 // restarting while agents keep running here.
-                tracing::warn!(%reason, retry_in = ?backoff, "heartbeat failed; retrying");
-                tokio::time::sleep(backoff).await;
+                had_failure = true;
+                let retry_in = jittered_backoff(backoff);
+                tracing::warn!(%reason, retry_in = ?retry_in, "heartbeat failed; retrying");
+                tokio::time::sleep(retry_in).await;
                 backoff = (backoff * 2).min(MAX_HEARTBEAT_BACKOFF);
                 continue;
             }
@@ -628,6 +923,18 @@ pub async fn scan_and_report(
     cwd: &str,
     live: &[SessionSummary],
 ) -> Result<ScanReport, Box<dyn std::error::Error>> {
+    scan_and_report_in(client, hub, node, key, cwd, live, &search_dirs()).await
+}
+
+async fn scan_and_report_in(
+    client: &reqwest::Client,
+    hub: &str,
+    node: &str,
+    key: &KeyPair,
+    cwd: &str,
+    live: &[SessionSummary],
+    dirs: &[PathBuf],
+) -> Result<ScanReport, Box<dyn std::error::Error>> {
     let registry = Registry::fetch(client, hub, key).await?;
     let entries = dedupe_entries_by_bin(registry.entries, &registry.manual_bins);
     let mut report = ScanReport {
@@ -636,8 +943,18 @@ pub async fn scan_and_report(
         errors: Vec::new(),
     };
     for entry in &entries {
-        let bin = bin_for_entry(entry, &registry.manual_bins);
-        let args = entry.fd_args.clone();
+        if let Some(probe) = scan_launcher_probe(entry, &registry.manual_bins, node, dirs) {
+            // Scanning must not spawn npx / uvx: that would install the
+            // package on the node during discovery. Only the launcher's
+            // presence is checked; the user starts it explicitly later.
+            report.probes.push(probe);
+            continue;
+        }
+        let launch = launch_for_entry_in(entry, &registry.manual_bins, dirs);
+        let bin = launch.as_ref().map(|launch| launch.bin.clone());
+        let args = launch
+            .map(|launch| launch.args)
+            .unwrap_or_else(|| entry.fd_args.clone());
         let id = entry.id.clone();
         let entry = entry.clone();
         let node = node.to_string();
@@ -713,11 +1030,13 @@ pub(crate) fn session_reply(
 
 /// Ends the heartbeat task on shutdown and turns a lost report into the exit
 /// error the Hub needs to see.
-fn stop_heartbeat(
+fn stop_background(
     heartbeat: &tokio::task::JoinHandle<()>,
+    tunnel: &tokio::task::JoinHandle<()>,
     report_failed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     heartbeat.abort();
+    tunnel.abort();
     if report_failed {
         Err(Box::new(ReportFailure::new()))
     } else {
@@ -831,11 +1150,12 @@ pub async fn run(
         scan_done.clone(),
         config.heartbeat_interval,
     ));
+    let tunnel = tokio::spawn(workbench::run_tunnel_loop(config.hub.clone(), key.clone()));
     let mut report_failed = false;
     loop {
         tokio::select! {
             () = &mut shutdown => {
-                return stop_heartbeat(&heartbeat, report_failed);
+                return stop_background(&heartbeat, &tunnel, report_failed);
             }
             Some(event) = scan_receiver.recv() => match event {
                 HeartbeatEvent::Scan(epoch) => {
@@ -845,7 +1165,7 @@ pub async fn run(
                     let live = live_summaries(&sessions);
                     let scan = tokio::select! {
                         () = &mut shutdown => {
-                            return stop_heartbeat(&heartbeat, report_failed);
+                            return stop_background(&heartbeat, &tunnel, report_failed);
                         }
                         outcome = scan_and_report(&client, &config.hub, &config.name, &key, &base, &live) => outcome,
                     };

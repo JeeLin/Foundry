@@ -5,7 +5,7 @@
 ## 开发基线
 
 - 当前 `main` 已实现对话优先的 Rust workspace（`apps/hub`、`apps/node`、`crates/*`）与前端（`packages/web`）：新对话、会话事件流、权限经 Hub 应答与 bypass、模型提供商 / 技能 / 偏好、环境作用域与资源工作台、Registry 在线缓存均已落地。
-- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前无进行中里程碑（`v0.1.13` 缺陷修复、交互收口与桌面节点构建已完成，下一里程碑待规划）。
+- `.mdflow/milestones/` 记录本地里程碑状态（gitignored）；当前进行中里程碑：`v0.1.14` 资源工作台真实打开（SQL / SSH / S3 / SFTP / Redis）。
 - 前端 UI 的像素 / 布局真相源是 `docs/design-prototype-v2/index.html`，操作路径真相源是 `docs/design-prototype-v2/README.md`；旧原型 `docs/design-prototype-final/` 已删除。v2 原型已按 `docs/CONFIRMATIONS.md` §32 更新，UI 子任务以更新后的 `index.html` 与 `README.md` 为比对基准。
 - 2026-12-24 §31 确认对话优先入口与环境 / 节点作用域；**2026-12-25 §32 重新拍板「项目回归、标签退役」**：项目按 `project_id` 归属会话（0 或 1 个），绑定多环境候选（至少 1 个）、可选 Git 平台仓库与合入方式、默认做法；只归档 / 恢复不删除；「任务」即项目会话，不恢复 `project_tasks` 表与静态任务抽屉；新增全局「Git 平台」对象；工作目录固定于 node `${FDNODE_WORK_DIR}` 并按需使用 `git worktree`；Foundry 托管会话的步骤状态以 Hub DB（ACP `plan` 上报）为唯一真相源，不读不写仓库 `.mdflow/` 文件。
 - **代码与 SQL 均不兼容旧版（未发布阶段，用户 2026-12-24 与 2026-12-25 两次裁定）**：schema 直接重写初始建表脚本，不保留迁移链 / `ALTER` 回填 / 兼容视图 / 双写；旧 `tags` 表、标签 API、标签前端视图与测试直接删除，不留弃用层或兼容开关。
@@ -283,16 +283,32 @@
   - 全部质量门禁通过，Rust 与前端行覆盖率保持 100%。
 - **完成情况**：9 个子任务全部完成；14 条用户反馈与 7 条第 1 轮审查发现、7 条第 2 轮复核全部关闭（Bugs 表 30 条全部 [x]），Windows / macOS / Linux 全平台 `fdnode` 构建、Hub 托管二进制下载、安装脚本服务注册与自升级落地；`mise run ci` 逐项通过（Rust 行覆盖率 20109/20109 = 100%，前端 Lines 100% 1695/1695），`scripts/check.sh` failed_gates=0。
 
+### v0.1.14 资源工作台真实打开（SQL / SSH / S3 / SFTP / Redis） ✅ 已完成
+- **核心功能**：把资源工作台的静态 mock 改为真实执行：浏览器经 Hub 打开环境内在线节点的资源连接，支持 SQL 查询（MySQL / MariaDB / PostgreSQL / SQLite / ClickHouse / MSSQL，方言默认自动探测并可按方言使用强类型驱动）、SSH 终端、S3 对象浏览与下载、SFTP 文件浏览 / 上传 / 下载、Redis key 浏览与值查看，并补齐终端交互细节；凭据由 Hub 加密保存，只在 Hub 与 node 之间的隧道内下发，页面不接触明文。节点选择规则：资源可选绑定执行节点（`fd_node`）——绑定后工作区资源标签与会话内标签都必须走该节点，节点离线明确报错；未绑定时工作区资源标签按资源所属环境选择在线节点（多个时下拉，默认首个在线或上次成功节点），带会话上下文的标签沿用该会话的 `fd_node_id`，节点离线时明确提示、不静默漂移。资源与对话统一在工作区以标签页打开，资源标签不需要先开会话。
+- **承接阶段**：`docs/PRODUCT.md` 待规划项「Resource workbench 真实执行层（SQL / SSH / S3 后端）」；参考 `../REX` 的 Agent 隧道与协议连接器实现。
+- **子任务预估**：6 个（资源连接配置模型、Hub↔node 外联隧道、node 连接器 SSH/SFTP/SQL 方言/S3/Redis、工作台 API 与审计、Web 工作台与终端交互、文档原型与全量门禁）
+- **依赖**：v0.1.13 完成态。
+- **版本类型**：minor
+- **版本号**：v0.1.14
+- **缺陷池 bug**：1 个（本地节点注册到远程 Hub 后心跳反复失败（🟡）——已由规划步骤逐条写入新里程碑文档的 `## Bugs` 表，并在规划时从缺陷池删行）
+- **不在范围**：Mongo / SIP、Oracle（依赖 OCI，不满足 musl 静态发布策略）、电脑操作 / S2 能力边界、把资源终端暴露给 agent。
+- **本版本纳入**（2026-12-29 用户确认）：Redis、文件 / SFTP、更多 SQL 方言（MySQL / MariaDB / PostgreSQL / SQLite / ClickHouse / MSSQL）与终端交互细节；SIP 与跨端拓扑暂不纳入。
+- **完成判据**：
+  - 资源工作台可按资源类型真实连接环境内在线节点，SQL 查询返回真实结果，SSH 终端可交互，S3 可列出对象；离线节点 / 错误凭据给出可读错误。
+  - 凭据只在 Hub 与 node 之间加密传输，浏览器、日志与审计不出现明文；SQL 只读模式在执行层拒绝写语句与多语句。
+  - 会话内资源停靠面板复用同一后端能力；全量门禁通过，Rust 与前端行覆盖率保持 100%。
+- **完成情况**：6 个子任务全部完成；Bugs 表 7 条（含缺陷池 1 条）全部 [x]，第 1 轮审查 4a/4b/4c/4d 全部通过（零发现）；`mise run ci` 逐项通过（Rust 行覆盖率 27272/27272 = 100%，前端 Lines 100% 2070/2070），`scripts/check.sh` failed_gates=0。
+
 ## 发布流程
 
 - 远端唯一 workflow 是 `.github/workflows/release.yml`：`push.tags: ['v*']` 或手动 `workflow_dispatch`（输入已存在的 tag）触发；PR 与 main 推送不触发。所有 checkout 共用 workflow 级 `RELEASE_TAG`（`github.event.inputs.tag || github.ref_name`）。
-- Linux 门禁与构建任务统一在 Debian 13（trixie）容器 `debian:trixie` 里执行（`runs-on` 只是 GitHub 宿主标签，GitHub 没有原生 Debian runner）；按需 `apt-get` 安装 git / gcc / make / python3 / file / readelf / `zstd` / `musl-tools`，不再执行 ubuntu runner 的「腾磁盘」。`build-image` 需要 Docker daemon、`release` 预装 gh，两者仍留在 `ubuntu-24.04` host。
+- Linux 门禁与构建任务直接在 Ubuntu 24.04 runner（`ubuntu-24.04` / `ubuntu-24.04-arm`）宿主上执行，不再嵌套 `debian:trixie` 容器；按需 `sudo apt-get` 安装 git / gcc / make / python3 / file / readelf / `zstd` / `musl-tools`，不再执行 ubuntu runner 的「腾磁盘」。`build-image` 需要 Docker daemon、`release` 预装 gh，同样在 `ubuntu-24.04` host 上运行。
 - 门禁在产线内执行，步骤名逐项映射 `mise.toml [tasks.ci].depends`：`gate-web` 先产出唯一 `web-dist`（含 `bun install` 缓存）；`gate-static` 与 `gate-coverage` 都 `needs: [gate-web]` 并下载真实 dist（`gate-static` 的 embed-web clippy 不再吃占位页，`gate-coverage` 用 `bash scripts/cov-gate.sh` 守 100% 行覆盖）。CI 直接调用 cargo / bun / 脚本，不安装也不调用 mise。
-- 门禁全绿后：`build-frontend` 校验 `web-dist`；`build-binaries` 在 `ubuntu-24.04` / `ubuntu-24.04-arm` 容器内原生构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 静态非 PIE 的 `fdhub` / `fdnode`（显式 `--features foundry-hub/embed-web`）；`build-desktop` 在 `macos-15-intel` 上构建 darwin-amd64 并交叉编译 darwin-arm64（避免 GitHub arm64 runner 排队取消），在 `windows-latest` 构建 windows-amd64.exe；只 `needs` 门禁、不等 `build-frontend`，原生产物用 `--version` 冒烟、交叉产物校验 Mach-O 架构。
+- 门禁全绿后：`build-frontend` 校验 `web-dist`；`build-binaries` 在 `ubuntu-24.04` / `ubuntu-24.04-arm` 原生构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 静态非 PIE 的 `fdhub` / `fdnode`（显式 `--features foundry-hub/embed-web`）；`build-desktop` 在 `macos-15-intel` 上构建 darwin-amd64 并交叉编译 darwin-arm64（避免 GitHub arm64 runner 排队取消），在 `windows-latest` 构建 windows-amd64.exe；只 `needs` 门禁、不等 `build-frontend`，原生产物用 `--version` 冒烟、交叉产物校验 Mach-O 架构。
 - `package-node-binaries` 归拢 `dist/amd64/fdhub`、`dist/arm64/fdhub` 与 `dist/nodes/fdnode-*`（全部平台）；`build-image` 推送 `ghcr.io/<lowercase owner>/fdhub:<tag>`（稳定版追加 `:latest`，支持 `linux/amd64,linux/arm64`）。macOS / Windows 暂不跑 `fdnode` 全量测试：`apps/node` 的测试 fixture 含 POSIX shell 脚本，尚未适配 Windows。
-- `release` 生成 9 个附件（`fdhub` × `linux-amd64` / `linux-arm64`、`fdnode` × `linux` / `darwin` 双架构与 `windows-amd64.exe`、`install.sh`、`SHA256SUMS`），生成后执行 `sha256sum -c SHA256SUMS`；Release body 从 `CHANGELOG.md` 当前版本段抽取，并用 REST 断言 `prerelease` 与 `releases/latest`。
-- 本地日常守卫仍是 `mise run ci`，逐项记录命令 / 阈值 / 实际值；`scripts/check.sh` 额外守卫 C7（发布流水线策略、Debian 容器与下游依赖）、C8（Rust 组件）、C9（`gh --json` 字段真实性）、C10（前端单点构建、Linux musl 与桌面目标拆分）、C11（硬阻断）及负向自测。
-- 镜像内置全部平台 / 架构的 `fdnode`，由 Hub 按节点平台下发；Windows / macOS 的 computer use 真机能力不在本项目范围（S2 待确认）；`install.sh` 负责下载、校验、安装并注册用户级常驻服务（systemd user / launchd），后续版本升级由 `fdnode` 自己向 Hub 比对版本、下载校验并替换重启。
+- `release` 生成 10 个附件（`fdhub` × `linux-amd64` / `linux-arm64`、`fdnode` × `linux` / `darwin` 双架构与 `windows-amd64.exe`、`install.sh`、`install.ps1`、`SHA256SUMS`），生成后执行 `sha256sum -c SHA256SUMS`；Release body 从 `CHANGELOG.md` 当前版本段抽取，并用 REST 断言 `prerelease` 与 `releases/latest`。
+- 本地日常守卫仍是 `mise run ci`，逐项记录命令 / 阈值 / 实际值；`scripts/check.sh` 额外守卫 C7（发布流水线策略、Ubuntu host 与下游依赖）、C8（Rust 组件）、C9（`gh --json` 字段真实性）、C10（前端单点构建、Linux musl 与桌面目标拆分）、C11（硬阻断）及负向自测。
+- 镜像内置全部平台 / 架构的 `fdnode`，由 Hub 按节点平台下发；Windows / macOS 的 computer use 真机能力不在本项目范围（S2 待确认）；`install.sh` 负责 Linux / macOS 的下载、校验、安装并注册用户级常驻服务（systemd user / launchd），`install.ps1` 负责 Windows 的下载、校验、安装与登录计划任务注册；后续版本升级由 `fdnode` 自己向 Hub 比对版本、下载校验并替换重启。
 
 ## 体验改进候选（待用户核对）
 

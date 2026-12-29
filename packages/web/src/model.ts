@@ -13,7 +13,8 @@ export const PROBE_FAILED = '起不来'
 export const CHORD_MS = 1200
 
 export const MCP_READ_ONLY = '只读'
-export const resourceKinds = ['SQL', 'SSH', 'MySQL', 'S3'] as const
+export const resourceKinds = ['SQL', 'SSH', 'SFTP', 'S3', 'REDIS'] as const
+export const sqlDialects = ['auto', 'mysql', 'mariadb', 'postgres', 'sqlite', 'clickhouse', 'mssql'] as const
 
 export type ViewName =
   | 'chat'
@@ -24,7 +25,6 @@ export type ViewName =
   | 'git-platforms'
   | 'environments'
   | 'resources'
-  | 'workbench'
   | 'nodes'
   | 'providers'
   | 'skills'
@@ -41,7 +41,6 @@ export const pageRoutes: Record<ViewName, string> = {
   'git-platforms': 'Git 平台',
   environments: '环境',
   resources: '资源 / MCP',
-  workbench: '资源工作台',
   nodes: '节点',
   providers: '模型提供商',
   skills: '技能',

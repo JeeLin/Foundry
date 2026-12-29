@@ -27,6 +27,7 @@ mod route_tests {
             .route(protocol::NODE_PLAN_PATH, post(report_plan))
             .route(protocol::NODE_PERMISSION_PATH, post(report_permission))
             .route("/api/nodes/registry", get(node_registry))
+            .route(protocol::NODE_TUNNEL_PATH, get(tunnel))
             .route("/api/nodes/registry/bins", get(node_manual_bins))
             .route("/api/nodes/tokens", get(list_tokens).post(create_token))
             .route("/api/nodes/tokens/revoke", post(revoke_token))
@@ -1074,5 +1075,74 @@ mod route_tests {
         )
         .await;
         assert_eq!(missing.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn tunnel_route_attaches_joined_node_and_rejects_unknown_keys() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (runtime, router) = app().await;
+        let key = key();
+        join_node(&router, &runtime, &key).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let mut request = format!("ws://{address}{}", protocol::NODE_TUNNEL_PATH)
+            .as_str()
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(NODE_KEY_HEADER, key.public_hex().parse().unwrap());
+        request.headers_mut().insert(
+            NODE_SIGNATURE_HEADER,
+            key.sign(&protocol::signing_payload(
+                "GET",
+                protocol::NODE_TUNNEL_PATH,
+                b"",
+            ))
+            .parse()
+            .unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        for _ in 0..50 {
+            if runtime.tunnels().has_tunnel("devbox").await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(runtime.tunnels().has_tunnel("devbox").await);
+        socket.close(None).await.unwrap();
+        for _ in 0..50 {
+            if !runtime.tunnels().has_tunnel("devbox").await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!runtime.tunnels().has_tunnel("devbox").await);
+
+        // A joined key that is not registered cannot open a tunnel.
+        let stranger = other_key();
+        let mut request = format!("ws://{address}{}", protocol::NODE_TUNNEL_PATH)
+            .as_str()
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(NODE_KEY_HEADER, stranger.public_hex().parse().unwrap());
+        request.headers_mut().insert(
+            NODE_SIGNATURE_HEADER,
+            stranger
+                .sign(&protocol::signing_payload(
+                    "GET",
+                    protocol::NODE_TUNNEL_PATH,
+                    b"",
+                ))
+                .parse()
+                .unwrap(),
+        );
+        assert!(tokio_tungstenite::connect_async(request).await.is_err());
+        server.abort();
     }
 }

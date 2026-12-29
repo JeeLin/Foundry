@@ -154,6 +154,10 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 /* conversation */
 .conv-body { flex: 1; min-height: 0; display: flex }
 .conv-main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative }
+.conv-outline { width: 180px; flex: 0 0 180px; border-left: 1px solid var(--border-soft); background: var(--bg-sunken); display: flex; flex-direction: column; gap: 4px; padding: 10px 8px; overflow: auto }
+.conv-outline-title { font-size: 11px; color: var(--muted); padding: 0 4px 4px; border-bottom: 1px solid var(--border-soft) }
+.conv-outline-item { text-align: left; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--body); font-size: 11px; padding: 5px 6px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.conv-outline-item:hover { background: var(--accent-soft); color: var(--text) }
 .conv-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--border-soft) }
 .conv-head .title { color: var(--text); font-size: 13.5px; font-weight: 600 }
 .conv-head .meta { color: var(--faint); font: 10.5px var(--mono) }
@@ -208,6 +212,9 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .dock-body { flex: 1; min-height: 0; overflow: auto; padding: 10px }
 .dock-head { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text); margin-bottom: 8px; flex-wrap: wrap }
 .sql-editor, .term { font: 11.5px/1.55 var(--mono); color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px; white-space: pre-wrap; min-height: 70px }
+.code-editor .cm-editor { min-height: 70px; border-radius: 6px; }
+.sftp-preview { margin-top: 10px; }
+.sftp-preview .cm-editor { min-height: 160px; max-height: 360px; }
 
 /* auth, dialog, command, toast */
 .auth-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 34px 20px; background: radial-gradient(900px 520px at 50% -160px, var(--accent-soft), transparent 70%), var(--bg) }
@@ -305,6 +312,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
   .rail-toggle { display: grid }
   .rail-mask { position: fixed; inset: 0; z-index: 35; background: rgba(0, 0, 0, .55) }
   .dock { position: fixed; inset: 0; z-index: 45; width: auto; flex-basis: auto }
+  .conv-outline { display: none }
   .ws-panes { padding: 12px; }
   .ws-panes.single, .ws-panes.multi { grid-template-columns: 1fr; }
   .grid2 { grid-template-columns: 1fr }

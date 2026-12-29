@@ -7,10 +7,9 @@
 # 覆盖率门槛是 **100% 行级**（Rust 与前端都适用）：Rust 走 `bash scripts/cov-gate.sh`，
 # 前端走 `bun run test:coverage`。工具链版本只从 `mise.toml [tools]` 读，不在此写死。
 #
-# Linux 任务统一在 Debian 13（trixie）容器 `debian:trixie` 里执行：`runs-on`
-# 只是 GitHub 提供的宿主标签（GitHub 没有原生 Debian runner），所有 run 步骤都跑在
-# Debian 容器内，按需 apt-get 装工具链，不再执行 ubuntu runner 的「腾磁盘」。
-# `build-image` 需要 Docker daemon、`release` 预装 gh，两者留在 ubuntu host。
+# Linux 任务直接在 Ubuntu 24.04 runner 上执行，不再嵌套 Debian 容器：
+# `runs-on` 就是真实宿主，按需 `sudo apt-get` 装系统依赖，不再「腾磁盘」。
+# `build-image` 需要 Docker daemon、`release` 预装 gh，同样在 Ubuntu host 上运行。
 name: Release
 
 on:
@@ -56,14 +55,13 @@ jobs:
   # ---------------------------------------------------------------------------
   gate-web:
     runs-on: ubuntu-24.04
-    container: debian:trixie
     permissions:
       contents: read
     steps:
-      - name: 装容器依赖
+      - name: 装系统依赖
         run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ca-certificates curl git unzip xz-utils zstd
 
       - uses: actions/checkout@v5
@@ -136,16 +134,15 @@ jobs:
     # 等 gate-web 是为了拿真实 dist：embed-web clippy 必须编译真实前端产物。
     needs: [gate-web]
     runs-on: ubuntu-24.04
-    container: debian:trixie
     permissions:
       contents: read
     env:
       FD_WEB_DIST_DIR: ${{ github.workspace }}/packages/web/dist
     steps:
-      - name: 装容器依赖
+      - name: 装系统依赖
         run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             build-essential ca-certificates curl git python3 python3-yaml zstd
 
       - uses: actions/checkout@v5
@@ -201,14 +198,13 @@ jobs:
     # 覆盖率门禁与本地同态：复用 gate-web 唯一一次构建的 dist，不重复编前端。
     needs: [gate-web]
     runs-on: ubuntu-24.04
-    container: debian:trixie
     permissions:
       contents: read
     steps:
-      - name: 装容器依赖
+      - name: 装系统依赖
         run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             build-essential ca-certificates curl git procps python3 zstd
 
       - uses: actions/checkout@v5
@@ -269,14 +265,13 @@ jobs:
   build-frontend:
     needs: [gate-static, gate-coverage, gate-web]
     runs-on: ubuntu-24.04
-    container: debian:trixie
     permissions:
       contents: read
     steps:
-      - name: 装容器依赖
+      - name: 装系统依赖
         run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ca-certificates git
 
       - uses: actions/checkout@v5
@@ -314,14 +309,13 @@ jobs:
             os: ubuntu-24.04-arm
             suffix: linux-arm64-musl
     runs-on: ${{ matrix.os }}
-    container: debian:trixie
     permissions:
       contents: read
     steps:
-      - name: 装容器依赖
+      - name: 装系统依赖
         run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             binutils build-essential ca-certificates curl file git musl-tools python3 zstd
 
       - uses: actions/checkout@v5
@@ -347,7 +341,7 @@ jobs:
           shared-key: build-${{ matrix.target }}
           save-if: true
 
-      # musl-gcc 不在 debian 镜像里，装 musl-tools 后显式指定链接器，
+      # Ubuntu host 默认没有 musl 链接器，装 musl-tools 后显式指定 musl-gcc，
       # 并关 PIE：Rust 的 linux-musl 默认产 PIE，带 interpreter 会在运行时找系统
       # musl loader，版本不匹配直接段错误。
       - name: 配置 musl 链接器
@@ -514,14 +508,13 @@ jobs:
   package-node-binaries:
     needs: [build-frontend, build-binaries, build-desktop]
     runs-on: ubuntu-24.04
-    container: debian:trixie
     permissions:
       contents: read
     steps:
-      - name: 装容器依赖
+      - name: 装系统依赖
         run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ca-certificates git
 
       - uses: actions/checkout@v5
@@ -684,7 +677,7 @@ jobs:
         run: |
           cd dist
           mkdir -p ../out
-          # 附件清单写死：Linux musl Hub+Node，macOS / Windows fdnode。
+          # 附件清单写死：Linux musl Hub+Node，macOS / Windows fdnode，以及两个安装脚本。
           # 显式列出而不是通配，避免将来多出来的文件被误带进 Release。
           for f in \
             fdhub-linux-amd64-musl fdhub-linux-arm64-musl \
@@ -697,26 +690,27 @@ jobs:
           cd ../out
           cp ../scripts/install.sh ./install.sh
           chmod 0755 ./install.sh
+          cp ../scripts/install.ps1 ./install.ps1
           # 排序：sha256sum 的顺序依赖文件系统，不同 runner 上不稳定。
           sha256sum $(ls | sort) > SHA256SUMS
           sha256sum -c SHA256SUMS
 
-      - name: 校验附件集合（9 个，含 install.sh 与 SHA256SUMS）
+      - name: 校验附件集合（10 个，含 install.sh / install.ps1 与 SHA256SUMS）
         run: |
           cd out
           # 前端 dist 不单独发（它已由 apps/hub/build.rs 编进 fdhub，单独发会出现两份真相源）。
-          extra=$(ls | grep -vE '^(fdhub-linux-(amd64|arm64)|fdnode-linux-(amd64|arm64)|fdnode-darwin-(amd64|arm64)|fdnode-windows-amd64\.exe|install\.sh|SHA256SUMS)$' || true)
+          extra=$(ls | grep -vE '^(fdhub-linux-(amd64|arm64)|fdnode-linux-(amd64|arm64)|fdnode-darwin-(amd64|arm64)|fdnode-windows-amd64\.exe|install\.sh|install\.ps1|SHA256SUMS)$' || true)
           if [ -n "$extra" ]; then
             echo "FAIL 附件里有预期之外的文件：$extra" >&2
             exit 1
           fi
           n=$(ls | wc -l)
-          if [ "$n" -ne 9 ]; then
-            echo "FAIL 期望 9 个附件（7 个二进制 + install.sh + SHA256SUMS），实际 $n 个：" >&2
+          if [ "$n" -ne 10 ]; then
+            echo "FAIL 期望 10 个附件（7 个二进制 + install.sh + install.ps1 + SHA256SUMS），实际 $n 个：" >&2
             ls -la >&2
             exit 1
           fi
-          echo "OK 附件 = 7 个二进制 + install.sh + SHA256SUMS"
+          echo "OK 附件 = 7 个二进制 + install.sh + install.ps1 + SHA256SUMS"
 
       # 从 CHANGELOG.md 抽当前版本段做 Release body。抽不到就 fail：
       # 空 body 的 Release 比没有 Release 更糟。

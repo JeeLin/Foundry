@@ -13,7 +13,7 @@ function readyAgents(node: (typeof runtimeNodes.value)[number]): string[] {
 }
 
 function probeSummary(status: string, count: number): string {
-  if (status === PROBE_NOT_FOUND) return `${count} 个 agent 没找到可执行文件（普通 CLI 需 ACP 包装器，或手动填 bin）`
+  if (status === PROBE_NOT_FOUND) return `${count} 个 agent 没找到可执行文件（npx / uvx 条目需节点装有对应命令；普通 CLI 需 ACP 包装器或手动填 bin）`
   if (status === PROBE_FAILED) return `${count} 个 agent 起不来（initialize 握手失败）`
   return `${count} 个 agent ${status}`
 }
@@ -55,7 +55,7 @@ function addBinNow() {
       </div>
       <div class="panel">
         <h2>Registry 元数据</h2>
-        <p class="desc">从 ACP Registry 在线拉取并缓存在 Hub；拉取失败保留旧缓存并报错。「刷新 Registry」只更新元数据，「重新扫描」让节点重新探测。节点只探测本机已安装的 ACP 可执行文件；普通 CLI（如 claude、codex）需要对应 ACP 包装器，或点「手填 bin」指定路径。</p>
+        <p class="desc">从 ACP Registry 在线拉取并缓存在 Hub；拉取失败保留旧缓存并报错。「刷新 Registry」只更新元数据，「重新扫描」让节点重新探测。节点只探测本机已安装的 ACP 可执行文件；npx / uvx 分发的条目在节点装有 npx / uvx 时会显式启动（发现阶段不自动下载）；普通 CLI（如 claude、codex）需要对应 ACP 包装器，或点「手填 bin」指定路径。</p>
         <table class="tbl">
           <thead><tr><th>Agent</th><th>版本</th><th>分发</th><th>许可</th></tr></thead>
           <tbody>

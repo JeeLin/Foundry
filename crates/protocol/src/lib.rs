@@ -16,6 +16,79 @@ pub const PROTOCOL_VERSION: u64 = 1;
 pub const NODE_KEY_HEADER: &str = "x-foundry-node-key";
 pub const NODE_SIGNATURE_HEADER: &str = "x-foundry-node-signature";
 
+/// Node-initiated outbound tunnel used for resource workbench channels.
+pub const NODE_TUNNEL_PATH: &str = "/api/nodes/tunnel";
+
+pub const RESOURCE_KIND_SQL: &str = "SQL";
+pub const RESOURCE_KIND_SSH: &str = "SSH";
+pub const RESOURCE_KIND_SFTP: &str = "SFTP";
+pub const RESOURCE_KIND_S3: &str = "S3";
+pub const RESOURCE_KIND_REDIS: &str = "REDIS";
+
+/// Messages multiplexed over the node tunnel. Every frame names the channel it
+/// belongs to; the Hub routes replies to the matching workbench channel and the
+/// node dispatches requests to the connector opened for that channel.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TunnelMessage {
+    Open {
+        channel: String,
+        kind: String,
+        host: String,
+        config: serde_json::Value,
+        username: String,
+        credential: String,
+    },
+    Opened {
+        channel: String,
+    },
+    Query {
+        channel: String,
+        sql: String,
+    },
+    List {
+        channel: String,
+        path: String,
+    },
+    Download {
+        channel: String,
+        path: String,
+    },
+    Upload {
+        channel: String,
+        path: String,
+        data: String,
+    },
+    RedisKeys {
+        channel: String,
+        pattern: String,
+    },
+    RedisGet {
+        channel: String,
+        key: String,
+    },
+    Result {
+        channel: String,
+        data: serde_json::Value,
+    },
+    Data {
+        channel: String,
+        data: String,
+    },
+    Resize {
+        channel: String,
+        cols: u16,
+        rows: u16,
+    },
+    Close {
+        channel: String,
+    },
+    Error {
+        channel: String,
+        message: String,
+    },
+}
+
 /// Bytes a node signs for a Hub request: method, request target (path and
 /// query) and body. Binding method and target keeps a captured request from
 /// being replayed against a different route with the same body.
@@ -345,5 +418,82 @@ mod tests {
         assert_eq!(PROBE_READY, "能用");
         assert_eq!(PROBE_NOT_FOUND, "没找到");
         assert_eq!(PROBE_FAILED, "起不来");
+    }
+
+    #[test]
+    fn tunnel_messages_round_trip_through_json() {
+        let config = serde_json::json!({"dialect": "sqlite"});
+        let messages = vec![
+            TunnelMessage::Open {
+                channel: "c1".into(),
+                kind: "SQL".into(),
+                host: "db".into(),
+                config,
+                username: "u".into(),
+                credential: "secret".into(),
+            },
+            TunnelMessage::Opened {
+                channel: "c1".into(),
+            },
+            TunnelMessage::Query {
+                channel: "c1".into(),
+                sql: "SELECT 1".into(),
+            },
+            TunnelMessage::List {
+                channel: "c1".into(),
+                path: "/".into(),
+            },
+            TunnelMessage::Download {
+                channel: "c1".into(),
+                path: "a.txt".into(),
+            },
+            TunnelMessage::Upload {
+                channel: "c1".into(),
+                path: "a.txt".into(),
+                data: "aGk=".into(),
+            },
+            TunnelMessage::RedisKeys {
+                channel: "c1".into(),
+                pattern: "*".into(),
+            },
+            TunnelMessage::RedisGet {
+                channel: "c1".into(),
+                key: "k".into(),
+            },
+            TunnelMessage::Result {
+                channel: "c1".into(),
+                data: serde_json::json!({"ok": true}),
+            },
+            TunnelMessage::Data {
+                channel: "c1".into(),
+                data: "aGk=".into(),
+            },
+            TunnelMessage::Resize {
+                channel: "c1".into(),
+                cols: 80,
+                rows: 24,
+            },
+            TunnelMessage::Close {
+                channel: "c1".into(),
+            },
+            TunnelMessage::Error {
+                channel: "c1".into(),
+                message: "boom".into(),
+            },
+        ];
+        for message in messages {
+            let text = serde_json::to_string(&message).unwrap();
+            let decoded: TunnelMessage = serde_json::from_str(&text).unwrap();
+            assert_eq!(decoded, message);
+        }
+    }
+
+    #[test]
+    fn resource_kinds_are_the_wire_vocabulary() {
+        assert_eq!(RESOURCE_KIND_SQL, "SQL");
+        assert_eq!(RESOURCE_KIND_SSH, "SSH");
+        assert_eq!(RESOURCE_KIND_SFTP, "SFTP");
+        assert_eq!(RESOURCE_KIND_S3, "S3");
+        assert_eq!(RESOURCE_KIND_REDIS, "REDIS");
     }
 }

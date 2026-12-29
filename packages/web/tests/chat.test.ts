@@ -309,7 +309,7 @@ describe('chat landing environment and mobile rail drawer', () => {
 
   it('lets the user pick a landing environment when projects span many environments', async () => {
     const { store, calls } = installHub()
-    store.environments.push({ name: 'lab', purpose: '', admission: '一次性令牌', resources: [], next_resource_id: 1, nodes: [], agents: [] })
+    store.environments.push({ name: 'lab', purpose: '', admission: '一次性令牌', resources: [], available_resources: [], next_resource_id: 1, nodes: [], agents: [] })
     store.optionsOverride = { preview: { environment: 'lab', node: 'devbox', candidates: ['devbox'], defaults: '', project_id: '', project_name: '', git_repo: '', base_branch: '', branch_prefix: '', can_submit: true, reason: '' } }
     const wrapper = await mountApp()
 

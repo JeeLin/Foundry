@@ -159,8 +159,10 @@ check_c2() {
         a = strip(line, "")
         return a ~ /;[[:space:]]*$/ || a ~ /}[[:space:]]*$/
       }
-      BEGIN { skip_depth = 0; skip_pending = 0; raw_close = "" }
+      BEGIN { skip_depth = 0; skip_pending = 0; raw_close = ""; skip_file = 0 }
       {
+        if (FNR == 1 && $0 ~ /^#!\[cfg\(test\)\]/) skip_file = 1
+        if (skip_file) next
         if (skip_depth > 0) {
           skip_depth += code_braces($0)
           if (skip_depth <= 0) skip_depth = 0
@@ -290,12 +292,6 @@ def runs_of(job):
         for step in steps_of(job)
         if isinstance(step, dict) and step.get("run") is not None
     ]
-
-def container_image(job):
-    container = job.get("container") if isinstance(job, dict) else None
-    if isinstance(container, dict):
-        return str(container.get("image", ""))
-    return str(container) if container else ""
 
 def env_text_of(job):
     parts = []
@@ -653,7 +649,7 @@ if workflow is not None:
             % (rel_wf, upload_count)
         )
 
-    container_jobs = (
+    linux_jobs = (
         "gate-web",
         "gate-static",
         "gate-coverage",
@@ -661,20 +657,33 @@ if workflow is not None:
         "build-binaries",
         "package-node-binaries",
     )
-    for name in container_jobs:
+    for name in linux_jobs:
         job = jobs.get(name)
         if not isinstance(job, dict):
             continue
-        image = container_image(job)
-        if "debian" not in image.lower() and "buildpack-deps" not in image.lower():
+        if job.get("container"):
             offenders.append(
-                "%s: job %s must run in a Debian container (found %r)"
-                % (rel_wf, name, image)
+                "%s: job %s must run directly on the Ubuntu host, not in a container"
+                % (rel_wf, name)
             )
-        for run in runs_of(job):
-            if re.search(r"(?:^|\n)\s*sudo\s+", run + "\n"):
+        runs = runs_of(job)
+        apt_lines = [
+            line.strip()
+            for run in runs
+            for line in run.splitlines()
+            if "apt-get" in line and not line.lstrip().startswith("#")
+        ]
+        if not any(
+            line.startswith("sudo ") and "apt-get" in line for line in apt_lines
+        ):
+            offenders.append(
+                "%s: job %s must install system dependencies with sudo apt-get"
+                % (rel_wf, name)
+            )
+        for line in apt_lines:
+            if not line.startswith("sudo "):
                 offenders.append(
-                    "%s: job %s runs as root in a container and must not invoke sudo"
+                    "%s: job %s must prefix apt-get with sudo outside a container"
                     % (rel_wf, name)
                 )
 
@@ -850,6 +859,10 @@ if workflow_text is not None:
                     "%s: release must verify SHA256SUMS (sha256sum -c) alongside install.sh"
                     % rel_wf
                 )
+    if "install.ps1" in workflow_text:
+        ps1_path = os.path.join(root, "scripts", "install.ps1")
+        if not os.path.isfile(ps1_path):
+            offenders.append("install.ps1 referenced by release.yml is missing")
 
 cov_gate_path = os.path.join(root, "scripts", "cov-gate.sh")
 if os.path.isfile(cov_gate_path):
@@ -1516,6 +1529,7 @@ fixture_copy() {
   cp "$root/Dockerfile" "$dest/Dockerfile"
   cp "$root/scripts/install.sh" "$dest/scripts/install.sh"
   chmod +x "$dest/scripts/install.sh"
+  cp "$root/scripts/install.ps1" "$dest/scripts/install.ps1"
   cp "$root/scripts/cov-gate.sh" "$dest/scripts/cov-gate.sh"
   cp "$root/packages/web/package.json" "$dest/packages/web/package.json"
 }
@@ -1786,34 +1800,39 @@ open(path, "w", encoding="utf-8").write(text.replace(old, "", 1))
 PY
 }
 
-neg_c7_non_debian_container_setup() {
+neg_c7_nested_container_setup() {
   fixture_copy "$1"
   python3 - "$1/.github/workflows/release.yml" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
-old = "    container: debian:trixie"
+old = "  gate-web:\n    runs-on: ubuntu-24.04\n"
 if old not in text:
-    raise SystemExit("fixture debian container anchor missing")
+    raise SystemExit("fixture gate-web runs-on anchor missing")
 open(path, "w", encoding="utf-8").write(
-    text.replace(old, "    container: ubuntu:24.04", 1)
+    text.replace(old, old + "    container: debian:trixie\n", 1)
 )
 PY
 }
 
-neg_c7_sudo_in_container_setup() {
+neg_c7_apt_without_sudo_setup() {
   fixture_copy "$1"
   python3 - "$1/.github/workflows/release.yml" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
-old = "          DEBIAN_FRONTEND=noninteractive apt-get install"
+old = "          sudo DEBIAN_FRONTEND=noninteractive apt-get install"
 if old not in text:
-    raise SystemExit("fixture apt install anchor missing")
+    raise SystemExit("fixture sudo apt install anchor missing")
 open(path, "w", encoding="utf-8").write(
-    text.replace(old, "          sudo " + old.strip(), 1)
+    text.replace(old, "          DEBIAN_FRONTEND=noninteractive apt-get install", 1)
 )
 PY
+}
+
+neg_c7_missing_install_ps1_setup() {
+  fixture_copy "$1"
+  rm -f "$1/scripts/install.ps1"
 }
 
 neg_c7_desktop_waits_frontend_setup() {
@@ -2077,8 +2096,9 @@ run_negative C7 'missing gate task in release.yml' check_c7 neg_c7_missing_gate_
 run_negative C7 'downstream job missing a gate dependency' check_c7 neg_c7_downstream_missing_gate_setup
 run_negative C7 'gate-static missing gate-web dependency' check_c7 neg_c7_gate_static_missing_gate_web_setup
 run_negative C7 'job missing web-dist download' check_c7 neg_c7_missing_web_dist_download_setup
-run_negative C7 'Linux job not on Debian container' check_c7 neg_c7_non_debian_container_setup
-run_negative C7 'sudo used inside root container' check_c7 neg_c7_sudo_in_container_setup
+run_negative C7 'Linux job nested in container' check_c7 neg_c7_nested_container_setup
+run_negative C7 'apt-get without sudo on Ubuntu host' check_c7 neg_c7_apt_without_sudo_setup
+run_negative C7 'missing Windows install script' check_c7 neg_c7_missing_install_ps1_setup
 run_negative C7 'build-desktop waits for build-frontend' check_c7 neg_c7_desktop_waits_frontend_setup
 run_negative C7 'existing release body not updated' check_c7 neg_c7_release_edit_missing_notes_setup
 run_negative C8 'missing rustfmt component' check_c8 neg_c8_missing_rustfmt_setup

@@ -142,20 +142,17 @@ body.auth-mode .app{display:none}
 .perm.bypassed .pa{display:none}.perm.bypassed .auto{display:block}
 .compose-foot{border-top:1px solid var(--border-soft);padding:10px 16px}
 .compose-foot textarea{width:100%;min-height:44px;resize:vertical;background:var(--bg-sunken);border:1px solid var(--border);border-radius:var(--radius-xs);color:var(--text);padding:8px 10px;font:inherit}
-/* dock */
-.dock{width:340px;flex:0 0 340px;border-left:1px solid var(--border-soft);display:flex;flex-direction:column;background:var(--bg-sunken)}
-.dock-tabs{display:flex;gap:3px;padding:6px 6px 0;border-bottom:1px solid var(--border-soft);flex-wrap:wrap}
-.dock-tab{display:flex;align-items:center;gap:5px;padding:4px 8px;border:1px solid var(--border);border-bottom:0;border-radius:6px 6px 0 0;font-size:11px;color:var(--muted);background:var(--bg)}
-.dock-tab.on{color:var(--text);border-color:var(--accent);background:var(--accent-soft)}.dock-tab .x{color:var(--faint)}
-.dock-body{flex:1;min-height:0;overflow:auto;padding:10px}
-.dock-head{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text);margin-bottom:8px;flex-wrap:wrap}
-.dock-empty{padding:16px 6px;color:var(--faint);font-size:11.5px}
-.sql-editor{font:11.5px/1.55 var(--mono);color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:8px;white-space:pre-wrap;min-height:70px}
-.sql-result{margin-top:8px}
-.term{font:11.5px/1.6 var(--mono);color:var(--body);white-space:pre-wrap;background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:8px}
-.dock-off{display:none}
-body.has-dock .dock-off{display:flex}
-@media(max-width:900px){.dock{position:absolute;inset:38px 0 0 0;width:auto;z-index:20;border-left:0}.conv-body{position:relative}}
+/* workspace panes */
+.ws-panes{flex:1;min-height:0;display:grid;gap:10px;padding:12px 18px}
+.ws-panes.single{grid-template-columns:1fr}.ws-panes.multi{grid-template-columns:repeat(2,minmax(0,1fr))}
+.pane{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface)}
+.pane-tabs{display:flex;align-items:center;gap:4px;padding:6px 7px;overflow:auto;border-bottom:1px solid var(--border-soft);flex:0 0 auto}
+.pane-tab{padding:4px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--muted);font-size:11px;white-space:nowrap;cursor:pointer}
+.pane-tab.active{border-color:var(--accent);background:var(--accent-soft);color:var(--text)}
+.pane-close{color:var(--muted);padding:2px 6px}
+.pane-body{flex:1;min-height:0;display:flex;flex-direction:column}
+.resource-pane{flex:1;min-height:0;overflow:auto;padding:12px 14px}
+.resource-pane .tag-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px}
 /* lists */
 .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .card{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);padding:10px 12px;cursor:pointer}.card:hover{border-color:var(--border-strong)}.card .t{color:var(--text);font-size:12.5px}.card .m{font:10.5px var(--mono);color:var(--faint);margin-top:5px}
@@ -205,9 +202,7 @@ body.has-dock .dock-off{display:flex}
 .tabs{display:flex;gap:2px;border-bottom:1px solid var(--border-soft);margin-bottom:14px;flex-wrap:wrap}
 .tab{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-bottom:2px solid transparent;color:var(--muted);font-size:12.5px;border-radius:6px 6px 0 0}
 .tab:hover{color:var(--text);background:var(--raised)}.tab.on{color:var(--text);border-bottom-color:var(--accent)}
-.tab[hidden],.wb-pane[hidden]{display:none}
-.wb-bar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
-.wb-editor{min-height:120px}
+.tab[hidden],.pane[hidden]{display:none}
 .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--raised2);border:1px solid var(--border-strong);color:var(--text);padding:8px 14px;border-radius:8px;font-size:12px;opacity:0;pointer-events:none;transition:.15s;z-index:60}.toast.on{opacity:1}
 </style>
 </head>
@@ -224,7 +219,6 @@ body.has-dock .dock-off{display:flex}
     <button data-scene="git-platforms">Git 平台</button>
     <button data-scene="environments">环境</button>
     <button data-scene="resources">资源</button>
-    <button data-scene="workbench">资源工作台</button>
     <button data-scene="nodes">节点</button>
     <button data-scene="providers">提供商</button>
     <button data-scene="skills">技能</button>
@@ -399,10 +393,25 @@ body.has-dock .dock-off{display:flex}
     </div>
   </section>
 
-  <!-- conversation detail -->
+  <!-- workspace: session and resource tabs share the same pane shell -->
   <section class="view" id="view-conversation">
-    <div class="conv-body">
-      <div class="conv-main">
+    <div class="page-head">
+      <h1>工作区</h1><span class="sub">默认单 pane；按需分栏；会话与资源标签可并存</span><span class="sp"></span>
+      <button class="btn btn-sm" id="ws-new-pane">＋ 新分栏</button>
+      <button class="btn btn-sm" data-scene="chat">新对话</button>
+    </div>
+    <div class="ws-panes single" id="ws-panes">
+      <article class="pane" id="ws-pane-1">
+        <div class="pane-tabs">
+          <button class="pane-tab active" data-ws-tab="session">修复 staging 慢查询</button>
+          <button class="pane-tab" data-ws-tab="sql">sql: staging-mysql</button>
+          <button class="pane-tab" data-ws-tab="ssh">ssh: devbox</button>
+          <button class="pane-tab" data-ws-tab="s3">s3: nas-s3</button>
+          <span class="sp"></span>
+          <button class="pane-close" id="ws-tab-close" title="关闭标签">×</button>
+        </div>
+        <div class="pane-body">
+          <div class="conv-main" data-ws-pane="session">
         <div class="conv-head">
           <span class="title">修复 staging 慢查询</span>
           <span class="meta">#12 · opencode · Anthropic claude-sonnet-4.5</span>
@@ -465,28 +474,47 @@ body.has-dock .dock-off{display:flex}
             <span class="hint">换项目或换节点 → 新建会话，带上旧记录</span>
           </div>
         </div>
-      </div>
-      <aside class="dock dock-off" id="dock">
-        <div class="dock-tabs">
-          <div class="dock-tab on" data-dock="sql"><span class="dot dot-on"></span>sql: staging-mysql ×</div>
-          <div class="dock-tab" data-dock="term"><span class="dot dot-on"></span>ssh: devbox ×</div>
-          <span class="sp"></span>
-          <button class="btn btn-ghost btn-sm" id="dock-close" title="收起">✕</button>
-        </div>
-        <div class="dock-body">
-          <div id="dock-sql">
+          </div>
+          <div class="resource-pane" data-ws-pane="sql" hidden>
             <div class="dock-head">staging-mysql <span class="chip bad">只读</span><span class="chip">仅你可见</span><span class="chip">MCP：只读 · 已授权本会话</span></div>
             <div class="sql-editor">SELECT id, user_id, created_at FROM orders WHERE user_id = 1041 ORDER BY created_at DESC LIMIT 20;</div>
             <div class="sql-result"><table class="tbl"><thead><tr><th>id</th><th>user_id</th><th>created_at</th></tr></thead><tbody><tr><td class="mono">88231</td><td class="mono">1041</td><td class="mono">2026-12-24 13:50</td></tr><tr><td class="mono">88104</td><td class="mono">1041</td><td class="mono">2026-12-24 11:22</td></tr><tr><td class="mono">87890</td><td class="mono">1041</td><td class="mono">2026-12-23 19:08</td></tr></tbody></table><p class="hint" style="margin-top:6px">只读模式：执行层拒绝写 SQL 与多语句</p></div>
+            <p class="hint" style="margin-top:10px">手动打开的资源只对你可见，不会成为 agent 的工具；要让 agent 用，在会话里授权。</p>
           </div>
-          <div id="dock-term" style="display:none">
-            <div class="dock-head">devbox <span class="chip">仅你可见</span></div>
+          <div class="resource-pane" data-ws-pane="ssh" hidden>
+            <div class="dock-head">devbox shell <span class="chip">仅你可见</span></div>
             <div class="term">opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">bun run test</span>
 running 148 tests...
 ok 148 passed</div>
+            <p class="hint" style="margin-top:10px">这是你自己的终端会话；agent 看不到它，除非资源按会话授权。</p>
+          </div>
+          <div class="resource-pane" data-ws-pane="s3" hidden>
+            <div class="dock-head">nas-s3 <span class="chip bad">只读</span><span class="chip">仅你可见</span></div>
+            <table class="tbl"><thead><tr><th>对象</th><th>大小</th><th>修改时间</th></tr></thead><tbody>
+              <tr><td class="mono">notes/2026-12-24.md</td><td class="mono">4.2 KB</td><td class="mono">2026-12-24 09:10</td></tr>
+              <tr><td class="mono">dumps/backup-1219.sql.gz</td><td class="mono">118 MB</td><td class="mono">2026-12-19 02:00</td></tr>
+              <tr><td class="mono">docs/adr-004.md</td><td class="mono">9.8 KB</td><td class="mono">2026-12-18 16:40</td></tr>
+            </tbody></table>
+            <p class="hint" style="margin-top:10px">只读桶：上传 / 删除不可用。手动打开的资源只对你可见。</p>
           </div>
         </div>
-      </aside>
+      </article>
+      <article class="pane" id="ws-pane-2" hidden>
+        <div class="pane-tabs">
+          <button class="pane-tab active" data-ws-tab="s3">s3: nas-s3</button>
+          <span class="sp"></span>
+        </div>
+        <div class="pane-body">
+          <div class="resource-pane" data-ws-pane="s3">
+            <div class="dock-head">nas-s3 <span class="chip bad">只读</span><span class="chip">仅你可见</span></div>
+            <p class="hint">从资源列表直接打开的工作区标签：没有会话，也能独立分栏。</p>
+            <table class="tbl"><thead><tr><th>对象</th><th>大小</th><th>修改时间</th></tr></thead><tbody>
+              <tr><td class="mono">notes/2026-12-24.md</td><td class="mono">4.2 KB</td><td class="mono">2026-12-24 09:10</td></tr>
+              <tr><td class="mono">dumps/backup-1219.sql.gz</td><td class="mono">118 MB</td><td class="mono">2026-12-19 02:00</td></tr>
+            </tbody></table>
+          </div>
+        </div>
+      </article>
     </div>
   </section>
 
@@ -698,7 +726,7 @@ ok 148 passed</div>
 
   <!-- resources -->
   <section class="view" id="view-resources">
-    <div class="page-head"><h1>资源 / MCP</h1><span class="sub">按环境分组；会话落在哪个环境，就只能用那个环境的资源</span><span class="sp"></span><button class="btn btn-sm">＋ 新建资源</button></div>
+    <div class="page-head"><h1>资源 / MCP</h1><span class="sub">资源可全局或用环境 / 节点归属；会话落在哪个环境，就只能用那个环境的资源</span><span class="sp"></span><button class="btn btn-sm">＋ 登记资源</button></div>
     <div class="pad">
       <div class="tabs" role="tablist" aria-label="环境">
         <button class="tab on" role="tab" data-env="work">work</button>
@@ -706,72 +734,20 @@ ok 148 passed</div>
       </div>
       <div class="env-pane" data-env="work">
         <div class="panel">
-          <table class="tbl"><thead><tr><th>资源</th><th>类型</th><th>地址</th><th>作为 MCP</th><th>模式</th><th></th></tr></thead><tbody>
-            <tr><td>staging-mysql</td><td>SQL</td><td class="mono">10.0.4.12:3306</td><td>是</td><td>只读</td><td class="act"><button class="btn btn-sm btn-primary" data-wb="sql">打开工作台</button> <button class="btn btn-sm" data-scene="conversation">在会话中打开</button></td></tr>
-            <tr><td>devbox shell</td><td>SSH</td><td class="mono">devbox</td><td>否</td><td>—</td><td class="act"><button class="btn btn-sm btn-primary" data-wb="ssh">打开工作台</button></td></tr>
+          <table class="tbl"><thead><tr><th>资源</th><th>作用域</th><th>类型</th><th>地址</th><th>作为 MCP</th><th>模式</th><th></th></tr></thead><tbody>
+            <tr><td>staging-mysql</td><td>环境 · work</td><td>SQL · mysql</td><td class="mono">10.0.4.12:3306</td><td>是</td><td>只读</td><td class="act"><button class="btn btn-sm btn-primary" data-ws-open="sql">在工作区打开</button> <button class="btn btn-sm" data-scene="conversation">在会话中打开</button></td></tr>
+            <tr><td>devbox shell</td><td>节点 · devbox</td><td>SSH</td><td class="mono">devbox</td><td>否</td><td>—</td><td class="act"><button class="btn btn-sm btn-primary" data-ws-open="ssh">在工作区打开</button></td></tr>
           </tbody></table>
         </div>
       </div>
       <div class="env-pane" data-env="lab" hidden>
         <div class="panel">
-          <table class="tbl"><thead><tr><th>资源</th><th>类型</th><th>地址</th><th>作为 MCP</th><th>模式</th><th></th></tr></thead><tbody>
-            <tr><td>nas-s3</td><td>S3</td><td class="mono">nas.local/bucket</td><td>是</td><td>只读</td><td class="act"><button class="btn btn-sm btn-primary" data-wb="s3">打开工作台</button></td></tr>
+          <table class="tbl"><thead><tr><th>资源</th><th>作用域</th><th>类型</th><th>地址</th><th>作为 MCP</th><th>模式</th><th></th></tr></thead><tbody>
+            <tr><td>nas-s3</td><td>全局</td><td>S3</td><td class="mono">nas.local/bucket</td><td>是</td><td>只读</td><td class="act"><button class="btn btn-sm btn-primary" data-ws-open="s3">在工作区打开</button></td></tr>
           </tbody></table>
         </div>
       </div>
-      <p class="hint">三种打开方式：事件流里的 tool 行（点开看返回）、会话内右侧停靠面板、资源整页工作台（无需开会话）。手动打开 ≠ agent 可用。</p>
-    </div>
-  </section>
-
-  <!-- resource workbench: opened directly from the resources list, no conversation -->
-  <section class="view" id="view-workbench">
-    <div class="page-head">
-      <button class="btn btn-ghost btn-sm" data-scene="resources">← 资源 / MCP</button>
-      <h1 id="wb-title">staging-mysql</h1>
-      <span class="chip accent" id="wb-env">work</span>
-      <span class="chip bad" id="wb-mode">只读</span>
-      <span class="chip">仅你可见</span>
-      <span class="sp"></span>
-      <span class="hint">直接打开 · 没有会话 · 不经 agent</span>
-    </div>
-    <div class="pad">
-      <div class="wb-pane" data-wb-pane="sql">
-        <div class="wb-bar">
-          <span class="chip">环境 work</span><span class="chip">SQL · 10.0.4.12:3306</span><span class="chip">MCP：只读 · 可直接用</span>
-          <span class="sp"></span><button class="btn btn-primary btn-sm" id="wb-run">运行<span class="shortcut-hint"> ⌘↵</span></button>
-        </div>
-        <div class="sql-editor wb-editor">SELECT id, user_id, created_at FROM orders WHERE user_id = 1041 ORDER BY created_at DESC LIMIT 20;</div>
-        <div class="sql-result"><table class="tbl"><thead><tr><th>id</th><th>user_id</th><th>created_at</th></tr></thead><tbody><tr><td class="mono">88231</td><td class="mono">1041</td><td class="mono">2026-12-24 13:50</td></tr><tr><td class="mono">88104</td><td class="mono">1041</td><td class="mono">2026-12-24 11:22</td></tr><tr><td class="mono">87890</td><td class="mono">1041</td><td class="mono">2026-12-23 19:08</td></tr></tbody></table>
-          <p class="hint" style="margin-top:6px">只读模式：执行层拒绝写 SQL 与多语句。3 行 · 12 ms（mock）</p>
-        </div>
-        <p class="hint" style="margin-top:12px">手动打开的资源只对你可见，不会成为 agent 的工具；要让 agent 用，在会话里授权。</p>
-      </div>
-      <div class="wb-pane" data-wb-pane="ssh" hidden>
-        <div class="wb-bar">
-          <span class="chip">环境 work</span><span class="chip">SSH · devbox</span><span class="chip">未作为 MCP 暴露</span>
-          <span class="sp"></span><button class="btn btn-sm">重新连接</button><button class="btn btn-ghost btn-sm">断开</button>
-        </div>
-        <div class="term" style="min-height:220px">opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">bun run test</span>
-running 148 tests...
-ok 148 passed
-
-opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s</span>
- M apps/hub/src/session.rs
-▍</div>
-        <p class="hint" style="margin-top:12px">这是你自己的终端会话；agent 看不到它，除非资源按会话授权。</p>
-      </div>
-      <div class="wb-pane" data-wb-pane="s3" hidden>
-        <div class="wb-bar">
-          <span class="chip">环境 lab</span><span class="chip">S3 · nas.local/bucket</span><span class="chip">MCP：只读 · 可直接用</span>
-          <span class="sp"></span>
-        </div>
-        <table class="tbl"><thead><tr><th>对象</th><th>大小</th><th>修改时间</th></tr></thead><tbody>
-          <tr><td class="mono">notes/2026-12-24.md</td><td class="mono">4.2 KB</td><td class="mono">2026-12-24 09:10</td></tr>
-          <tr><td class="mono">dumps/backup-1219.sql.gz</td><td class="mono">118 MB</td><td class="mono">2026-12-19 02:00</td></tr>
-          <tr><td class="mono">docs/adr-004.md</td><td class="mono">9.8 KB</td><td class="mono">2026-12-18 16:40</td></tr>
-        </tbody></table>
-        <p class="hint" style="margin-top:12px">只读桶：上传 / 删除不可用。手动打开的资源只对你可见。</p>
-      </div>
+      <p class="hint">资源与对话统一在工作区以标签页打开，不需要先开会话；有会话上下文时标签显示 MCP 授权状态。手动打开 ≠ agent 可用。</p>
     </div>
   </section>
 
@@ -849,7 +825,7 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
   var toastTimer=null;
   function toast(m){var el=$('toast');el.textContent=m;el.classList.add('on');clearTimeout(toastTimer);toastTimer=setTimeout(function(){el.classList.remove('on')},2200);}
 
-  var views={chat:'view-chat',conversation:'view-conversation','switch-model':'view-switch-model','switch-agent':'view-switch-agent',inbox:'view-inbox',projects:'view-projects',project:'view-project','git-platforms':'view-git-platforms',environments:'view-environments',resources:'view-resources',workbench:'view-workbench',nodes:'view-nodes',providers:'view-providers',skills:'view-skills',settings:'view-settings'};
+  var views={chat:'view-chat',conversation:'view-conversation','switch-model':'view-switch-model','switch-agent':'view-switch-agent',inbox:'view-inbox',projects:'view-projects',project:'view-project','git-platforms':'view-git-platforms',environments:'view-environments',resources:'view-resources',nodes:'view-nodes',providers:'view-providers',skills:'view-skills',settings:'view-settings'};
   var authViews={login:'auth-login',setup:'auth-setup'};
   function show(name){
     var target=views[name]||authViews[name];if(!target)return;
@@ -861,13 +837,12 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
     document.querySelectorAll('.proto-bar nav [data-scene]').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-scene')===name);});
     document.querySelectorAll('.topbar nav [data-scene]').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-scene')===name);});
     document.querySelectorAll('.rail [data-scene]').forEach(function(a){a.classList.toggle('is-active',a.getAttribute('data-scene')===name);});
-    if(name==='conversation'){document.body.classList.add('has-dock');}else{document.body.classList.remove('has-dock');}
     try{history.replaceState(null,'','#/'+name);}catch(e){}
   }
   window.show=show;
   document.addEventListener('click',function(ev){
-    var wb=ev.target.closest('[data-wb]');
-    if(wb){openWorkbench(wb.getAttribute('data-wb'));return;}
+    var wsOpen=ev.target.closest('[data-ws-open]');
+    if(wsOpen){openWorkspaceTab(wsOpen.getAttribute('data-ws-open'));return;}
     var menuToggle=ev.target.closest('[data-menu-toggle]');
     if(menuToggle){
       ev.stopPropagation();
@@ -903,24 +878,30 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
     if(!ev.target.closest('.proj-item'))document.querySelectorAll('.proj-item.open').forEach(function(x){x.classList.remove('open');});
   });
 
-  /* resource workbench: opened from the resources list, no conversation involved */
-  var wbInfo={
-    sql:{title:'staging-mysql',env:'work',mode:'只读',modeClass:'chip bad'},
-    ssh:{title:'devbox shell',env:'work',mode:'人工连接',modeClass:'chip'},
-    s3:{title:'nas-s3',env:'lab',mode:'只读',modeClass:'chip bad'}
-  };
-  function openWorkbench(kind){
-    var info=wbInfo[kind]||wbInfo.sql;
-    $('wb-title').textContent=info.title;
-    $('wb-env').textContent=info.env;
-    $('wb-mode').textContent=info.mode;
-    $('wb-mode').className=info.modeClass;
-    document.querySelectorAll('.wb-pane').forEach(function(p){p.hidden=p.getAttribute('data-wb-pane')!==kind;});
-    show('workbench');
+  /* workspace tabs: resources and conversations share the same pane shell */
+  function activatePaneTab(pane, kind){
+    pane.querySelectorAll('.pane-tab').forEach(function(t){t.classList.toggle('active',t.getAttribute('data-ws-tab')===kind);});
+    pane.querySelectorAll('[data-ws-pane]').forEach(function(p){p.hidden=p.getAttribute('data-ws-pane')!==kind;});
   }
-  var wbRun=$('wb-run');
-  if(wbRun){wbRun.addEventListener('click',function(){toast('执行层 mock：只读查询已返回 3 行');});}
-
+  function openWorkspaceTab(kind){
+    var pane=$('ws-pane-1');
+    activatePaneTab(pane,kind);
+    show('conversation');
+  }
+  document.querySelectorAll('.pane').forEach(function(pane){
+    pane.querySelectorAll('.pane-tab').forEach(function(t){
+      t.addEventListener('click',function(){activatePaneTab(pane,t.getAttribute('data-ws-tab'));});
+    });
+  });
+  var wsNewPane=$('ws-new-pane');
+  if(wsNewPane){wsNewPane.addEventListener('click',function(){
+    $('ws-pane-2').hidden=false;
+    $('ws-panes').classList.remove('single');
+    $('ws-panes').classList.add('multi');
+    show('conversation');
+  });}
+  var wsClose=$('ws-tab-close');
+  if(wsClose){wsClose.addEventListener('click',function(){toast('关闭当前标签（原型仅提示）');});}
   /* selectors on the landing composer */
   var state={agent:'opencode',model:'claude · sonnet-4.5',provider:'Anthropic',project:'foundry',projectEnvs:'work',projectRepo:'acme/foundry',projectBase:'main',projectDefaults:'opencode · Anthropic · 技能 3 项',node:'自动'};
   var nodeEnvs={'自动':null,'devbox':'work','build-runner':'work','mac-mini':'lab'};
@@ -1064,15 +1045,8 @@ opencode@devbox:~/Foundry$ <span style="color:var(--accent-press)">git status -s
     $('perm').querySelector('.auto').textContent='已批准这次：11:00 写入 staging-mysql，记入审计。';
     toast('已批准这次');
   });
-  $('open-res').addEventListener('click',function(){document.body.classList.add('has-dock');toast('已打开资源停靠面板');});
-  $('dock-close').addEventListener('click',function(){document.body.classList.remove('has-dock');});
-  document.querySelectorAll('.dock-tab').forEach(function(t){
-    t.addEventListener('click',function(){
-      document.querySelectorAll('.dock-tab').forEach(function(x){x.classList.toggle('on',x===t);});
-      $('dock-sql').style.display=t.getAttribute('data-dock')==='sql'?'':'none';
-      $('dock-term').style.display=t.getAttribute('data-dock')==='term'?'':'none';
-    });
-  });
+  var openRes=$('open-res');
+  if(openRes){openRes.addEventListener('click',function(){openWorkspaceTab('sql');toast('已在工作区打开资源标签');});}
   document.querySelectorAll('.toolcard .th').forEach(function(th){th.addEventListener('click',function(){th.parentNode.classList.toggle('open');});});
 
   $('theme-btn').addEventListener('click',function(){
