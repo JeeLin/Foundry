@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-30
+
+### Added
+- Real resource workbench over an outbound Hub-node WebSocket tunnel: SQL (MySQL / MariaDB / PostgreSQL / SQLite / ClickHouse / MSSQL with auto dialect detection and typed sqlx decoding), SSH terminal, S3 object listing / download, SFTP browsing / upload / download and Redis key / value browsing.
+- Resource registration supports per-kind connection config and optional execution node binding; resources expose `fd_config` / `fd_node` and never return stored credentials.
+- Workbench HTTP / WebSocket APIs with node selection rules and credential-free audit records.
+- Workspace resource tabs with real SQL / SSH / S3 / SFTP / Redis panels, terminal resize / copy / paste / clear / fullscreen / reconnect and a conversation input-outline sidebar.
+- Windows one-click node install script (`scripts/install.ps1`) served at `/install.ps1` and attached to GitHub Releases.
+
+### Changed
+- SQL workbench dialect defaults to `auto` (protocol probing) and can be overridden per resource; `MySQL` is merged into the `SQL` resource kind.
+- Linux CI jobs run directly on Ubuntu 24.04 runners instead of nested Debian containers.
+
+### Fixed
+- Node heartbeat failures report the full underlying error chain, add jittered backoff and log recovery.
+- Agent discovery scans common toolchain directories and recognizes `npx` / `uvx` distributed entries without installing during discovery.
+- Conversations expose a sidebar that jumps to the user's earlier messages.
+
 ## [0.1.13] - 2026-12-28
 
 ### Added
