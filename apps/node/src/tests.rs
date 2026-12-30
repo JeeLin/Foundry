@@ -4750,7 +4750,7 @@ done
             "agent": "new",
             "fd_message": "SUMMARY-CONTEXT",
             "fd_agent_session_id": "old-agent-s1",
-            "fd_work_dir": work_dir.to_string_lossy()
+            "fd_work_dir": ""
         })
         .to_string(),
     };

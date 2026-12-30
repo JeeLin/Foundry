@@ -630,7 +630,7 @@ mod route_tests {
             "sessions": [{
                 "id": "agent-old",
                 "title": "节点旧会话",
-                "cwd": "",
+                "cwd": "/work/agent-old",
                 "fd_agent": "opencode",
                 "fd_updated_at": 1700000000
             }]
@@ -659,6 +659,7 @@ mod route_tests {
         assert_eq!(imported.status, crate::status::TASK_DONE);
         assert_eq!(imported.environment, "主环境");
         assert_eq!(imported.node, "devbox");
+        assert_eq!(imported.work_dir, "/work/agent-old");
 
         let after: Vec<ImportableSession> =
             json(get_body(&router, "/api/sessions/importable").await).await;

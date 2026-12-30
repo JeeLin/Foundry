@@ -120,6 +120,8 @@ Foundry 是个人自托管的 agent 调度台：节点随时接入，用户打�
 - **Git 平台**（全局）：`id`、`name`（唯一）、`kind`（`github` / `gitlab`）、`base_url`（支持自建实例）、`credential_enc` / `credential_hint`、`clone_protocol`（`https` / `ssh`）。`base_url` 填实例根地址（GitHub 自建填 `https://github.example.com`，API 自动拼 `/api/v3`；`github.com` 用 `https://api.github.com`；GitLab 自动拼 `/api/v4`）。
   - Hub 用 Token 调平台 API 建 / 查 / 合 PR·MR（后续用于 issue 同步）。
   - node `git fetch` / `git push` 的 HTTPS Token 通过已加密命令 payload 下发，以临时 `http.extraHeader` 使用，不写 `.git/config` 或 remote URL、不进 agent 环境变量、不落日志/审计明文；`ssh` 用节点本机已有 SSH key / ssh-agent。
+  - 官方 OAuth 未配置时在产品内展示创建应用链接、回调地址与所需环境变量（可复制、可重试），不内置共享 client secret。
+  - 本地已有 worktree 时优先复用，不因远端拉取慢或失败阻塞会话；git 命令带超时；导入会话补齐节点上报的 `work_dir`，同节点切换 Agent 可复用 live session 的工作目录。
 - **模型提供商目录**（全局）：名称、端点、默认模型、模型列表、凭据引用名；凭据在 Hub 加密保存，会话开始时随会话下发给 node，并通过 ACP `session/new` / `session/resume` 的 `_meta` 传给 agent（模型经 ACP 选择），不写入 agent 进程环境变量；不预先同步到节点，后续可扩展 Hub 中转。
 - **技能 / 规则**（全局）：会话开始时下发并注入 agent；资源 / MCP 不进入全局目录。
 - **用户偏好**（全局）：用户如何做事、常用工具、长期约定；短句、可读、可编辑、可删除。

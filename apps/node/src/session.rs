@@ -445,8 +445,19 @@ pub(crate) async fn execute_session_command(
         }
     }
 
-    let git = workspace::ProcessGitExec;
-    let prepared = workspace::prepare_workspace(&request, config, &git)?;
+    // Git clone/fetch can block on a slow or unreachable remote; run the
+    // workspace preparation off the async runtime so the node keeps serving
+    // heartbeats and other sessions while it waits.
+    let prepared = {
+        let request = request.clone();
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || {
+            let git = workspace::ProcessGitExec;
+            workspace::prepare_workspace(&request, &config, &git)
+        })
+        .await
+        .map_err(|error| format!("工作区准备任务失败：{error}"))?
+    }?;
     if !prepared.base_commit.is_empty() {
         let detail = serde_json::json!({
             "work_dir": prepared.cwd.to_string_lossy(),
@@ -1010,12 +1021,9 @@ async fn execute_switch_agent_command(
     sessions: &mut Vec<LiveSession>,
     decisions: &DecisionTable,
 ) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
-    let request: SessionCommand = serde_json::from_str(payload)?;
+    let mut request: SessionCommand = serde_json::from_str(payload)?;
     if request.agent.trim().is_empty() {
         return Err("switch_agent requires agent".into());
-    }
-    if request.fd_work_dir.trim().is_empty() {
-        return Err("switch_agent requires fd_work_dir".into());
     }
     let old_index = sessions
         .iter()
@@ -1029,6 +1037,14 @@ async fn execute_switch_agent_command(
                     .position(|item| item.summary.id == request.fd_agent_session_id)
             }
         });
+    if request.fd_work_dir.trim().is_empty() {
+        if let Some(index) = old_index {
+            request.fd_work_dir = sessions[index].summary.cwd.clone();
+        }
+        if request.fd_work_dir.trim().is_empty() {
+            return Err("switch_agent requires fd_work_dir".into());
+        }
+    }
     if let Some(index) = old_index {
         let old = sessions.remove(index);
         drop(old);

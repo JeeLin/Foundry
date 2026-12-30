@@ -248,7 +248,7 @@ impl RuntimeState {
         let now = unix_seconds();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, created_at, updated_at, fd_node_id) VALUES (?1, ?2, '', ?3, ?4, '', '', '', ?5, ?6, 0, ?7, ?8, ?8, ?5)",
+            "INSERT INTO chat_sessions (id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, created_at, updated_at, work_dir, fd_node_id) VALUES (?1, ?2, '', ?3, ?4, '', '', '', ?5, ?6, 0, ?7, ?8, ?8, ?9, ?5)",
         )
         .bind(&id)
         .bind(&title)
@@ -258,6 +258,7 @@ impl RuntimeState {
         .bind(&summary.id)
         .bind(TASK_DONE)
         .bind(now)
+        .bind(&summary.cwd)
         .execute(&mut *tx)
         .await?;
         record_audit(

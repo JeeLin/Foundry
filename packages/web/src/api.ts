@@ -166,6 +166,15 @@ export type Project = {
 export type GitPlatform = { id: string; name: string; kind: string; base_url: string; clone_protocol: string; credential_hint: string }
 export type GitPlatformInput = { name: string; kind: string; base_url: string; credential?: string; clone_protocol: string }
 export type GitOAuthStartInput = { name: string; kind: string; base_url: string; clone_protocol: string; redirect_uri: string }
+export type OAuthSetup = {
+  label: string
+  env_id: string
+  env_secret: string
+  callback_url: string
+  create_url: string
+  message: string
+}
+export type GitOAuthStart = { authorize_url: string; setup?: OAuthSetup }
 export type GitIssue = { number: number; title: string; body: string; state: string; labels: string[]; url: string }
 export type ProjectInput = {
   name: string
@@ -460,7 +469,7 @@ export function deleteGitPlatform(id: string): Promise<unknown> {
   return jsonBody('DELETE', `/api/git-platforms/${segment(id)}`)
 }
 
-export function startGitOAuth(input: GitOAuthStartInput): Promise<{ authorize_url: string }> {
+export function startGitOAuth(input: GitOAuthStartInput): Promise<GitOAuthStart> {
   return jsonBody('POST', '/api/git-platforms/oauth/start', input)
 }
 

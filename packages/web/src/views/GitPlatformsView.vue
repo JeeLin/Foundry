@@ -2,14 +2,17 @@
 import { computed, reactive, ref } from 'vue'
 import { injectApp } from '../app-context'
 import AppDialog from '../components/AppDialog.vue'
-import type { GitPlatform } from '../api'
+import { copyText } from '../clipboard'
+import type { GitPlatform, OAuthSetup } from '../api'
 
-const { gitPlatforms, startGitOAuthAction, saveGitPlatformAction, deleteGitPlatformAction } = injectApp()
+const { gitPlatforms, startGitOAuthAction, saveGitPlatformAction, deleteGitPlatformAction, toast } = injectApp()
 const editingId = ref('')
 const confirmDeleteId = ref('')
 const formOpen = ref(false)
 const formError = ref('')
 const oauthBusy = ref(false)
+const oauthSetup = ref<OAuthSetup | null>(null)
+const oauthOpen = ref(false)
 const form = reactive({ name: '', kind: 'github', base_url: '', clone_protocol: 'https', credential: '' })
 const defaultBaseUrl = computed(() => (form.kind === 'github' ? 'https://github.com' : 'https://gitlab.com'))
 const providerLabel = computed(() => (form.kind === 'github' ? 'GitHub' : 'GitLab'))
@@ -23,6 +26,8 @@ function resetForm(): void {
   form.credential = ''
   formError.value = ''
   oauthBusy.value = false
+  oauthSetup.value = null
+  oauthOpen.value = false
   formOpen.value = false
 }
 
@@ -51,15 +56,29 @@ async function startOAuth(): Promise<void> {
   }
   formError.value = ''
   oauthBusy.value = true
-  const url = await startGitOAuthAction({
+  const result = await startGitOAuthAction({
     name: form.name.trim(),
     kind: form.kind,
     base_url: form.base_url.trim() || defaultBaseUrl.value,
     clone_protocol: form.clone_protocol,
   })
   oauthBusy.value = false
-  if (!url) return
-  window.location.href = url
+  if (!result) return
+  if (result.setup) {
+    oauthSetup.value = result.setup
+    oauthOpen.value = true
+    return
+  }
+  window.location.href = result.authorize_url
+}
+
+function closeOAuth(): void {
+  oauthOpen.value = false
+  oauthSetup.value = null
+}
+
+async function copyOAuthText(text: string): Promise<void> {
+  toast((await copyText(text)) ? '已复制' : '复制失败，请手动选择复制')
 }
 
 async function submit(): Promise<void> {
@@ -137,6 +156,30 @@ async function confirmDelete(id: string): Promise<void> {
         <template #actions>
           <button type="button" class="btn" data-test="git-platform-cancel" @click="resetForm">取消</button>
           <button type="button" class="btn btn-primary" data-test="git-platform-save" @click="submit">保存平台</button>
+        </template>
+      </AppDialog>
+      <AppDialog :open="oauthOpen" :title="oauthSetup ? `配置 ${oauthSetup.label} OAuth App` : '配置 OAuth App'" test="git-oauth-setup" @close="closeOAuth">
+        <template v-if="oauthSetup">
+          <p class="hint" data-test="git-oauth-setup-message">{{ oauthSetup.message }}</p>
+          <div class="field">
+            <label>回调地址（Callback URL）</label>
+            <div class="sel-row">
+              <input class="inline-input mono" readonly :value="oauthSetup.callback_url" data-test="git-oauth-callback" />
+              <button type="button" class="btn btn-sm" data-test="git-oauth-copy-callback" @click="copyOAuthText(oauthSetup.callback_url)">复制</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>环境变量</label>
+            <div class="sel-row">
+              <input class="inline-input mono" readonly :value="`${oauthSetup.env_id}=... ${oauthSetup.env_secret}=...`" data-test="git-oauth-env" />
+              <button type="button" class="btn btn-sm" data-test="git-oauth-copy-env" @click="copyOAuthText(`${oauthSetup.env_id}=... ${oauthSetup.env_secret}=...`)">复制</button>
+            </div>
+          </div>
+          <p class="hint"><a :href="oauthSetup.create_url" target="_blank" rel="noreferrer" data-test="git-oauth-create-link">前往 {{ oauthSetup.label }} 创建 OAuth App ↗</a></p>
+        </template>
+        <template #actions>
+          <button type="button" class="btn" data-test="git-oauth-close" @click="closeOAuth">稍后再配</button>
+          <button type="button" class="btn btn-primary" data-test="git-oauth-retry" :disabled="oauthBusy" @click="startOAuth">已配置，重试</button>
         </template>
       </AppDialog>
     </div>

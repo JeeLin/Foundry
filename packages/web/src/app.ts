@@ -65,6 +65,7 @@ import {
   deleteGitPlatform,
   startGitOAuth,
   type GitPlatform,
+  type GitOAuthStart,
   type GitPlatformInput,
   type ProjectInput,
   loadRuntimeData,
@@ -1231,10 +1232,10 @@ export function useAppState() {
     toast('项目已恢复')
   }
 
-  async function startGitOAuthAction(input: { name: string; kind: string; base_url: string; clone_protocol: string }): Promise<string | null> {
+  async function startGitOAuthAction(input: { name: string; kind: string; base_url: string; clone_protocol: string }): Promise<GitOAuthStart | null> {
     const result = await callApi(() => startGitOAuth({ ...input, redirect_uri: `${window.location.origin}/api/git-platforms/oauth/callback` }))
     if (result === API_FAILED) return null
-    return result.authorize_url
+    return result
   }
 
   async function saveGitPlatformAction(input: GitPlatformInput, id = ''): Promise<boolean> {

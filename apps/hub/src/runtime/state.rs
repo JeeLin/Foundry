@@ -2949,7 +2949,10 @@ mod coverage_edges {
             .to_string();
         assert_eq!(missing, "节点 nope 不存在");
         sqlx::query("UPDATE nodes SET sessions = ?1 WHERE name = 'devbox'")
-            .bind(serde_json::json!([{"id":"untitled","title":"","cwd":""}]).to_string())
+            .bind(
+                serde_json::json!([{"id":"untitled","title":"","cwd":"/work/untitled"}])
+                    .to_string(),
+            )
             .execute(&state.pool)
             .await
             .unwrap();
@@ -2961,6 +2964,7 @@ mod coverage_edges {
             .await
             .unwrap();
         assert_eq!(imported.title, "untitled");
+        assert_eq!(imported.work_dir, "/work/untitled");
     }
 
     #[tokio::test]

@@ -448,4 +448,42 @@ describe('shell navigation, projects and git platforms', () => {
     wrapper.unmount()
     window.history.replaceState({}, '', '/')
   })
+
+  it('guides missing OAuth configuration inside the product', async () => {
+    const setup = {
+      label: 'GitHub',
+      env_id: 'FDGITHUB_CLIENT_ID',
+      env_secret: 'FDGITHUB_CLIENT_SECRET',
+      callback_url: 'http://hub.local:8080/api/git-platforms/oauth/callback',
+      create_url: 'https://github.com/settings/applications/new',
+      message: '未配置 GitHub OAuth App',
+    }
+    const { calls } = installHub({
+      store: storeWithProjects(),
+      intercept: (url, method) => (url.pathname === '/api/git-platforms/oauth/start' && method === 'POST'
+        ? json({ authorize_url: '', setup })
+        : undefined),
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-git-platforms"]')
+    await clickTest(wrapper, '[data-test="git-platform-new"]')
+    await wrapper.get('[data-test="git-platform-name-input"]').setValue('OAuth GitHub')
+    await clickTest(wrapper, '[data-test="git-oauth-start"]')
+    expect(wrapper.get('[data-test="git-oauth-setup"]').text()).toContain('未配置 GitHub OAuth App')
+    expect((wrapper.get('[data-test="git-oauth-callback"]').element as HTMLInputElement).value).toBe(setup.callback_url)
+    expect(wrapper.get('[data-test="git-oauth-create-link"]').attributes('href')).toBe(setup.create_url)
+
+    const writeText = vi.fn(async () => undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await clickTest(wrapper, '[data-test="git-oauth-copy-callback"]')
+    expect(writeText).toHaveBeenCalledWith(setup.callback_url)
+    await clickTest(wrapper, '[data-test="git-oauth-copy-env"]')
+    expect(writeText).toHaveBeenCalledWith('FDGITHUB_CLIENT_ID=... FDGITHUB_CLIENT_SECRET=...')
+    const before = calls.filter((call) => call.url === '/api/git-platforms/oauth/start').length
+    await clickTest(wrapper, '[data-test="git-oauth-retry"]')
+    expect(calls.filter((call) => call.url === '/api/git-platforms/oauth/start').length).toBe(before + 1)
+    await clickTest(wrapper, '[data-test="git-oauth-close"]')
+    expect(wrapper.find('[data-test="git-oauth-setup"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })

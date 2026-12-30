@@ -106,6 +106,18 @@ pub struct OAuthStartRequest {
 #[derive(Debug, Serialize)]
 pub struct OAuthStartResponse {
     pub authorize_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<OAuthSetup>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthSetup {
+    pub label: String,
+    pub env_id: String,
+    pub env_secret: String,
+    pub callback_url: String,
+    pub create_url: String,
+    pub message: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,7 +237,40 @@ pub async fn start(
     };
     let clone_protocol = validate_protocol(&request.clone_protocol)?.to_string();
     let return_origin = return_origin(&request.redirect_uri)?;
-    let (client_id, _secret) = state.config.credentials(&kind)?;
+    let (client_id, _secret) = match state.config.credentials(&kind) {
+        Ok(values) => values,
+        Err(_) => {
+            let (label, env_id, env_secret, create_url) = if kind == "github" {
+                (
+                    "GitHub",
+                    "FDGITHUB_CLIENT_ID",
+                    "FDGITHUB_CLIENT_SECRET",
+                    "https://github.com/settings/applications/new".to_string(),
+                )
+            } else {
+                (
+                    "GitLab",
+                    "FDGITLAB_CLIENT_ID",
+                    "FDGITLAB_CLIENT_SECRET",
+                    format!("{base_url}/-/profile/applications"),
+                )
+            };
+            return Ok(Json(OAuthStartResponse {
+                authorize_url: String::new(),
+                setup: Some(OAuthSetup {
+                    label: label.to_string(),
+                    env_id: env_id.to_string(),
+                    env_secret: env_secret.to_string(),
+                    callback_url: request.redirect_uri.clone(),
+                    create_url,
+                    message: format!(
+                        "未配置 {label} OAuth App：请先创建应用，回调地址填写 {}，再设置环境变量 {env_id} 与 {env_secret} 后重启 Hub",
+                        request.redirect_uri
+                    ),
+                }),
+            }));
+        }
+    };
 
     let (authorize_endpoint, scope) = if kind == "github" {
         ("/login/oauth/authorize", "repo")
@@ -260,6 +305,7 @@ pub async fn start(
     );
     Ok(Json(OAuthStartResponse {
         authorize_url: url.to_string(),
+        setup: None,
     }))
 }
 
@@ -468,16 +514,40 @@ mod tests {
             gitlab_client_secret: String::new(),
         })
         .await;
-        assert!(start(
+        let github_setup = start(
             State(no_credentials.clone()),
-            Json(start_request("github", ""))
+            Json(start_request("github", "")),
         )
         .await
-        .is_err());
-        assert!(
-            start(State(no_credentials), Json(start_request("gitlab", "")))
-                .await
-                .is_err()
+        .unwrap()
+        .0
+        .setup
+        .unwrap();
+        assert_eq!(github_setup.label, "GitHub");
+        assert_eq!(github_setup.env_id, "FDGITHUB_CLIENT_ID");
+        assert_eq!(github_setup.env_secret, "FDGITHUB_CLIENT_SECRET");
+        assert_eq!(
+            github_setup.create_url,
+            "https://github.com/settings/applications/new"
+        );
+        assert_eq!(
+            github_setup.callback_url,
+            "http://hub.local:8080/api/git-platforms/oauth/callback"
+        );
+        let gitlab_setup = start(
+            State(no_credentials),
+            Json(start_request("gitlab", "https://gitlab.example.com/")),
+        )
+        .await
+        .unwrap()
+        .0
+        .setup
+        .unwrap();
+        assert_eq!(gitlab_setup.label, "GitLab");
+        assert_eq!(gitlab_setup.env_id, "FDGITLAB_CLIENT_ID");
+        assert_eq!(
+            gitlab_setup.create_url,
+            "https://gitlab.example.com/-/profile/applications"
         );
     }
 

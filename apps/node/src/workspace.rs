@@ -9,8 +9,14 @@ use crate::Config;
 use protocol::{GitCommandPayload, SessionCommand};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Upper bound for a single local git invocation. A slow or unreachable remote
+/// must not hang the node indefinitely.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Result of preparing a session workspace on the node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,17 +47,74 @@ fn run_git_process(
     args: &[String],
     envs: &[(String, String)],
 ) -> Result<String, String> {
+    run_git_process_with_timeout(program, args, envs, GIT_TIMEOUT)
+}
+
+fn run_git_process_with_timeout(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+    timeout: Duration,
+) -> Result<String, String> {
     let mut command = Command::new(program);
-    command.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    command
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (key, value) in envs {
         command.env(key, value);
     }
-    let output = command
-        .output()
+    let mut child = command
+        .spawn()
         .map_err(|error| format!("无法执行 {program}: {error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            pipe.read_to_end(&mut buffer).ok();
+            buffer
+        })
+    });
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            pipe.read_to_end(&mut buffer).ok();
+            buffer
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if child.kill().is_err() {
+                        tracing::debug!("git process exited before the timeout kill");
+                    }
+                    if child.wait().is_err() {
+                        tracing::debug!("git process could not be reaped after timeout");
+                    }
+                    return Err(format!(
+                        "{program} {} 超时（{} 秒）",
+                        args.join(" "),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("无法等待 {program}: {error}")),
+        }
+    };
+    let stdout = stdout
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let stdout = String::from_utf8_lossy(&stdout);
         return Err(format!(
             "{program} {} 失败: {}{}",
             args.join(" "),
@@ -59,7 +122,7 @@ fn run_git_process(
             stdout.trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
 fn sanitize_component(raw: &str, fallback: &str) -> String {
@@ -233,6 +296,41 @@ fn ensure_git_worktree(
     let token = request.fd_git_token.trim();
     let clean_url = request.fd_git_url.trim();
     let project_slug = sanitize_component(request.fd_project_slug.trim(), "proj");
+    let cwd = resolve_work_dir(request, config)?;
+    let cwd_text = cwd.to_string_lossy().into_owned();
+    // A worktree that already exists on this node is usable even when the
+    // remote is slow or unreachable: never let a fetch block resuming a
+    // session that has its files locally.
+    if cwd.join(".git").exists() {
+        let work_branch = git_open(
+            git,
+            &[
+                "-C".to_string(),
+                cwd_text.clone(),
+                "rev-parse".to_string(),
+                "--abbrev-ref".to_string(),
+                "HEAD".to_string(),
+            ],
+            token,
+        )
+        .unwrap_or_else(|_| request.fd_work_branch.trim().to_string());
+        let base_commit = git_open(
+            git,
+            &[
+                "-C".to_string(),
+                cwd_text.clone(),
+                "rev-parse".to_string(),
+                "HEAD".to_string(),
+            ],
+            token,
+        )
+        .unwrap_or_default();
+        return Ok(ResolvedWorkspace {
+            cwd,
+            base_commit,
+            work_branch,
+        });
+    }
     let bare_parent = config.work_dir.join("repos");
     let bare = bare_parent.join(format!("{}.git", repo_key(&project_slug, clean_url)));
     let auth = git_auth_args(token);
@@ -305,14 +403,6 @@ fn ensure_git_worktree(
     } else {
         request.fd_work_branch.trim().to_string()
     };
-    let cwd = resolve_work_dir(request, config)?;
-    if cwd.join(".git").exists() {
-        return Ok(ResolvedWorkspace {
-            cwd,
-            base_commit,
-            work_branch,
-        });
-    }
     if cwd.exists() {
         let empty = std::fs::read_dir(&cwd)
             .map_err(|error| format!("无法读取工作目录 {}: {error}", cwd.display()))?
@@ -328,7 +418,6 @@ fn ensure_git_worktree(
     let cwd_parent = cwd.parent().unwrap_or(&cwd);
     std::fs::create_dir_all(cwd_parent)
         .map_err(|error| format!("无法创建工作目录父级 {}: {error}", cwd_parent.display()))?;
-    let cwd_text = cwd.to_string_lossy().into_owned();
     let branch_exists = git_open(
         git,
         &[
@@ -1092,7 +1181,7 @@ mod tests {
     fn existing_worktree_is_reused_without_another_worktree_add() {
         let root = temp_root("reuse");
         let cfg = config(&root);
-        let request = git_request("abcdefgh12345678");
+        let mut request = git_request("abcdefgh12345678");
         let cwd = resolve_work_dir(&request, &cfg).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(cwd.join(".git")).unwrap();
@@ -1103,6 +1192,19 @@ mod tests {
         assert!(!calls
             .iter()
             .any(|args| args.iter().any(|arg| arg == "worktree")));
+        assert!(!calls
+            .iter()
+            .any(|args| args.iter().any(|arg| arg == "clone" || arg == "fetch")));
+        drop(calls);
+
+        // If the local rev-parse fails, fall back to the branch and commit
+        // recorded by the Hub instead of blocking on the remote.
+        let mut failing = FakeGit::new("0123456789abcdef0123456789abcdef01234567");
+        failing.fail_on = Some("rev-parse".to_string());
+        request.fd_work_branch = "fd/custom".to_string();
+        let resolved = prepare_workspace(&request, &cfg, &failing).unwrap();
+        assert_eq!(resolved.work_branch, "fd/custom");
+        assert!(resolved.base_commit.is_empty());
     }
 
     #[test]
@@ -2010,6 +2112,26 @@ mod tests {
     fn process_git_exec_reports_a_missing_binary() {
         let error = run_git_process("fd-missing-git-binary-xyz", &[], &[]).unwrap_err();
         assert!(error.contains("无法执行"));
+    }
+
+    #[test]
+    fn process_git_exec_times_out_and_reports_failed_commands() {
+        let timeout = run_git_process_with_timeout(
+            "sleep",
+            &["5".to_string()],
+            &[],
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(timeout.contains("超时"));
+        let failed = run_git_process(
+            "/bin/sh",
+            &["-c".to_string(), "echo boom >&2; exit 3".to_string()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(failed.contains("失败"));
+        assert!(failed.contains("boom"));
     }
 
     #[test]
