@@ -45,8 +45,6 @@ describe('conversation detail', () => {
     expect(wrapper.get('[data-test="dock-grant-chip"]').text()).toContain('已授权本会话')
     expect(wrapper.find('[data-test="dock-grant"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="toast"]').text()).toContain('已授权本会话')
-    await clickTest(wrapper, '[data-test="dock-tab-term"]')
-    expect(wrapper.get('[data-test="dock-tab-term"]').text()).toContain('ssh: devbox')
     wrapper.unmount()
   })
 
@@ -150,16 +148,13 @@ describe('conversation detail', () => {
     await clickTest(wrapper, '[data-test="perm-open-res"]')
     expect(wrapper.get('[data-test="dock"]').exists()).toBe(true)
     expect(document.querySelector('.app-root.has-dock')).not.toBeNull()
-    await clickTest(wrapper, '[data-test="dock-tab-term"]')
-    expect(wrapper.get('.term').text()).toContain('devbox')
-    await clickTest(wrapper, '[data-test="dock-tab-sql"]')
     expect(wrapper.get('[data-test="sql-input"]').text()).toContain('SELECT')
-    expect(wrapper.get('[data-test="dock-tab-sql"]').text()).toContain('staging-mysql')
+    expect(wrapper.get('[data-test="pane-tab-resource"]').text()).toContain('staging-mysql')
     expect(wrapper.get('[data-test="dock-grant-chip"]').text()).toContain('未授权')
     await clickTest(wrapper, '[data-test="dock-grant"]')
     expect(wrapper.get('[data-test="dock-grant-chip"]').text()).toContain('已授权本会话')
     expect(wrapper.find('[data-test="dock-grant"]').exists()).toBe(false)
-    await clickTest(wrapper, '[data-test="dock-close"]')
+    await clickTest(wrapper, '[data-test="pane-tab-close"]')
     expect(wrapper.find('[data-test="dock"]').exists()).toBe(false)
 
     expect(wrapper.find('[data-test="view-conversation"] [data-test="open-dock"]').exists()).toBe(false)
@@ -422,11 +417,9 @@ describe('multi-pane workspace', () => {
     await clickTest(wrapper, '[data-test="pane-tab-resource"]')
     expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
 
-    // switching sql/term reuses the resource tab
-    await clickTest(wrapper, '[data-test="dock-tab-term"]')
-    expect(wrapper.get('.term').text()).toContain('devbox')
-    await clickTest(wrapper, '[data-test="dock-tab-sql"]')
-    expect(wrapper.get('[data-test="sql-input"]').text()).toContain('SELECT')
+    // the resource tab renders a single pane tab bar, not a nested dock bar
+    expect(wrapper.find('[data-test="dock-tab-sql"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="pane-tab-resource"]').text()).toContain('staging-mysql')
 
     // close the resource tab, session tab stays
     await clickTest(wrapper, '[data-test="pane-tab-close"]')

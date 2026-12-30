@@ -2,7 +2,7 @@
 //! signer keeps the node binary small and makes the request shape testable
 //! against a local HTTP stub.
 
-use crate::workbench::{ResourceConfig, MAX_TRANSFER_BYTES};
+use crate::workbench::{read_response_limited, ResourceConfig, MAX_TRANSFER_BYTES};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use quick_xml::events::Event;
@@ -64,10 +64,16 @@ fn object_url(base: &url::Url, config: &ResourceConfig, key: &str) -> Result<url
     if bucket.is_empty() {
         return Err("S3 需要配置 bucket".to_string());
     }
-    // Keep the user-configured endpoint as base; path-style works with AWS
-    // and MinIO alike, so the same URL builder serves both.
+    // Keep the user-configured endpoint path prefix; path-style works with
+    // AWS and MinIO alike, so the same URL builder serves both.
     let mut url = base.clone();
-    url.set_path(&format!("/{bucket}/{key}"));
+    let base_path = url.path().trim_end_matches('/').to_string();
+    let path = if key.is_empty() {
+        format!("{base_path}/{bucket}")
+    } else {
+        format!("{base_path}/{bucket}/{key}")
+    };
+    url.set_path(&path);
     Ok(url)
 }
 
@@ -226,6 +232,7 @@ pub async fn list(
     access_key: &str,
     secret_key: &str,
     prefix: &str,
+    token: &str,
 ) -> Result<Value, String> {
     let base = endpoint(host, config)?;
     let region = if config.region.trim().is_empty() {
@@ -234,10 +241,13 @@ pub async fn list(
         config.region.trim()
     };
     let mut url = object_url(&base, config, "")?;
-    url.set_path(&format!("/{}", config.bucket.trim()));
     url.query_pairs_mut().append_pair("list-type", "2");
     if !prefix.trim().is_empty() {
         url.query_pairs_mut().append_pair("prefix", prefix.trim());
+    }
+    if !token.trim().is_empty() {
+        url.query_pairs_mut()
+            .append_pair("continuation-token", token.trim());
     }
     let request = signed_request("GET", &url, region, access_key, secret_key)?;
     let response = request
@@ -245,13 +255,8 @@ pub async fn list(
         .await
         .map_err(|error| format!("S3 请求失败: {error}"))?;
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("S3 响应读取失败: {error}"))?;
-    if body.len() > MAX_TRANSFER_BYTES {
-        return Err("S3 列表响应超过 10 MiB 上限".to_string());
-    }
+    let body = read_response_limited(response, "S3 列表").await?;
+    let body = String::from_utf8(body).map_err(|_| "S3 列表响应不是有效的 UTF-8".to_string())?;
     if !status.is_success() {
         return Err(format!("S3 列表失败: {status} {body}"));
     }
@@ -279,23 +284,13 @@ pub async fn download(
         .map_err(|error| format!("S3 下载失败: {error}"))?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = read_response_limited(response, "S3 下载")
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body).to_string();
         return Err(format!("S3 下载失败: {status} {body}"));
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_TRANSFER_BYTES as u64)
-    {
-        return Err("S3 对象超过 10 MiB 下载上限".to_string());
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("S3 下载读取失败: {error}"))?;
-    if bytes.len() > MAX_TRANSFER_BYTES {
-        return Err("S3 对象超过 10 MiB 下载上限".to_string());
-    }
-    Ok(bytes.to_vec())
+    read_response_limited(response, "S3 下载").await
 }
 
 #[cfg(test)]
@@ -357,6 +352,13 @@ mod tests {
         assert_eq!(
             object_url(&base, &settings, "a/b.txt").unwrap().as_str(),
             "http://localhost:9000/bucket/a/b.txt"
+        );
+        let prefixed = url::Url::parse("http://localhost:9000/s3/").unwrap();
+        assert_eq!(
+            object_url(&prefixed, &settings, "a/b.txt")
+                .unwrap()
+                .as_str(),
+            "http://localhost:9000/s3/bucket/a/b.txt"
         );
         settings.bucket.clear();
         assert!(object_url(&base, &settings, "a").is_err());
@@ -429,28 +431,28 @@ mod tests {
         let endpoint = http_stub(vec![HttpReply::ok(xml)]).await;
         let mut settings = config();
         settings.endpoint = endpoint;
-        let value = list("ignored", &settings, "ak", "sk", "pre ")
+        let value = list("ignored", &settings, "ak", "sk", "pre ", "")
             .await
             .unwrap();
         assert_eq!(value["objects"][0]["key"], json!("k"));
 
         let endpoint = http_stub(vec![HttpReply::status(403, "denied")]).await;
         settings.endpoint = endpoint;
-        let error = list("ignored", &settings, "ak", "sk", "")
+        let error = list("ignored", &settings, "ak", "sk", "", "")
             .await
             .unwrap_err();
         assert!(error.contains("S3 列表失败"), "{error}");
 
         let endpoint = http_stub(vec![HttpReply::ok("x".repeat(MAX_TRANSFER_BYTES + 1))]).await;
         settings.endpoint = endpoint;
-        let error = list("ignored", &settings, "ak", "sk", "")
+        let error = list("ignored", &settings, "ak", "sk", "", "")
             .await
             .unwrap_err();
         assert!(error.contains("上限"), "{error}");
 
         let endpoint = http_stub(vec![HttpReply::declared_length("", 10)]).await;
         settings.endpoint = endpoint;
-        let error = list("ignored", &settings, "ak", "sk", "")
+        let error = list("ignored", &settings, "ak", "sk", "", "")
             .await
             .unwrap_err();
         assert!(error.contains("响应读取失败"), "{error}");
@@ -459,7 +461,9 @@ mod tests {
         let endpoint = http_stub(vec![HttpReply::ok(xml)]).await;
         settings.endpoint = endpoint;
         settings.region.clear();
-        let value = list("ignored", &settings, "ak", "sk", "").await.unwrap();
+        let value = list("ignored", &settings, "ak", "sk", "", "next")
+            .await
+            .unwrap();
         assert_eq!(value["objects"][0]["key"], json!("k"));
     }
 
@@ -500,7 +504,7 @@ mod tests {
         let error = download("ignored", &settings, "ak", "sk", "a.txt")
             .await
             .unwrap_err();
-        assert!(error.contains("下载读取失败"), "{error}");
+        assert!(error.contains("响应读取失败"), "{error}");
 
         let mut chunked = HttpReply::ok("x".repeat(MAX_TRANSFER_BYTES + 1));
         chunked.content_length = None;
@@ -518,7 +522,7 @@ mod tests {
     async fn requests_surface_transport_errors() {
         let mut settings = config();
         settings.endpoint = "http://127.0.0.1:1".into();
-        assert!(list("", &settings, "ak", "sk", "").await.is_err());
+        assert!(list("", &settings, "ak", "sk", "", "").await.is_err());
         assert!(download("", &settings, "ak", "sk", "a").await.is_err());
     }
 }

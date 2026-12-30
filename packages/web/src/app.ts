@@ -37,6 +37,7 @@ import {
   deleteSkill,
   getAuthState,
   addResource,
+  updateResource,
   grantSessionResource,
   getSessionOptions,
   importSession,
@@ -1300,6 +1301,14 @@ export function useAppState() {
     return true
   }
 
+  async function updateResourceAction(id: number, form: import('./api').ResourceInput): Promise<boolean> {
+    const updated = await callApi(() => updateResource(id, form))
+    if (updated === API_FAILED) return false
+    await loadRuntime()
+    toast(`已更新资源 ${updated.name}`)
+    return true
+  }
+
   async function setAvailableResourcesAction(envName: string, resourceIds: number[]): Promise<void> {
     if ((await callApi(() => setAvailableResources(envName, resourceIds))) !== API_FAILED) {
       await loadRuntime()
@@ -1536,6 +1545,7 @@ export function useAppState() {
     createEnvAction,
     deleteEnvAction,
     addResourceAction,
+    updateResourceAction,
     removeResourceAction,
     setAvailableResourcesAction,
     openResourceWorkspace,

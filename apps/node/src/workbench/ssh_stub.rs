@@ -346,6 +346,13 @@ fn host_key() -> russh::keys::PrivateKey {
     decode_secret_key(HOST_KEY, None).unwrap()
 }
 
+pub fn host_key_fingerprint() -> String {
+    host_key()
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string()
+}
+
 pub async fn start(options: SshStubOptions) -> SshStub {
     let files = Arc::new(Mutex::new(HashMap::new()));
     files

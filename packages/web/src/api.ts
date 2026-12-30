@@ -26,6 +26,7 @@ export type ResourceConfig = {
   region?: string
   endpoint?: string
   auth_mode?: string
+  host_key_fingerprint?: string
   db?: number
 }
 export type Resource = {
@@ -511,6 +512,10 @@ export function addResource(resource: ResourceInput): Promise<Resource> {
   return jsonBody('POST', '/api/resources', resource)
 }
 
+export function updateResource(id: number, resource: ResourceInput): Promise<Resource> {
+  return jsonBody('PUT', `/api/resources/${id}`, resource)
+}
+
 export function setAvailableResources(environment: string, resourceIds: number[]): Promise<AvailableResource[]> {
   return jsonBody('PUT', `${apiPaths.environments}/${segment(environment)}/available-resources`, { resource_ids: resourceIds })
 }
@@ -575,7 +580,7 @@ export type WorkbenchObject = {
   modified_at?: number | string | null
   is_dir: boolean
 }
-export type WorkbenchObjectList = { objects: WorkbenchObject[]; truncated?: boolean }
+export type WorkbenchObjectList = { objects: WorkbenchObject[]; truncated?: boolean; next_token?: string }
 export type WorkbenchRedisKeyList = { keys: string[]; truncated?: boolean }
 export type WorkbenchRedisValue = { key: string; kind: string; value: unknown }
 
@@ -587,8 +592,9 @@ export function workbenchSqlQuery(channelId: string, sql: string): Promise<SqlQu
   return jsonBody('POST', '/api/workbench/sql/query', { channel_id: channelId, sql })
 }
 
-export function workbenchS3Objects(channelId: string, prefix = ''): Promise<WorkbenchObjectList> {
+export function workbenchS3Objects(channelId: string, prefix = '', token = ''): Promise<WorkbenchObjectList> {
   const query = new URLSearchParams({ channel_id: channelId, prefix })
+  if (token) query.set('token', token)
   return request<WorkbenchObjectList>(`/api/workbench/s3/objects?${query.toString()}`)
 }
 

@@ -50,6 +50,7 @@ const sqlBusy = ref(false)
 
 const s3Prefix = ref('')
 const s3Objects = ref<WorkbenchObject[]>([])
+const s3NextToken = ref('')
 const s3Error = ref('')
 const s3Busy = ref(false)
 
@@ -237,8 +238,24 @@ async function loadS3(): Promise<void> {
   try {
     const result = await workbenchS3Objects(channelId.value, s3Prefix.value)
     s3Objects.value = result.objects
+    s3NextToken.value = result.next_token ?? ''
   } catch (caught) {
     s3Error.value = errorMessage(caught, 'S3 列表失败')
+  } finally {
+    s3Busy.value = false
+  }
+}
+
+async function loadMoreS3(): Promise<void> {
+  if (!channelId.value || !s3NextToken.value || s3Busy.value) return
+  s3Busy.value = true
+  s3Error.value = ''
+  try {
+    const result = await workbenchS3Objects(channelId.value, s3Prefix.value, s3NextToken.value)
+    s3Objects.value = [...s3Objects.value, ...result.objects]
+    s3NextToken.value = result.next_token ?? ''
+  } catch (caught) {
+    s3Error.value = errorMessage(caught, 'S3 加载更多失败')
   } finally {
     s3Busy.value = false
   }
@@ -461,6 +478,7 @@ function formatDate(value: number | string | null | undefined): string {
             <tr v-if="!s3Objects.length"><td colspan="4">暂无对象</td></tr>
           </tbody>
         </table>
+        <button v-if="s3NextToken" type="button" class="btn btn-sm" data-test="s3-more" :disabled="s3Busy" @click="loadMoreS3">加载更多</button>
       </div>
     </template>
 

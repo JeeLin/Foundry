@@ -435,6 +435,27 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       }
       return json(resource)
     }
+    if (parts[0] === 'api' && parts[1] === 'resources' && parts.length === 3 && method === 'PUT') {
+      const id = Number(parts[2])
+      const existing = (store.resources ?? []).find((resource) => resource.id === id)
+        ?? store.environments.flatMap((env) => env.resources).find((resource) => resource.id === id)
+      if (!existing) return json({ error: '资源不存在' }, 400)
+      const input = body as Record<string, unknown>
+      const secret = typeof input.fd_credential_ref === 'string' ? input.fd_credential_ref.trim() : ''
+      delete input.fd_credential_ref
+      const updated = {
+        ...existing,
+        ...input,
+        id,
+        fd_credential_hint: secret ? `${secret.slice(0, 3)}… 已保存` : existing.fd_credential_hint,
+      } as Environment['resources'][number]
+      store.resources = (store.resources ?? []).map((resource) => (resource.id === id ? updated : resource))
+      for (const env of store.environments) {
+        env.resources = env.resources.map((resource) => (resource.id === id ? updated : resource))
+        env.available_resources = env.available_resources.map((item) => (item.resource.id === id ? { ...item, resource: updated } : item))
+      }
+      return json(updated)
+    }
     if (parts[0] === 'api' && parts[1] === 'resources' && parts.length === 3 && method === 'DELETE') {
       const id = Number(parts[2])
       store.resources = (store.resources ?? []).filter((resource) => resource.id !== id)
@@ -480,7 +501,11 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       return json({ columns: ['id', 'name'], rows: [[1, 'alpha'], [2, null]], affected_rows: 0, truncated: false })
     }
     if (path === '/api/workbench/s3/objects' && method === 'GET') {
-      return json({ objects: [{ key: `${url.searchParams.get('prefix') ?? ''}notes.md`, size: 2048, modified_at: '2026-12-24', is_dir: false }], truncated: false })
+      const token = url.searchParams.get('token') ?? ''
+      if (token) {
+        return json({ objects: [{ key: 'more.md', size: 1, modified_at: '2026-12-24', is_dir: false }], truncated: false, next_token: '' })
+      }
+      return json({ objects: [{ key: `${url.searchParams.get('prefix') ?? ''}notes.md`, size: 2048, modified_at: '2026-12-24', is_dir: false }], truncated: true, next_token: 'page-2' })
     }
     if (path === '/api/workbench/s3/download' && method === 'GET') {
       return new Response(new Blob(['file-bytes']), { status: 200 })

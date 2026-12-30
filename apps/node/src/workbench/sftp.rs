@@ -3,7 +3,7 @@
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::MAX_TRANSFER_BYTES;
 
@@ -42,10 +42,26 @@ pub async fn list(session: &mut SftpSession, path: &str) -> Result<serde_json::V
 }
 
 pub async fn download(session: &mut SftpSession, path: &str) -> Result<Vec<u8>, String> {
-    session
-        .read(path)
+    let mut file = session
+        .open(path)
         .await
-        .map_err(|error| format!("SFTP 读取文件失败: {error}"))
+        .map_err(|error| format!("SFTP 打开文件失败: {error}"))?;
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| format!("SFTP 读取文件失败: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        if data.len() + read > MAX_TRANSFER_BYTES {
+            return Err("SFTP 文件超过 10 MiB 下载上限".to_string());
+        }
+        data.extend_from_slice(&buffer[..read]);
+    }
+    Ok(data)
 }
 
 pub async fn upload(session: &mut SftpSession, path: &str, data: Vec<u8>) -> Result<(), String> {
@@ -75,9 +91,16 @@ mod tests {
 
     async fn session() -> (russh_sftp::client::SftpSession, ssh_stub::SshStub) {
         let stub = ssh_stub::start(SshStubOptions::default()).await;
-        let session = ssh::connect_sftp("127.0.0.1", stub.port, "user", "pass", "")
-            .await
-            .unwrap();
+        let session = ssh::connect_sftp(
+            "127.0.0.1",
+            stub.port,
+            "user",
+            "pass",
+            "",
+            &ssh_stub::host_key_fingerprint(),
+        )
+        .await
+        .unwrap();
         (session, stub)
     }
 
@@ -107,9 +130,18 @@ mod tests {
 
     #[tokio::test]
     async fn download_reads_files_and_reports_errors() {
-        let (mut session, _stub) = session().await;
+        let (mut session, stub) = session().await;
         assert_eq!(download(&mut session, "a.txt").await.unwrap(), b"hello");
         assert!(download(&mut session, "denied").await.is_err());
+
+        stub.files
+            .lock()
+            .await
+            .insert("big.bin".to_string(), vec![0u8; MAX_TRANSFER_BYTES + 1]);
+        assert!(download(&mut session, "big.bin")
+            .await
+            .unwrap_err()
+            .contains("上限"));
     }
 
     #[tokio::test]

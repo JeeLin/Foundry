@@ -27,6 +27,10 @@ export function createTerminal(container: HTMLElement): TerminalController {
   term.loadAddon(fit)
   term.open(container)
   fit.fit()
+  const observer = typeof ResizeObserver === 'undefined'
+    ? null
+    : new ResizeObserver(() => fit.fit())
+  observer?.observe(container)
   return {
     write(data) {
       term.write(data)
@@ -47,6 +51,7 @@ export function createTerminal(container: HTMLElement): TerminalController {
       term.paste(text)
     },
     dispose() {
+      observer?.disconnect()
       term.dispose()
     },
     onData(listener) {

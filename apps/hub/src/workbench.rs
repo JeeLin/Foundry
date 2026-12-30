@@ -629,6 +629,7 @@ pub async fn s3_objects(
         .ok_or_else(|| AppError::InvalidRequest("channel_id is required".to_string()))?;
     let channel = channel_for(&state, &channel_id, protocol::RESOURCE_KIND_S3).await?;
     let prefix = query.get("prefix").cloned().unwrap_or_default();
+    let token = query.get("token").cloned().unwrap_or_default();
     let data = reply_result(
         state
             .runtime
@@ -638,6 +639,7 @@ pub async fn s3_objects(
                 TunnelMessage::List {
                     channel: channel_id.clone(),
                     path: prefix,
+                    token,
                 },
             )
             .await?,
@@ -704,6 +706,7 @@ async fn path_op(
                 TunnelMessage::List {
                     channel: request.channel_id.clone(),
                     path: request.path.clone(),
+                    token: String::new(),
                 }
             },
         )
@@ -2356,6 +2359,7 @@ mod tests {
         let mut query = HashMap::new();
         query.insert("channel_id".to_string(), opened_s3.channel_id.clone());
         query.insert("prefix".to_string(), "pre".to_string());
+        query.insert("token".to_string(), "next".to_string());
         assert_eq!(
             s3_objects(State(state.clone()), Query(query.clone()))
                 .await

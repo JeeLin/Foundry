@@ -408,12 +408,6 @@ watch(() => panes.value.map((pane) => {
         </template>
         <template v-else-if="resourceTab(pane)">
           <div class="dock-body" data-test="dock">
-            <div v-if="tabSession(pane)" class="dock-tabs">
-              <button type="button" class="dock-tab" :class="{ on: resourceTab(pane)?.tabKind === 'sql' }" data-test="dock-tab-sql" @click.stop="openPaneResource(pane.id, 'sql')"><span class="dot dot-on"></span>sql: {{ resourceTab(pane)?.resource?.name || resourceTab(pane)?.environment }} ×</button>
-              <button type="button" class="dock-tab" :class="{ on: resourceTab(pane)?.tabKind === 'term' }" data-test="dock-tab-term" @click.stop="openPaneResource(pane.id, 'term')"><span class="dot dot-on"></span>ssh: {{ tabSession(pane)?.node || resourceTab(pane)?.resource?.name || resourceTab(pane)?.environment }} ×</button>
-              <span class="sp"></span>
-              <button type="button" class="btn btn-ghost btn-sm" data-test="dock-close" title="收起" @click.stop="panes.length > 1 ? closePane(pane.id) : closeActiveTab(pane.id)">✕</button>
-            </div>
             <div v-if="resourceTab(pane)?.resource" class="dock-head" data-test="dock-head">
               {{ resourceTab(pane)?.resource?.name }}<span class="chip bad">{{ resourceTab(pane)?.resource?.mode }}</span><span class="chip">仅你可见</span>
               <span v-if="resourceTab(pane)?.resource?.mcp && tabSession(pane)" class="chip" :class="{ bad: !tabResourceGranted(pane) }" data-test="dock-grant-chip">MCP：{{ resourceTab(pane)?.resource?.mode }} · {{ tabResourceGranted(pane) ? '已授权本会话' : '未授权' }}</span>
@@ -421,6 +415,7 @@ watch(() => panes.value.map((pane) => {
             </div>
             <ResourceWorkbenchPanel
               v-if="resourceTab(pane)?.resource"
+              :key="resourceTab(pane)?.key"
               :environment="resourceTab(pane)?.environment || tabSession(pane)?.environment || ''"
               :resource="resourceTab(pane)!.resource!"
               :session-id="tabSession(pane)?.id || ''"

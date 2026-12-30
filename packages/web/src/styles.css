@@ -206,13 +206,15 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 
 /* dock */
 .dock { width: 340px; flex: 0 0 340px; border-left: 1px solid var(--border-soft); display: flex; flex-direction: column; background: var(--bg-sunken) }
-.dock-tabs { display: flex; gap: 3px; padding: 6px 6px 0; border-bottom: 1px solid var(--border-soft); flex-wrap: wrap }
-.dock-tab { display: flex; align-items: center; gap: 5px; padding: 4px 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 6px 6px 0 0; font-size: 11px; color: var(--muted); background: var(--bg) }
-.dock-tab.on { color: var(--text); border-color: var(--accent); background: var(--accent-soft) }
-.dock-body { flex: 1; min-height: 0; overflow: auto; padding: 10px }
+.dock-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 10px }
 .dock-head { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text); margin-bottom: 8px; flex-wrap: wrap }
 .sql-editor, .term { font: 11.5px/1.55 var(--mono); color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px; white-space: pre-wrap; min-height: 70px }
 .code-editor .cm-editor { min-height: 70px; border-radius: 6px; }
+.resource-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: auto }
+.resource-panel > [data-test="workbench-pane-sql"], .resource-panel > [data-test="workbench-pane-ssh"], .resource-panel > [data-test="workbench-pane-s3"], .resource-panel > [data-test="workbench-pane-sftp"], .resource-panel > [data-test="workbench-pane-redis"] { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: auto }
+.resource-panel [data-test="workbench-pane-ssh"] .term { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column }
+.resource-panel [data-test="workbench-pane-ssh"] .term .xterm { height: 100% }
+.panel-fullscreen { position: fixed; inset: 0; z-index: 50; background: var(--bg-sunken); padding: 10px; }
 .sftp-preview { margin-top: 10px; }
 .sftp-preview .cm-editor { min-height: 160px; max-height: 360px; }
 

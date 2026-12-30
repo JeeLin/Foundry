@@ -3,7 +3,7 @@
 use base64::Engine;
 use protocol::TunnelMessage;
 use russh::client;
-use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::{ChannelMsg, Pty};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -14,19 +14,29 @@ pub enum SshCommand {
     Close,
 }
 
-struct NodeSshHandler;
+struct NodeSshHandler {
+    expected_fingerprint: String,
+}
 
 impl client::Handler for NodeSshHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKey,
+        server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        // The workbench is a user-initiated viewer for resources the user
-        // configured themselves. Host-key pinning is a known-hardening TODO;
-        // refusing every unknown host key would make the workbench unusable.
-        Ok(true)
+        let actual =
+            normalize_fingerprint(&server_public_key.fingerprint(HashAlg::Sha256).to_string());
+        Ok(actual == self.expected_fingerprint)
+    }
+}
+
+fn normalize_fingerprint(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.starts_with("SHA256:") {
+        trimmed.to_string()
+    } else {
+        format!("SHA256:{trimmed}")
     }
 }
 
@@ -36,11 +46,26 @@ async fn connect(
     username: &str,
     credential: &str,
     auth_mode: &str,
+    host_key_fingerprint: &str,
 ) -> Result<client::Handle<NodeSshHandler>, String> {
+    let expected_fingerprint = normalize_fingerprint(host_key_fingerprint);
+    if expected_fingerprint == "SHA256:" {
+        return Err(
+            "SSH 主机密钥未信任：请在资源配置中填写服务器的主机密钥 SHA256 指纹".to_string(),
+        );
+    }
     let config = Arc::new(client::Config::default());
-    let mut handle = client::connect(config, (host, port), NodeSshHandler)
+    let handler = NodeSshHandler {
+        expected_fingerprint: expected_fingerprint.clone(),
+    };
+    let mut handle = client::connect(config, (host, port), handler)
         .await
-        .map_err(|error| format!("SSH 连接失败: {error}"))?;
+        .map_err(|error| match error {
+            russh::Error::UnknownKey => {
+                format!("SSH 主机密钥校验失败：服务器指纹与配置的 {expected_fingerprint} 不一致")
+            }
+            other => format!("SSH 连接失败: {other}"),
+        })?;
     let private_key = auth_mode == "private_key" || credential.contains("-----BEGIN");
     if private_key {
         let key = decode_secret_key(credential, None)
@@ -99,10 +124,19 @@ pub async fn start_session(
     username: &str,
     credential: String,
     auth_mode: &str,
+    host_key_fingerprint: &str,
     out: mpsc::UnboundedSender<TunnelMessage>,
     channel: String,
 ) -> Result<mpsc::UnboundedSender<SshCommand>, String> {
-    let handle = connect(&host, port, username, &credential, auth_mode).await?;
+    let handle = connect(
+        &host,
+        port,
+        username,
+        &credential,
+        auth_mode,
+        host_key_fingerprint,
+    )
+    .await?;
     let session = handle
         .channel_open_session()
         .await
@@ -180,8 +214,17 @@ pub async fn connect_sftp(
     username: &str,
     credential: &str,
     auth_mode: &str,
+    host_key_fingerprint: &str,
 ) -> Result<russh_sftp::client::SftpSession, String> {
-    let handle = connect(host, port, username, credential, auth_mode).await?;
+    let handle = connect(
+        host,
+        port,
+        username,
+        credential,
+        auth_mode,
+        host_key_fingerprint,
+    )
+    .await?;
     let channel = handle
         .channel_open_session()
         .await
@@ -206,22 +249,50 @@ mod tests {
         TEST_KEY.to_string()
     }
 
+    fn fingerprint() -> String {
+        ssh_stub::host_key_fingerprint()
+    }
+
     #[tokio::test]
     async fn password_auth_connects_and_rejects() {
         let stub = ssh_stub::start(SshStubOptions::default()).await;
-        assert!(connect("127.0.0.1", stub.port, "user", "pass", "")
+        assert!(
+            connect("127.0.0.1", stub.port, "user", "pass", "", &fingerprint())
+                .await
+                .is_ok()
+        );
+        // The configured fingerprint may be provided without the SHA256: prefix.
+        let bare = fingerprint().trim_start_matches("SHA256:").to_string();
+        assert!(connect("127.0.0.1", stub.port, "user", "pass", "", &bare)
             .await
             .is_ok());
+        let error = connect("127.0.0.1", stub.port, "user", "pass", "", "")
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("未信任"), "{error}");
+        let error = connect("127.0.0.1", stub.port, "user", "pass", "", "SHA256:wrong")
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("不一致"), "{error}");
 
         let rejecting = ssh_stub::start(SshStubOptions {
             accept_password: false,
             ..Default::default()
         })
         .await;
-        let error = connect("127.0.0.1", rejecting.port, "user", "wrong", "")
-            .await
-            .err()
-            .unwrap();
+        let error = connect(
+            "127.0.0.1",
+            rejecting.port,
+            "user",
+            "wrong",
+            "",
+            &fingerprint(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.contains("密码认证"), "{error}");
     }
 
@@ -229,17 +300,33 @@ mod tests {
     async fn public_key_auth_is_detected_from_mode_or_pem() {
         let stub = ssh_stub::start(SshStubOptions::default()).await;
         let pem = private_key();
-        assert!(connect("127.0.0.1", stub.port, "user", &pem, "private_key")
-            .await
-            .is_ok());
+        assert!(connect(
+            "127.0.0.1",
+            stub.port,
+            "user",
+            &pem,
+            "private_key",
+            &fingerprint()
+        )
+        .await
+        .is_ok());
         // A PEM body is enough even when the stored auth mode says password.
-        assert!(connect("127.0.0.1", stub.port, "user", &pem, "")
-            .await
-            .is_ok());
-        let error = connect("127.0.0.1", stub.port, "user", "not a key", "private_key")
-            .await
-            .err()
-            .unwrap();
+        assert!(
+            connect("127.0.0.1", stub.port, "user", &pem, "", &fingerprint())
+                .await
+                .is_ok()
+        );
+        let error = connect(
+            "127.0.0.1",
+            stub.port,
+            "user",
+            "not a key",
+            "private_key",
+            &fingerprint(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.contains("私钥无法解析"), "{error}");
 
         let rejecting = ssh_stub::start(SshStubOptions {
@@ -247,10 +334,17 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let error = connect("127.0.0.1", rejecting.port, "user", &pem, "private_key")
-            .await
-            .err()
-            .unwrap();
+        let error = connect(
+            "127.0.0.1",
+            rejecting.port,
+            "user",
+            &pem,
+            "private_key",
+            &fingerprint(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.contains("公钥认证失败"), "{error}");
     }
 
@@ -258,7 +352,7 @@ mod tests {
     async fn connection_failures_are_reported() {
         let address = closed_address().await;
         let port: u16 = address.rsplit_once(':').unwrap().1.parse().unwrap();
-        let error = connect("127.0.0.1", port, "user", "pass", "")
+        let error = connect("127.0.0.1", port, "user", "pass", "", &fingerprint())
             .await
             .err()
             .unwrap();
@@ -275,6 +369,7 @@ mod tests {
             "user",
             "pass".to_string(),
             "",
+            &fingerprint(),
             out_tx,
             "c1".to_string(),
         )
@@ -320,6 +415,7 @@ mod tests {
             "user",
             "pass".to_string(),
             "",
+            &fingerprint(),
             out_tx,
             "c1".to_string(),
         )
@@ -338,6 +434,7 @@ mod tests {
             "user",
             "pass".to_string(),
             "",
+            &fingerprint(),
             out_tx,
             "c1".to_string(),
         )
@@ -348,19 +445,28 @@ mod tests {
     #[tokio::test]
     async fn sftp_connection_and_subsystem_failures_are_reported() {
         let stub = ssh_stub::start(SshStubOptions::default()).await;
-        assert!(connect_sftp("127.0.0.1", stub.port, "user", "pass", "")
-            .await
-            .is_ok());
+        assert!(
+            connect_sftp("127.0.0.1", stub.port, "user", "pass", "", &fingerprint())
+                .await
+                .is_ok()
+        );
 
         let rejecting = ssh_stub::start(SshStubOptions {
             reject_subsystem: true,
             ..Default::default()
         })
         .await;
-        let error = connect_sftp("127.0.0.1", rejecting.port, "user", "pass", "")
-            .await
-            .err()
-            .unwrap();
+        let error = connect_sftp(
+            "127.0.0.1",
+            rejecting.port,
+            "user",
+            "pass",
+            "",
+            &fingerprint(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.contains("SFTP"), "{error}");
     }
 
@@ -371,7 +477,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let error = connect("127.0.0.1", stub.port, "user", "pass", "")
+        let error = connect("127.0.0.1", stub.port, "user", "pass", "", &fingerprint())
             .await
             .err()
             .unwrap();
@@ -383,10 +489,17 @@ mod tests {
         })
         .await;
         let pem = private_key();
-        let error = connect("127.0.0.1", stub.port, "user", &pem, "private_key")
-            .await
-            .err()
-            .unwrap();
+        let error = connect(
+            "127.0.0.1",
+            stub.port,
+            "user",
+            &pem,
+            "private_key",
+            &fingerprint(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.contains("SSH 公钥认证失败"), "{error}");
 
         let stub = ssh_stub::start(SshStubOptions {
@@ -401,6 +514,7 @@ mod tests {
             "user",
             "pass".to_string(),
             "",
+            &fingerprint(),
             out_tx,
             "c1".to_string(),
         )
@@ -408,7 +522,7 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.contains("SSH 打开会话失败"), "{error}");
-        let error = connect_sftp("127.0.0.1", stub.port, "user", "pass", "")
+        let error = connect_sftp("127.0.0.1", stub.port, "user", "pass", "", &fingerprint())
             .await
             .err()
             .unwrap();
@@ -419,7 +533,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let error = connect_sftp("127.0.0.1", stub.port, "user", "pass", "")
+        let error = connect_sftp("127.0.0.1", stub.port, "user", "pass", "", &fingerprint())
             .await
             .err()
             .unwrap();
@@ -436,6 +550,7 @@ mod tests {
             "user",
             "pass".to_string(),
             "",
+            &fingerprint(),
             out_tx,
             "c1".to_string(),
         )
@@ -463,6 +578,7 @@ mod tests {
                 "user",
                 "pass".to_string(),
                 "",
+                &fingerprint(),
                 out_tx,
                 "c1".to_string(),
             )
@@ -482,6 +598,7 @@ mod tests {
             "user",
             "pass".to_string(),
             "",
+            &fingerprint(),
             out_tx,
             "c1".to_string(),
         )

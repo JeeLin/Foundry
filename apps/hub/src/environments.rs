@@ -230,26 +230,30 @@ fn validate_resource_fields(
     address: &str,
     config: &serde_json::Value,
 ) -> Result<(), AppError> {
-    if address.trim().is_empty() {
-        return Err(AppError::InvalidRequest(
-            "resource address is required".to_string(),
-        ));
-    }
-    if kind == protocol::RESOURCE_KIND_SQL
-        && config.get("dialect").and_then(serde_json::Value::as_str) == Some("sqlite")
-        && config
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-        && config
+    let dialect = config
+        .get("dialect")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let has_sqlite_path = !config
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+        || !config
             .get("database")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .trim()
-            .is_empty()
+            .is_empty();
+    if address.trim().is_empty()
+        && !(kind == protocol::RESOURCE_KIND_SQL && dialect == "sqlite" && has_sqlite_path)
     {
+        return Err(AppError::InvalidRequest(
+            "resource address is required".to_string(),
+        ));
+    }
+    if kind == protocol::RESOURCE_KIND_SQL && dialect == "sqlite" && !has_sqlite_path {
         return Err(AppError::InvalidRequest(
             "SQLite requires a path".to_string(),
         ));
@@ -1212,6 +1216,16 @@ mod tests {
             environment: environment.to_string(),
             ..request()
         }
+    }
+
+    #[test]
+    fn sqlite_resources_allow_an_empty_address_with_a_path() {
+        let sqlite = serde_json::json!({"dialect": "sqlite", "path": "/tmp/app.db"});
+        assert!(validate_resource_fields("SQL", "", &sqlite).is_ok());
+        assert!(
+            validate_resource_fields("SQL", "", &serde_json::json!({"dialect": "sqlite"})).is_err()
+        );
+        assert!(validate_resource_fields("S3", "", &serde_json::json!({"bucket": "b"})).is_err());
     }
 
     #[tokio::test]

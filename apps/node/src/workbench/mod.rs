@@ -53,6 +53,8 @@ pub struct ResourceConfig {
     #[serde(default)]
     pub auth_mode: String,
     #[serde(default)]
+    pub host_key_fingerprint: String,
+    #[serde(default)]
     pub db: Option<u32>,
 }
 
@@ -155,6 +157,7 @@ enum WorkerSpec {
         username: String,
         credential: String,
         auth_mode: String,
+        host_key_fingerprint: String,
         secret: String,
     },
     Sftp {
@@ -163,6 +166,7 @@ enum WorkerSpec {
         username: String,
         credential: String,
         auth_mode: String,
+        host_key_fingerprint: String,
         secret: String,
     },
 }
@@ -183,7 +187,7 @@ impl WorkerSpec {
 /// worker's slot, so workers never need to filter by id.
 enum WorkerMessage {
     Query { sql: String },
-    List { path: String },
+    List { path: String, token: String },
     Download { path: String },
     Upload { path: String, data: String },
     RedisKeys { pattern: String },
@@ -248,8 +252,12 @@ impl ChannelHub {
             TunnelMessage::Query { channel, sql } => {
                 self.request(channel, WorkerMessage::Query { sql }, out);
             }
-            TunnelMessage::List { channel, path } => {
-                self.request(channel, WorkerMessage::List { path }, out);
+            TunnelMessage::List {
+                channel,
+                path,
+                token,
+            } => {
+                self.request(channel, WorkerMessage::List { path, token }, out);
             }
             TunnelMessage::Download { channel, path } => {
                 self.request(channel, WorkerMessage::Download { path }, out);
@@ -335,6 +343,7 @@ impl ChannelHub {
                 username,
                 credential: credential.clone(),
                 auth_mode: config.auth_mode,
+                host_key_fingerprint: config.host_key_fingerprint,
                 secret: credential,
             },
             "SFTP" => WorkerSpec::Sftp {
@@ -343,6 +352,7 @@ impl ChannelHub {
                 username,
                 credential: credential.clone(),
                 auth_mode: config.auth_mode,
+                host_key_fingerprint: config.host_key_fingerprint,
                 secret: credential,
             },
             other => {
@@ -490,6 +500,7 @@ async fn open_active(
             username,
             credential,
             auth_mode,
+            host_key_fingerprint,
             secret,
         } => {
             let command = ssh::start_session(
@@ -498,6 +509,7 @@ async fn open_active(
                 &username,
                 credential,
                 &auth_mode,
+                &host_key_fingerprint,
                 out.clone(),
                 channel.to_string(),
             )
@@ -510,10 +522,18 @@ async fn open_active(
             username,
             credential,
             auth_mode,
+            host_key_fingerprint,
             secret,
         } => {
-            let session =
-                ssh::connect_sftp(&host, port, &username, &credential, &auth_mode).await?;
+            let session = ssh::connect_sftp(
+                &host,
+                port,
+                &username,
+                &credential,
+                &auth_mode,
+                &host_key_fingerprint,
+            )
+            .await?;
             Ok(ActiveChannel::Sftp { session, secret })
         }
     }
@@ -549,7 +569,7 @@ async fn handle_active(
             }
             true
         }
-        WorkerMessage::List { path } => {
+        WorkerMessage::List { path, token } => {
             let secret = active.secret().to_string();
             let result = match active {
                 ActiveChannel::S3 {
@@ -557,7 +577,7 @@ async fn handle_active(
                     config,
                     access_key,
                     secret,
-                } => s3::list(host, config, access_key, secret, &path).await,
+                } => s3::list(host, config, access_key, secret, &path, &token).await,
                 ActiveChannel::Sftp { session, .. } => sftp::list(session, &path).await,
                 _ => Err("该通道不支持目录列表".to_string()),
             };
@@ -961,7 +981,12 @@ mod tests {
         let stub = ssh_stub::start(SshStubOptions::default()).await;
         let (hub, out, mut rx) = harness();
         hub.dispatch(
-            open_message("ssh", "SSH", "127.0.0.1", json!({"port": stub.port})),
+            open_message(
+                "ssh",
+                "SSH",
+                "127.0.0.1",
+                json!({"port": stub.port, "host_key_fingerprint": ssh_stub::host_key_fingerprint()}),
+            ),
             &out,
         );
         assert!(matches!(recv(&mut rx).await, TunnelMessage::Opened { .. }));
@@ -1088,6 +1113,7 @@ mod tests {
             TunnelMessage::List {
                 channel: "c1".into(),
                 path: "/".into(),
+                token: String::new(),
             },
             TunnelMessage::Download {
                 channel: "c1".into(),
@@ -1145,6 +1171,7 @@ mod tests {
             TunnelMessage::List {
                 channel: "s3".into(),
                 path: "pre".into(),
+                token: String::new(),
             },
             &out,
         );
@@ -1216,7 +1243,12 @@ mod tests {
         let stub = ssh_stub::start(SshStubOptions::default()).await;
         let (hub, out, mut rx) = harness();
         hub.dispatch(
-            open_message("ssh", "SSH", "127.0.0.1", json!({"port": stub.port})),
+            open_message(
+                "ssh",
+                "SSH",
+                "127.0.0.1",
+                json!({"port": stub.port, "host_key_fingerprint": ssh_stub::host_key_fingerprint()}),
+            ),
             &out,
         );
         assert!(matches!(recv(&mut rx).await, TunnelMessage::Opened { .. }));
@@ -1259,7 +1291,12 @@ mod tests {
         let _ = rx.try_recv();
 
         hub.dispatch(
-            open_message("sftp", "SFTP", "127.0.0.1", json!({"port": stub.port})),
+            open_message(
+                "sftp",
+                "SFTP",
+                "127.0.0.1",
+                json!({"port": stub.port, "host_key_fingerprint": ssh_stub::host_key_fingerprint()}),
+            ),
             &out,
         );
         let sftp_opened = loop {
@@ -1276,6 +1313,7 @@ mod tests {
             TunnelMessage::List {
                 channel: "sftp".into(),
                 path: "/".into(),
+                token: String::new(),
             },
             &out,
         );
@@ -1320,6 +1358,7 @@ mod tests {
             TunnelMessage::List {
                 channel: "sftp".into(),
                 path: "/missing".into(),
+                token: String::new(),
             },
             &out,
         );

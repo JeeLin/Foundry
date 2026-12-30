@@ -431,8 +431,9 @@ describe('resource form', () => {
     await wrapper.get('[data-test="resource-username-input"]').setValue('root')
     await wrapper.get('[data-test="resource-auth-input"]').setValue('private_key')
     await wrapper.get('[data-test="resource-port-input"]').setValue('2222')
+    await wrapper.get('[data-test="resource-host-key-input"]').setValue('SHA256:test')
     await clickTest(wrapper, '[data-test="resource-save"]')
-    expect(store.environments[0].resources.at(-1)?.fd_config).toEqual({ auth_mode: 'private_key', port: 2222 })
+    expect(store.environments[0].resources.at(-1)?.fd_config).toEqual({ auth_mode: 'private_key', host_key_fingerprint: 'SHA256:test', port: 2222 })
 
     await clickTest(wrapper, '[data-test="resource-new"]')
     await wrapper.get('[data-test="resource-name-input"]').setValue('s3-1')
@@ -475,5 +476,75 @@ describe('resource form', () => {
     expect(failed.get('[data-test="toast"]').text()).toContain('操作失败')
     expect(failed.find('[data-test="resource-form"]').exists()).toBe(true)
     failed.unmount()
+  })
+
+  it('edits resources, preserves credentials, and surfaces update failures', async () => {
+    const store = makeStore()
+    const sqlite = resourceFixture(1, 'local-db', {
+      address: '',
+      fd_credential_hint: 'abc… 已保存',
+      fd_config: { dialect: 'sqlite', path: '/tmp/a.db' },
+    })
+    store.environments[0].resources = [sqlite]
+    store.environments[0].available_resources = [{ resource: sqlite, enabled: true }]
+    store.resources = [sqlite]
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-edit-1"]')
+    expect((wrapper.get('[data-test="resource-name-input"]').element as HTMLInputElement).value).toBe('local-db')
+    expect((wrapper.get('[data-test="resource-dialect-input"]').element as HTMLSelectElement).value).toBe('sqlite')
+    await wrapper.get('[data-test="resource-name-input"]').setValue('local-db-2')
+    await clickTest(wrapper, '[data-test="resource-save"]')
+    await flushPromises()
+    expect(calls.some((call) => call.method === 'PUT' && call.url === '/api/resources/1')).toBe(true)
+    expect(wrapper.get('[data-test="resource-row"]').text()).toContain('local-db-2')
+    expect(wrapper.get('[data-test="resource-credential-hint"]').text()).toContain('abc')
+    expect(wrapper.find('[data-test="resource-form"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    installHub({
+      store,
+      intercept: (url, method) => (url.pathname === '/api/resources/1' && method === 'PUT' ? json({ error: '保存失败' }, 400) : undefined),
+    })
+    const failed = await mountApp()
+    await clickTest(failed, '[data-test="rail-resources"]')
+    await clickTest(failed, '[data-test="resource-edit-1"]')
+    await failed.get('[data-test="resource-name-input"]').setValue('broken')
+    await clickTest(failed, '[data-test="resource-save"]')
+    expect(failed.get('[data-test="toast"]').text()).toContain('操作失败')
+    expect(failed.find('[data-test="resource-form"]').exists()).toBe(true)
+    failed.unmount()
+  })
+
+  it('loads more S3 objects with the continuation token', async () => {
+    const { calls } = installHub({ store: storeWithResources() })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-open-3"]')
+    await flushPromises()
+    expect(wrapper.get('[data-test="s3-table"]').text()).toContain('notes.md')
+    await clickTest(wrapper, '[data-test="s3-more"]')
+    await flushPromises()
+    expect(calls.some((call) => call.method === 'GET' && call.url.includes('/api/workbench/s3/objects') && call.url.includes('token=page-2'))).toBe(true)
+    expect(wrapper.get('[data-test="s3-table"]').text()).toContain('more.md')
+    wrapper.unmount()
+  })
+
+  it('reopens the workbench channel when switching resource tabs', async () => {
+    const { calls } = installHub({ store: storeWithResources() })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-open-2"]')
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-open-3"]')
+    await flushPromises()
+    const before = calls.filter((call) => call.url === '/api/workbench/open').length
+    await clickTest(wrapper, '[data-test="pane-tab-resource"]')
+    await flushPromises()
+    expect(wrapper.find('[data-test="workbench-pane-ssh"]').exists()).toBe(true)
+    const after = calls.filter((call) => call.url === '/api/workbench/open').length
+    expect(after).toBeGreaterThan(before)
+    wrapper.unmount()
   })
 })

@@ -50,4 +50,26 @@ describe('terminal controller', () => {
     expect(state.term.onResize).toHaveBeenCalled()
     expect(state.term.dispose).toHaveBeenCalled()
   })
+
+  it('refits the terminal when the container resizes', () => {
+    state.fit.fit.mockClear()
+    const observe = vi.fn()
+    const disconnect = vi.fn()
+    let notify: ResizeObserverCallback | undefined
+    const FakeResizeObserver = vi.fn(function (callback: ResizeObserverCallback) {
+      notify = callback
+      return { observe, disconnect, unobserve: vi.fn() }
+    })
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+    const container = document.createElement('div')
+    const controller = createTerminal(container)
+    expect(FakeResizeObserver).toHaveBeenCalledWith(expect.any(Function))
+    expect(observe).toHaveBeenCalledWith(container)
+    state.fit.fit.mockClear()
+    notify?.([], FakeResizeObserver as unknown as ResizeObserver)
+    expect(state.fit.fit).toHaveBeenCalled()
+    controller.dispose()
+    expect(disconnect).toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
 })

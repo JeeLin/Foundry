@@ -394,7 +394,7 @@ describe('object pages and inbox', () => {
     await clickTest(wrapper, '[data-test="resource-session-1"]')
     expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="dock"]').exists()).toBe(true)
-    expect(wrapper.get('[data-test="dock-tab-sql"]').classes()).toContain('on')
+    expect(wrapper.findAll('[data-test="pane-tab-resource"]').at(-1)?.text()).toContain('staging-mysql')
     // clicking again with the same active session skips re-opening
     await clickTest(wrapper, '[data-test="rail-resources"]')
     await clickTest(wrapper, '[data-test="resource-session-1"]')

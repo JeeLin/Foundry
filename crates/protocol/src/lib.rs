@@ -49,6 +49,8 @@ pub enum TunnelMessage {
     List {
         channel: String,
         path: String,
+        #[serde(default)]
+        token: String,
     },
     Download {
         channel: String,
@@ -442,6 +444,7 @@ mod tests {
             TunnelMessage::List {
                 channel: "c1".into(),
                 path: "/".into(),
+                token: String::new(),
             },
             TunnelMessage::Download {
                 channel: "c1".into(),
