@@ -98,6 +98,11 @@ Foundry 是个人自托管的 agent 调度台：节点随时接入，用户打�
   - `local_merge`：不经 PR，node 同步 `base_branch` 到最新远端后合并会话分支并 push；遇冲突或非快进拒绝即停止报错（绝不 `--force`），用户可处理后重试。
   - 不绑 Git 平台仓库的项目禁用合入按钮，只能「标记完成」。
   - 自动清理条件：已合并 **且** worktree `git status` 干净 **且** 无未推送 commit，满足时执行 `git worktree remove` 并删临时分支；不满足则提示残留状态并提供二次确认的「清理工作目录」按钮。对话记录与 diff 摘要永久保留在 Hub。
+- **会话附件（对话输入）**：
+  - 输入区提供「＋ 附件」文件选择与拖拽上传，发送前展示可移除的附件 chip；发送后事件流保留附件摘要（`tool_name = "fd.attachments"`）。
+  - 限制：单文件 ≤ 5 MiB、每次最多 5 个，MIME 白名单为 `image/png` / `image/jpeg` / `image/gif` / `image/webp` / `text/plain` / `text/markdown` / `text/csv` / `application/json` / `application/pdf`；超限或类型不支持时给出可读原因。
+  - 存储：Hub 将附件保存在 `$FDHUB_DATA_DIR/attachments/`（数据库记录元数据，不落日志明文）；随 `SessionCommand.fd_attachments` 下发节点后，node 写入 `<work_dir>/.foundry/attachments/<attachment_id>/<name>`，再转成 ACP `session/prompt` 内容块（图片用 `image`，其他文件用 `resource_link`）。
+  - 清理会话时一并清理 Hub 附件记录与文件，以及节点会话目录中的 `.foundry/attachments`。
 - **节点粘性与会话历史归属**：
   - 续跑 / resume 固定发往 `fd_node_id` 对应节点；该节点离线时不漂移到同环境其他节点，输入区显示提示条（所在节点离线、工作目录在其本地），提供「换节点新建会话」。
   - Foundry 自己发起的会话，完整事件流、权限结果、步骤清单、diff 摘要持久化在 Hub DB（离线可查看历史与项目状态）；ACP `session/resume` 仅恢复 agent 内部推理上下文。外部历史会话导入仍只用 `session/list` + `session/resume`，不读 agent 私有数据库、不回放历史。
@@ -261,7 +266,7 @@ v0.1.14 新增 / 改造功能：
 - `[待规划]` 项目落点环境提交前硬约束（§32 TODO）
 - `[待规划]` 节点 computer use 能力模型与 S2 电脑能力边界
 - `[待规划]` agent 执行产物：默认大产物留在节点、Hub 保存摘要与引用；后续支持产物回传 / 上传与鉴权下载
-- `[已规划]` 用户往会话上传文件 / 附件作为对话输入（用户 2026-12-25 确认后续支持；v0.1.15）
+- `[x]` 用户往会话上传文件 / 附件作为对话输入（单文件 ≤ 5 MiB、每次最多 5 个、MIME 白名单；Hub 本地存储并可后续抽象 S3）
 - `[待规划]` 关闭再打开会话记住上次停靠资源与「agent 可用 / 仅你可见」标识完善
 - `[待规划]` 批准规则（如 push / 合入前确认）的可选拦截策略细化
 - `[x]` Windows / macOS 桌面端 `fdnode` 构建与发布（`fdnode-windows-amd64.exe`、`fdnode-darwin-amd64`、`fdnode-darwin-arm64`；真机电脑操作能力仍待 S2 确认）

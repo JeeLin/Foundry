@@ -122,6 +122,12 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .compose .lead { color: var(--muted); font-size: 12.5px; margin: 0 0 18px }
 .composer { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px; box-shadow: var(--shadow) }
 .composer textarea { width: 100%; min-height: 84px; resize: vertical; background: var(--bg-sunken); border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--text); padding: 10px 12px; font-size: 13.5px }
+.attachment-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px }
+.attachment-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; border: 1px solid var(--border); border-radius: 999px; background: var(--raised); color: var(--body); padding: 3px 8px; font-size: 11px }
+.attachment-chip small { color: var(--faint); font: 9.5px var(--mono) }
+.attachment-chip button { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0 1px; font-size: 13px; line-height: 1 }
+.attach-label { position: relative; overflow: hidden; cursor: pointer }
+.attach-label input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100% }
 .sel-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center }
 .sel { position: relative }
 .sel > button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); background: var(--raised); border-radius: 999px; padding: 5px 11px; font-size: 11.5px; color: var(--body) }
@@ -188,6 +194,7 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .ev.user .who { color: var(--accent-hover); text-align: right } .ev.user .body { color: var(--text); flex: 0 1 auto; max-width: 82%; background: var(--accent-soft); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 10px }
 .ev.agent .who { color: var(--success) } .ev.tool .who, .ev.warn .who { color: var(--warning) } .ev.error .who { color: var(--danger) }
 .ev .sub { font: 10px var(--mono); color: var(--faint); margin-top: 3px }
+.attachment-summary { margin-top: 5px; border-top: 1px solid var(--border-soft); padding-top: 4px; font: 10px var(--mono); color: var(--muted) }
 .toolcard { margin-top: 5px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden }
 .toolcard .th { padding: 4px 8px; background: var(--raised); font: 10.5px var(--mono); color: var(--muted); cursor: pointer }
 .th-toggle { float: right }

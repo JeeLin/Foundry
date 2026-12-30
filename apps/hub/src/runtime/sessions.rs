@@ -27,6 +27,47 @@ use protocol::{
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 
+async fn bind_session_attachments(
+    connection: &mut sqlx::SqliteConnection,
+    root: &std::path::Path,
+    session_id: &str,
+    ids: &[String],
+    payload: &mut serde_json::Value,
+) -> Result<Vec<crate::attachments::AttachmentInfo>, AppError> {
+    let attachments = crate::attachments::bind_attachments(connection, session_id, ids).await?;
+    let payloads = crate::attachments::load_payloads(connection, root, session_id, ids).await?;
+    if !payloads.is_empty() {
+        payload["fd_attachments"] =
+            serde_json::to_value(&payloads).map_err(crate::api::internal_error)?;
+    }
+    Ok(attachments)
+}
+
+async fn insert_user_event(
+    connection: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    message: &str,
+    attachments: &[crate::attachments::AttachmentInfo],
+) -> Result<crate::events::SessionEvent, AppError> {
+    if attachments.is_empty() {
+        return crate::events::insert_event(connection, session_id, "user", message).await;
+    }
+    let body = if message.trim().is_empty() {
+        "（已发送附件）"
+    } else {
+        message
+    };
+    crate::events::insert_event_full(
+        connection,
+        session_id,
+        "user",
+        body,
+        "fd.attachments",
+        &crate::attachments::summary(attachments),
+    )
+    .await
+}
+
 type PlanRowState = (String, Option<i64>, Option<i64>, i64, serde_json::Value);
 
 struct PlanBundle {
@@ -492,9 +533,19 @@ impl RuntimeState {
         Ok(issues)
     }
 
+    #[cfg(test)]
     pub async fn create_session(
         &self,
         request: SessionCreateRequest,
+    ) -> Result<CreatedSession, AppError> {
+        self.create_session_with_attachments(request, Vec::new())
+            .await
+    }
+
+    pub async fn create_session_with_attachments(
+        &self,
+        request: SessionCreateRequest,
+        attachment_ids: Vec<String>,
     ) -> Result<CreatedSession, AppError> {
         let ctx = self.plan_context().await?;
         let project = if request.project_id.trim().is_empty() {
@@ -561,7 +612,7 @@ impl RuntimeState {
             input.model.trim().to_string()
         };
         let git_ctx = self.git_context(&resolved.project_id, &id).await?;
-        let payload = self
+        let mut payload = self
             .start_session_payload(
                 &id,
                 &title,
@@ -576,7 +627,6 @@ impl RuntimeState {
                 &git_ctx,
             )
             .await?;
-        let payload_text = payload.to_string();
         let mut tx = self.pool.begin().await?;
         Self::require_node(&mut tx, &resolved.node).await?;
         sqlx::query(
@@ -601,7 +651,16 @@ impl RuntimeState {
         .bind(&issue_title)
         .execute(&mut *tx)
         .await?;
-        let event = crate::events::insert_event(&mut tx, &id, "user", &message).await?;
+        let attachments = bind_session_attachments(
+            &mut tx,
+            &self.attachments_dir,
+            &id,
+            &attachment_ids,
+            &mut payload,
+        )
+        .await?;
+        let event = insert_user_event(&mut tx, &id, &message, &attachments).await?;
+        let payload_text = payload.to_string();
         enqueue_command(
             &mut tx,
             &resolved.node,
@@ -720,6 +779,7 @@ impl RuntimeState {
             fd_git_kind: git_ctx.git_kind.clone(),
             fd_project_slug: git_ctx.project_slug.clone(),
             fd_work_branch: git_ctx.work_branch.clone(),
+            fd_attachments: Vec::new(),
         };
         serde_json::to_value(command).map_err(crate::api::internal_error)
     }
@@ -2054,9 +2114,19 @@ impl RuntimeState {
         Ok(OkResponse { ok: true })
     }
 
+    #[cfg(test)]
     pub async fn resume_session(
         &self,
         request: SessionResumeRequest,
+    ) -> Result<OkResponse, AppError> {
+        self.resume_session_with_attachments(request, Vec::new())
+            .await
+    }
+
+    pub async fn resume_session_with_attachments(
+        &self,
+        request: SessionResumeRequest,
+        attachment_ids: Vec<String>,
     ) -> Result<OkResponse, AppError> {
         let session = find_session_for_resume(&self.pool, &request.session_id).await?;
         if let Some(session) = session.as_ref() {
@@ -2067,7 +2137,7 @@ impl RuntimeState {
                 )));
             }
         }
-        let (hub_id, node, payload) = match session {
+        let (hub_id, node, mut payload) = match session {
             Some(session) => {
                 // Node stickiness: a session always runs on the node that
                 // created its working directory, whatever the caller asked.
@@ -2137,8 +2207,16 @@ impl RuntimeState {
             .bind(&node)
             .execute(&mut *tx)
             .await?;
-        if !request.fd_message.trim().is_empty() {
-            crate::events::insert_event(&mut tx, &hub_id, "user", &request.fd_message).await?;
+        let attachments = bind_session_attachments(
+            &mut tx,
+            &self.attachments_dir,
+            &hub_id,
+            &attachment_ids,
+            &mut payload,
+        )
+        .await?;
+        if !request.fd_message.trim().is_empty() || !attachments.is_empty() {
+            insert_user_event(&mut tx, &hub_id, &request.fd_message, &attachments).await?;
         }
         enqueue_command(
             &mut tx,

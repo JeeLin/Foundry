@@ -18,6 +18,7 @@ pub use protocol::{
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub(crate) const OFFLINE_AFTER: Duration = Duration::from_secs(30);
@@ -163,6 +164,24 @@ pub struct SessionResumeRequest {
     pub fd_agent: String,
     #[serde(default)]
     pub fd_message: String,
+}
+
+/// The HTTP shape for creating a session allows files to be uploaded first
+/// and then bound by id when the session is created.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SessionCreateApiRequest {
+    #[serde(flatten)]
+    pub session: SessionCreateRequest,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionResumeApiRequest {
+    #[serde(flatten)]
+    pub session: SessionResumeRequest,
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -354,6 +373,7 @@ pub struct RuntimeState {
     pub(super) registry_client: reqwest::Client,
     pub(super) registry_url: String,
     pub(super) tunnels: crate::workbench::TunnelHub,
+    pub(super) attachments_dir: PathBuf,
 }
 
 impl RuntimeState {
@@ -380,7 +400,16 @@ impl RuntimeState {
             registry_client: reqwest::Client::new(),
             registry_url: crate::registry::REGISTRY_URL.to_string(),
             tunnels: crate::workbench::TunnelHub::default(),
+            attachments_dir: crate::auth::AppState::default_data_dir().join("attachments"),
         }
+    }
+
+    /// Overrides the local attachment directory, so tests never write into
+    /// the working tree and deployments can keep files beside the database.
+    #[cfg(test)]
+    pub fn with_attachments_dir(mut self, dir: PathBuf) -> Self {
+        self.attachments_dir = dir;
+        self
     }
 
     /// Overrides the online registry source, so tests can point at a stub
@@ -6019,7 +6048,9 @@ mod coverage_edges {
 
 #[cfg(test)]
 mod issue_sync_tests {
-    use super::tests::{joined_with_environment, ready_opencode, set_default_environment};
+    use super::tests::{
+        heartbeat, joined_with_environment, ready_opencode, set_default_environment,
+    };
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -6277,5 +6308,83 @@ mod issue_sync_tests {
         assert_eq!(plain.session.fd_issue_url, "");
         assert_eq!(plain.session.fd_issue_title, "");
         assert_eq!(plain.session.title, "普通会话");
+    }
+
+    #[tokio::test]
+    async fn session_attachments_are_bound_and_delivered_with_commands() {
+        let root = crate::db::temp_dir("hub-attachment-sessions");
+        let state = joined_with_environment()
+            .await
+            .with_attachments_dir(root.clone());
+        set_default_environment(&state, "准入环境").await;
+        ready_opencode(&state).await;
+        let first = crate::attachments::store_upload(
+            &state.pool,
+            &root,
+            "",
+            "note.txt",
+            "text/plain",
+            b"hello",
+        )
+        .await
+        .unwrap();
+        let created = state
+            .create_session_with_attachments(
+                SessionCreateRequest {
+                    agent: "opencode".to_string(),
+                    message: "看看附件".to_string(),
+                    ..Default::default()
+                },
+                vec![first.id.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.event.tool_name, "fd.attachments");
+        assert!(created.event.tool_detail.contains("note.txt"));
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
+        let start = delivered
+            .commands
+            .iter()
+            .find(|command| command.kind == COMMAND_START_SESSION)
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&start.payload).unwrap();
+        assert_eq!(payload["fd_attachments"][0]["name"], "note.txt");
+        assert_eq!(payload["fd_attachments"][0]["data_base64"], "aGVsbG8=");
+
+        let second = crate::attachments::store_upload(
+            &state.pool,
+            &root,
+            "",
+            "resume.txt",
+            "text/plain",
+            b"again",
+        )
+        .await
+        .unwrap();
+        state
+            .resume_session_with_attachments(
+                SessionResumeRequest {
+                    session_id: created.session.id.clone(),
+                    fd_node: "devbox".to_string(),
+                    fd_agent: "opencode".to_string(),
+                    fd_message: String::new(),
+                },
+                vec![second.id],
+            )
+            .await
+            .unwrap();
+        let delivered = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
+        let resumed = delivered
+            .commands
+            .iter()
+            .find(|command| command.kind == COMMAND_RESUME_SESSION)
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&resumed.payload).unwrap();
+        assert_eq!(payload["fd_attachments"][0]["name"], "resume.txt");
+        let events = state.session_events(&created.session.id).await.unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.body, "（已发送附件）");
+        assert_eq!(last.tool_name, "fd.attachments");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

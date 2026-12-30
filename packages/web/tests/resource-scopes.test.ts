@@ -23,6 +23,10 @@ describe('resource scopes and environment availability', () => {
     expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
     expect(wrapper.get('[data-test="dock"]').text()).toContain('shared')
     await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-tab-global"]')
+    await clickTest(wrapper, '[data-test="resource-edit-9"]')
+    expect((wrapper.get('[data-test="resource-scope-input"]').element as HTMLSelectElement).value).toBe('global')
+    await clickTest(wrapper, '[data-test="resource-cancel"]')
 
     await clickTest(wrapper, '[data-test="resource-tab-work"]')
     await wrapper.get('[data-test="available-resource-9"]').setValue(false)

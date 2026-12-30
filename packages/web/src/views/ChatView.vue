@@ -16,6 +16,10 @@ const {
   pick,
   onPromptKey,
   submitPrompt,
+  composeAttachments,
+  onComposeFiles,
+  onComposeDrop,
+  removeComposeAttachment,
 } = injectApp()
 
 const selectedProject = computed(() => sessionOptions.value?.projects.find((project) => project.id === sel.project))
@@ -33,8 +37,14 @@ const showEnvironment = computed(() => environmentCandidates.value.length > 1)
     <div class="compose-inner">
       <h1>要做什么？</h1>
       <p class="lead">选好 Agent、模型和项目（可选）就能开始；不选项目就落到默认环境「{{ sessionOptions?.default_environment || '未设置' }}」。各项默认记住上次选择。</p>
-      <div class="composer">
+      <div class="composer" data-test="composer" @dragover.prevent @drop="onComposeDrop">
         <textarea v-model="prompt" data-test="prompt-input" placeholder="写下要做的事…" @keydown="onPromptKey"></textarea>
+        <div v-if="composeAttachments.length" class="attachment-row" data-test="compose-attachments">
+          <span v-for="(attachment, index) in composeAttachments" :key="`${attachment.name}-${index}`" class="attachment-chip" data-test="compose-attachment">
+            {{ attachment.name }} <small>{{ Math.max(1, Math.ceil(attachment.size / 1024)) }} KB</small>
+            <button type="button" data-test="remove-compose-attachment" title="移除附件" @click.stop="removeComposeAttachment(index)">×</button>
+          </span>
+        </div>
         <div class="sel-row">
           <div class="sel" :class="{ open: openSel === 'agent' }" data-sel="agent">
             <button type="button" data-test="sel-agent-btn" @click.stop="toggleSel('agent')"><span class="k">Agent</span><b>{{ sel.agent || '未选' }}</b>▾</button>
@@ -90,6 +100,7 @@ const showEnvironment = computed(() => environmentCandidates.value.length > 1)
         </div>
         <div class="err" data-test="compose-err">{{ composeError }}</div>
         <div class="composer-foot">
+          <label class="btn btn-ghost btn-sm attach-label" data-test="attach-file">＋ 附件<input data-test="compose-file-input" type="file" multiple accept="image/*,text/plain,text/markdown,text/csv,application/json,application/pdf" @change="onComposeFiles" /></label>
           <span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
           <button class="btn btn-primary btn-sm" type="button" data-test="send-prompt" :disabled="!canSend" @click="submitPrompt">发送</button>
         </div>

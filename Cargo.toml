@@ -10,7 +10,7 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 async-trait = "0.1"
-axum = { version = "0.7", features = ["ws"] }
+axum = { version = "0.7", features = ["ws", "multipart"] }
 base64 = "0.22"
 chrono = "0.4"
 ed25519-dalek = "2"

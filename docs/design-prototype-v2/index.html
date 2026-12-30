@@ -105,6 +105,13 @@ body.auth-mode .app{display:none}
 .sel .menu .note{padding:6px 9px;font-size:10.5px;color:var(--faint);border-top:1px solid var(--border-soft);margin-top:4px}
 .preview{margin-top:10px;font:10.5px/1.5 var(--mono);color:var(--muted);display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .preview .bad{color:var(--danger)}
+.attachment-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.attachment-chip{display:inline-flex;align-items:center;gap:5px;max-width:100%;border:1px solid var(--border);border-radius:999px;background:var(--raised);color:var(--body);padding:3px 8px;font-size:11px}
+.attachment-chip small{color:var(--faint);font:9.5px var(--mono)}
+.attachment-chip button{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:0 1px;font-size:13px;line-height:1}
+.attach-label{position:relative;overflow:hidden;cursor:pointer}
+.attach-label input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.attachment-summary{margin-top:5px;border-top:1px solid var(--border-soft);padding-top:4px;font:10px var(--mono);color:var(--muted)}
 .composer-foot{display:flex;align-items:center;gap:8px;margin-top:10px}
 .hint{color:var(--faint);font-size:10.5px}
 .err{margin-top:8px;font-size:11px;color:var(--danger)}
@@ -381,8 +388,12 @@ body.auth-mode .app{display:none}
             </div>
           </div>
           <div class="preview" id="preview"></div>
+          <div class="attachment-row" id="compose-attachments" hidden>
+            <span class="attachment-chip">spec.md <small>12 KB</small><button type="button" title="移除附件">×</button></span>
+          </div>
           <div class="err" id="compose-err"></div>
           <div class="composer-foot">
+            <label class="btn btn-ghost btn-sm attach-label">＋ 附件<input type="file" multiple accept="image/*,text/plain,text/markdown,text/csv,application/json,application/pdf" /></label>
             <span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
             <button class="btn btn-sm" data-scene="conversation">看一个会话样例</button>
             <button class="btn btn-primary btn-sm" id="send">发送</button>
@@ -449,7 +460,7 @@ body.auth-mode .app{display:none}
           </div>
         </div>
         <div class="events" id="events">
-          <div class="ev user"><span class="who">user</span><div class="body">orders 表查询最近很慢，帮我看一下并给出修复。<div class="sub">项目 foundry · 提供商 Anthropic · 环境 work</div></div></div>
+          <div class="ev user"><span class="who">user</span><div class="body">orders 表查询最近很慢，帮我看一下并给出修复。<div class="attachment-summary">附件：orders.sql · text/plain · 4096 B</div><div class="sub">项目 foundry · 提供商 Anthropic · 环境 work</div></div></div>
           <div class="ev tool"><span class="who">tool</span><div class="body"><div class="toolcard"><div class="th">sql.query · staging-mysql · 已授权 <span style="float:right">展开 87 行 ▾</span></div><div class="tb">SELECT query, calls, total_time/1000 AS sec FROM pg_stat_statements ORDER BY sec DESC LIMIT 5;</div></div></div></div>
           <div class="ev agent"><span class="who">agent</span><div class="body">orders 表缺 (user_id, created_at) 复合索引，三个高频查询在做全表扫描。
 <p>已写好迁移脚本，需要写入 staging-mysql。</p>
@@ -468,8 +479,13 @@ body.auth-mode .app{display:none}
           <div class="auto">已开启 bypass：Hub 已自动回复允许，事件流记「自动放行」，审计照写。</div>
         </div>
         <div class="compose-foot">
-          <textarea placeholder="继续输入…"></textarea><span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span>
+          <textarea placeholder="继续输入…"></textarea>
+          <div class="attachment-row">
+            <span class="attachment-chip">orders.sql <small>4 KB</small><button type="button" title="移除附件">×</button></span>
+          </div>
+          <span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span>
           <div class="sel-row" style="margin-top:8px">
+            <label class="btn btn-ghost btn-sm attach-label">＋ 附件<input type="file" multiple accept="image/*,text/plain,text/markdown,text/csv,application/json,application/pdf" /></label>
             <span class="chip">@ 引用资源</span><span class="chip">/ 命令</span><span class="sp"></span>
             <span class="hint">换项目或换节点 → 新建会话，带上旧记录</span>
           </div>

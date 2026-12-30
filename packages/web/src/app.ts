@@ -86,6 +86,7 @@ import {
   sessionSteps,
   setAvailableResources,
   updateSettings,
+  uploadAttachment,
 } from './api'
 import {
   NODE_AUTO,
@@ -109,6 +110,21 @@ export type SceneName = 'auth' | 'setup-password' | 'guide' | 'app'
 export type ToastKind = 'info' | 'error'
 
 const TOAST_MS = 4000
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+const MAX_ATTACHMENTS = 5
+const ALLOWED_ATTACHMENT_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'application/pdf',
+])
+
+type PendingAttachment = { name: string; mime: string; size: number; file: File }
 
 export function useAppState() {
   const scene = ref<SceneName>('auth')
@@ -170,6 +186,7 @@ export function useAppState() {
   const prompt = ref('')
   const composeError = ref('')
   const sending = ref(false)
+  const composeAttachments = ref<PendingAttachment[]>([])
 
   const activeSession = ref<ChatSession | null>(null)
   type SessionViewState = {
@@ -177,6 +194,7 @@ export function useAppState() {
     permRequest: PermissionRequestView | null
     permNote: string
     draft: string
+    attachments: PendingAttachment[]
     stepsClosed: boolean
     toolOpen: Record<number, boolean>
     loaded: boolean
@@ -189,6 +207,7 @@ export function useAppState() {
         permRequest: null,
         permNote: '',
         draft: '',
+        attachments: [],
         stepsClosed: false,
         toolOpen: {},
         loaded: false,
@@ -448,7 +467,7 @@ export function useAppState() {
   }
 
   const preview = computed(() => sessionOptions.value?.preview ?? null)
-  const canSend = computed(() => prompt.value.trim().length > 0 && (preview.value?.can_submit ?? false) && !sending.value)
+  const canSend = computed(() => (prompt.value.trim().length > 0 || composeAttachments.value.length > 0) && (preview.value?.can_submit ?? false) && !sending.value)
   const nodePreviewText = computed(() => {
     const plan = preview.value
     if (!plan) return NODE_AUTO
@@ -457,10 +476,68 @@ export function useAppState() {
   })
   const modelPreviewText = computed(() => sel.model ? `${sel.model}${sel.provider ? `（${sel.provider}）` : ''}` : 'agent 默认')
 
+  function addAttachments(target: PendingAttachment[], files: File[]): void {
+    for (const file of files) {
+      if (target.length >= MAX_ATTACHMENTS) {
+        toast(`最多添加 ${MAX_ATTACHMENTS} 个附件`, 'error')
+        return
+      }
+      if (!ALLOWED_ATTACHMENT_MIMES.has(file.type)) {
+        toast(`不支持的附件类型：${file.name}`, 'error')
+        continue
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        toast(`附件超过 5 MiB：${file.name}`, 'error')
+        continue
+      }
+      target.push({ name: file.name, mime: file.type, size: file.size, file })
+    }
+  }
+
+  async function uploadAttachments(items: PendingAttachment[]): Promise<string[] | null> {
+    const ids: string[] = []
+    for (const item of items) {
+      const uploaded = await callApi(() => uploadAttachment(item.file))
+      if (uploaded === API_FAILED) return null
+      ids.push(uploaded.id)
+    }
+    return ids
+  }
+
+  function onComposeFiles(event: Event): void {
+    const input = event.target as HTMLInputElement
+    addAttachments(composeAttachments.value, Array.from(input.files ?? []))
+    input.value = ''
+  }
+
+  function onComposeDrop(event: DragEvent): void {
+    event.preventDefault()
+    addAttachments(composeAttachments.value, Array.from(event.dataTransfer?.files ?? []))
+  }
+
+  function removeComposeAttachment(index: number): void {
+    composeAttachments.value.splice(index, 1)
+  }
+
+  function onDraftFiles(sessionId: string, event: Event): void {
+    const input = event.target as HTMLInputElement
+    addAttachments(viewFor(sessionId).attachments, Array.from(input.files ?? []))
+    input.value = ''
+  }
+
+  function onDraftDrop(sessionId: string, event: DragEvent): void {
+    event.preventDefault()
+    addAttachments(viewFor(sessionId).attachments, Array.from(event.dataTransfer?.files ?? []))
+  }
+
+  function removeDraftAttachment(sessionId: string, index: number): void {
+    viewFor(sessionId).attachments.splice(index, 1)
+  }
+
   async function submitPrompt(): Promise<void> {
     const text = prompt.value.trim()
-    if (!text) {
-      toast('先写要做的事')
+    if (!text && composeAttachments.value.length === 0) {
+      toast('先写要做的事或添加附件')
       return
     }
     if (!preview.value?.can_submit) {
@@ -470,8 +547,13 @@ export function useAppState() {
       return
     }
     sending.value = true
+    const attachmentIds = await uploadAttachments(composeAttachments.value)
+    if (attachmentIds === null) {
+      sending.value = false
+      return
+    }
     const created = await callApi(() => createSession({
-      title: truncateTitle(text),
+      title: truncateTitle(text || composeAttachments.value[0]?.name || '附件'),
       node: sel.node && sel.node !== NODE_AUTO ? sel.node : '',
       agent: sel.agent,
       message: text,
@@ -480,6 +562,7 @@ export function useAppState() {
       project_id: sel.project,
       bypass: false,
       environment: sel.environment || preview.value?.environment || '',
+      attachments: attachmentIds,
     }))
     sending.value = false
     if (created === API_FAILED) return
@@ -491,6 +574,7 @@ export function useAppState() {
     state.permNote = ''
     state.permRequest = null
     prompt.value = ''
+    composeAttachments.value = []
     composeError.value = ''
     show('conversation')
     startPolling()
@@ -543,33 +627,18 @@ export function useAppState() {
     void refreshSessionState(session)
   }
 
-  async function openPaneResource(paneId: number, tab: 'sql' | 'term' = 'sql'): Promise<void> {
+  function openPaneResource(paneId: number, tab: 'sql' | 'term' = 'sql'): void {
     const pane = panes.value.find((item) => item.id === paneId)
-    if (!pane) return
-    const session = tabSession(pane)
-    const current = resourceTab(pane)
-    if (!session && !current) return
-    const environment = session?.environment ?? current?.environment ?? ''
-    if (!environment) return
-    activePaneId.value = paneId
-    if (session) activeSession.value = session
-    const resource = current?.tabKind === tab ? current.resource : (session ? sessionResourceFor(session, tab) : null)
+    const session = pane ? tabSession(pane) : null
+    if (!pane || !session) return
+    const resource = sessionResourceFor(session, tab)
     if (tab === 'sql' && !resource) {
       toast('这个环境还没有可用的 MCP 资源', 'error')
       return
     }
-    if (current) {
-      const fallback = tab === 'term' ? session?.node ?? current.resource?.name ?? environment : environment
-      current.key = resource ? `resource-${resource.id}` : `resource-${tab}-${environment}-${session?.id ?? 'direct'}`
-      current.tabKind = tab
-      current.resource = resource
-      current.environment = environment
-      current.sessionId = session?.id ?? ''
-      current.title = `${tab === 'term' ? 'ssh' : 'sql'}: ${resource?.name || fallback}`
-      dockOpen.value = true
-      return
-    }
-    openResourceTab(tab, resource, environment, session)
+    activePaneId.value = paneId
+    activeSession.value = session
+    openResourceTab(tab, resource, session.environment, session)
   }
 
   function sessionById(id: string): ChatSession | null {
@@ -612,11 +681,20 @@ export function useAppState() {
     const session = activeSession.value
     const state = session ? viewFor(session.id) : null
     const text = state?.draft.trim() ?? ''
-    if (!session || !state || !text) return
+    const attachments = state?.attachments ?? []
+    if (!session || !state || (!text && attachments.length === 0)) return
+    sending.value = true
+    const ids = await uploadAttachments(attachments)
+    if (ids === null) {
+      sending.value = false
+      return
+    }
     const target = session.agent_session_id || session.id
-    const result = await callApi(() => resumeSession(target, session.node, session.agent, text))
+    const result = await callApi(() => resumeSession(target, session.node, session.agent, text, ids))
+    sending.value = false
     if (result === API_FAILED) return
     state.draft = ''
+    state.attachments = []
     toast('已下发继续消息')
     await refreshSessionState(session)
   }
@@ -1477,6 +1555,14 @@ export function useAppState() {
     openSel,
     prompt,
     composeError,
+    composeAttachments,
+    onComposeFiles,
+    onComposeDrop,
+    removeComposeAttachment,
+    onDraftFiles,
+    onDraftDrop,
+    removeDraftAttachment,
+    sending,
     activeSession,
     dockOpen,
     panes,

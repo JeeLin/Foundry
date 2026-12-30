@@ -458,6 +458,7 @@ impl AcpProcess {
     /// Sends `session/prompt` and also forwards every raw ACP session update
     /// to `on_plan` so the caller can report plan snapshots while the turn is
     /// still running.
+    #[cfg(test)]
     pub fn session_prompt_with_plan(
         &mut self,
         session_id: &str,
@@ -466,10 +467,29 @@ impl AcpProcess {
         on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
         on_plan: &mut dyn FnMut(&serde_json::Value),
     ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
+        self.session_prompt_with_plan_and_content(
+            session_id,
+            vec![serde_json::json!({ "type": "text", "text": prompt })],
+            on_event,
+            on_request,
+            on_plan,
+        )
+    }
+
+    /// Same as [`session_prompt_with_plan`], with a pre-built ACP prompt content
+    /// block array so text and uploaded attachments travel in one prompt turn.
+    pub fn session_prompt_with_plan_and_content(
+        &mut self,
+        session_id: &str,
+        prompt: Vec<serde_json::Value>,
+        on_event: &mut dyn FnMut(AcpEvent),
+        on_request: &mut dyn FnMut(u64, &serde_json::Value) -> Option<serde_json::Value>,
+        on_plan: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<RpcResponse, Box<dyn std::error::Error>> {
         self.ensure_initialized()?;
         let params = serde_json::json!({
             "sessionId": session_id,
-            "prompt": [{ "type": "text", "text": prompt }],
+            "prompt": prompt,
         });
         let request = RpcRequest::new(SESSION_PROMPT, Some(params));
         let value =

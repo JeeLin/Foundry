@@ -118,6 +118,7 @@ fn terminal_modes() -> Vec<(Pty, u32)> {
 
 /// Opens a PTY-backed shell. Terminal output is forwarded as tunnel `Data`
 /// frames; input and resize arrive through the returned command channel.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_session(
     host: String,
     port: u16,

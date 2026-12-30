@@ -29,7 +29,11 @@ const {
   openPaneResource,
   onDraftInput,
   onDraftKeyFor,
+  onDraftFiles,
+  onDraftDrop,
+  removeDraftAttachment,
   sendFollowUpFor,
+  sending,
   toggleBypassFor,
   decidePermissionFor,
   eventsFor,
@@ -356,6 +360,7 @@ watch(() => panes.value.map((pane) => {
                       <div class="tb">{{ toolLines(event) }}</div>
                     </div>
                     <template v-else>{{ event.body }}</template>
+                    <div v-if="event.kind === 'user' && event.tool_name === 'fd.attachments'" class="attachment-summary" data-test="event-attachments">附件：{{ event.tool_detail }}</div>
                     <div v-if="event.kind !== 'tool' && diffLines(event).length" class="diff">
                       <div v-for="(line, index) in diffLines(event)" :key="index" :class="line.cls">{{ line.text }}</div>
                     </div>
@@ -376,15 +381,22 @@ watch(() => panes.value.map((pane) => {
                 </div>
                 <div class="auto">{{ permNoteFor(tabSessionId(pane)) || '已开启 bypass：Hub 自动回复允许，事件流记「自动放行」，审计照写。' }}</div>
               </div>
-              <div class="compose-foot">
+              <div class="compose-foot" @dragover.prevent @drop="onDraftDrop(tabSessionId(pane), $event)">
                 <textarea :value="sessionViews[tabSessionId(pane)]?.draft ?? ''" placeholder="继续输入…" data-test="draft-input" @input="onDraftInput(pane.id, $event)" @keydown="onDraftKeyFor(pane.id, $event)"></textarea>
+                <div v-if="sessionViews[tabSessionId(pane)]?.attachments?.length" class="attachment-row" data-test="draft-attachments">
+                  <span v-for="(attachment, index) in sessionViews[tabSessionId(pane)]?.attachments ?? []" :key="`${attachment.name}-${index}`" class="attachment-chip" data-test="draft-attachment">
+                    {{ attachment.name }} <small>{{ Math.max(1, Math.ceil(attachment.size / 1024)) }} KB</small>
+                    <button type="button" data-test="remove-draft-attachment" title="移除附件" @click.stop="removeDraftAttachment(tabSessionId(pane), index)">×</button>
+                  </span>
+                </div>
                 <div class="sel-row">
+                  <label class="btn btn-ghost btn-sm attach-label" data-test="draft-attach-file">＋ 附件<input data-test="draft-file-input" type="file" multiple accept="image/*,text/plain,text/markdown,text/csv,application/json,application/pdf" @change="onDraftFiles(tabSessionId(pane), $event)" /></label>
                   <span class="chip">@ 引用资源</span><span class="chip">/ 命令</span><span class="sp"></span>
                   <span class="hint">换项目或换节点 → 新建会话，带上旧记录</span>
                 </div>
                 <div class="sel-row">
                   <span class="hint shortcut-hint">Enter 发送 · Shift+Enter 换行</span><span class="sp"></span>
-                  <button type="button" class="btn btn-primary btn-sm" data-test="send-draft" :disabled="sendDisabled(sessionForPane(pane))" @click.stop="sendFollowUpFor(pane.id)">发送</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-test="send-draft" :disabled="sendDisabled(sessionForPane(pane)) || sending" @click.stop="sendFollowUpFor(pane.id)">发送</button>
                 </div>
               </div>
             </div>

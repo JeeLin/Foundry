@@ -1,4 +1,5 @@
 mod api;
+mod attachments;
 mod auth;
 mod commands;
 mod crypto;
@@ -193,6 +194,14 @@ fn build_app(
         .route(
             "/api/sessions",
             get(runtime::sessions).post(runtime::create_session),
+        )
+        .route(
+            "/api/attachments",
+            post(runtime::upload_attachment).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sessions/:id/attachments",
+            post(runtime::upload_session_attachment).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/api/projects/:id/issues",

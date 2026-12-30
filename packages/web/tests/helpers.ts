@@ -173,11 +173,14 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
   const store = options.store ?? makeStore()
   const calls: CallRecord[] = []
   let nextToken = 10
+  let nextAttachment = 1
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: NonNullable<Parameters<typeof fetch>[1]>) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     const url = new URL(rawUrl, 'http://localhost')
     const method = init?.method ?? 'GET'
-    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+    const body = init?.body instanceof FormData
+      ? Object.fromEntries(init.body.entries())
+      : init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
     calls.push({ url: `${url.pathname}${url.search}`, method, body })
 
     const overridden = await options.intercept?.(url, method, body)
@@ -286,6 +289,26 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       store.sessions = [imported, ...store.sessions]
       return json(imported)
     }
+    if (path === '/api/attachments' && method === 'POST') {
+      const file = body.file instanceof File ? body.file : null
+      return json({
+        id: `att-${nextAttachment++}`,
+        name: file?.name ?? 'file',
+        mime: file?.type ?? 'text/plain',
+        size: file?.size ?? 0,
+      })
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'attachments' && method === 'POST') {
+      const found = store.sessions.find((row) => row.id === parts[2])
+      if (!found) return json({ error: '会话不存在' }, 400)
+      const file = body.file instanceof File ? body.file : null
+      return json({
+        id: `att-${nextAttachment++}`,
+        name: file?.name ?? 'file',
+        mime: file?.type ?? 'text/plain',
+        size: file?.size ?? 0,
+      })
+    }
     if (path === '/api/sessions' && method === 'POST') {
       const issueNumber = Number(body.issue_number ?? 0)
       const issue = issueNumber
@@ -310,7 +333,17 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
         fd_issue_url: issue?.url ?? '',
         fd_issue_title: issue?.title ?? '',
       })
-      const event: SessionEvent = { id: 1, session_id: created.id, kind: 'user', body: message, tool_name: '', tool_detail: '', diff: '', created_at: created.created_at }
+      const attachmentIds = Array.isArray(body.attachments) ? body.attachments.map(String) : []
+      const event: SessionEvent = {
+        id: 1,
+        session_id: created.id,
+        kind: 'user',
+        body: message || (attachmentIds.length ? '（已发送附件）' : ''),
+        tool_name: attachmentIds.length ? 'fd.attachments' : '',
+        tool_detail: attachmentIds.length ? `附件 ${attachmentIds.length} 个` : '',
+        diff: '',
+        created_at: created.created_at,
+      }
       store.events[created.id] = [event]
       store.sessions = [created, ...store.sessions]
       return json({ session: created, event })

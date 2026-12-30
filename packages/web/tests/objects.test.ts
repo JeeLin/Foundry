@@ -281,6 +281,9 @@ describe('object pages and inbox', () => {
 
     await clickTest(wrapper, '[data-test="node-logs-refresh"]')
     expect(wrapper.get('[data-test="node-logs-content"]').text()).toContain('second line')
+    await wrapper.get('[data-test="node-logs-dialog"] [data-test="dialog-close"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="node-logs-dialog"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

@@ -37,6 +37,11 @@ mod route_tests {
             .route("/api/registry/scan", post(request_scan))
             .route("/api/registry/bin", post(add_manual_bin))
             .route("/api/sessions", get(sessions).post(create_session))
+            .route("/api/attachments", post(upload_attachment))
+            .route(
+                "/api/sessions/:id/attachments",
+                post(upload_session_attachment),
+            )
             .route("/api/projects/:id/issues", get(list_project_issues))
             .route("/api/sessions/importable", get(importable_sessions))
             .route("/api/sessions/import", post(import_session))
@@ -1160,5 +1165,127 @@ mod route_tests {
         );
         assert!(tokio_tungstenite::connect_async(request).await.is_err());
         server.abort();
+    }
+
+    async fn multipart_post(
+        router: &Router,
+        uri: &str,
+        content_type: &str,
+        body: String,
+    ) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn multipart_file(
+        boundary: &str,
+        field: &str,
+        filename: &str,
+        mime: &str,
+        content: &str,
+    ) -> String {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n{content}\r\n--{boundary}--\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn attachment_routes_parse_multipart_and_reject_bad_forms() {
+        let pool = crate::db::open_in_memory().await.unwrap();
+        sqlx::query("INSERT INTO chat_sessions (id, title, created_at, updated_at) VALUES ('s1', 't', 1, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let root = crate::db::temp_dir("runtime-attachment-routes");
+        let runtime = RuntimeState::from_pool(pool).with_attachments_dir(root.clone());
+        let router = Router::new()
+            .route("/api/attachments", post(upload_attachment))
+            .route(
+                "/api/sessions/:id/attachments",
+                post(upload_session_attachment),
+            )
+            .with_state(runtime);
+
+        let good = multipart_file("B", "file", "note.txt", "text/plain", "hello");
+        let response = multipart_post(
+            &router,
+            "/api/attachments",
+            "multipart/form-data; boundary=B",
+            good,
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let info: crate::attachments::AttachmentInfo = json(response).await;
+        assert_eq!(info.name, "note.txt");
+        assert_eq!(info.size, 5);
+        assert!(root.join(&info.id).is_file());
+
+        let bound = multipart_file("B", "file", "bound.txt", "text/plain", "abc");
+        assert_eq!(
+            multipart_post(
+                &router,
+                "/api/sessions/s1/attachments",
+                "multipart/form-data; boundary=B",
+                bound,
+            )
+            .await
+            .status(),
+            200
+        );
+        assert_eq!(
+            multipart_post(
+                &router,
+                "/api/sessions/missing/attachments",
+                "multipart/form-data; boundary=B",
+                multipart_file("B", "file", "a.txt", "text/plain", "x"),
+            )
+            .await
+            .status(),
+            400
+        );
+        assert_eq!(
+            multipart_post(
+                &router,
+                "/api/attachments",
+                "multipart/form-data",
+                "x".to_string()
+            )
+            .await
+            .status(),
+            400
+        );
+        assert_eq!(
+            multipart_post(
+                &router,
+                "/api/attachments",
+                "multipart/form-data; boundary=B",
+                multipart_file("B", "other", "a.txt", "text/plain", "x"),
+            )
+            .await
+            .status(),
+            400
+        );
+        assert_eq!(
+            multipart_post(
+                &router,
+                "/api/attachments",
+                "multipart/form-data; boundary=B",
+                "--B--\r\n".to_string(),
+            )
+            .await
+            .status(),
+            400
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

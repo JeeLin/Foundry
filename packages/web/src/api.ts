@@ -132,6 +132,7 @@ export type SessionStep = {
   attempt: number
   fd_detail: { history?: Array<{ started_at: number | null; finished_at: number | null }>; note?: string } & Record<string, unknown>
 }
+export type AttachmentInfo = { id: string; name: string; mime: string; size: number }
 type CreatedSession = { session: ChatSession; event: SessionEvent }
 type SessionInput = { agent: string; provider: string; model: string; project_id: string; node: string; environment: string }
 type SessionPlan = {
@@ -211,6 +212,7 @@ type SessionCreateRequest = {
   bypass: boolean
   environment: string
   issue_number?: number
+  attachments?: string[]
 }
 export type RuntimeRegistry = { id: string; name: string; version: string; license?: string; distribution?: string; authMethods: string[]; description?: string; repository?: string; icon?: string }
 export type Notification = { id: number; kind: string; title: string; meta: string; read: boolean; taskId?: string; context?: Record<string, string> }
@@ -341,6 +343,12 @@ export function createSession(body: SessionCreateRequest): Promise<CreatedSessio
   return jsonBody('POST', apiPaths.sessions, body)
 }
 
+export function uploadAttachment(file: File): Promise<AttachmentInfo> {
+  const body = new FormData()
+  body.append('file', file)
+  return request<AttachmentInfo>('/api/attachments', { method: 'POST', body })
+}
+
 export function sessionEvents(id: string): Promise<SessionEvent[]> {
   return request<SessionEvent[]>(`${apiPaths.sessions}/${segment(id)}/events`)
 }
@@ -349,8 +357,8 @@ export function sessionSteps(id: string): Promise<SessionStep[]> {
   return request<SessionStep[]>(`${apiPaths.sessions}/${segment(id)}/steps`)
 }
 
-export function resumeSession(sessionId: string, node: string, agent: string, message = ''): Promise<unknown> {
-  return jsonBody('POST', `${apiPaths.sessions}/resume`, { session_id: sessionId, fd_node: node, fd_agent: agent, fd_message: message })
+export function resumeSession(sessionId: string, node: string, agent: string, message = '', attachments: string[] = []): Promise<unknown> {
+  return jsonBody('POST', `${apiPaths.sessions}/resume`, { session_id: sessionId, fd_node: node, fd_agent: agent, fd_message: message, attachments })
 }
 
 export interface PermissionRequestView {

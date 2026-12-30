@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::with_read_id;
+use base64::Engine;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -5736,4 +5737,163 @@ fn scan_dirs_handle_nested_and_direct_layouts() {
     );
     assert!(find_in_scan_dirs("no-bin-agent", &dirs).is_none());
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn prompt_content_blocks_save_files_and_describe_images_and_resources() {
+    let root = temp_dir("prompt-content-blocks");
+    let image_data = base64::engine::general_purpose::STANDARD.encode(b"image-bytes");
+    let text_data = base64::engine::general_purpose::STANDARD.encode(b"hello");
+    let attachments = vec![
+        protocol::SessionAttachmentPayload {
+            id: "img/1".to_string(),
+            name: "photo.png".to_string(),
+            mime: "image/png".to_string(),
+            size: 11,
+            data_base64: image_data.clone(),
+        },
+        protocol::SessionAttachmentPayload {
+            id: "txt-1".to_string(),
+            name: "note.txt".to_string(),
+            mime: "text/plain".to_string(),
+            size: 5,
+            data_base64: text_data.clone(),
+        },
+    ];
+    let blocks = prompt_content_blocks(&root, "请看附件", &attachments).unwrap();
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["data"], image_data);
+    assert_eq!(blocks[2]["type"], "resource_link");
+    assert_eq!(blocks[2]["name"], "note.txt");
+    assert_eq!(blocks[2]["size"], 5);
+    assert!(blocks[2]["uri"].as_str().unwrap().starts_with("file://"));
+    assert!(root.join(".foundry/attachments/img_1/photo.png").is_file());
+    assert!(root.join(".foundry/attachments/txt-1/note.txt").is_file());
+    assert!(prompt_content_blocks(&root, "", &[]).unwrap().is_empty());
+
+    assert!(attachment_file_name("..").is_err());
+    assert!(attachment_file_name("").is_err());
+    assert!(attachment_file_name("bad\nname").is_err());
+    assert_eq!(
+        attachment_file_name("C:\\tmp\\report.txt").unwrap(),
+        "report.txt"
+    );
+    assert_eq!(attachment_dir_name(""), "attachment");
+    assert_eq!(attachment_dir_name("a/b"), "a_b");
+    assert!(file_uri(Path::new("relative/attachment.txt")).is_err());
+    assert!(file_uri(&root.join("absolute.txt"))
+        .unwrap()
+        .starts_with("file://"));
+
+    let bad_base64 = protocol::SessionAttachmentPayload {
+        id: "bad".to_string(),
+        name: "bad.txt".to_string(),
+        mime: "text/plain".to_string(),
+        size: 1,
+        data_base64: "not base64!!".to_string(),
+    };
+    assert!(prompt_content_blocks(&root, "", &[bad_base64]).is_err());
+    let bad_name = protocol::SessionAttachmentPayload {
+        id: "bad".to_string(),
+        name: "..".to_string(),
+        mime: "text/plain".to_string(),
+        size: 1,
+        data_base64: text_data.clone(),
+    };
+    assert!(prompt_content_blocks(&root, "", &[bad_name]).is_err());
+
+    let blocked = root.join("blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join(".foundry"), b"file").unwrap();
+    assert!(prompt_content_blocks(&blocked, "", &[attachments[1].clone()]).is_err());
+
+    let taken_root = root.join("taken");
+    std::fs::create_dir_all(taken_root.join(".foundry/attachments/taken")).unwrap();
+    std::fs::create_dir_all(taken_root.join(".foundry/attachments/taken/note.txt")).unwrap();
+    let taken = protocol::SessionAttachmentPayload {
+        id: "taken".to_string(),
+        name: "note.txt".to_string(),
+        mime: "text/plain".to_string(),
+        size: 5,
+        data_base64: text_data,
+    };
+    assert!(prompt_content_blocks(&taken_root, "", &[taken]).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn session_command_accepts_attachments_and_sends_acp_content_blocks() {
+    let prompt_dir = temp_dir("attachment-prompt-log");
+    let prompt_log = prompt_dir.join("prompt.json");
+    let prompt_file = serde_json::to_string(&prompt_log.to_string_lossy().as_ref()).unwrap();
+    let agent = node_script(&format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize':
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'protocolVersion':1}}}}), flush=True)
+    elif method == 'session/new':
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'sessionId':'new-s1'}}}}), flush=True)
+    elif method == 'session/prompt':
+        with open({prompt_file}, 'w') as handle:
+            json.dump(msg['params']['prompt'], handle)
+        print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':{{'stopReason':'end_turn'}}}}), flush=True)
+"#
+    ));
+    let agent_path = agent.to_string_lossy().to_string();
+    let (hub, _calls) = stub_hub(move |path, _body| match path {
+        NODE_REGISTRY_BINS_PATH => StubReply::ok("[]"),
+        NODE_REGISTRY_PATH => StubReply::ok(
+            serde_json::json!([registry_entry_json("agent", &agent_path)]).to_string(),
+        ),
+        NODE_EVENTS_PATH => StubReply::ok("{}"),
+        other => StubReply::error(404, format!("unexpected {other}")),
+    })
+    .await;
+    let config = test_config(&hub, temp_dir("attachment-session"));
+    let client = reqwest::Client::new();
+    let mut sessions = Vec::new();
+    let image = base64::engine::general_purpose::STANDARD.encode(b"img");
+    let note = base64::engine::general_purpose::STANDARD.encode(b"note");
+    let start = NodeCommand {
+        id: 1,
+        kind: "启动会话".to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-attach",
+            "title": "t",
+            "agent": "agent",
+            "fd_message": "看附件",
+            "fd_attachments": [
+                {"id": "i1", "name": "photo.png", "mime": "image/png", "size": 3, "data_base64": image},
+                {"id": "t1", "name": "note.txt", "mime": "text/plain", "size": 4, "data_base64": note}
+            ]
+        })
+        .to_string(),
+    };
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let outcome = execute_command(
+        &start,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    let blocks: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&prompt_log).unwrap()).unwrap();
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[2]["type"], "resource_link");
+    assert_eq!(blocks[2]["name"], "note.txt");
+    let work_dir = PathBuf::from(outcome.fd_work_dir.unwrap());
+    assert!(work_dir.join(".foundry/attachments/i1/photo.png").is_file());
+    assert!(work_dir.join(".foundry/attachments/t1/note.txt").is_file());
+    std::fs::remove_dir_all(config.base).unwrap();
+    std::fs::remove_dir_all(prompt_dir).unwrap();
 }

@@ -48,6 +48,74 @@ describe('conversation detail', () => {
     wrapper.unmount()
   })
 
+  it('uploads draft attachments, removes them and renders attachment event metadata', async () => {
+    const store = makeStore({
+      sessions: [sessionFixture()],
+      events: { s1: [ev(1, 'user', '看这个文件', { tool_name: 'fd.attachments', tool_detail: 'note.txt · text/plain · 3 B' })] },
+    })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    expect(wrapper.get('[data-test="event-attachments"]').text()).toContain('note.txt · text/plain · 3 B')
+
+    const file = new File(['abc'], 'note.txt', { type: 'text/plain' })
+    const input = wrapper.get('[data-test="draft-file-input"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    expect(wrapper.get('[data-test="draft-attachment"]').text()).toContain('note.txt')
+
+    await clickTest(wrapper, '[data-test="remove-draft-attachment"]')
+    expect(wrapper.find('[data-test="draft-attachments"]').exists()).toBe(false)
+
+    const dropped = new File(['dropped'], 'drop.md', { type: 'text/markdown' })
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(dropped)
+    await wrapper.get('.compose-foot').trigger('dragover')
+    await wrapper.get('.compose-foot').trigger('drop', { dataTransfer })
+    await flushPromises()
+    expect(wrapper.get('[data-test="draft-attachment"]').text()).toContain('drop.md')
+    await clickTest(wrapper, '[data-test="remove-draft-attachment"]')
+
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    await clickTest(wrapper, '[data-test="send-draft"]')
+    await flushPromises()
+    const upload = calls.find((call) => call.method === 'POST' && call.url === '/api/attachments')
+    expect((upload?.body.file as File).name).toBe('note.txt')
+    const resume = calls.find((call) => call.method === 'POST' && call.url === '/api/sessions/resume')
+    expect(resume?.body.attachments).toEqual(['att-1'])
+    expect(wrapper.find('[data-test="draft-attachment"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps draft attachments when uploading them fails', async () => {
+    const store = makeStore({ sessions: [sessionFixture()] })
+    const { calls } = installHub({
+      store,
+      intercept: (url, method) => {
+        if (url.pathname === '/api/attachments' && method === 'POST') {
+          return new Response(JSON.stringify({ error: '上传失败' }), { status: 500, headers: { 'content-type': 'application/json' } })
+        }
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    const file = new File(['abc'], 'retry.txt', { type: 'text/plain' })
+    const input = wrapper.get('[data-test="draft-file-input"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    await clickTest(wrapper, '[data-test="send-draft"]')
+    await flushPromises()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('操作失败：上传失败')
+    expect(wrapper.get('[data-test="draft-attachment"]').text()).toContain('retry.txt')
+    expect(calls.some((call) => call.method === 'POST' && call.url === '/api/sessions/resume')).toBe(false)
+    wrapper.unmount()
+  })
+
   it('renders meta, events, collapsible steps, tool cards and diff lines', async () => {
     const store = makeStore({
       sessions: [sessionFixture({ status: '在跑' })],

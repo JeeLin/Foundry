@@ -2,7 +2,7 @@
 //! signer keeps the node binary small and makes the request shape testable
 //! against a local HTTP stub.
 
-use crate::workbench::{read_response_limited, ResourceConfig, MAX_TRANSFER_BYTES};
+use crate::workbench::{read_response_limited, ResourceConfig};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use quick_xml::events::Event;
@@ -297,6 +297,7 @@ pub async fn download(
 mod tests {
     use super::*;
     use crate::workbench::test_support::{http_stub, HttpReply};
+    use crate::workbench::MAX_TRANSFER_BYTES;
 
     fn config() -> ResourceConfig {
         ResourceConfig {

@@ -227,6 +227,22 @@ pub struct SessionCommand {
     pub fd_project_slug: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fd_work_branch: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fd_attachments: Vec<SessionAttachmentPayload>,
+}
+
+/// One conversation attachment staged by the Hub and handed to the node with
+/// the session command. The node writes it into a controlled subdirectory of
+/// the session workspace and turns it into an ACP prompt content block.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionAttachmentPayload {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub data_base64: String,
 }
 
 /// Payload for node-side Git operations (sync, push, local merge, cleanup).

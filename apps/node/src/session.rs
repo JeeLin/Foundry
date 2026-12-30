@@ -3,10 +3,11 @@ use crate::{
     DecisionTable, Registry,
 };
 use acp::SessionSummary;
+use base64::Engine;
 use identity::KeyPair;
 use protocol::{
-    GitCommandPayload, NodeCommand, SessionCommand, SessionEventInput, SessionEventReport,
-    COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH, COMMAND_GIT_SYNC,
+    GitCommandPayload, NodeCommand, SessionAttachmentPayload, SessionCommand, SessionEventInput,
+    SessionEventReport, COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH, COMMAND_GIT_SYNC,
     COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
     COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, NODE_EVENTS_PATH,
     NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
@@ -138,6 +139,99 @@ pub(crate) fn skill_file_name(name: &str) -> String {
     }
 }
 
+pub(crate) fn attachment_file_name(name: &str) -> Result<String, String> {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.chars().any(char::is_control)
+        || base.chars().count() > 255
+    {
+        return Err("附件文件名无效".to_string());
+    }
+    Ok(base.to_string())
+}
+
+pub(crate) fn attachment_dir_name(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "attachment".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn file_uri(path: &Path) -> Result<String, String> {
+    url::Url::from_file_path(path)
+        .map(|url| url.to_string())
+        .map_err(|_| format!("无法生成附件链接：{}", path.display()))
+}
+
+fn attachment_content_blocks(
+    work_dir: &Path,
+    attachments: &[SessionAttachmentPayload],
+) -> Result<Vec<serde_json::Value>, String> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = work_dir.join(".foundry").join("attachments");
+    let mut blocks = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let name = attachment_file_name(&attachment.name)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(attachment.data_base64.as_bytes())
+            .map_err(|_| format!("附件 {} 不是有效的 base64", attachment.name))?;
+        let dir = root.join(attachment_dir_name(&attachment.id));
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("无法创建附件目录 {}: {error}", dir.display()))?;
+        let path = dir.join(&name);
+        std::fs::write(&path, &bytes)
+            .map_err(|error| format!("无法保存附件 {}: {error}", path.display()))?;
+        if attachment.mime.starts_with("image/") {
+            blocks.push(serde_json::json!({
+                "type": "image",
+                "data": attachment.data_base64,
+                "mimeType": attachment.mime,
+            }));
+        } else {
+            blocks.push(serde_json::json!({
+                "type": "resource_link",
+                "uri": file_uri(&path)?,
+                "name": attachment.name,
+                "mimeType": attachment.mime,
+                "size": bytes.len(),
+            }));
+        }
+    }
+    Ok(blocks)
+}
+
+pub(crate) fn prompt_content_blocks(
+    work_dir: &Path,
+    message: &str,
+    attachments: &[SessionAttachmentPayload],
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut blocks = Vec::new();
+    if !message.is_empty() {
+        blocks.push(serde_json::json!({ "type": "text", "text": message }));
+    }
+    blocks.extend(attachment_content_blocks(work_dir, attachments)?);
+    Ok(blocks)
+}
+
 pub(crate) struct LiveSession {
     pub(crate) summary: SessionSummary,
     pub(crate) process: acp_client::AcpProcess,
@@ -230,14 +324,14 @@ fn report_events_now(ctx: &PromptContext, session_id: &str, events: &[SessionEve
 fn prompt_session(
     process: &mut acp_client::AcpProcess,
     session_id: &str,
-    message: &str,
+    prompt: Vec<serde_json::Value>,
     hub_session_id: &str,
     ctx: &PromptContext,
 ) -> (Result<(), String>, bool) {
     let mut report_failed = false;
-    let outcome = process.session_prompt_with_plan(
+    let outcome = process.session_prompt_with_plan_and_content(
         session_id,
-        message,
+        prompt,
         &mut |event| {
             let item = SessionEventInput {
                 kind: event.kind,
@@ -390,13 +484,17 @@ pub(crate) async fn execute_session_command(
             return Err("agent process for this session has exited".into());
         }
         let ctx = prompt_context(client, config, key, decisions);
-        let message = request.fd_message.clone();
         let live_cwd = live.summary.cwd.clone();
+        let prompt_blocks = prompt_content_blocks(
+            Path::new(&live_cwd),
+            &request.fd_message,
+            &request.fd_attachments,
+        )?;
         let live_models = live.models.clone();
         let live_model_option_id = live.model_option_id.clone();
         let result = run_prompt_blocking(
             live.process,
-            message,
+            prompt_blocks,
             hub_session_id.clone(),
             ctx,
             move |_process| {
@@ -484,6 +582,7 @@ pub(crate) async fn execute_session_command(
     let process = acp_client::AcpProcess::start_with_env(&bin, &args, &env, &cwd_path)?;
     let mcp_servers = request.fd_mcp_servers.clone();
     let message = request.fd_message.clone();
+    let prompt_blocks = prompt_content_blocks(&cwd_path, &message, &request.fd_attachments)?;
     let ctx = prompt_context(client, config, key, decisions);
     let setup_cwd = cwd_path.to_string_lossy().to_string();
     let hint = agent_session_hint.clone();
@@ -491,7 +590,7 @@ pub(crate) async fn execute_session_command(
     let model = effective_model(&request);
     let result = run_prompt_blocking(
         process,
-        message,
+        prompt_blocks,
         hub_session_id.clone(),
         ctx,
         move |process| {
@@ -709,7 +808,7 @@ fn hot_switch_model(live: &mut LiveSession, model: &str) -> Result<(), String> {
 
 async fn run_prompt_blocking<Setup>(
     mut process: acp_client::AcpProcess,
-    message: String,
+    prompt: Vec<serde_json::Value>,
     hub_session_id: String,
     ctx: PromptContext,
     setup: Setup,
@@ -720,11 +819,11 @@ where
     let blocking = tokio::task::spawn_blocking(move || {
         let setup = setup(&mut process)?;
         let mut events_failed = false;
-        if !message.is_empty() {
+        if !prompt.is_empty() {
             let (outcome, failed) = prompt_session(
                 &mut process,
                 &setup.agent_session,
-                &message,
+                prompt,
                 &hub_session_id,
                 &ctx,
             );

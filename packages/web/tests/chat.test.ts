@@ -91,7 +91,7 @@ describe('chat landing and rail', () => {
     await clickTest(wrapper, '[data-test="send-prompt"]')
     // disabled button blocks native click; test via Enter key with empty prompt
     await wrapper.get('[data-test="prompt-input"]').trigger('keydown', { key: 'Enter' })
-    expect(wrapper.get('[data-test="toast"]').text()).toBe('先写要做的事')
+    expect(wrapper.get('[data-test="toast"]').text()).toBe('先写要做的事或添加附件')
 
     // force rejection branch when send button disabled: invoke through keyboard after plan flip
     await wrapper.get('[data-test="prompt-input"]').setValue('把 Foundry 的 session/prompt 通道做出来并跑完全部门禁测试')
@@ -125,6 +125,90 @@ describe('chat landing and rail', () => {
     expect(wrapper.find('[data-test="view-chat"]').exists()).toBe(true)
     expect(wrapper.get('[data-test="toast"]').text()).toContain('操作失败：环境不在项目范围内')
     wrapper.unmount()
+  })
+
+  it('uploads selected files and sends them as session attachments', async () => {
+    const { calls } = installHub()
+    const wrapper = await mountApp()
+    const file = new File(['hello world'], 'note.txt', { type: 'text/plain' })
+    const input = wrapper.get('[data-test="compose-file-input"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    expect(wrapper.get('[data-test="compose-attachment"]').text()).toContain('note.txt')
+
+    // Drag and drop files onto the composer uses the same validation and upload path.
+    const dropped = new File(['dropped'], 'drop.md', { type: 'text/markdown' })
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(dropped)
+    await wrapper.get('[data-test="composer"]').trigger('dragover')
+    await wrapper.get('[data-test="composer"]').trigger('drop', { dataTransfer })
+    await flushPromises()
+    expect(wrapper.get('[data-test="compose-attachments"]').text()).toContain('drop.md')
+    await clickTest(wrapper, '[data-test="remove-compose-attachment"]')
+    expect(wrapper.get('[data-test="compose-attachments"]').text()).toContain('drop.md')
+    await clickTest(wrapper, '[data-test="remove-compose-attachment"]')
+    expect(wrapper.find('[data-test="compose-attachments"]').exists()).toBe(false)
+
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    await clickTest(wrapper, '[data-test="send-prompt"]')
+    await flushPromises()
+
+    const upload = calls.find((call) => call.method === 'POST' && call.url === '/api/attachments')
+    const uploadedFile = upload?.body.file as File
+    expect(uploadedFile.name).toBe('note.txt')
+    expect(uploadedFile.type).toBe('text/plain')
+    expect(await uploadedFile.text()).toBe('hello world')
+    const create = calls.find((call) => call.method === 'POST' && call.url === '/api/sessions')
+    expect(create?.body.attachments).toEqual(['att-1'])
+    expect(create?.body.title).toBe('note.txt')
+    expect(wrapper.get('[data-test="events"]').text()).toContain('附件')
+    wrapper.unmount()
+  })
+
+  it('rejects bad attachment types, oversized files, too many files and upload failures', async () => {
+    const { calls } = installHub()
+    const wrapper = await mountApp()
+    const input = wrapper.get('[data-test="compose-file-input"]')
+    const invalid = new File(['x'], 'program.exe', { type: 'application/x-msdownload' })
+    Object.defineProperty(input.element, 'files', { value: [invalid], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('不支持的附件类型')
+
+    const large = new File(['x'], 'large.pdf', { type: 'application/pdf' })
+    Object.defineProperty(large, 'size', { value: 6 * 1024 * 1024 })
+    Object.defineProperty(input.element, 'files', { value: [large], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('附件超过 5 MiB')
+
+    const files = Array.from({ length: 6 }, (_, index) => new File(['x'], `file-${index}.txt`, { type: 'text/plain' }))
+    Object.defineProperty(input.element, 'files', { value: files, configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('最多添加 5 个附件')
+    wrapper.unmount()
+
+    installHub({
+      intercept: (url, method) => {
+        if (url.pathname === '/api/attachments' && method === 'POST') return new Response(JSON.stringify({ error: '上传失败' }), { status: 500, headers: { 'content-type': 'application/json' } })
+        return undefined
+      },
+    })
+    const failing = await mountApp()
+    const failingInput = failing.get('[data-test="compose-file-input"]')
+    Object.defineProperty(failingInput.element, 'files', { value: [new File(['x'], 'retry.txt', { type: 'text/plain' })], configurable: true })
+    await failingInput.trigger('change')
+    await flushPromises()
+    await clickTest(failing, '[data-test="send-prompt"]')
+    await flushPromises()
+    expect(failing.get('[data-test="toast"]').text()).toContain('操作失败：上传失败')
+    expect(failing.find('[data-test="compose-attachment"]').exists()).toBe(true)
+    expect(calls.some((call) => call.method === 'POST' && call.url === '/api/sessions')).toBe(false)
+    failing.unmount()
   })
 
   it('navigates from rail to pages and lists sessions with status dots', async () => {

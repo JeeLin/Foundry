@@ -1,5 +1,6 @@
 use super::state::*;
 use crate::api::{AppError, OkResponse};
+use crate::attachments::AttachmentInfo;
 use acp::RegistryEntry;
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
@@ -275,9 +276,72 @@ pub async fn import_session(
 
 pub async fn create_session(
     State(state): State<RuntimeState>,
-    Json(request): Json<SessionCreateRequest>,
+    Json(request): Json<SessionCreateApiRequest>,
 ) -> Result<Json<CreatedSession>, AppError> {
-    Ok(Json(state.create_session(request).await?))
+    Ok(Json(
+        state
+            .create_session_with_attachments(request.session, request.attachments)
+            .await?,
+    ))
+}
+
+async fn multipart_upload(
+    mut multipart: axum::extract::Multipart,
+) -> Result<(String, String, Vec<u8>), AppError> {
+    let field = multipart
+        .next_field()
+        .await
+        .map_err(|error| AppError::InvalidRequest(format!("无法读取上传内容：{error}")))?
+        .ok_or_else(|| AppError::InvalidRequest("缺少上传文件".to_string()))?;
+    if field.name() != Some("file") {
+        return Err(AppError::InvalidRequest("上传字段必须是 file".to_string()));
+    }
+    let name = field.file_name().unwrap_or_default().to_string();
+    let mime = field.content_type().unwrap_or_default().to_string();
+    let bytes = field
+        .bytes()
+        .await
+        .map_err(|error| AppError::InvalidRequest(format!("无法读取上传文件：{error}")))?
+        .to_vec();
+    Ok((name, mime, bytes))
+}
+
+pub async fn upload_attachment(
+    State(state): State<RuntimeState>,
+    multipart: axum::extract::Multipart,
+) -> Result<Json<AttachmentInfo>, AppError> {
+    let (name, mime, bytes) = multipart_upload(multipart).await?;
+    Ok(Json(
+        crate::attachments::store_upload(
+            &state.pool,
+            &state.attachments_dir,
+            "",
+            &name,
+            &mime,
+            &bytes,
+        )
+        .await?,
+    ))
+}
+
+pub async fn upload_session_attachment(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    multipart: axum::extract::Multipart,
+) -> Result<Json<AttachmentInfo>, AppError> {
+    crate::events::fetch_session(&state.pool, &id).await?;
+    let (name, mime, bytes) = multipart_upload(multipart).await?;
+    Ok(Json(
+        crate::attachments::store_upload(
+            &state.pool,
+            &state.attachments_dir,
+            &id,
+            &name,
+            &mime,
+            &bytes,
+        )
+        .await?,
+    ))
 }
 
 pub async fn list_project_issues(
@@ -348,9 +412,13 @@ pub async fn session_options(
 
 pub async fn resume_session(
     State(state): State<RuntimeState>,
-    Json(request): Json<SessionResumeRequest>,
+    Json(request): Json<SessionResumeApiRequest>,
 ) -> Result<Json<OkResponse>, AppError> {
-    Ok(Json(state.resume_session(request).await?))
+    Ok(Json(
+        state
+            .resume_session_with_attachments(request.session, request.attachments)
+            .await?,
+    ))
 }
 
 pub async fn switch_session_model(

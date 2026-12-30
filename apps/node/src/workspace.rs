@@ -1049,6 +1049,7 @@ mod tests {
             fd_git_kind: "github".to_string(),
             fd_project_slug: "Foundry".to_string(),
             fd_work_branch: String::new(),
+            fd_attachments: Vec::new(),
         }
     }
 

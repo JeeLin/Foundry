@@ -529,6 +529,14 @@ describe('resource form', () => {
     expect(calls.some((call) => call.method === 'GET' && call.url.includes('/api/workbench/s3/objects') && call.url.includes('token=page-2'))).toBe(true)
     expect(wrapper.get('[data-test="s3-table"]').text()).toContain('more.md')
     wrapper.unmount()
+
+    const failed = await openResource(3, {
+      store: storeWithResources(),
+      intercept: (url) => (url.pathname === '/api/workbench/s3/objects' && url.searchParams.get('token') === 'page-2' ? json({ error: '继续分页失败' }, 400) : undefined),
+    })
+    await clickTest(failed, '[data-test="s3-more"]')
+    expect(failed.get('[data-test="s3-error"]').text()).toBe('继续分页失败')
+    failed.unmount()
   })
 
   it('reopens the workbench channel when switching resource tabs', async () => {
