@@ -62,6 +62,32 @@ impl ResourceConfig {
     }
 }
 
+/// Reads an HTTP response body while enforcing the transfer limit before the
+/// full payload is buffered in memory.
+pub(crate) async fn read_response_limited(
+    mut response: reqwest::Response,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_TRANSFER_BYTES as u64)
+    {
+        return Err(format!("{label} 响应超过大小上限"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("{label} 响应读取失败: {error}"))?
+    {
+        if body.len() + chunk.len() > MAX_TRANSFER_BYTES {
+            return Err(format!("{label} 响应超过大小上限"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 enum ActiveChannel {
     Sql {
         host: String,

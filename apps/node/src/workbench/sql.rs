@@ -5,16 +5,20 @@
 //! dialect's concrete sqlx driver, so column types stay typed instead of going
 //! through sqlx's lossy `Any` driver.
 
-use crate::workbench::{ResourceConfig, MAX_TRANSFER_BYTES};
+use crate::workbench::{read_response_limited, ResourceConfig, MAX_TRANSFER_BYTES};
 use base64::Engine;
+use chrono::Duration as ChronoDuration;
 use futures_util::TryStreamExt;
 use serde_json::{json, Value};
 use sqlx::mysql::MySqlConnectOptions;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::types::chrono::{DateTime, Utc};
+use sqlx::types::chrono::{DateTime, NaiveDate, Utc};
 use sqlx::types::{Json, Uuid};
-use sqlx::{Column, ConnectOptions, Database, Decode, Executor, Row, Type, TypeInfo, ValueRef};
+use sqlx::{
+    Column, ConnectOptions, Database, Decode, Executor, Row, Type, TypeInfo, Value as SqlValue,
+    ValueRef,
+};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -80,21 +84,39 @@ fn strip_literals_and_comments(sql: &str) -> String {
     output
 }
 
+fn sql_keywords(sql: &str) -> Vec<String> {
+    sql.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+
 pub fn is_read_only_sql(sql: &str) -> bool {
     let bare = strip_literals_and_comments(sql);
     let trimmed = bare.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() || trimmed.contains(';') {
         return false;
     }
-    let keyword = trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_uppercase();
-    matches!(
-        keyword.as_str(),
-        "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC"
-    )
+    let tokens = sql_keywords(trimmed);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if !matches!(
+        first.as_str(),
+        "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "WITH"
+    ) {
+        return false;
+    }
+    if matches!(first.as_str(), "SHOW" | "DESCRIBE" | "DESC") {
+        return true;
+    }
+    const FORBIDDEN: &[&str] = &[
+        "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT",
+        "REVOKE", "REPLACE", "CALL", "COPY", "VACUUM", "ATTACH", "DETACH", "INTO",
+    ];
+    !tokens
+        .iter()
+        .any(|token| FORBIDDEN.contains(&token.as_str()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +314,104 @@ async fn resolve_dialect(host: &str, config: &ResourceConfig) -> Result<Dialect,
     }
 }
 
+fn numeric_from_text(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(json!(trimmed))
+}
+
+fn numeric_from_pg_binary(bytes: &[u8]) -> Option<Value> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let ndigits = i16::from_be_bytes([bytes[0], bytes[1]]);
+    let weight = i16::from_be_bytes([bytes[2], bytes[3]]);
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let dscale = i16::from_be_bytes([bytes[6], bytes[7]]);
+    if ndigits < 0 || dscale < 0 || bytes.len() < 8 + ndigits as usize * 2 {
+        return None;
+    }
+    let digits: Vec<u16> = (0..ndigits as usize)
+        .map(|index| u16::from_be_bytes([bytes[8 + index * 2], bytes[9 + index * 2]]))
+        .collect();
+    if sign == 0xC000 {
+        return Some(json!("NaN"));
+    }
+    if sign == 0xD000 {
+        return Some(json!("Infinity"));
+    }
+    if sign == 0xF000 {
+        return Some(json!("-Infinity"));
+    }
+    if sign != 0 && sign != 0x4000 {
+        return None;
+    }
+    let mut integer = String::new();
+    let mut position = weight;
+    while position >= 0 {
+        let index = (weight - position) as usize;
+        let digit = digits.get(index).copied().unwrap_or(0);
+        if integer.is_empty() {
+            if digit != 0 {
+                integer.push_str(&digit.to_string());
+            }
+        } else {
+            integer.push_str(&format!("{digit:04}"));
+        }
+        position -= 1;
+    }
+    if integer.is_empty() {
+        integer.push('0');
+    }
+    let mut fraction = String::new();
+    let fraction_groups = (dscale as usize).div_ceil(4);
+    for group in 1..=fraction_groups {
+        let index = i32::from(weight) + group as i32;
+        let digit = if index >= 0 && (index as usize) < digits.len() {
+            digits[index as usize]
+        } else {
+            0
+        };
+        fraction.push_str(&format!("{digit:04}"));
+    }
+    fraction.truncate(dscale as usize);
+    let mut result = integer;
+    if !fraction.is_empty() {
+        result.push('.');
+        result.push_str(&fraction);
+    }
+    if sign == 0x4000 {
+        result.insert(0, '-');
+    }
+    Some(json!(result))
+}
+
+fn numeric_value(bytes: Vec<u8>) -> Option<Value> {
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if let Some(value) = numeric_from_text(text) {
+            return Some(value);
+        }
+    }
+    numeric_from_pg_binary(&bytes)
+}
+
+fn clickhouse_query(sql: &str) -> String {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let tokens = sql_keywords(&strip_literals_and_comments(trimmed));
+    let has_format = tokens.len() >= 2 && tokens[tokens.len() - 2] == "FORMAT";
+    if has_format {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} FORMAT JSON")
+    }
+}
+
 fn value_at<DB>(row: &DB::Row, index: usize) -> Value
 where
     DB: Database,
@@ -335,12 +455,23 @@ where
     if let Ok(value) = row.try_get::<Uuid, _>(index) {
         return json!(value.to_string());
     }
+    if let Ok(raw) = row.try_get_raw(index) {
+        let type_name = raw.type_info().name().to_ascii_uppercase();
+        if matches!(type_name.as_str(), "NUMERIC" | "DECIMAL") {
+            let owned = raw.to_owned();
+            if let Ok(bytes) = owned.try_decode_unchecked::<Vec<u8>>() {
+                if let Some(value) = numeric_value(bytes) {
+                    return value;
+                }
+            }
+        }
+    }
     row.try_get::<Vec<u8>, _>(index)
         .map(|value| json!(base64::engine::general_purpose::STANDARD.encode(value)))
         .unwrap_or(Value::Null)
 }
 
-fn rows_to_json<DB>(rows: &[DB::Row], truncated: bool) -> Value
+fn rows_to_json<DB>(rows: &[DB::Row], columns: Vec<String>, truncated: bool) -> Value
 where
     DB: Database,
     DB::Row: Row<Database = DB>,
@@ -354,15 +485,6 @@ where
     for<'r> DateTime<Utc>: Decode<'r, DB> + Type<DB>,
     for<'r> Uuid: Decode<'r, DB> + Type<DB>,
 {
-    let columns: Vec<String> = rows
-        .first()
-        .map(|row| {
-            row.columns()
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
     let data: Vec<Vec<Value>> = rows
         .iter()
         .map(|row| {
@@ -429,7 +551,25 @@ where
             .await
             .map_err(|error| format!("{label} 结束只读事务失败: {error}"))?;
     }
-    let value = rows_to_json::<DB>(&rows, truncated);
+    let columns = if let Some(row) = rows.first() {
+        row.columns()
+            .iter()
+            .map(|column| column.name().to_string())
+            .collect()
+    } else {
+        connection
+            .describe(sql)
+            .await
+            .map(|described| {
+                described
+                    .columns()
+                    .iter()
+                    .map(|column| column.name().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let value = rows_to_json::<DB>(&rows, columns, truncated);
     let serialized =
         serde_json::to_vec(&value).map_err(|error| format!("{label} 结果序列化失败: {error}"))?;
     ensure_document_limit(serialized.len())?;
@@ -554,7 +694,7 @@ async fn execute_clickhouse(
     } else {
         config.endpoint.trim().trim_end_matches('/').to_string()
     };
-    let query = format!("{sql} FORMAT JSON");
+    let query = clickhouse_query(sql);
     let client = reqwest::Client::new();
     let mut request = client.post(&endpoint).query(&[("readonly", "1")]);
     if !config.database.trim().is_empty() {
@@ -569,15 +709,11 @@ async fn execute_clickhouse(
         .await
         .map_err(|error| format!("ClickHouse 请求失败: {error}"))?;
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("ClickHouse 响应读取失败: {error}"))?;
+    let body = read_response_limited(response, "ClickHouse").await?;
+    let body =
+        String::from_utf8(body).map_err(|_| "ClickHouse 响应不是有效的 UTF-8".to_string())?;
     if !status.is_success() {
         return Err(format!("ClickHouse 查询失败: {status} {body}"));
-    }
-    if body.len() > MAX_TRANSFER_BYTES {
-        return Err("ClickHouse 响应超过大小上限".to_string());
     }
     let parsed: Value =
         serde_json::from_str(&body).map_err(|error| format!("ClickHouse 响应解析失败: {error}"))?;
@@ -636,14 +772,52 @@ fn mssql_config(
     mssql
 }
 
+fn mssql_numeric(value: tiberius::numeric::Numeric) -> String {
+    let scale = value.scale();
+    if scale == 0 {
+        return value.value().to_string();
+    }
+    let factor = 10i128.pow(u32::from(scale));
+    let absolute = value.value().abs();
+    let integer = absolute / factor;
+    let fraction = absolute % factor;
+    let sign = if value.value() < 0 { "-" } else { "" };
+    format!("{sign}{integer}.{fraction:0width$}", width = scale as usize)
+}
+
+fn mssql_datetime(days: i32, fragments: u32) -> Option<String> {
+    let base = NaiveDate::from_ymd_opt(1900, 1, 1)?;
+    let date = base.checked_add_signed(ChronoDuration::days(i64::from(days)))?;
+    let seconds = fragments / 300;
+    let nanos = (fragments % 300) * (1_000_000_000 / 300);
+    let time = date.and_hms_nano_opt(0, 0, seconds, nanos)?;
+    Some(time.and_utc().to_rfc3339())
+}
+
 fn mssql_value(column: tiberius::ColumnData<'_>) -> Value {
     match column {
+        tiberius::ColumnData::U8(Some(value)) => json!(value),
+        tiberius::ColumnData::I16(Some(value)) => json!(value),
         tiberius::ColumnData::I32(Some(value)) => json!(value),
         tiberius::ColumnData::I64(Some(value)) => json!(value),
-        tiberius::ColumnData::U8(Some(value)) => json!(value),
+        tiberius::ColumnData::F32(Some(value)) => json!(value),
         tiberius::ColumnData::F64(Some(value)) => json!(value),
         tiberius::ColumnData::Bit(Some(value)) => json!(value),
         tiberius::ColumnData::String(Some(value)) => json!(value.into_owned()),
+        tiberius::ColumnData::Guid(Some(value)) => json!(value.to_string()),
+        tiberius::ColumnData::Binary(Some(value)) => {
+            json!(base64::engine::general_purpose::STANDARD.encode(value.as_ref()))
+        }
+        tiberius::ColumnData::Numeric(Some(value)) => json!(mssql_numeric(value)),
+        tiberius::ColumnData::DateTime(Some(value)) => {
+            mssql_datetime(value.days(), value.seconds_fragments()).map_or(Value::Null, Value::from)
+        }
+        tiberius::ColumnData::SmallDateTime(Some(value)) => mssql_datetime(
+            i32::from(value.days()),
+            u32::from(value.seconds_fragments()),
+        )
+        .map_or(Value::Null, Value::from),
+        tiberius::ColumnData::Xml(Some(value)) => json!(value.into_owned().into_string()),
         _ => Value::Null,
     }
 }
@@ -685,18 +859,21 @@ async fn execute_mssql_with_encryption(
     let mut client = Client::connect(mssql, tcp.compat_write())
         .await
         .map_err(|error| format!("MSSQL 登录失败: {error}"))?;
-    let stream = client
+    let mut stream = client
         .simple_query(sql)
         .await
         .map_err(|error| format!("MSSQL 查询失败: {error}"))?;
+    let columns: Vec<String> = stream
+        .columns()
+        .await
+        .ok()
+        .flatten()
+        .map(|columns| columns.iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
     let rows = stream
         .into_first_result()
         .await
         .map_err(|error| format!("MSSQL 结果读取失败: {error}"))?;
-    let columns: Vec<String> = rows
-        .first()
-        .map(|row| row.columns().iter().map(|c| c.name().to_string()).collect())
-        .unwrap_or_default();
     let data: Vec<Vec<Value>> = rows
         .into_iter()
         .take(MAX_ROWS)
@@ -788,6 +965,157 @@ mod tests {
     }
 
     #[test]
+    fn read_only_guard_handles_ctes_and_write_forms() {
+        assert!(is_read_only_sql("WITH ids AS (SELECT 1) SELECT * FROM ids"));
+        assert!(is_read_only_sql(
+            "with ids as (select 1) select * from ids;"
+        ));
+        for sql in [
+            "WITH ids AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT * FROM ids)",
+            "SELECT * INTO dbo.copy FROM t",
+            "WITH ids AS (SELECT 1) INSERT INTO t SELECT * FROM ids",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "EXPLAIN ANALYZE DELETE FROM t",
+        ] {
+            assert!(!is_read_only_sql(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn clickhouse_query_appends_format_once() {
+        assert_eq!(clickhouse_query("SELECT 1"), "SELECT 1 FORMAT JSON");
+        assert_eq!(clickhouse_query("SELECT 1;"), "SELECT 1 FORMAT JSON");
+        assert_eq!(
+            clickhouse_query("SELECT 1 FORMAT JSON"),
+            "SELECT 1 FORMAT JSON"
+        );
+        assert_eq!(
+            clickhouse_query("SELECT format FROM t"),
+            "SELECT format FROM t FORMAT JSON"
+        );
+    }
+
+    fn pg_numeric_bytes(
+        ndigits: i16,
+        weight: i16,
+        sign: u16,
+        dscale: i16,
+        digits: &[u16],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&ndigits.to_be_bytes());
+        bytes.extend_from_slice(&weight.to_be_bytes());
+        bytes.extend_from_slice(&sign.to_be_bytes());
+        bytes.extend_from_slice(&dscale.to_be_bytes());
+        for digit in digits {
+            bytes.extend_from_slice(&digit.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn numeric_values_decode_text_and_postgres_binary() {
+        assert_eq!(numeric_from_text(" 12.5 "), Some(json!("12.5")));
+        assert_eq!(numeric_from_text(""), None);
+        assert_eq!(numeric_from_text("12a"), None);
+        assert_eq!(numeric_from_text("NaN"), None);
+
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(2, 0, 0, 2, &[123, 4500])),
+            Some(json!("123.45"))
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(1, -1, 0x4000, 4, &[12])),
+            Some(json!("-0.0012"))
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(2, 1, 0, 0, &[1, 23])),
+            Some(json!("10023"))
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(0, 0, 0, 2, &[])),
+            Some(json!("0.00"))
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(0, 0, 0xC000, 0, &[])),
+            Some(json!("NaN"))
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(0, 0, 0xD000, 0, &[])),
+            Some(json!("Infinity"))
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(0, 0, 0xF000, 0, &[])),
+            Some(json!("-Infinity"))
+        );
+
+        assert_eq!(numeric_from_pg_binary(&[]), None);
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(-1, 0, 0, 0, &[])),
+            None
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(1, 0, 0, -1, &[1])),
+            None
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(2, 0, 0, 0, &[1])),
+            None
+        );
+        assert_eq!(
+            numeric_from_pg_binary(&pg_numeric_bytes(0, 0, 0x1234, 0, &[])),
+            None
+        );
+
+        assert_eq!(numeric_value(b"42".to_vec()), Some(json!("42")));
+        assert_eq!(
+            numeric_value(pg_numeric_bytes(1, 0, 0, 0, &[7])),
+            Some(json!("7"))
+        );
+        assert_eq!(numeric_value(vec![0, 0]), None);
+    }
+
+    #[test]
+    fn mssql_values_decode_numeric_and_dates() {
+        assert_eq!(
+            mssql_numeric(tiberius::numeric::Numeric::new_with_scale(12345, 2)),
+            "123.45"
+        );
+        assert_eq!(
+            mssql_numeric(tiberius::numeric::Numeric::new_with_scale(-5, 0)),
+            "-5"
+        );
+        assert_eq!(
+            mssql_numeric(tiberius::numeric::Numeric::new_with_scale(5, 2)),
+            "0.05"
+        );
+        assert_eq!(
+            mssql_value(tiberius::ColumnData::Numeric(Some(
+                tiberius::numeric::Numeric::new_with_scale(12345, 2)
+            ))),
+            json!("123.45")
+        );
+        assert_eq!(
+            mssql_value(tiberius::ColumnData::DateTime(Some(
+                tiberius::time::DateTime::new(0, 300)
+            ))),
+            json!("1900-01-01T00:00:01+00:00")
+        );
+        assert_eq!(
+            mssql_value(tiberius::ColumnData::SmallDateTime(Some(
+                tiberius::time::SmallDateTime::new(1, 0)
+            ))),
+            json!("1900-01-02T00:00:00+00:00")
+        );
+        assert_eq!(
+            mssql_value(tiberius::ColumnData::Guid(Some(tiberius::Uuid::from_u128(
+                0x1234
+            )))),
+            json!("00000000-0000-0000-0000-000000001234")
+        );
+    }
+
+    #[test]
     fn urls_bracket_ipv6_and_sqlite_paths_are_recognized() {
         assert_eq!(host_for_url("::1"), "[::1]");
         assert_eq!(host_for_url("[::1]"), "[::1]");
@@ -861,6 +1189,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(value["rows"], json!([[1]]));
+
+        let value = execute(
+            "ignored",
+            &settings,
+            "",
+            "",
+            "SELECT id, name FROM items WHERE 1 = 0",
+        )
+        .await
+        .unwrap();
+        assert_eq!(value["columns"], json!(["id", "name"]));
+        assert_eq!(value["rows"], json!([]));
         let _ = std::fs::remove_file(path);
     }
 
@@ -1414,6 +1754,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clickhouse_rejects_streamed_oversized_responses() {
+        let endpoint = http_stub(vec![HttpReply {
+            status: 200,
+            body: vec![b'x'; MAX_TRANSFER_BYTES + 1],
+            content_length: None,
+            omit_content_length: true,
+            delay: std::time::Duration::ZERO,
+        }])
+        .await;
+        let mut settings = config("clickhouse");
+        settings.endpoint = endpoint;
+        assert!(execute("", &settings, "", "", "SELECT 1")
+            .await
+            .unwrap_err()
+            .contains("大小上限"));
+    }
+
+    #[tokio::test]
     async fn mssql_reports_connect_failures() {
         let address = closed_address().await;
         let (host, port) = split_host_port(&address);
@@ -1869,7 +2227,7 @@ mod tests {
             mssql_value(tiberius::ColumnData::Binary(Some(
                 std::borrow::Cow::Borrowed(b"x")
             ))),
-            Value::Null
+            json!("eA==")
         );
     }
 
