@@ -1221,20 +1221,11 @@ pub async fn run(
                     let outcome =
                         execute_command(&command, &config, &client, &key, &mut sessions, &decisions).await;
                     if outcome.ok {
-                        tracing::info!(
-                            node = %config.name,
-                            command = command.id,
-                            kind = %command.kind,
-                            "command completed"
-                        );
+                        #[rustfmt::skip]
+                        tracing::info!(node = %config.name, command = command.id, kind = %command.kind, "command completed");
                     } else {
-                        tracing::warn!(
-                            node = %config.name,
-                            command = command.id,
-                            kind = %command.kind,
-                            detail = %outcome.detail,
-                            "command failed"
-                        );
+                        #[rustfmt::skip]
+                        tracing::warn!(node = %config.name, command = command.id, kind = %command.kind, detail = %outcome.detail, "command failed");
                     }
                     let result = CommandResultRequest {
                         node_name: config.name.clone(),

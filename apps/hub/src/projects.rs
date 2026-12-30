@@ -708,7 +708,9 @@ mod tests {
             .unwrap();
         assert_eq!(status, "在跑");
 
-        let sessions = crate::events::list_sessions(&store.pool).await.unwrap();
+        let sessions = crate::events::list_sessions(&store.pool, false)
+            .await
+            .unwrap();
         assert!(sessions.is_empty());
 
         assert!(require_active_project(&store.pool, &created.id)
@@ -720,7 +722,7 @@ mod tests {
             .await
             .is_ok());
         assert_eq!(
-            crate::events::list_sessions(&store.pool)
+            crate::events::list_sessions(&store.pool, false)
                 .await
                 .unwrap()
                 .len(),

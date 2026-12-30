@@ -50,6 +50,9 @@ import {
   listProjectIssues,
   listGitPlatforms,
   completeSession,
+  archiveSession,
+  restoreSession,
+  deleteSession,
   handoffSession,
   mergeSession,
   switchSessionAgent,
@@ -175,6 +178,8 @@ export function useAppState() {
   const editingProjectId = ref('')
   const archiveProjectTarget = ref<Project | null>(null)
   const showArchivedProjects = ref(false)
+  const showArchivedSessions = ref(false)
+  const deleteSessionTarget = ref<ChatSession | null>(null)
   const railSessionProjectFilter = ref('all')
   const providers = ref<Provider[]>([])
   const skills = ref<Skill[]>([])
@@ -430,7 +435,10 @@ export function useAppState() {
     openSel.value = null
     if (value === 'inbox') void refreshSessions()
     if (value === 'projects' || value === 'project') void refreshSessions()
-    if (value === 'sessions') void refreshImportableSessions()
+    if (value === 'sessions') {
+      void refreshSessions()
+      void refreshImportableSessions()
+    }
     if (value === 'chat') void callApi(() => refreshOptions())
   }
 
@@ -582,7 +590,7 @@ export function useAppState() {
   }
 
   async function refreshSessions(): Promise<void> {
-    const result = await callApi(() => listSessions())
+    const result = await callApi(() => listSessions(showArchivedSessions.value))
     if (result !== API_FAILED) sessions.value = result
   }
 
@@ -775,7 +783,7 @@ export function useAppState() {
     if (rows !== API_FAILED) state.events = rows
     const steps = await callApi(() => sessionSteps(session.id))
     if (steps !== API_FAILED) stepsMap.value = { ...stepsMap.value, [session.id]: steps }
-    const list = await callApi(() => listSessions())
+    const list = await callApi(() => listSessions(showArchivedSessions.value || session.archived))
     if (list !== API_FAILED) {
       sessions.value = list
       const fresh = list.find((row) => row.id === session.id)
@@ -1009,17 +1017,17 @@ export function useAppState() {
     if (!id) return '无项目'
     return projects.value.find((project) => project.id === id)?.name ?? id
   }
-  const inboxPending = computed(() => sessions.value.filter((s) => s.status === SESSION_PENDING_DECISION && matchesProjectFilter(s, inboxProjectFilter.value)))
-  const inboxReview = computed(() => sessions.value.filter((s) => s.status === SESSION_REVIEW && matchesProjectFilter(s, inboxProjectFilter.value)))
-  const inboxFailed = computed(() => sessions.value.filter((s) => s.status === SESSION_FAILED && matchesProjectFilter(s, inboxProjectFilter.value)))
+  const inboxPending = computed(() => sessions.value.filter((s) => !s.archived && s.status === SESSION_PENDING_DECISION && matchesProjectFilter(s, inboxProjectFilter.value)))
+  const inboxReview = computed(() => sessions.value.filter((s) => !s.archived && s.status === SESSION_REVIEW && matchesProjectFilter(s, inboxProjectFilter.value)))
+  const inboxFailed = computed(() => sessions.value.filter((s) => !s.archived && s.status === SESSION_FAILED && matchesProjectFilter(s, inboxProjectFilter.value)))
   const inboxCount = computed(() => inboxPending.value.length + inboxReview.value.length + inboxFailed.value.length)
-  const filteredSessions = computed(() => sessions.value.filter((s) => matchesProjectFilter(s, sessionsProjectFilter.value)))
-  const railSessions = computed(() => sessions.value.filter((s) => matchesProjectFilter(s, railSessionProjectFilter.value)))
+  const filteredSessions = computed(() => sessions.value.filter((s) => (showArchivedSessions.value || !s.archived) && matchesProjectFilter(s, sessionsProjectFilter.value)))
+  const railSessions = computed(() => sessions.value.filter((s) => !s.archived && matchesProjectFilter(s, railSessionProjectFilter.value)))
 
 
   const commandItems = computed(() => {
     const pageCommands = (Object.keys(pageRoutes) as ViewName[]).filter((name) => name !== 'conversation' && name !== 'project').map((name) => ({ key: `page-${name}`, label: `页面：${pageRoutes[name]}`, run: () => show(name) }))
-    const sessionCommands = sessions.value.map((s) => ({ key: `session-${s.id}`, label: `会话：${s.title}`, run: () => void openSession(s) }))
+    const sessionCommands = sessions.value.filter((s) => !s.archived).map((s) => ({ key: `session-${s.id}`, label: `会话：${s.title}`, run: () => void openSession(s) }))
     const keyword = commandText.value.trim().toLowerCase()
     const all = [...pageCommands, ...sessionCommands]
     return keyword ? all.filter((item) => item.label.toLowerCase().includes(keyword)) : all
@@ -1152,8 +1160,56 @@ export function useAppState() {
   }
 
   function replaceSession(updated: ChatSession): void {
-    sessions.value = sessions.value.map((session) => (session.id === updated.id ? updated : session))
+    const exists = sessions.value.some((session) => session.id === updated.id)
+    if (updated.archived && !showArchivedSessions.value) {
+      sessions.value = sessions.value.filter((session) => session.id !== updated.id)
+    } else if (exists) {
+      sessions.value = sessions.value.map((session) => (session.id === updated.id ? updated : session))
+    }
     if (activeSession.value?.id === updated.id) activeSession.value = updated
+  }
+
+  function removeSessionFromWorkspace(id: string): void {
+    for (const pane of panes.value) {
+      const activeKey = pane.tabs[pane.active]?.key
+      pane.tabs = pane.tabs.filter((tab) => !(tab.kind === 'session' && tab.sessionId === id))
+      const next = pane.tabs.findIndex((tab) => tab.key === activeKey)
+      pane.active = next >= 0 ? next : Math.max(0, Math.min(pane.active, pane.tabs.length - 1))
+    }
+    delete sessionViews[id]
+    stepsMap.value = Object.fromEntries(Object.entries(stepsMap.value).filter(([key]) => key !== id))
+    if (activeSession.value?.id === id) activeSession.value = null
+    syncActiveSession(activePaneId.value)
+    if (!openSessionIds().length) stopPolling()
+  }
+
+  async function archiveSessionAction(id: string): Promise<void> {
+    const updated = await callApi(() => archiveSession(id))
+    if (updated === API_FAILED) return
+    replaceSession(updated)
+    removeSessionFromWorkspace(id)
+    toast('会话已归档，可在会话列表勾选「显示已归档」后恢复或删除')
+  }
+
+  async function restoreSessionAction(id: string): Promise<void> {
+    const updated = await callApi(() => restoreSession(id))
+    if (updated === API_FAILED) return
+    replaceSession(updated)
+    toast('会话已恢复')
+  }
+
+  function askDeleteSession(session: ChatSession): void {
+    deleteSessionTarget.value = session
+  }
+
+  async function confirmDeleteSession(): Promise<void> {
+    const target = deleteSessionTarget.value
+    if (!target) return
+    if (await callApi(() => deleteSession(target.id)) === API_FAILED) return
+    deleteSessionTarget.value = null
+    sessions.value = sessions.value.filter((session) => session.id !== target.id)
+    removeSessionFromWorkspace(target.id)
+    toast('会话已删除')
   }
 
   async function mergeSessionAction(id: string, strategy: string): Promise<void> {
@@ -1535,6 +1591,8 @@ export function useAppState() {
     editingProjectId,
     archiveProjectTarget,
     showArchivedProjects,
+    showArchivedSessions,
+    deleteSessionTarget,
     railSessionProjectFilter,
     railSessions,
     openProject,
@@ -1544,6 +1602,10 @@ export function useAppState() {
     askArchiveProject,
     confirmArchiveProject,
     restoreProjectAction,
+    archiveSessionAction,
+    restoreSessionAction,
+    askDeleteSession,
+    confirmDeleteSession,
     startGitOAuthAction,
     saveGitPlatformAction,
     deleteGitPlatformAction,

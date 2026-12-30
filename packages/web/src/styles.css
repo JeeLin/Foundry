@@ -276,7 +276,9 @@ kbd { font-family: var(--mono); font-size: 10px; color: var(--muted); border: 1p
 .proj-item:hover { background: var(--raised); color: var(--text) }
 .proj-item.on { background: var(--accent-soft); color: var(--text) }
 .proj-item .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-.proj-item .more { border: 1px solid transparent; border-radius: 4px; padding: 0 4px; color: var(--faint); font: 11px var(--mono) }
+.proj-item .more, .rail-sess .more { border: 1px solid transparent; border-radius: 4px; padding: 0 4px; color: var(--faint); font: 11px var(--mono) }
+.rail-sess { position: relative }
+.rail-sess .more:hover { color: var(--text); border-color: var(--border) }
 .proj-item .more:hover { color: var(--text); border-color: var(--border) }
 .inline-menu { position: absolute; right: 4px; top: 100%; z-index: 30; display: flex; flex-direction: column; min-width: 96px; background: var(--raised2); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: var(--shadow); padding: 4px }
 .inline-menu button { padding: 5px 8px; border-radius: 4px; font-size: 11.5px; color: var(--body) }

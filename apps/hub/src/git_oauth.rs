@@ -482,6 +482,13 @@ mod tests {
         assert!(gitlab.authorize_url.contains("client_id=gl-id"));
         assert!(gitlab.authorize_url.contains("scope=api"));
 
+        let gitlab_default = start(State(state.clone()), Json(start_request("gitlab", "")))
+            .await
+            .unwrap();
+        assert!(gitlab_default
+            .authorize_url
+            .starts_with("https://gitlab.com/oauth/authorize?"));
+
         let mut bad_name = start_request("github", "");
         bad_name.name = "   ".to_string();
         assert!(start(State(state.clone()), Json(bad_name)).await.is_err());

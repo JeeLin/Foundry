@@ -113,6 +113,7 @@ pub const COMMAND_GIT_SYNC: &str = "git_sync";
 pub const COMMAND_GIT_PUSH_BRANCH: &str = "git_push_branch";
 pub const COMMAND_GIT_LOCAL_MERGE: &str = "git_local_merge";
 pub const COMMAND_WORKTREE_CLEANUP: &str = "worktree_cleanup";
+pub const COMMAND_SESSION_CLEANUP: &str = "session_cleanup";
 pub const COMMAND_SWITCH_MODEL: &str = "switch_model";
 pub const COMMAND_SWITCH_AGENT: &str = "switch_agent";
 

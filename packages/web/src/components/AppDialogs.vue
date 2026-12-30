@@ -3,7 +3,7 @@ import AppDialog from './AppDialog.vue'
 import EyeToggle from './EyeToggle.vue'
 import { injectApp } from '../app-context'
 
-const { renewOpen, renewPassword, passwordVisible, renewSession, archiveProjectTarget, confirmArchiveProject } = injectApp()
+const { renewOpen, renewPassword, passwordVisible, renewSession, archiveProjectTarget, confirmArchiveProject, deleteSessionTarget, confirmDeleteSession } = injectApp()
 </script>
 
 <template>
@@ -19,6 +19,13 @@ const { renewOpen, renewPassword, passwordVisible, renewSession, archiveProjectT
     <template #actions>
       <button type="button" class="btn" data-test="project-archive-cancel" @click="archiveProjectTarget = null">取消</button>
       <button type="button" class="btn btn-primary" data-test="project-archive-submit" @click="confirmArchiveProject">确认归档</button>
+    </template>
+  </AppDialog>
+  <AppDialog :open="!!deleteSessionTarget" title="删除会话" kind="danger" test="session-delete-confirm" close-test="session-delete-cancel" @close="deleteSessionTarget = null">
+    <p class="dialog-note" data-test="session-delete-note">删除后不可恢复：将永久移除会话「{{ deleteSessionTarget?.title }}」的记录、事件、步骤、附件，并清理节点上的会话工作目录（含 .foundry/attachments）。确认删除？</p>
+    <template #actions>
+      <button type="button" class="btn" data-test="session-delete-cancel-btn" @click="deleteSessionTarget = null">取消</button>
+      <button type="button" class="btn btn-primary" data-test="session-delete-submit" @click="confirmDeleteSession">确认删除</button>
     </template>
   </AppDialog>
 </template>

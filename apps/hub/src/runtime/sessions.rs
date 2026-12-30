@@ -21,8 +21,8 @@ use acp::SessionSummary;
 use protocol::{
     GitCommandPayload, McpServerSettings, PlanReportEntry, PlanReportRequest, ProviderSettings,
     SessionCommand, SkillSettings, COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH,
-    COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_START_SESSION, COMMAND_SWITCH_AGENT,
-    COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, PROBE_READY,
+    COMMAND_GIT_SYNC, COMMAND_RESUME_SESSION, COMMAND_SESSION_CLEANUP, COMMAND_START_SESSION,
+    COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, PROBE_READY,
 };
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -199,8 +199,11 @@ fn pull_number_from_url(url: &str) -> Option<u64> {
 }
 
 impl RuntimeState {
-    pub async fn sessions(&self) -> Result<Vec<crate::events::ChatSession>, AppError> {
-        crate::events::list_sessions(&self.pool).await
+    pub async fn sessions(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<crate::events::ChatSession>, AppError> {
+        crate::events::list_sessions(&self.pool, include_archived).await
     }
 
     /// Sessions reported by nodes through `session/list` that have not been
@@ -692,14 +695,8 @@ impl RuntimeState {
         .await?;
         record_audit(&mut tx, &id, "会话创建", "页面", OUTCOME_OK, &audit_detail).await?;
         tx.commit().await?;
-        tracing::info!(
-            session = %id,
-            node = %resolved.node,
-            environment = %resolved.environment,
-            agent = %input.agent.trim(),
-            project = %resolved.project_id,
-            "session created"
-        );
+        #[rustfmt::skip]
+        tracing::info!(session = %id, node = %resolved.node, environment = %resolved.environment, agent = %input.agent.trim(), project = %resolved.project_id, "session created");
         let session = crate::events::fetch_session(&self.pool, &id).await?;
         Ok(CreatedSession { session, event })
     }
@@ -1528,6 +1525,183 @@ impl RuntimeState {
             .await?;
         tx.commit().await?;
         crate::events::fetch_session(&self.pool, session_id).await
+    }
+
+    /// Rejects archiving or deleting a session whose work is still in flight.
+    async fn session_busy(&self, session: &crate::events::ChatSession) -> Result<(), AppError> {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM permission_requests WHERE session_id = ?1 AND status = '待批准'",
+        )
+        .bind(&session.id)
+        .fetch_one(&self.pool)
+        .await?;
+        if session.status == TASK_RUNNING
+            || session.status == crate::permissions::SESSION_PENDING_DECISION
+            || pending > 0
+        {
+            return Err(AppError::InvalidRequest(
+                "会话正在执行或有待处理权限，请等待本轮完成后再操作".to_string(),
+            ));
+        }
+        if !session.fd_merge_state.trim().is_empty() || !session.fd_switch_state.trim().is_empty() {
+            return Err(AppError::InvalidRequest(
+                "该会话已有进行中的操作，请等待完成后再操作".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Hides a session from the normal lists without deleting its records.
+    pub async fn archive_session(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::events::ChatSession, AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        self.session_busy(&session).await?;
+        if session.archived {
+            return Err(AppError::InvalidRequest("会话已归档".to_string()));
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE chat_sessions SET archived = 1, updated_at = ?1 WHERE id = ?2")
+            .bind(unix_seconds())
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        record_audit(
+            &mut tx,
+            session_id,
+            "会话归档",
+            "页面",
+            OUTCOME_OK,
+            &format!("节点={} 项目={}", session.node, session.project_id),
+        )
+        .await?;
+        tx.commit().await?;
+        crate::events::fetch_session(&self.pool, session_id).await
+    }
+
+    /// Brings an archived session back into the normal lists.
+    pub async fn restore_session(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::events::ChatSession, AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        if !session.archived {
+            return Ok(session);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE chat_sessions SET archived = 0, updated_at = ?1 WHERE id = ?2")
+            .bind(unix_seconds())
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        record_audit(
+            &mut tx,
+            session_id,
+            "会话恢复",
+            "页面",
+            OUTCOME_OK,
+            &format!("节点={} 项目={}", session.node, session.project_id),
+        )
+        .await?;
+        tx.commit().await?;
+        crate::events::fetch_session(&self.pool, session_id).await
+    }
+
+    /// Deletes an archived session: removes all Hub-side records and files,
+    /// then asks the node to remove the session working directory (including
+    /// `.foundry/attachments`). Active sessions and unarchived sessions are
+    /// refused so the user cannot delete work in flight by accident.
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), AppError> {
+        let session = crate::events::fetch_session(&self.pool, session_id).await?;
+        if !session.archived {
+            return Err(AppError::InvalidRequest("请先归档会话再删除".to_string()));
+        }
+        self.session_busy(&session).await?;
+        let node = self.session_node(&session);
+        let node_exists: bool = if node.trim().is_empty() {
+            false
+        } else {
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM nodes WHERE name = ?1")
+                .bind(&node)
+                .fetch_optional(&self.pool)
+                .await?
+                .is_some()
+        };
+        let cleanup_queued = node_exists && !session.work_dir.trim().is_empty();
+        let mut tx = self.pool.begin().await?;
+        if cleanup_queued {
+            let payload = GitCommandPayload {
+                session_id: session.id.clone(),
+                title: session.title.clone(),
+                fd_project_id: session.project_id.clone(),
+                fd_work_dir: session.work_dir.clone(),
+                fd_base_branch: String::new(),
+                fd_work_branch: session.fd_work_branch.clone(),
+                fd_base_commit: session.base_commit.clone(),
+                fd_git_url: String::new(),
+                fd_git_token: String::new(),
+                fd_git_kind: String::new(),
+                fd_merge_strategy: String::new(),
+                fd_force_cleanup: true,
+                fd_repo_key: String::new(),
+            };
+            let serialized = serde_json::to_string(&payload).map_err(crate::api::internal_error)?;
+            enqueue_command(
+                &mut tx,
+                &node,
+                COMMAND_SESSION_CLEANUP,
+                &serialized,
+                self.cipher.as_ref(),
+            )
+            .await?;
+        }
+        crate::attachments::delete_session_attachments(&mut tx, &self.attachments_dir, session_id)
+            .await?;
+        for statement in [
+            "DELETE FROM session_events WHERE session_id = ?1",
+            "DELETE FROM session_steps WHERE session_id = ?1",
+            "DELETE FROM permission_requests WHERE session_id = ?1",
+            "DELETE FROM notifications WHERE task_id = ?1",
+        ] {
+            sqlx::query(statement)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let grant_rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, fd_session_grants FROM resources WHERE fd_session_grants <> ''",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, raw) in grant_rows {
+            let remaining: Vec<&str> = crate::environments::EnvironmentState::grant_list(&raw)
+                .into_iter()
+                .filter(|item| *item != session_id)
+                .collect();
+            let next = remaining.join(",");
+            if next != raw {
+                sqlx::query("UPDATE resources SET fd_session_grants = ?1 WHERE id = ?2")
+                    .bind(next)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        sqlx::query("DELETE FROM chat_sessions WHERE id = ?1")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        let detail = if cleanup_queued {
+            format!("已删除会话并下发节点清理（节点 {node}）")
+        } else if !node.trim().is_empty() && !node_exists && !session.work_dir.trim().is_empty() {
+            format!("已删除会话；节点 {node} 不存在，未下发清理")
+        } else {
+            "已删除会话".to_string()
+        };
+        record_audit(&mut tx, session_id, "会话删除", "页面", OUTCOME_OK, &detail).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn merge_event(

@@ -112,6 +112,7 @@ export function sessionFixture(overrides: Partial<ChatSession> = {}): ChatSessio
     fd_issue_number: 0,
     fd_issue_url: '',
     fd_issue_title: '',
+    archived: false,
     ...overrides,
   }
 }
@@ -264,8 +265,9 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       })
     }
     if (path === '/api/sessions' && method === 'GET') {
-      const archived = new Set(store.projects.filter((project) => project.archived).map((project) => project.id))
-      return json(store.sessions.filter((session) => !session.project_id || !archived.has(session.project_id)))
+      const archivedProjects = new Set(store.projects.filter((project) => project.archived).map((project) => project.id))
+      const includeArchived = url.searchParams.get('include_archived') === '1'
+      return json(store.sessions.filter((session) => (includeArchived || !session.archived) && (!session.project_id || !archivedProjects.has(session.project_id))))
     }
     if (path === '/api/sessions/importable' && method === 'GET') return json(store.importable)
     if (path === '/api/sessions/import' && method === 'POST') {
@@ -583,6 +585,28 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       s.status = '已完成'
       store.events[parts[2]] = [...(store.events[parts[2]] ?? []), { id: 101, session_id: parts[2], kind: 'tool', body: '标记完成', tool_name: 'fd.status', tool_detail: '', diff: '', created_at: 1700000003 }]
       return json(s)
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'archive' && method === 'POST') {
+      const s = store.sessions.find((row) => row.id === parts[2])
+      if (!s) return json({ error: '会话不存在' }, 400)
+      if (s.status === '在跑' || s.status === '等你决定') return json({ error: '会话正在执行或有待处理权限，请等待本轮完成后再操作' }, 400)
+      s.archived = true
+      return json(s)
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts[3] === 'restore' && method === 'POST') {
+      const s = store.sessions.find((row) => row.id === parts[2])
+      if (!s) return json({ error: '会话不存在' }, 400)
+      s.archived = false
+      return json(s)
+    }
+    if (parts[0] === 'api' && parts[1] === 'sessions' && parts.length === 3 && method === 'DELETE') {
+      const s = store.sessions.find((row) => row.id === parts[2])
+      if (!s) return json({ error: '会话不存在' }, 400)
+      if (!s.archived) return json({ error: '请先归档会话再删除' }, 400)
+      store.sessions = store.sessions.filter((row) => row.id !== parts[2])
+      delete store.events[parts[2]]
+      delete store.steps[parts[2]]
+      return json({ ok: true })
     }
     if (parts[1] === 'projects' && parts.length === 4 && parts[3] === 'archive' && method === 'POST') {
       const found = store.projects.find((p) => p.id === parts[2])

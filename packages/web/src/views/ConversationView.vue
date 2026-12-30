@@ -57,6 +57,9 @@ const {
   completeSessionAction,
   syncBranchAction,
   cleanupWorktreeAction,
+  archiveSessionAction,
+  restoreSessionAction,
+  askDeleteSession,
   handoffAction,
   switchModelAction,
   switchAgentAction,
@@ -335,6 +338,11 @@ watch(() => panes.value.map((pane) => {
                 <button type="button" class="btn btn-sm" data-test="switch-model-btn" :disabled="switchDisabled(sessionForPane(pane))" @click.stop="openSwitchModel(tabSessionId(pane), sessionForPane(pane))">换模型</button>
                 <button type="button" class="btn btn-sm" data-test="switch-agent-btn" :disabled="switchDisabled(sessionForPane(pane))" @click.stop="openSwitchAgent(tabSessionId(pane), sessionForPane(pane))">换 Agent</button>
                 <button type="button" class="btn btn-sm" data-test="complete-session" :disabled="completeDisabled(sessionForPane(pane))" @click.stop="completeSessionAction(tabSessionId(pane))">标记完成</button>
+                <button v-if="!sessionForPane(pane)?.archived" type="button" class="btn btn-sm" data-test="conv-archive" :disabled="actionsBusy(sessionForPane(pane))" @click.stop="archiveSessionAction(tabSessionId(pane))">归档会话</button>
+                <template v-else>
+                  <button type="button" class="btn btn-sm" data-test="conv-restore" @click.stop="restoreSessionAction(tabSessionId(pane))">恢复会话</button>
+                  <button type="button" class="btn btn-sm" data-test="conv-delete" @click.stop="askDeleteSession(sessionForPane(pane)!)">删除会话</button>
+                </template>
                 <button v-if="sessionForPane(pane)?.fd_transfer_to" type="button" class="chip accent" data-test="transfer-chip" @click.stop="openTransfer(sessionForPane(pane)?.fd_transfer_to ?? '')">已转交 →</button>
                 <span class="sp"></span>
                 <button type="button" class="btn btn-ghost btn-sm" data-test="handoff-btn" @click.stop="openHandoff(tabSessionId(pane), sessionForPane(pane))">换项目 / 换节点 → 新建会话</button>

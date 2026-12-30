@@ -270,4 +270,37 @@ mod tests {
         assert_eq!(read_tail(&data, 1024), "");
         std::fs::remove_dir_all(&data).unwrap();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_tail_handles_unopenable_and_unseekable_logs() {
+        let broken = temp_dir("tail-broken-link");
+        let _ = std::fs::remove_dir_all(&broken);
+        std::fs::create_dir_all(&broken).unwrap();
+        std::os::unix::fs::symlink(
+            "/definitely/missing-log",
+            broken.join("node.2028-01-01.log"),
+        )
+        .unwrap();
+        assert_eq!(read_tail(&broken, 1024), "");
+        std::fs::remove_dir_all(&broken).unwrap();
+
+        let fifo_dir = temp_dir("tail-fifo");
+        let _ = std::fs::remove_dir_all(&fifo_dir);
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo = fifo_dir.join("node.2029-01-01.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        assert_eq!(read_tail(&fifo_dir, 1024), "");
+        drop(holder);
+        std::fs::remove_dir_all(&fifo_dir).unwrap();
+    }
 }

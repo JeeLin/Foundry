@@ -175,6 +175,7 @@ mod tests {
             "fd_issue_number",
             "fd_issue_url",
             "fd_issue_title",
+            "archived",
         ] {
             assert!(
                 columns.iter().any(|c| c == expected),

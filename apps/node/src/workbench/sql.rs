@@ -455,16 +455,19 @@ where
     if let Ok(value) = row.try_get::<Uuid, _>(index) {
         return json!(value.to_string());
     }
-    if let Ok(raw) = row.try_get_raw(index) {
-        let type_name = raw.type_info().name().to_ascii_uppercase();
-        if matches!(type_name.as_str(), "NUMERIC" | "DECIMAL") {
-            let owned = raw.to_owned();
-            if let Ok(bytes) = owned.try_decode_unchecked::<Vec<u8>>() {
-                if let Some(value) = numeric_value(bytes) {
-                    return value;
-                }
-            }
-        }
+    let numeric_raw = row.try_get_raw(index).ok().filter(|raw| {
+        matches!(
+            raw.type_info().name().to_ascii_uppercase().as_str(),
+            "NUMERIC" | "DECIMAL"
+        )
+    });
+    if let Some(raw) = numeric_raw {
+        let bytes = raw
+            .to_owned()
+            .try_decode_unchecked::<Vec<u8>>()
+            .unwrap_or_default();
+        let fallback = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        return numeric_value(bytes).unwrap_or(fallback);
     }
     row.try_get::<Vec<u8>, _>(index)
         .map(|value| json!(base64::engine::general_purpose::STANDARD.encode(value)))
@@ -956,6 +959,7 @@ mod tests {
             "DELETE FROM t",
             "SELECT 1; DROP TABLE t",
             "-- only a comment",
+            "@@@",
         ] {
             assert!(!is_read_only_sql(sql), "{sql}");
         }
@@ -1073,6 +1077,7 @@ mod tests {
             Some(json!("7"))
         );
         assert_eq!(numeric_value(vec![0, 0]), None);
+        assert_eq!(numeric_value(vec![0xff; 8]), None);
     }
 
     #[test]
@@ -1790,17 +1795,28 @@ mod tests {
         out
     }
 
-    fn pg_row_description(name: &str) -> Vec<u8> {
+    fn pg_row_description_typed(name: &str, oid: i32, size: i16) -> Vec<u8> {
         let mut payload = 1i16.to_be_bytes().to_vec();
         payload.extend_from_slice(name.as_bytes());
         payload.push(0);
         payload.extend_from_slice(&0i32.to_be_bytes());
         payload.extend_from_slice(&0i16.to_be_bytes());
-        payload.extend_from_slice(&16i32.to_be_bytes());
-        payload.extend_from_slice(&1i16.to_be_bytes());
+        payload.extend_from_slice(&oid.to_be_bytes());
+        payload.extend_from_slice(&size.to_be_bytes());
         payload.extend_from_slice(&(-1i32).to_be_bytes());
         payload.extend_from_slice(&0i16.to_be_bytes());
         pg_message(b'T', &payload)
+    }
+
+    fn pg_row_description(name: &str) -> Vec<u8> {
+        pg_row_description_typed(name, 16, 1)
+    }
+
+    fn pg_data_row(value: &[u8]) -> Vec<u8> {
+        let mut row = 1i16.to_be_bytes().to_vec();
+        row.extend_from_slice(&(value.len() as i32).to_be_bytes());
+        row.extend_from_slice(value);
+        pg_message(b'D', &row)
     }
 
     async fn read_pg_message(socket: &mut TcpStream) -> std::io::Result<Option<(u8, Vec<u8>)>> {
@@ -1837,16 +1853,32 @@ mod tests {
         hello.extend_from_slice(&pg_message(b'K', &[0u8; 8]));
         hello.extend_from_slice(&pg_message(b'Z', b"I"));
         socket.write_all(&hello).await?;
-        let mut select = false;
+        let mut mode = 0u8;
         while let Some((kind, payload)) = read_pg_message(&mut socket).await? {
             let mut reply = Vec::new();
             if kind == b'P' {
                 let query = payload.split(|byte| *byte == 0).nth(1).unwrap_or(&[]);
-                select = query.starts_with(b"SELECT");
+                mode = if query.starts_with(b"SELECT amount FROM prices") {
+                    2
+                } else if query.starts_with(b"SELECT badamount FROM prices") {
+                    3
+                } else if query.starts_with(b"SELECT nullamount FROM prices") {
+                    4
+                } else if query.starts_with(b"SELECT") {
+                    1
+                } else {
+                    0
+                };
                 reply.extend_from_slice(&pg_message(b'1', &[]));
             } else if kind == b'D' {
                 reply.extend_from_slice(&pg_message(b't', &0i16.to_be_bytes()));
-                if select {
+                if mode == 2 {
+                    reply.extend_from_slice(&pg_row_description_typed("amount", 1700, -1));
+                } else if mode == 3 {
+                    reply.extend_from_slice(&pg_row_description_typed("badamount", 1700, -1));
+                } else if mode == 4 {
+                    reply.extend_from_slice(&pg_row_description_typed("nullamount", 1700, -1));
+                } else if mode == 1 {
                     reply.extend_from_slice(&pg_row_description("flag"));
                 } else {
                     reply.extend_from_slice(&pg_message(b'n', &[]));
@@ -1854,15 +1886,26 @@ mod tests {
             } else if kind == b'B' {
                 reply.extend_from_slice(&pg_message(b'2', &[]));
             } else if kind == b'E' {
-                if select {
+                if mode == 2 {
+                    reply.extend_from_slice(&pg_data_row(&pg_numeric_bytes(
+                        2,
+                        0,
+                        0,
+                        2,
+                        &[123, 4500],
+                    )));
+                    reply.extend_from_slice(&pg_message(b'C', b"SELECT 1\0"));
+                } else if mode == 3 {
+                    reply.extend_from_slice(&pg_data_row(&[0, 0]));
+                    reply.extend_from_slice(&pg_message(b'C', b"SELECT 1\0"));
+                } else if mode == 4 {
                     let mut row = 1i16.to_be_bytes().to_vec();
-                    row.extend_from_slice(&1i32.to_be_bytes());
-                    row.push(1);
+                    row.extend_from_slice(&(-1i32).to_be_bytes());
                     reply.extend_from_slice(&pg_message(b'D', &row));
-                    let mut row = 1i16.to_be_bytes().to_vec();
-                    row.extend_from_slice(&1i32.to_be_bytes());
-                    row.push(0);
-                    reply.extend_from_slice(&pg_message(b'D', &row));
+                    reply.extend_from_slice(&pg_message(b'C', b"SELECT 1\0"));
+                } else if mode == 1 {
+                    reply.extend_from_slice(&pg_data_row(&[1]));
+                    reply.extend_from_slice(&pg_data_row(&[0]));
                     reply.extend_from_slice(&pg_message(b'C', b"SELECT 1\0"));
                 } else {
                     reply.extend_from_slice(&pg_message(b'C', b"ROLLBACK\0"));
@@ -1901,6 +1944,51 @@ mod tests {
         let mut greeting = [0u8; 1];
         plain.read_exact(&mut greeting).await.unwrap();
         drop(plain);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_decodes_numeric_columns_and_falls_back_to_base64() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                pg_stub(socket).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        });
+        let mut settings = config("postgres");
+        settings.port = Some(port);
+        let value = execute("127.0.0.1", &settings, "", "", "SELECT amount FROM prices")
+            .await
+            .unwrap();
+        assert_eq!(value["columns"], json!(["amount"]));
+        assert_eq!(value["rows"], json!([["123.45"]]));
+
+        let bad = execute(
+            "127.0.0.1",
+            &settings,
+            "",
+            "",
+            "SELECT badamount FROM prices",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad["columns"], json!(["badamount"]));
+        assert_eq!(bad["rows"], json!([["AAA="]]));
+
+        let null = execute(
+            "127.0.0.1",
+            &settings,
+            "",
+            "",
+            "SELECT nullamount FROM prices",
+        )
+        .await
+        .unwrap();
+        assert_eq!(null["columns"], json!(["nullamount"]));
+        assert_eq!(null["rows"], json!([[null]]));
         server.await.unwrap().unwrap();
     }
 
@@ -2205,9 +2293,14 @@ mod tests {
             mssql_value(tiberius::ColumnData::I32(Some(7))),
             Value::Number(_)
         ));
+        assert_eq!(mssql_value(tiberius::ColumnData::I16(Some(-7))), json!(-7));
         assert_eq!(mssql_value(tiberius::ColumnData::I32(Some(7))), json!(7));
         assert_eq!(mssql_value(tiberius::ColumnData::I64(Some(9))), json!(9));
         assert_eq!(mssql_value(tiberius::ColumnData::U8(Some(3))), json!(3));
+        assert_eq!(
+            mssql_value(tiberius::ColumnData::F32(Some(1.5))),
+            json!(1.5)
+        );
         assert_eq!(
             mssql_value(tiberius::ColumnData::F64(Some(1.5))),
             json!(1.5)
@@ -2228,6 +2321,12 @@ mod tests {
                 std::borrow::Cow::Borrowed(b"x")
             ))),
             json!("eA==")
+        );
+        assert_eq!(
+            mssql_value(tiberius::ColumnData::Xml(Some(std::borrow::Cow::Owned(
+                tiberius::xml::XmlData::new("<a/>")
+            )))),
+            json!("<a/>")
         );
     }
 

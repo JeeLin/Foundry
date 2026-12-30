@@ -537,8 +537,140 @@ describe('object pages and inbox', () => {
     wrapper.unmount()
   })
 
+  it('archives sessions from rail and sessions list, restores them, and deletes only after confirmation', async () => {
+    const store = makeStore({
+      sessions: [
+        sessionFixture({ id: 'a1', title: '归档候选', status: '待验收', project_id: 'p1' }),
+        sessionFixture({ id: 'a2', title: '已归档会话', status: '待验收', project_id: 'p1', archived: true }),
+        sessionFixture({ id: 'a3', title: '列表归档候选', status: '待验收', project_id: 'p1' }),
+      ],
+    })
+    const { calls } = installHub({ store })
+    const wrapper = await mountApp()
+
+    // Archived sessions are hidden from the rail by default.
+    expect(wrapper.find('[data-test="rail-session-a1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="rail-session-a2"]').exists()).toBe(false)
+
+    // Archive from the rail inline menu.
+    await clickTest(wrapper, '[data-test="rail-session-menu-a1"]')
+    expect(wrapper.find('[data-test="rail-session-menu-panel-a1"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="rail-session-archive-a1"]')
+    expect(store.sessions.find((s) => s.id === 'a1')?.archived).toBe(true)
+    expect(wrapper.find('[data-test="rail-session-a1"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('会话已归档')
+
+    // Sessions view hides archived unless toggled, then shows restore/delete.
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    await clickTest(wrapper, '[data-test="command-page-sessions"]')
+    expect(wrapper.find('[data-test="session-row-a1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="session-row-a2"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="session-row-a3"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="session-archive-a3"]')
+    expect(store.sessions.find((s) => s.id === 'a3')?.archived).toBe(true)
+    expect(wrapper.find('[data-test="session-row-a3"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="sessions-show-archived"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.find('[data-test="session-row-a1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="session-row-a2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="session-row-a3"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="session-archived-badge"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="session-archive-a1"]').exists()).toBe(false)
+
+    // Delete requires a second confirmation; closing or cancelling keeps the session.
+    await clickTest(wrapper, '[data-test="session-delete-a1"]')
+    expect(wrapper.find('[data-test="session-delete-confirm"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="session-delete-note"]').text()).toContain('删除后不可恢复')
+    await clickTest(wrapper, '[data-test="session-delete-cancel"]')
+    expect(wrapper.find('[data-test="session-delete-confirm"]').exists()).toBe(false)
+    expect(store.sessions.some((s) => s.id === 'a1')).toBe(true)
+    await clickTest(wrapper, '[data-test="session-delete-a1"]')
+    await clickTest(wrapper, '[data-test="session-delete-cancel-btn"]')
+    expect(wrapper.find('[data-test="session-delete-confirm"]').exists()).toBe(false)
+    expect(store.sessions.some((s) => s.id === 'a1')).toBe(true)
+
+    await clickTest(wrapper, '[data-test="session-delete-a1"]')
+    await clickTest(wrapper, '[data-test="session-delete-submit"]')
+    expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/sessions/a1')).toBe(true)
+    expect(store.sessions.some((s) => s.id === 'a1')).toBe(false)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('会话已删除')
+
+    // Restore brings an archived session back into the normal list.
+    await clickTest(wrapper, '[data-test="session-restore-a2"]')
+    expect(store.sessions.find((s) => s.id === 'a2')?.archived).toBe(false)
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('会话已恢复')
+    wrapper.unmount()
+  })
+
+  it('archives and deletes from the conversation actions and closes its tabs', async () => {
+    // Running sessions cannot be archived from the UI.
+    installHub({
+      store: makeStore({
+        sessions: [sessionFixture({ id: 'c1', title: '会话操作', status: '在跑', project_id: 'p1' })],
+        events: { c1: [] },
+      }),
+    })
+    const running = await mountApp()
+    await clickTest(running, '[data-test="rail-session-c1"]')
+    expect((running.get('[data-test="conv-archive"]').element as HTMLButtonElement).disabled).toBe(true)
+    running.unmount()
+
+    const store = makeStore({
+      sessions: [sessionFixture({ id: 'c1', title: '会话操作', status: '待验收', project_id: 'p1' })],
+      events: { c1: [] },
+    })
+    installHub({ store })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-c1"]')
+    expect(wrapper.find('[data-test="session-tab"]').exists()).toBe(true)
+    // Keep another tab in the same pane so archiving closes only the session tab.
+    await clickTest(wrapper, '[data-test="rail-resource-1"]')
+    expect(wrapper.findAll('[data-test="pane-tab-session"]').length).toBe(1)
+    await clickTest(wrapper, '[data-test="pane-tab-session"]')
+    await clickTest(wrapper, '[data-test="conv-archive"]')
+    expect(store.sessions[0].archived).toBe(true)
+    expect(wrapper.find('[data-test="pane-tab-session"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="pane-tab-resource"]').exists()).toBe(true)
+
+    // Open the archived session again via the sessions list, then delete it.
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    await clickTest(wrapper, '[data-test="command-page-sessions"]')
+    await wrapper.get('[data-test="sessions-show-archived"]').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-test="session-row-c1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="conv-delete"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="conv-restore"]')
+    expect(store.sessions[0].archived).toBe(false)
+    expect(wrapper.find('[data-test="conv-archive"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="conv-archive"]')
+    expect(store.sessions[0].archived).toBe(true)
+    expect(wrapper.find('[data-test="pane-tab-session"]').exists()).toBe(false)
+
+    await clickTest(wrapper, '[data-test="open-command-rail"]')
+    await clickTest(wrapper, '[data-test="command-page-sessions"]')
+    await wrapper.get('[data-test="sessions-show-archived"]').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-test="session-row-c1"]').trigger('click')
+    await flushPromises()
+    await clickTest(wrapper, '[data-test="conv-delete"]')
+    expect(wrapper.find('[data-test="session-delete-confirm"]').exists()).toBe(true)
+    await clickTest(wrapper, '[data-test="session-delete-submit"]')
+    expect(store.sessions.some((s) => s.id === 'c1')).toBe(false)
+    expect(wrapper.find('[data-test="pane-tab-session"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('exposes project CRUD and session completion APIs', async () => {
-    const { calls } = installHub({ store: makeStore({ sessions: [sessionFixture({ id: 'p1', status: '待验收' })] }) })
+    const { calls } = installHub({
+      store: makeStore({
+        sessions: [
+          sessionFixture({ id: 'p1', status: '待验收' }),
+          sessionFixture({ id: 'p2', status: '待验收', archived: true }),
+        ],
+      }),
+    })
     const api = await import('../src/api')
     await api.listProjects()
     await api.getProject('p1')
@@ -552,6 +684,10 @@ describe('object pages and inbox', () => {
     await api.mergeSession('p1')
     await api.mergeSession('p1', 'pr_auto')
     await api.cleanupWorktree('p1', true)
+    await api.listSessions(true)
+    await api.archiveSession('p1')
+    await api.deleteSession('p1')
+    await api.restoreSession('p2')
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       'GET /api/projects',
       'GET /api/projects/p1',
@@ -565,6 +701,10 @@ describe('object pages and inbox', () => {
       'POST /api/sessions/p1/merge',
       'POST /api/sessions/p1/merge',
       'POST /api/sessions/p1/cleanup-worktree',
+      'GET /api/sessions?include_archived=1',
+      'POST /api/sessions/p1/archive',
+      'DELETE /api/sessions/p1',
+      'POST /api/sessions/p2/restore',
     ])
     expect(calls[10].body).toEqual({ strategy: 'pr_auto' })
     expect(calls[11].body).toEqual({ confirm_force: true })

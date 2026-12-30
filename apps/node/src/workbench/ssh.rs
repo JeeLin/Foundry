@@ -608,5 +608,25 @@ mod tests {
         drop(out_rx);
         command.send(SshCommand::Data(b"hi".to_vec())).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // If the receiver is already gone when the peer closes, the close
+        // frame send fails and the read task exits cleanly.
+        let stub = ssh_stub::start(SshStubOptions::default()).await;
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let command = start_session(
+            "127.0.0.1".to_string(),
+            stub.port,
+            "user",
+            "pass".to_string(),
+            "",
+            &fingerprint(),
+            out_tx,
+            "c1".to_string(),
+        )
+        .await
+        .unwrap();
+        drop(out_rx);
+        command.send(SshCommand::Data(b"close".to_vec())).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

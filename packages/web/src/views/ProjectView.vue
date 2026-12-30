@@ -37,7 +37,7 @@ watch(project, (next) => {
   projectIssuesLoading.value = false
   if (next?.git_repo) void loadProjectIssues(next.id)
 }, { immediate: true })
-const projectSessions = computed(() => (project.value ? sessions.value.filter((session) => session.project_id === project.value?.id) : []))
+const projectSessions = computed(() => (project.value ? sessions.value.filter((session) => !session.archived && session.project_id === project.value?.id) : []))
 const countFor = (status: string): number => projectSessions.value.filter((session) => session.status === status).length
 const sessionsFor = (status: string): ChatSession[] => projectSessions.value.filter((session) => session.status === status)
 const visibleColumns = computed(() => columns.filter((column) => !boardFilter.value || column.status === boardFilter.value))

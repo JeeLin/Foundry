@@ -287,6 +287,9 @@ impl russh_sftp::server::Handler for SftpSession {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        if handle.contains("readfail") {
+            return Err(StatusCode::Failure);
+        }
         let guard = self.files.lock().await;
         let data = guard.get(&handle).ok_or(StatusCode::NoSuchFile)?;
         let start = offset as usize;

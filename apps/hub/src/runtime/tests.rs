@@ -56,6 +56,9 @@ mod route_tests {
             .route("/api/sessions/:id/sync-branch", post(sync_session_branch))
             .route("/api/sessions/:id/merge", post(merge_session))
             .route("/api/sessions/:id/cleanup-worktree", post(cleanup_worktree))
+            .route("/api/sessions/:id/archive", post(archive_session))
+            .route("/api/sessions/:id/restore", post(restore_session))
+            .route("/api/sessions/:id", axum::routing::delete(delete_session))
             .route("/api/sessions/:id/permission", get(session_permission))
             .route(
                 "/api/sessions/:id/permission/decision",
@@ -910,7 +913,7 @@ mod route_tests {
             })
             .await
             .unwrap();
-        let session = runtime.sessions().await.unwrap().pop().unwrap();
+        let session = runtime.sessions(false).await.unwrap().pop().unwrap();
         assert_eq!(
             get_body(&router, &format!("/api/sessions/{}/permission", session.id))
                 .await
@@ -1281,6 +1284,28 @@ mod route_tests {
                 "/api/attachments",
                 "multipart/form-data; boundary=B",
                 "--B--\r\n".to_string(),
+            )
+            .await
+            .status(),
+            400
+        );
+        assert_eq!(
+            multipart_post(
+                &router,
+                "/api/attachments",
+                "multipart/form-data; boundary=B",
+                "--B\r\nContent-Disposition: form-data".to_string(),
+            )
+            .await
+            .status(),
+            400
+        );
+        assert_eq!(
+            multipart_post(
+                &router,
+                "/api/attachments",
+                "multipart/form-data; boundary=B",
+                "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello".to_string(),
             )
             .await
             .status(),

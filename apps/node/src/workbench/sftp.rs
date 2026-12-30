@@ -133,6 +133,10 @@ mod tests {
         let (mut session, stub) = session().await;
         assert_eq!(download(&mut session, "a.txt").await.unwrap(), b"hello");
         assert!(download(&mut session, "denied").await.is_err());
+        assert!(download(&mut session, "readfail")
+            .await
+            .unwrap_err()
+            .contains("读取文件失败"));
 
         stub.files
             .lock()

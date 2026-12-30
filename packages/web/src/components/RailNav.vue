@@ -20,12 +20,23 @@ const {
   railSessionProjectFilter,
   railSessions,
   activeProjectId,
+  archiveSessionAction,
 } = injectApp()
 
 const openMenu = ref('')
+const openSessionMenu = ref('')
 
 function toggleMenu(id: string): void {
   openMenu.value = openMenu.value === id ? '' : id
+}
+
+function toggleSessionMenu(id: string): void {
+  openSessionMenu.value = openSessionMenu.value === id ? '' : id
+}
+
+function archiveSessionMenuAction(id: string): void {
+  openSessionMenu.value = ''
+  void archiveSessionAction(id)
 }
 
 function projectDot(project: Project): string {
@@ -94,9 +105,13 @@ const unarchivedProjects = computed(() => projects.value.filter((project) => !pr
         </select>
       </div>
       <div class="sess-list" data-test="rail-session-list">
-        <div v-for="session in railSessions" :key="session.id" class="sess-item" :class="{ on: activeSession?.id === session.id && view === 'conversation' }" :data-test="`rail-session-${session.id}`" @click="openSession(session)">
+        <div v-for="session in railSessions" :key="session.id" class="sess-item rail-sess" :class="{ on: activeSession?.id === session.id && view === 'conversation', open: openSessionMenu === session.id }" :data-test="`rail-session-${session.id}`" @click="openSession(session)">
           <span class="dot" :class="sessionDotClass(session.status)"></span><span class="t">{{ session.title }}</span>
           <span v-if="session.project_id" class="rail-proj-name">{{ projectNameOf(session.project_id) }}</span>
+          <button type="button" class="more" :data-test="`rail-session-menu-${session.id}`" aria-label="会话操作" @click.stop="toggleSessionMenu(session.id)">⋯</button>
+          <div v-if="openSessionMenu === session.id" class="inline-menu" :data-test="`rail-session-menu-panel-${session.id}`">
+            <button type="button" :data-test="`rail-session-archive-${session.id}`" @click.stop="archiveSessionMenuAction(session.id)">归档</button>
+          </div>
         </div>
         <p v-if="!railSessions.length" class="hint rail-empty">暂无会话</p>
       </div>

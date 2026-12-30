@@ -20,6 +20,14 @@ fn version_flag_is_recognized() {
     assert!(text.contains("built: "));
 }
 
+#[tokio::test]
+async fn blocking_worker_panics_are_reported_as_errors() {
+    let error = session::run_blocking(|| -> Result<(), String> { panic!("worker boom") })
+        .await
+        .unwrap_err();
+    assert!(error.contains("工作区准备任务失败"), "{error}");
+}
+
 #[test]
 fn build_epoch_is_rendered_or_passed_through() {
     assert_eq!(format_build_epoch("0"), "1970-01-01T00:00:00+00:00");
@@ -2351,6 +2359,39 @@ async fn run_executes_hub_commands() {
 }
 
 #[tokio::test]
+async fn session_command_reports_workspace_preparation_errors() {
+    let config = test_config("http://127.0.0.1:1", temp_dir("workspace-error"));
+    let blocked = config.work_dir.join("blocked");
+    std::fs::write(&blocked, "x").unwrap();
+    let payload = serde_json::json!({
+        "session_id": "ws-error",
+        "agent": "opencode",
+        "fd_message": "hi",
+        "fd_work_dir": blocked.to_string_lossy(),
+    })
+    .to_string();
+    let client = reqwest::Client::new();
+    let key = KeyPair::from_bytes([1u8; 32]);
+    let mut sessions = Vec::new();
+    let error = match session::execute_session_command(
+        &payload,
+        false,
+        &config,
+        &client,
+        &key,
+        &mut sessions,
+        &Default::default(),
+    )
+    .await
+    {
+        Ok(outcome) => panic!("expected the workspace error, got {}", outcome.detail),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("不是目录"), "{error}");
+    std::fs::remove_dir_all(config.base).unwrap();
+}
+
+#[tokio::test]
 async fn session_commands_report_agent_and_payload_errors() {
     let key = KeyPair::from_bytes([1u8; 32]);
     let broken = node_script(
@@ -4222,6 +4263,38 @@ async fn git_merge_and_cleanup_commands_are_dispatched() {
         assert!(!outcome.ok);
         assert!(outcome.detail.contains(expected), "{}", outcome.detail);
     }
+    // Session cleanup removes the working directory and drops the live session.
+    let alive = node_script("#!/bin/sh\nsleep 30\n");
+    let mut live = vec![live_session(&alive, "agent-s1")];
+    live[0].chat_id = "hub-s1".to_string();
+    let session_dir = config.work_dir.join("session-cleanup");
+    std::fs::create_dir_all(session_dir.join(".foundry/attachments")).unwrap();
+    std::fs::write(session_dir.join(".foundry/attachments/a.txt"), "x").unwrap();
+    let command = NodeCommand {
+        id: 3,
+        kind: protocol::COMMAND_SESSION_CLEANUP.to_string(),
+        payload: serde_json::json!({
+            "session_id": "hub-s1",
+            "fd_work_dir": session_dir.to_string_lossy(),
+        })
+        .to_string(),
+    };
+    let outcome = execute_command(&command, &config, &client, &key, &mut live, &decisions).await;
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert!(outcome.detail.starts_with("removed:"));
+    assert!(!session_dir.exists());
+    assert!(live.is_empty());
+
+    // A malformed cleanup payload fails with a readable prefix.
+    let bad = NodeCommand {
+        id: 4,
+        kind: protocol::COMMAND_SESSION_CLEANUP.to_string(),
+        payload: "not-json".to_string(),
+    };
+    let outcome = execute_command(&bad, &config, &client, &key, &mut live, &decisions).await;
+    assert!(!outcome.ok);
+    assert!(outcome.detail.contains("session cleanup failed"));
+
     let plain = config.work_dir.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     let command = NodeCommand {

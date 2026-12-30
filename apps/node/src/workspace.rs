@@ -83,29 +83,7 @@ fn run_git_process_with_timeout(
             buffer
         })
     });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    if child.kill().is_err() {
-                        tracing::debug!("git process exited before the timeout kill");
-                    }
-                    if child.wait().is_err() {
-                        tracing::debug!("git process could not be reaped after timeout");
-                    }
-                    return Err(format!(
-                        "{program} {} 超时（{} 秒）",
-                        args.join(" "),
-                        timeout.as_secs()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(format!("无法等待 {program}: {error}")),
-        }
-    };
+    let status = wait_for_child(program, args, timeout, &mut child)?;
     let stdout = stdout
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
@@ -123,6 +101,35 @@ fn run_git_process_with_timeout(
         ));
     }
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+fn wait_for_child(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    child: &mut std::process::Child,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[rustfmt::skip]
+                    let kill_error = child.kill().err().map_or_else(String::new, |error| format!("；结束进程失败: {error}"));
+                    #[rustfmt::skip]
+                    let wait_error = child.wait().err().map_or_else(String::new, |error| format!("；回收进程失败: {error}"));
+                    return Err(format!(
+                        "{program} {} 超时（{} 秒）{kill_error}{wait_error}",
+                        args.join(" "),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("无法等待 {program}: {error}")),
+        }
+    }
 }
 
 fn sanitize_component(raw: &str, fallback: &str) -> String {
@@ -2113,6 +2120,24 @@ mod tests {
     fn process_git_exec_reports_a_missing_binary() {
         let error = run_git_process("fd-missing-git-binary-xyz", &[], &[]).unwrap_err();
         assert!(error.contains("无法执行"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_child_reports_wait_failures() {
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        let error = wait_for_child("sleep", &[], Duration::from_secs(1), &mut child).unwrap_err();
+        assert!(error.contains("无法等待"), "{error}");
     }
 
     #[test]

@@ -247,6 +247,12 @@ fn build_app(
             "/api/sessions/:id/cleanup-worktree",
             post(runtime::cleanup_worktree),
         )
+        .route("/api/sessions/:id/archive", post(runtime::archive_session))
+        .route("/api/sessions/:id/restore", post(runtime::restore_session))
+        .route(
+            "/api/sessions/:id",
+            axum::routing::delete(runtime::delete_session),
+        )
         .route(
             "/api/sessions/:id/resources/:resource_id/grant",
             post(runtime::grant_session_resource),
@@ -1449,6 +1455,118 @@ mod tests {
         assert!(!wants_version(Vec::<String>::new()));
         assert!(version_text().starts_with("fdhub "));
         assert!(version_text().contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[tokio::test]
+    async fn session_archive_restore_and_delete_routes_work() {
+        let (app, cookie) = authenticated_app().await;
+        let key = join_node(&app, &cookie, "主环境").await;
+        assert_eq!(
+            signed_post(
+                &app,
+                "/api/nodes/agents",
+                &key,
+                r#"{"node_name":"devbox","agents":[{"id":"opencode","name":"OpenCode","status":"能用","fd_node":"devbox"}]}"#,
+            )
+            .await
+            .0,
+            200
+        );
+        let (status, created): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            "/api/sessions",
+            &cookie,
+            Some(r#"{"message":"归档测试","agent":"opencode","node":"devbox","environment":"主环境"}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{created}");
+        let id = created["session"]["id"].as_str().unwrap().to_string();
+
+        let (status, _): (u16, serde_json::Value) = send_json(
+            &app,
+            "DELETE",
+            &format!("/api/sessions/{id}"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, archived): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{id}/archive"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status, 400,
+            "running session archive must be refused: {archived}"
+        );
+        let (status, listed): (u16, Vec<serde_json::Value>) = send_json(
+            &app,
+            "GET",
+            "/api/sessions?include_archived=1",
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(listed.len(), 1);
+        let (status, restored): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{id}/restore"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(restored["archived"], false);
+        let (status, _): (u16, serde_json::Value) =
+            send_json(&app, "POST", "/api/sessions/missing/archive", &cookie, None).await;
+        assert_eq!(status, 400);
+
+        // Import a completed session from the node, archive it, then delete it
+        // through the real HTTP route.
+        let (status, _) = signed_post(
+            &app,
+            "/api/nodes/sessions",
+            &key,
+            r#"{"node_name":"devbox","sessions":[{"id":"acp-1","title":"导入归档","cwd":"/work/acp-1","fd_agent":"opencode"}]}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, imported): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            "/api/sessions/import",
+            &cookie,
+            Some(r#"{"session_id":"acp-1","node":"devbox"}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{imported}");
+        let imported_id = imported["id"].as_str().unwrap().to_string();
+        let (status, archived): (u16, serde_json::Value) = send_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{imported_id}/archive"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{archived}");
+        let (status, deleted): (u16, serde_json::Value) = send_json(
+            &app,
+            "DELETE",
+            &format!("/api/sessions/{imported_id}"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{deleted}");
+        assert_eq!(deleted["ok"], true);
     }
 
     #[tokio::test]

@@ -55,11 +55,7 @@ fn safe_name(value: &str) -> String {
 }
 
 pub fn clean_name(raw: &str) -> Result<String, AppError> {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     if base.is_empty()
         || base == "."
         || base == ".."
@@ -206,6 +202,38 @@ pub async fn load_payloads(
     Ok(payloads)
 }
 
+/// Removes every attachment row and stored file owned by a session. Missing
+/// files are ignored so a partially cleaned directory still finishes.
+pub async fn delete_session_attachments(
+    connection: &mut SqliteConnection,
+    root: &Path,
+    session_id: &str,
+) -> Result<(), AppError> {
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM session_attachments WHERE session_id = ?1")
+            .bind(session_id)
+            .fetch_all(&mut *connection)
+            .await?;
+    for id in &ids {
+        let path = root.join(safe_name(id));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(AppError::Internal(format!(
+                    "无法删除附件 {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    sqlx::query("DELETE FROM session_attachments WHERE session_id = ?1")
+        .bind(session_id)
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
 pub fn summary(items: &[AttachmentInfo]) -> String {
     items
         .iter()
@@ -340,6 +368,51 @@ mod tests {
         .is_err());
         std::fs::create_dir_all(root.join("taken")).unwrap();
         assert!(write_attachment(&root, "taken", b"x").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn delete_session_attachments_removes_files_and_rows() {
+        let pool = pool().await;
+        let root = dir("attachment-delete");
+        let kept = store_upload(&pool, &root, "s1", "a.txt", "text/plain", b"a")
+            .await
+            .unwrap();
+        let other = store_upload(&pool, &root, "s2", "b.txt", "text/plain", b"b")
+            .await
+            .unwrap();
+        std::fs::remove_file(root.join(&kept.id)).unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        delete_session_attachments(&mut connection, &root, "s1")
+            .await
+            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_attachments WHERE session_id = 's1'")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        assert!(!root.join(&kept.id).exists());
+        assert!(root.join(&other.id).exists());
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_attachments WHERE session_id = 's2'")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 1);
+        drop(connection);
+
+        // A file path that is a directory makes removal fail with a readable error.
+        let blocked = store_upload(&pool, &root, "s3", "c.txt", "text/plain", b"c")
+            .await
+            .unwrap();
+        std::fs::remove_file(root.join(&blocked.id)).unwrap();
+        std::fs::create_dir_all(root.join(&blocked.id)).unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        assert!(delete_session_attachments(&mut connection, &root, "s3")
+            .await
+            .is_err());
+        drop(connection);
         let _ = std::fs::remove_dir_all(root);
     }
 }

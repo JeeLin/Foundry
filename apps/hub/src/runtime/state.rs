@@ -626,14 +626,15 @@ impl RuntimeState {
         request: HeartbeatRequest,
         fingerprint: &str,
     ) -> Result<HeartbeatResponse, AppError> {
-        let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
-        let previous_seen: i64 =
+        let mut tx = self.pool.begin().await?;
+        let previous_seen: Option<i64> =
             sqlx::query_scalar("SELECT last_seen FROM nodes WHERE fingerprint = ?1")
                 .bind(fingerprint)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
+        Self::verify_node(&mut tx, fingerprint, &request.node_name).await?;
         let now = unix_seconds();
-        if !online(previous_seen as u64, now as u64) {
+        if previous_seen.is_some_and(|seen| !online(seen as u64, now as u64)) {
             tracing::info!(node = %request.node_name, "node is back online");
         }
         let tags_json = serde_json::to_string(&request.tags).map_err(crate::api::internal_error)?;
@@ -1208,6 +1209,9 @@ impl RuntimeState {
                 .execute(&mut *connection)
                 .await?;
             }
+        } else if kind == protocol::COMMAND_SESSION_CLEANUP {
+            // The session row was already deleted before the cleanup command
+            // was queued, so there is no projection left to update.
         } else if !result.ok {
             let hub_id = text("session_id");
             if !hub_id.is_empty() {
@@ -2264,7 +2268,7 @@ mod tests {
         let audit = state.audit().await.unwrap();
         assert_eq!(audit.len(), 3);
         assert_eq!(audit[0].object, "s1");
-        let sessions = state.sessions().await.unwrap();
+        let sessions = state.sessions(false).await.unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(audit[1].object, sessions[0].id);
         assert_eq!(sessions[0].title, "新会话");
@@ -2423,7 +2427,7 @@ mod session_start_tests {
             error.to_string(),
             "环境 准入环境 在线节点上没有可用的 opencode"
         );
-        assert!(state.sessions().await.unwrap().is_empty());
+        assert!(state.sessions(false).await.unwrap().is_empty());
         let mut connection = state.pool.acquire().await.unwrap();
         let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_commands")
             .fetch_one(&mut *connection)
@@ -6308,6 +6312,262 @@ mod issue_sync_tests {
         assert_eq!(plain.session.fd_issue_url, "");
         assert_eq!(plain.session.fd_issue_title, "");
         assert_eq!(plain.session.title, "普通会话");
+    }
+
+    #[tokio::test]
+    async fn session_archive_restore_and_delete_flow_is_guarded_and_cleans_up() {
+        let root = crate::db::temp_dir("hub-session-delete");
+        let state = joined_with_environment()
+            .await
+            .with_attachments_dir(root.clone());
+        set_default_environment(&state, "准入环境").await;
+        ready_opencode(&state).await;
+        let created = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "待归档".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = created.session.id.clone();
+
+        // A running session cannot be archived.
+        let running = state.archive_session(&id).await.unwrap_err().to_string();
+        assert!(running.contains("正在执行"), "{running}");
+        sqlx::query("UPDATE chat_sessions SET status = '待验收' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        // Pending permissions also block archiving.
+        sqlx::query("INSERT INTO permission_requests (request_id, node_name, session_id, title, tool_name, options, status, created_at, updated_at) VALUES ('r1', 'devbox', ?1, '写文件', 'bash', '[]', '待批准', 1, 1)")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let pending = state.archive_session(&id).await.unwrap_err().to_string();
+        assert!(pending.contains("待处理权限"), "{pending}");
+        sqlx::query("DELETE FROM permission_requests WHERE session_id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        // In-flight merge/switch state also blocks archiving.
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = 'pushing' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let merge = state.archive_session(&id).await.unwrap_err().to_string();
+        assert!(merge.contains("进行中的操作"), "{merge}");
+        sqlx::query("UPDATE chat_sessions SET fd_merge_state = '' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let archived = state.archive_session(&id).await.unwrap();
+        assert!(archived.archived);
+        assert!(state.sessions(false).await.unwrap().is_empty());
+        assert_eq!(state.sessions(true).await.unwrap().len(), 1);
+        let again = state.archive_session(&id).await.unwrap_err().to_string();
+        assert!(again.contains("已归档"), "{again}");
+
+        let restored = state.restore_session(&id).await.unwrap();
+        assert!(!restored.archived);
+        assert_eq!(state.sessions(false).await.unwrap().len(), 1);
+        // Restoring an active session is a no-op.
+        assert!(!state.restore_session(&id).await.unwrap().archived);
+
+        // Deleting an unarchived session is refused.
+        let unarchived = state.delete_session(&id).await.unwrap_err().to_string();
+        assert!(unarchived.contains("请先归档"), "{unarchived}");
+
+        // Archive again, then attach rows/files and delete.
+        state.archive_session(&id).await.unwrap();
+        let attachment = crate::attachments::store_upload(
+            &state.pool,
+            &root,
+            &id,
+            "note.txt",
+            "text/plain",
+            b"hello",
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO session_events (session_id, kind, body, created_at) VALUES (?1, 'user', 'hi', 1)")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_steps (session_id, seq, title, status) VALUES (?1, 1, 'step', 'completed')")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO notifications (kind, title, meta, task_id) VALUES ('系统', 't', 'm', ?1)",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO resources (environment, id, name, address, mcp, mode, fd_sensitive, fd_session_grants, fd_kind, fd_username, fd_credential_enc, fd_credential_hint) VALUES ('准入环境', 1, 'r', 'a', 0, '只读', 0, ?1, '', '', '', '')")
+            .bind(format!("other,{id}"))
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET work_dir = '/work/ws/sess' WHERE id = ?1")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        state.delete_session(&id).await.unwrap();
+        assert!(crate::events::fetch_session(&state.pool, &id)
+            .await
+            .is_err());
+        assert!(!root.join(&attachment.id).exists());
+        for table in ["session_events", "session_steps", "notifications"] {
+            let column = if table == "notifications" {
+                "task_id"
+            } else {
+                "session_id"
+            };
+            let count: i64 =
+                sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"))
+                    .bind(&id)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+        let grants: String =
+            sqlx::query_scalar("SELECT fd_session_grants FROM resources WHERE id = 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(grants, "other");
+        let (kind, stored): (String, String) =
+            sqlx::query_as("SELECT kind, payload FROM node_commands ORDER BY id DESC LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(kind, protocol::COMMAND_SESSION_CLEANUP);
+        let payload: serde_json::Value =
+            serde_json::from_str(&crate::commands::decrypt_payload(&stored, None).unwrap())
+                .unwrap();
+        assert_eq!(payload["fd_force_cleanup"], true);
+        assert_eq!(payload["fd_work_dir"], "/work/ws/sess");
+
+        // Deleting a session whose node row is gone still succeeds without cleanup.
+        let second = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "无节点".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', node = 'ghost', fd_node_id = 'ghost', work_dir = '/work/x' WHERE id = ?1")
+            .bind(&second.session.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state.archive_session(&second.session.id).await.unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_commands")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        state.delete_session(&second.session.id).await.unwrap();
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_commands")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        let ghost_detail: String = sqlx::query_scalar(
+            "SELECT detail FROM audit WHERE object = ?1 AND action = '会话删除' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&second.session.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert!(ghost_detail.contains("节点 ghost 不存在"), "{ghost_detail}");
+
+        // A session with no node association deletes cleanly without cleanup.
+        let third = state
+            .create_session(SessionCreateRequest {
+                agent: "opencode".to_string(),
+                message: "无节点关联".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_sessions SET status = '待验收', node = '', fd_node_id = '', work_dir = '' WHERE id = ?1")
+            .bind(&third.session.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        state.archive_session(&third.session.id).await.unwrap();
+        state.delete_session(&third.session.id).await.unwrap();
+        let plain_detail: String = sqlx::query_scalar(
+            "SELECT detail FROM audit WHERE object = ?1 AND action = '会话删除' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&third.session.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(plain_detail, "已删除会话");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn session_cleanup_command_result_is_accepted_without_a_session_row() {
+        let state = joined_with_environment().await;
+        let mut connection = state.pool.acquire().await.unwrap();
+        enqueue_command(
+            &mut connection,
+            "devbox",
+            protocol::COMMAND_SESSION_CLEANUP,
+            r#"{"session_id":"gone"}"#,
+            None,
+        )
+        .await
+        .unwrap();
+        drop(connection);
+        let id: i64 = sqlx::query_scalar("SELECT id FROM node_commands ORDER BY id DESC LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        state
+            .report_commands(
+                CommandResultRequest {
+                    node_name: "devbox".to_string(),
+                    results: vec![CommandResult {
+                        id,
+                        ok: true,
+                        detail: "removed:工作目录已清理".to_string(),
+                        fd_agent_session_id: None,
+                        fd_work_dir: None,
+                        fd_base_commit: None,
+                        fd_work_branch: None,
+                    }],
+                },
+                "fp",
+            )
+            .await
+            .unwrap();
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM node_commands WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(protocol::COMMAND_SESSION_CLEANUP)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(status, crate::status::COMMAND_DONE);
     }
 
     #[tokio::test]

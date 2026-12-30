@@ -34,16 +34,25 @@ pub struct ChatSession {
     pub fd_issue_number: u64,
     pub fd_issue_url: String,
     pub fd_issue_title: String,
+    pub archived: bool,
 }
 
 pub(crate) const SESSION_COLUMNS: &str =
-    "id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, work_dir, created_at, updated_at, fd_flow, fd_step_current, fd_step_done, fd_step_total, base_commit, fd_work_branch, fd_node_id, fd_pr_url, fd_transfer_to, fd_merge_state, fd_switch_state, fd_issue_number, fd_issue_url, fd_issue_title";
+    "id, title, message, environment, agent, model_provider, model, project_id, node, agent_session_id, bypass, status, work_dir, created_at, updated_at, fd_flow, fd_step_current, fd_step_done, fd_step_total, base_commit, fd_work_branch, fd_node_id, fd_pr_url, fd_transfer_to, fd_merge_state, fd_switch_state, fd_issue_number, fd_issue_url, fd_issue_title, archived";
 
 pub(crate) const SESSION_NOT_FOUND: &str = "会话不存在";
 
-pub(crate) async fn list_sessions(pool: &SqlitePool) -> Result<Vec<ChatSession>, AppError> {
+pub(crate) async fn list_sessions(
+    pool: &SqlitePool,
+    include_archived: bool,
+) -> Result<Vec<ChatSession>, AppError> {
+    let archived_filter = if include_archived {
+        ""
+    } else {
+        "chat_sessions.archived = 0 AND "
+    };
     let rows = sqlx::query(&format!(
-        "SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = chat_sessions.project_id AND p.archived = 1) ORDER BY updated_at DESC, created_at DESC, id"
+        "SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE {archived_filter}NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = chat_sessions.project_id AND p.archived = 1) ORDER BY updated_at DESC, created_at DESC, id"
     ))
     .fetch_all(pool)
     .await?;
@@ -126,6 +135,7 @@ pub(crate) fn session_from_row(row: sqlx::sqlite::SqliteRow) -> ChatSession {
         fd_issue_number: row.get::<i64, _>(26) as u64,
         fd_issue_url: row.get(27),
         fd_issue_title: row.get(28),
+        archived: row.get::<i64, _>(29) != 0,
     }
 }
 

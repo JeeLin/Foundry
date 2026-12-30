@@ -255,10 +255,44 @@ pub async fn add_manual_bin(
     Ok(Json(state.add_manual_bin(request.bin).await?))
 }
 
+#[derive(serde::Deserialize)]
+pub struct SessionsQuery {
+    #[serde(default)]
+    pub include_archived: Option<String>,
+}
+
+fn query_flag(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "yes"))
+}
+
 pub async fn sessions(
     State(state): State<RuntimeState>,
+    axum::extract::Query(query): axum::extract::Query<SessionsQuery>,
 ) -> Result<Json<Vec<crate::events::ChatSession>>, AppError> {
-    Ok(Json(state.sessions().await?))
+    let include_archived = query_flag(query.include_archived.as_deref());
+    Ok(Json(state.sessions(include_archived).await?))
+}
+
+pub async fn archive_session(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<crate::events::ChatSession>, AppError> {
+    Ok(Json(state.archive_session(&id).await?))
+}
+
+pub async fn restore_session(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<crate::events::ChatSession>, AppError> {
+    Ok(Json(state.restore_session(&id).await?))
+}
+
+pub async fn delete_session(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<OkResponse>, AppError> {
+    state.delete_session(&id).await?;
+    Ok(Json(OkResponse { ok: true }))
 }
 
 pub async fn importable_sessions(

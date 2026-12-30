@@ -8,9 +8,9 @@ use identity::KeyPair;
 use protocol::{
     GitCommandPayload, NodeCommand, SessionAttachmentPayload, SessionCommand, SessionEventInput,
     SessionEventReport, COMMAND_GIT_LOCAL_MERGE, COMMAND_GIT_PUSH_BRANCH, COMMAND_GIT_SYNC,
-    COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_START_SESSION,
-    COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP, NODE_EVENTS_PATH,
-    NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
+    COMMAND_PERMISSION_DECISION, COMMAND_RESUME_SESSION, COMMAND_SESSION_CLEANUP,
+    COMMAND_START_SESSION, COMMAND_SWITCH_AGENT, COMMAND_SWITCH_MODEL, COMMAND_WORKTREE_CLEANUP,
+    NODE_EVENTS_PATH, NODE_PERMISSION_PATH, NODE_PLAN_PATH, SESSION_NEW, SESSION_RESUME,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -140,11 +140,7 @@ pub(crate) fn skill_file_name(name: &str) -> String {
 }
 
 pub(crate) fn attachment_file_name(name: &str) -> Result<String, String> {
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     if base.is_empty()
         || base == "."
         || base == ".."
@@ -429,6 +425,14 @@ pub(crate) async fn report_events(
     Ok(())
 }
 
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("工作区准备任务失败：{error}"))
+}
+
 pub(crate) struct CommandOutcome {
     pub(crate) ok: bool,
     pub(crate) detail: String,
@@ -549,12 +553,11 @@ pub(crate) async fn execute_session_command(
     let prepared = {
         let request = request.clone();
         let config = config.clone();
-        tokio::task::spawn_blocking(move || {
+        run_blocking(move || {
             let git = workspace::ProcessGitExec;
             workspace::prepare_workspace(&request, &config, &git)
         })
-        .await
-        .map_err(|error| format!("工作区准备任务失败：{error}"))?
+        .await?
     }?;
     if !prepared.base_commit.is_empty() {
         let detail = serde_json::json!({
@@ -897,6 +900,20 @@ fn apply_worktree_cleanup(
     Ok(git_command_outcome(detail))
 }
 
+/// Removes the session working directory and drops its live agent process.
+/// The Hub already deleted the session row, so a missing directory is fine.
+fn apply_session_cleanup(
+    payload: &str,
+    config: &Config,
+    sessions: &mut Vec<LiveSession>,
+) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
+    let payload: GitCommandPayload = serde_json::from_str(payload)?;
+    let detail =
+        workspace::cleanup_worktree(&payload, true, &config.work_dir, &workspace::ProcessGitExec)?;
+    sessions.retain(|session| session.chat_id != payload.session_id);
+    Ok(git_command_outcome(detail))
+}
+
 fn ask_permission(
     ctx: &PromptContext,
     session_id: &str,
@@ -1228,6 +1245,10 @@ pub(crate) async fn execute_command(
         COMMAND_WORKTREE_CLEANUP => (
             "worktree cleanup failed",
             apply_worktree_cleanup(&command.payload, config),
+        ),
+        COMMAND_SESSION_CLEANUP => (
+            "session cleanup failed",
+            apply_session_cleanup(&command.payload, config, sessions),
         ),
         other => (
             "command failed",

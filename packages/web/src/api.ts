@@ -111,6 +111,7 @@ export type ChatSession = {
   fd_issue_number: number
   fd_issue_url: string
   fd_issue_title: string
+  archived: boolean
 }
 export type SessionEvent = {
   id: number
@@ -384,8 +385,8 @@ export function setSessionBypass(sessionId: string, enabled: boolean): Promise<u
   return jsonBody('POST', `/api/sessions/${segment(sessionId)}/bypass`, { enabled })
 }
 
-export function listSessions(): Promise<ChatSession[]> {
-  return request<ChatSession[]>(apiPaths.sessions)
+export function listSessions(includeArchived = false): Promise<ChatSession[]> {
+  return request<ChatSession[]>(includeArchived ? `${apiPaths.sessions}?include_archived=1` : apiPaths.sessions)
 }
 
 export type ImportableSession = {
@@ -451,6 +452,18 @@ export function cleanupWorktree(id: string, confirmForce: boolean): Promise<Chat
 
 export function completeSession(id: string): Promise<ChatSession> {
   return jsonBody('POST', `/api/sessions/${segment(id)}/complete`, {}) as Promise<ChatSession>
+}
+
+export function archiveSession(id: string): Promise<ChatSession> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/archive`, {}) as Promise<ChatSession>
+}
+
+export function restoreSession(id: string): Promise<ChatSession> {
+  return jsonBody('POST', `/api/sessions/${segment(id)}/restore`, {}) as Promise<ChatSession>
+}
+
+export function deleteSession(id: string): Promise<unknown> {
+  return jsonBody('DELETE', `/api/sessions/${segment(id)}`)
 }
 
 export function switchSessionModel(id: string, body: { model: string; provider: string }): Promise<unknown> {
