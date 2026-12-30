@@ -398,7 +398,9 @@ watch(() => panes.value.map((pane) => {
                 data-test="conv-outline-item"
                 :title="event.body"
                 @click.stop="scrollToEvent(pane.id, event.id)"
-              >{{ event.body }}</button>
+              >
+                {{ event.body }}
+              </button>
               <p v-if="!eventsFor(tabSessionId(pane)).some((item) => item.kind === 'user')" class="hint" data-test="conv-outline-empty">还没有已输入内容</p>
             </aside>
           </div>

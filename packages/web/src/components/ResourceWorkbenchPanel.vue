@@ -414,96 +414,96 @@ function formatDate(value: number | string | null | undefined): string {
 
     <template v-if="ready && kind === 'SQL'">
       <div data-test="workbench-pane-sql">
-      <CodeEditor v-model="sql" language="sql" test-id="sql-input" @run="runSql" />
-      <div class="tag-row">
-        <span class="chip">只读模式</span>
-        <span class="hint">执行层拒绝写语句与多语句</span>
-        <span class="sp"></span>
-        <button type="button" class="btn btn-primary btn-sm" data-test="sql-run" :disabled="sqlBusy" @click="runSql">运行</button>
-      </div>
-      <p v-if="sqlError" class="error-line" data-test="sql-error">{{ sqlError }}</p>
-      <table v-if="sqlResult" class="tbl" data-test="sql-result">
-        <thead><tr><th v-for="column in sqlResult.columns" :key="column">{{ column }}</th></tr></thead>
-        <tbody><tr v-for="(row, rowIndex) in sqlResult.rows" :key="rowIndex"><td v-for="(cell, cellIndex) in row" :key="cellIndex" class="mono">{{ cellText(cell) }}</td></tr></tbody>
-      </table>
-      <p v-if="sqlResult?.truncated" class="hint" data-test="sql-truncated">结果已截断为 500 行。</p>
+        <CodeEditor v-model="sql" language="sql" test-id="sql-input" @run="runSql" />
+        <div class="tag-row">
+          <span class="chip">只读模式</span>
+          <span class="hint">执行层拒绝写语句与多语句</span>
+          <span class="sp"></span>
+          <button type="button" class="btn btn-primary btn-sm" data-test="sql-run" :disabled="sqlBusy" @click="runSql">运行</button>
+        </div>
+        <p v-if="sqlError" class="error-line" data-test="sql-error">{{ sqlError }}</p>
+        <table v-if="sqlResult" class="tbl" data-test="sql-result">
+          <thead><tr><th v-for="column in sqlResult.columns" :key="column">{{ column }}</th></tr></thead>
+          <tbody><tr v-for="(row, rowIndex) in sqlResult.rows" :key="rowIndex"><td v-for="(cell, cellIndex) in row" :key="cellIndex" class="mono">{{ cellText(cell) }}</td></tr></tbody>
+        </table>
+        <p v-if="sqlResult?.truncated" class="hint" data-test="sql-truncated">结果已截断为 500 行。</p>
       </div>
     </template>
 
     <template v-if="ready && kind === 'SSH'">
       <div data-test="workbench-pane-ssh">
-      <div class="tag-row">
-        <span class="chip" data-test="ssh-status">{{ socketState }}</span>
-        <span class="sp"></span>
-        <button type="button" class="btn btn-sm" data-test="ssh-copy" @click="copyTerminal">复制</button>
-        <button type="button" class="btn btn-sm" data-test="ssh-paste" @click="pasteTerminal">粘贴</button>
-        <button type="button" class="btn btn-sm" data-test="ssh-clear" @click="clearTerminal">清屏</button>
-        <button type="button" class="btn btn-sm" data-test="ssh-fullscreen" @click="toggleFullscreen">{{ fullscreen ? '退出全屏' : '全屏' }}</button>
-      </div>
-      <div ref="termEl" class="term" data-test="ssh-terminal"></div>
+        <div class="tag-row">
+          <span class="chip" data-test="ssh-status">{{ socketState }}</span>
+          <span class="sp"></span>
+          <button type="button" class="btn btn-sm" data-test="ssh-copy" @click="copyTerminal">复制</button>
+          <button type="button" class="btn btn-sm" data-test="ssh-paste" @click="pasteTerminal">粘贴</button>
+          <button type="button" class="btn btn-sm" data-test="ssh-clear" @click="clearTerminal">清屏</button>
+          <button type="button" class="btn btn-sm" data-test="ssh-fullscreen" @click="toggleFullscreen">{{ fullscreen ? '退出全屏' : '全屏' }}</button>
+        </div>
+        <div ref="termEl" class="term" data-test="ssh-terminal"></div>
       </div>
     </template>
 
     <template v-if="ready && kind === 'S3'">
       <div data-test="workbench-pane-s3">
-      <div class="tag-row">
-        <input v-model="s3Prefix" class="inline-input" placeholder="prefix" data-test="s3-prefix" />
-        <button type="button" class="btn btn-sm" data-test="s3-refresh" :disabled="s3Busy" @click="loadS3">刷新</button>
-      </div>
-      <p v-if="s3Error" class="error-line" data-test="s3-error">{{ s3Error }}</p>
-      <table class="tbl" data-test="s3-table">
-        <thead><tr><th>对象</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
-        <tbody>
-          <tr v-for="object in s3Objects" :key="object.key">
-            <td class="mono">{{ object.key }}</td><td class="mono">{{ formatSize(object.size) }}</td><td class="mono">{{ formatDate(object.modified_at) }}</td>
-            <td><button type="button" class="btn btn-sm" data-test="s3-download" @click="downloadS3(object)">下载</button></td>
-          </tr>
-          <tr v-if="!s3Objects.length"><td colspan="4">暂无对象</td></tr>
-        </tbody>
-      </table>
+        <div class="tag-row">
+          <input v-model="s3Prefix" class="inline-input" placeholder="prefix" data-test="s3-prefix" />
+          <button type="button" class="btn btn-sm" data-test="s3-refresh" :disabled="s3Busy" @click="loadS3">刷新</button>
+        </div>
+        <p v-if="s3Error" class="error-line" data-test="s3-error">{{ s3Error }}</p>
+        <table class="tbl" data-test="s3-table">
+          <thead><tr><th>对象</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
+          <tbody>
+            <tr v-for="object in s3Objects" :key="object.key">
+              <td class="mono">{{ object.key }}</td><td class="mono">{{ formatSize(object.size) }}</td><td class="mono">{{ formatDate(object.modified_at) }}</td>
+              <td><button type="button" class="btn btn-sm" data-test="s3-download" @click="downloadS3(object)">下载</button></td>
+            </tr>
+            <tr v-if="!s3Objects.length"><td colspan="4">暂无对象</td></tr>
+          </tbody>
+        </table>
       </div>
     </template>
 
     <template v-if="ready && kind === 'SFTP'">
       <div data-test="workbench-pane-sftp">
-      <div class="tag-row">
-        <input v-model="sftpPath" class="inline-input" placeholder="/" data-test="sftp-path" />
-        <button type="button" class="btn btn-sm" data-test="sftp-go" :disabled="sftpBusy" @click="loadSftp">打开</button>
-        <input type="file" data-test="sftp-upload" @change="uploadSftp" />
-      </div>
-      <p v-if="sftpError" class="error-line" data-test="sftp-error">{{ sftpError }}</p>
-      <table class="tbl" data-test="sftp-table">
-        <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
-        <tbody>
-          <tr v-for="entry in sftpObjects" :key="entry.key">
-            <td class="mono"><button v-if="entry.is_dir" type="button" class="link-button" data-test="sftp-dir" @click="openSftpEntry(entry)">{{ entry.name || entry.key }}</button><span v-else>{{ entry.name || entry.key }}</span></td>
-            <td class="mono">{{ formatSize(entry.size) }}</td><td class="mono">{{ formatDate(entry.modified_at) }}</td>
-            <td><button v-if="!entry.is_dir" type="button" class="btn btn-sm" data-test="sftp-open" @click="openSftpFile(entry)">打开</button><button v-if="!entry.is_dir" type="button" class="btn btn-sm" data-test="sftp-download" @click="downloadSftp(entry)">下载</button></td>
-          </tr>
-          <tr v-if="!sftpObjects.length"><td colspan="4">目录为空</td></tr>
-        </tbody>
-      </table>
-      <div v-if="sftpPreview" class="sftp-preview" data-test="sftp-preview">
-        <div class="tag-row"><span class="mono">{{ sftpPreview.path }}</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="sftp-preview-close" @click="sftpPreview = null">关闭</button></div>
-        <CodeEditor :model-value="sftpPreview.content" :language="sftpPreview.language" readonly test-id="sftp-preview-editor" />
-      </div>
+        <div class="tag-row">
+          <input v-model="sftpPath" class="inline-input" placeholder="/" data-test="sftp-path" />
+          <button type="button" class="btn btn-sm" data-test="sftp-go" :disabled="sftpBusy" @click="loadSftp">打开</button>
+          <input type="file" data-test="sftp-upload" @change="uploadSftp" />
+        </div>
+        <p v-if="sftpError" class="error-line" data-test="sftp-error">{{ sftpError }}</p>
+        <table class="tbl" data-test="sftp-table">
+          <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
+          <tbody>
+            <tr v-for="entry in sftpObjects" :key="entry.key">
+              <td class="mono"><button v-if="entry.is_dir" type="button" class="link-button" data-test="sftp-dir" @click="openSftpEntry(entry)">{{ entry.name || entry.key }}</button><span v-else>{{ entry.name || entry.key }}</span></td>
+              <td class="mono">{{ formatSize(entry.size) }}</td><td class="mono">{{ formatDate(entry.modified_at) }}</td>
+              <td><button v-if="!entry.is_dir" type="button" class="btn btn-sm" data-test="sftp-open" @click="openSftpFile(entry)">打开</button><button v-if="!entry.is_dir" type="button" class="btn btn-sm" data-test="sftp-download" @click="downloadSftp(entry)">下载</button></td>
+            </tr>
+            <tr v-if="!sftpObjects.length"><td colspan="4">目录为空</td></tr>
+          </tbody>
+        </table>
+        <div v-if="sftpPreview" class="sftp-preview" data-test="sftp-preview">
+          <div class="tag-row"><span class="mono">{{ sftpPreview.path }}</span><span class="sp"></span><button type="button" class="btn btn-sm" data-test="sftp-preview-close" @click="sftpPreview = null">关闭</button></div>
+          <CodeEditor :model-value="sftpPreview.content" :language="sftpPreview.language" readonly test-id="sftp-preview-editor" />
+        </div>
       </div>
     </template>
 
     <template v-if="ready && kind === 'REDIS'">
       <div data-test="workbench-pane-redis">
-      <div class="tag-row">
-        <input v-model="redisPattern" class="inline-input" placeholder="*" data-test="redis-pattern" />
-        <button type="button" class="btn btn-sm" data-test="redis-search" :disabled="redisBusy" @click="loadRedisKeys">搜索</button>
-      </div>
-      <p v-if="redisError" class="error-line" data-test="redis-error">{{ redisError }}</p>
-      <div class="redis-layout">
-        <ul class="redis-keys" data-test="redis-keys">
-          <li v-for="key in redisKeys" :key="key"><button type="button" class="link-button" data-test="redis-key" @click="selectRedisKey(key)">{{ key }}</button></li>
-          <li v-if="!redisKeys.length" class="hint">没有匹配的 key</li>
-        </ul>
-        <pre v-if="redisValue" class="mono" data-test="redis-value">{{ redisValue.key }}（{{ redisValue.kind }}）\n{{ redisValueText }}</pre>
-      </div>
+        <div class="tag-row">
+          <input v-model="redisPattern" class="inline-input" placeholder="*" data-test="redis-pattern" />
+          <button type="button" class="btn btn-sm" data-test="redis-search" :disabled="redisBusy" @click="loadRedisKeys">搜索</button>
+        </div>
+        <p v-if="redisError" class="error-line" data-test="redis-error">{{ redisError }}</p>
+        <div class="redis-layout">
+          <ul class="redis-keys" data-test="redis-keys">
+            <li v-for="key in redisKeys" :key="key"><button type="button" class="link-button" data-test="redis-key" @click="selectRedisKey(key)">{{ key }}</button></li>
+            <li v-if="!redisKeys.length" class="hint">没有匹配的 key</li>
+          </ul>
+          <pre v-if="redisValue" class="mono" data-test="redis-value">{{ redisValue.key }}（{{ redisValue.kind }}）\n{{ redisValueText }}</pre>
+        </div>
       </div>
     </template>
   </div>
