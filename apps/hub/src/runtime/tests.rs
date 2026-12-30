@@ -19,6 +19,7 @@ mod route_tests {
             .unwrap();
         let router = Router::new()
             .route("/api/nodes", get(nodes))
+            .route("/api/nodes/:id/logs", get(node_logs))
             .route("/api/nodes/join", post(join))
             .route("/api/nodes/heartbeat", post(heartbeat))
             .route("/api/nodes/agents", post(report_agents))
@@ -198,6 +199,20 @@ mod route_tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "devbox");
         assert_eq!(nodes[0].fingerprint, key.fingerprint());
+
+        let log_body = r#"{"node_name":"devbox","last_scan_epoch":0,"log_tail":"line one\nline two\nline three"}"#;
+        assert_eq!(
+            signed_post(&router, "/api/nodes/heartbeat", log_body, &key)
+                .await
+                .status(),
+            200
+        );
+        let logs = get_body(&router, "/api/nodes/devbox/logs?limit=2").await;
+        let logs: NodeLogs = json(logs).await;
+        assert_eq!(logs.node, "devbox");
+        assert_eq!(logs.lines, vec!["line two", "line three"]);
+        assert!(logs.has_more);
+        assert_eq!(logs.total, 3);
     }
 
     #[tokio::test]

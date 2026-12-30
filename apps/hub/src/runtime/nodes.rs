@@ -1,7 +1,9 @@
 //! Node projections: agent reports, node list, registry cache and scan epochs.
 //! Split out of `state.rs` so each module owns one area.
 
-use super::state::{online, NodeProjection, RuntimeState};
+use super::state::{
+    online, NodeLogs, NodeProjection, RuntimeState, NODE_LOG_DEFAULT_LIMIT, NODE_LOG_MAX_LIMIT,
+};
 use crate::api::{AppError, OkResponse};
 use crate::auth::unix_seconds;
 use crate::history::{notify, record_audit};
@@ -148,6 +150,43 @@ impl RuntimeState {
             });
         }
         Ok(projections)
+    }
+
+    pub async fn node_logs(
+        &self,
+        name: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<NodeLogs, AppError> {
+        let limit = if limit == 0 {
+            NODE_LOG_DEFAULT_LIMIT
+        } else {
+            limit.min(NODE_LOG_MAX_LIMIT)
+        };
+        let log_tail: Option<String> =
+            sqlx::query_scalar("SELECT log_tail FROM nodes WHERE name = ?1")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(log_tail) = log_tail else {
+            return Err(AppError::InvalidRequest("node not found".to_string()));
+        };
+        let all: Vec<String> = log_tail.lines().map(str::to_string).collect();
+        let total = all.len();
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(limit);
+        let lines = all
+            .get(start..end)
+            .map(<[String]>::to_vec)
+            .unwrap_or_default();
+        Ok(NodeLogs {
+            node: name.to_string(),
+            lines,
+            total,
+            offset,
+            limit,
+            has_more: start > 0,
+        })
     }
 
     pub async fn registry(&self) -> Result<Vec<RegistryEntry>, AppError> {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { clickTest, installHub, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
+import { clickTest, installHub, json, makeStore, mountApp, resetDom, sessionFixture } from './helpers'
 
 describe('object pages and inbox', () => {
   beforeEach(() => vi.restoreAllMocks())
@@ -240,6 +240,62 @@ describe('object pages and inbox', () => {
     await clickTest(extra, '[data-test="rail-nodes"]')
     expect(extra.get('[data-test="node-unavailable-summary"]').text()).toContain('1 个 agent 待探测')
     extra.unmount()
+  })
+
+  it('opens node logs, paginates, copies and downloads them', async () => {
+    installHub({
+      intercept: (url, method) => {
+        if (url.pathname === '/api/nodes/devbox/logs' && method === 'GET') {
+          const offset = Number(url.searchParams.get('offset') ?? 0)
+          const page = offset === 0
+            ? { lines: ['second line'], total: 2, offset: 0, limit: 1, has_more: true }
+            : { lines: ['first line'], total: 2, offset: 1, limit: 1, has_more: false }
+          return json({ node: 'devbox', ...page })
+        }
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-nodes"]')
+    await clickTest(wrapper, '[data-test="node-logs-open"]')
+    expect(wrapper.get('[data-test="node-logs-content"]').text()).toContain('second line')
+    await clickTest(wrapper, '[data-test="node-logs-more"]')
+    expect(wrapper.get('[data-test="node-logs-content"]').text()).toContain('first line')
+    expect(wrapper.get('[data-test="node-logs-content"]').text()).toContain('second line')
+    expect(wrapper.get('[data-test="node-logs-total"]').text()).toContain('2')
+
+    const writeText = vi.fn(async () => undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await clickTest(wrapper, '[data-test="node-logs-copy"]')
+    expect(writeText).toHaveBeenCalledWith('first line\nsecond line')
+    expect(wrapper.get('[data-test="toast"]').text()).toContain('已复制节点日志')
+
+    const createObjectURL = vi.fn(() => 'blob:logs')
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL
+      static revokeObjectURL = revokeObjectURL
+    })
+    await clickTest(wrapper, '[data-test="node-logs-download"]')
+    expect(URL.createObjectURL).toHaveBeenCalled()
+
+    await clickTest(wrapper, '[data-test="node-logs-refresh"]')
+    expect(wrapper.get('[data-test="node-logs-content"]').text()).toContain('second line')
+    wrapper.unmount()
+  })
+
+  it('shows node log errors inside the log dialog', async () => {
+    installHub({
+      intercept: (url, method) => {
+        if (url.pathname === '/api/nodes/devbox/logs' && method === 'GET') return json({ error: '节点日志不可用' }, 500)
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-nodes"]')
+    await clickTest(wrapper, '[data-test="node-logs-open"]')
+    expect(wrapper.get('[data-test="node-logs-error"]').text()).toContain('节点日志不可用')
+    wrapper.unmount()
   })
 
   it('opens create forms in dialogs and closes them with Escape or cancel', async () => {

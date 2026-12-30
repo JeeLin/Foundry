@@ -632,6 +632,14 @@ impl RuntimeState {
         .await?;
         record_audit(&mut tx, &id, "会话创建", "页面", OUTCOME_OK, &audit_detail).await?;
         tx.commit().await?;
+        tracing::info!(
+            session = %id,
+            node = %resolved.node,
+            environment = %resolved.environment,
+            agent = %input.agent.trim(),
+            project = %resolved.project_id,
+            "session created"
+        );
         let session = crate::events::fetch_session(&self.pool, &id).await?;
         Ok(CreatedSession { session, event })
     }

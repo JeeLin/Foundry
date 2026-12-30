@@ -312,6 +312,8 @@ pub struct HeartbeatRequest {
     pub hostname: String,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub log_tail: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -440,6 +442,7 @@ mod tests {
             arch: "x86_64".into(),
             hostname: "devbox".into(),
             version: "0.1.15".into(),
+            log_tail: "node log tail".into(),
         };
         let text = serde_json::to_string(&request).unwrap();
         let decoded: HeartbeatRequest = serde_json::from_str(&text).unwrap();
@@ -452,6 +455,7 @@ mod tests {
         assert!(legacy.arch.is_empty());
         assert!(legacy.hostname.is_empty());
         assert!(legacy.version.is_empty());
+        assert!(legacy.log_tail.is_empty());
     }
 
     #[test]

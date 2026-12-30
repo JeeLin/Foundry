@@ -79,6 +79,22 @@ pub async fn nodes(
     Ok(Json(state.nodes().await?))
 }
 
+#[derive(serde::Deserialize)]
+pub struct NodeLogQuery {
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+pub async fn node_logs(
+    State(state): State<RuntimeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<NodeLogQuery>,
+) -> Result<Json<NodeLogs>, AppError> {
+    Ok(Json(state.node_logs(&id, query.offset, query.limit).await?))
+}
+
 /// Node-initiated outbound tunnel. The node signs a GET and keeps the socket
 /// open; resource workbench channels are multiplexed over it. The Hub never
 /// dials a node, so this keeps the no-inbound-port decision intact.

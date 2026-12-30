@@ -1,12 +1,23 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { injectApp } from '../app-context'
+import { getNodeLogs } from '../api'
+import { copyText } from '../clipboard'
 import AppDialog from '../components/AppDialog.vue'
+import { errorMessage } from '../errors'
 import { PROBE_FAILED, PROBE_NOT_FOUND, PROBE_READY } from '../model'
 
-const { runtimeNodes, runtimeRegistry, scanRegistry, refreshRegistryAction, addBin, show } = injectApp()
+const { runtimeNodes, runtimeRegistry, scanRegistry, refreshRegistryAction, addBin, show, toast } = injectApp()
 const binText = ref('')
 const binOpen = ref(false)
+const logsOpen = ref(false)
+const logsNode = ref('')
+const logsLines = ref<string[]>([])
+const logsTotal = ref(0)
+const logsOffset = ref(0)
+const logsHasMore = ref(false)
+const logsBusy = ref(false)
+const logsError = ref('')
 
 function readyAgents(node: (typeof runtimeNodes.value)[number]): string[] {
   return node.agents.filter((agent) => agent.status === PROBE_READY).map((agent) => agent.name)
@@ -32,6 +43,55 @@ function machineSummary(node: (typeof runtimeNodes.value)[number]): string {
   return [node.hostname, system, node.version ? `fdnode ${node.version}` : ''].filter(Boolean).join(' · ') || '—'
 }
 
+async function loadLogs(name: string, offset: number, reset: boolean): Promise<void> {
+  logsBusy.value = true
+  logsError.value = ''
+  try {
+    const result = await getNodeLogs(name, offset)
+    logsLines.value = reset ? result.lines : [...result.lines, ...logsLines.value]
+    logsTotal.value = result.total
+    logsHasMore.value = result.has_more
+    logsOffset.value = offset + result.lines.length
+  } catch (error) {
+    logsError.value = errorMessage(error, '节点日志加载失败')
+  } finally {
+    logsBusy.value = false
+  }
+}
+
+function openLogs(name: string): void {
+  logsNode.value = name
+  logsLines.value = []
+  logsTotal.value = 0
+  logsOffset.value = 0
+  logsHasMore.value = false
+  logsError.value = ''
+  logsOpen.value = true
+  void loadLogs(name, 0, true)
+}
+
+function refreshLogs(): void {
+  void loadLogs(logsNode.value, 0, true)
+}
+
+function loadMoreLogs(): void {
+  void loadLogs(logsNode.value, logsOffset.value, false)
+}
+
+async function copyLogs(): Promise<void> {
+  toast((await copyText(logsLines.value.join('\n'))) ? '已复制节点日志' : '复制失败，请手动选择日志')
+}
+
+function downloadLogs(): void {
+  const blob = new Blob([logsLines.value.join('\n')], { type: 'text/plain' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${logsNode.value}-logs.txt`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
 function addBinNow() {
   void addBin(binText.value).then(() => {
     binText.value = ''
@@ -47,9 +107,9 @@ function addBinNow() {
       <div class="panel">
         <div class="panel-head"><h2>已接入</h2></div>
         <table class="tbl">
-          <thead><tr><th>节点</th><th>环境</th><th>状态</th><th>机器 / 版本</th><th>能跑</th><th>机器标签</th><th>当前执行</th></tr></thead><tbody>
-            <tr v-for="node in runtimeNodes" :key="node.name" data-test="node-row"><td>{{ node.name }}</td><td>{{ node.environment }}</td><td>{{ node.status }}</td><td class="mono" data-test="node-machine">{{ machineSummary(node) }}</td><td><span data-test="node-ready-agents">{{ readyAgents(node).join(' · ') || '—' }}</span><span v-if="unavailableSummary(node)" class="hint" data-test="node-unavailable-summary">（{{ unavailableSummary(node) }}）</span></td><td>{{ node.tags.join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td></tr>
-            <tr v-if="!runtimeNodes.length"><td colspan="7">暂无接入节点；在环境页生成准入令牌后启动 fdnode</td></tr>
+          <thead><tr><th>节点</th><th>环境</th><th>状态</th><th>机器 / 版本</th><th>能跑</th><th>机器标签</th><th>当前执行</th><th>操作</th></tr></thead><tbody>
+            <tr v-for="node in runtimeNodes" :key="node.name" data-test="node-row"><td>{{ node.name }}</td><td>{{ node.environment }}</td><td>{{ node.status }}</td><td class="mono" data-test="node-machine">{{ machineSummary(node) }}</td><td><span data-test="node-ready-agents">{{ readyAgents(node).join(' · ') || '—' }}</span><span v-if="unavailableSummary(node)" class="hint" data-test="node-unavailable-summary">（{{ unavailableSummary(node) }}）</span></td><td>{{ node.tags.join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td><td><button type="button" class="btn btn-sm" data-test="node-logs-open" @click="openLogs(node.name)">日志</button></td></tr>
+            <tr v-if="!runtimeNodes.length"><td colspan="8">暂无接入节点；在环境页生成准入令牌后启动 fdnode</td></tr>
           </tbody>
         </table>
       </div>
@@ -75,6 +135,19 @@ function addBinNow() {
       </div>
       <AppDialog :open="binOpen" title="手填 bin" test="bin-form" @close="binOpen = false">
         <div class="sel-row"><input v-model="binText" class="inline-input" data-test="bin-input" placeholder="agent 可执行文件路径或命令名" /><button type="button" class="btn btn-primary btn-sm" data-test="bin-add" :disabled="!binText.trim()" @click="addBinNow">添加并扫描</button></div>
+      </AppDialog>
+      <AppDialog :open="logsOpen" :title="`节点日志 · ${logsNode}`" test="node-logs-dialog" @close="logsOpen = false">
+        <div class="sel-row">
+          <button type="button" class="btn btn-sm" data-test="node-logs-refresh" :disabled="logsBusy" @click="refreshLogs">刷新</button>
+          <button type="button" class="btn btn-sm" data-test="node-logs-copy" :disabled="!logsLines.length" @click="copyLogs">复制</button>
+          <button type="button" class="btn btn-sm" data-test="node-logs-download" :disabled="!logsLines.length" @click="downloadLogs">下载</button>
+          <span class="sp"></span>
+          <button v-if="logsHasMore" type="button" class="btn btn-sm" data-test="node-logs-more" :disabled="logsBusy" @click="loadMoreLogs">加载更早</button>
+        </div>
+        <p v-if="logsError" class="hint" data-test="node-logs-error">{{ logsError }}</p>
+        <pre v-else-if="logsLines.length" class="mono" data-test="node-logs-content" style="max-height:360px;overflow:auto">{{ logsLines.join('\n') }}</pre>
+        <p v-else class="hint" data-test="node-logs-empty">{{ logsBusy ? '加载中…' : '暂无日志（节点心跳时上报最近日志）' }}</p>
+        <p class="hint" data-test="node-logs-total">共 {{ logsTotal }} 行</p>
       </AppDialog>
     </div>
   </div>

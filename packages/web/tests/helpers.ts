@@ -201,6 +201,16 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       return json({ ok: true })
     }
 
+    if (parts[0] === 'api' && parts[1] === 'nodes' && parts[3] === 'logs' && method === 'GET') {
+      const node = store.nodes.find((item) => item.name === parts[2])
+      if (!node) return json({ error: 'node not found' }, 400)
+      const lines = [`[INFO] ${node.name} joined hub`, `[INFO] ${node.name} heartbeat ok`, `[WARN] ${node.name} scan retry`]
+      const offset = Number(url.searchParams.get('offset') ?? 0)
+      const limit = Number(url.searchParams.get('limit') ?? 200)
+      const end = Math.max(lines.length - offset, 0)
+      const start = Math.max(end - limit, 0)
+      return json({ node: node.name, lines: lines.slice(start, end), total: lines.length, offset, limit, has_more: start > 0 })
+    }
     if (path === '/api/nodes' && method === 'GET') return json(store.nodes)
     if (path === '/api/nodes/tokens' && method === 'GET') return json(store.tokens)
     if (path === '/api/nodes/tokens' && method === 'POST') {

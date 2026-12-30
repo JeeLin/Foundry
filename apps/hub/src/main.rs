@@ -180,6 +180,7 @@ fn build_app(
     let runtime = runtime.with_cipher(objects.cipher());
     let runtime_router = Router::new()
         .route("/api/nodes", get(runtime::nodes))
+        .route("/api/nodes/:id/logs", get(runtime::node_logs))
         .route(
             "/api/nodes/tokens",
             get(runtime::list_tokens).post(runtime::create_token),

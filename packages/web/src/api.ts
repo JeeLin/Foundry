@@ -73,6 +73,14 @@ export type RuntimeNode = {
   hostname?: string
   version?: string
 }
+export type NodeLogs = {
+  node: string
+  lines: string[]
+  total: number
+  offset: number
+  limit: number
+  has_more: boolean
+}
 export type ChatSession = {
   id: string
   title: string
@@ -550,6 +558,11 @@ export function revokeToken(id: number): Promise<unknown> {
 
 export function requestRegistryScan(): Promise<unknown> {
   return jsonBody('POST', `${apiPaths.registry}/scan`)
+}
+
+export function getNodeLogs(name: string, offset = 0, limit = 200): Promise<NodeLogs> {
+  const query = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+  return request<NodeLogs>(`/api/nodes/${encodeURIComponent(name)}/logs?${query.toString()}`)
 }
 
 export function refreshRegistry(): Promise<{ ok: boolean; count: number }> {

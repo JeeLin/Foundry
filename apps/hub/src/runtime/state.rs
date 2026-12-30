@@ -230,6 +230,21 @@ pub struct NodeProjection {
     pub version: String,
 }
 
+/// Maximum number of node log lines returned when the caller does not ask.
+pub const NODE_LOG_DEFAULT_LIMIT: usize = 200;
+/// Upper bound for a single node log request.
+pub const NODE_LOG_MAX_LIMIT: usize = 1000;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NodeLogs {
+    pub node: String,
+    pub lines: Vec<String>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub has_more: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CreatedSession {
     pub session: crate::events::ChatSession,
@@ -573,6 +588,7 @@ impl RuntimeState {
             .await?;
         }
         tx.commit().await?;
+        tracing::info!(node = %request.node_name, fingerprint, "node joined");
         Ok(OkResponse { ok: true })
     }
 
@@ -582,15 +598,25 @@ impl RuntimeState {
         fingerprint: &str,
     ) -> Result<HeartbeatResponse, AppError> {
         let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
+        let previous_seen: i64 =
+            sqlx::query_scalar("SELECT last_seen FROM nodes WHERE fingerprint = ?1")
+                .bind(fingerprint)
+                .fetch_one(&mut *tx)
+                .await?;
+        let now = unix_seconds();
+        if !online(previous_seen as u64, now as u64) {
+            tracing::info!(node = %request.node_name, "node is back online");
+        }
         let tags_json = serde_json::to_string(&request.tags).map_err(crate::api::internal_error)?;
         sqlx::query(
-            "UPDATE nodes SET tags = ?1, os = ?2, arch = ?3, hostname = ?4, version = ?5 WHERE fingerprint = ?6",
+            "UPDATE nodes SET tags = ?1, os = ?2, arch = ?3, hostname = ?4, version = ?5, log_tail = ?6 WHERE fingerprint = ?7",
         )
             .bind(tags_json)
             .bind(&request.os)
             .bind(&request.arch)
             .bind(&request.hostname)
             .bind(&request.version)
+            .bind(&request.log_tail)
             .bind(fingerprint)
             .execute(&mut *tx)
             .await?;
@@ -612,6 +638,7 @@ impl RuntimeState {
             })
             .collect::<Result<Vec<_>, AppError>>()?;
         if let Some(last) = commands.last() {
+            tracing::info!(node = %request.node_name, count = commands.len(), "commands delivered");
             sqlx::query(
                 &format!("UPDATE node_commands SET status = '{COMMAND_DELIVERED}', updated_at = ?1 WHERE node_name = ?2 AND status = '{COMMAND_PENDING}' AND id <= ?3"),
             )
@@ -680,6 +707,11 @@ impl RuntimeState {
             } else {
                 COMMAND_FAILED
             };
+            if result.ok {
+                tracing::info!(node = %request.node_name, command = result.id, kind = %kind, "command succeeded");
+            } else {
+                tracing::warn!(node = %request.node_name, command = result.id, kind = %kind, detail = %result.detail, "command failed");
+            }
             sqlx::query(
                 "UPDATE node_commands SET status = ?1, result = ?2, updated_at = ?3 WHERE id = ?4",
             )
@@ -1228,6 +1260,7 @@ impl RuntimeState {
             .await?;
         }
         if failed {
+            tracing::warn!(session = %session_id, node = %request.node_name, "session reported an error");
             sqlx::query("UPDATE chat_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3")
                 .bind(TASK_FAILED)
                 .bind(unix_seconds())
@@ -1513,6 +1546,7 @@ mod tests {
             arch: "x86_64".to_string(),
             hostname: "devbox".to_string(),
             version: "0.1.15".to_string(),
+            log_tail: String::new(),
         }
     }
 
@@ -1524,6 +1558,10 @@ mod tests {
             .await
             .is_err());
         assert!(state.heartbeat(heartbeat("other"), "fp").await.is_err());
+        sqlx::query("UPDATE nodes SET last_seen = 0")
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let response = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert!(response.ok);
         let nodes = state.nodes().await.unwrap();
@@ -1531,6 +1569,31 @@ mod tests {
         assert_eq!(nodes[0].arch, "x86_64");
         assert_eq!(nodes[0].hostname, "devbox");
         assert_eq!(nodes[0].version, "0.1.15");
+    }
+
+    #[tokio::test]
+    async fn node_logs_paginate_and_reject_unknown_nodes() {
+        let state = joined().await;
+        let mut beat = heartbeat("devbox");
+        beat.log_tail = "l1\nl2\nl3\nl4\nl5".to_string();
+        state.heartbeat(beat, "fp").await.unwrap();
+
+        let logs = state.node_logs("devbox", 0, 2).await.unwrap();
+        assert_eq!(logs.lines, vec!["l4", "l5"]);
+        assert_eq!(logs.total, 5);
+        assert!(logs.has_more);
+
+        let logs = state.node_logs("devbox", 4, 0).await.unwrap();
+        assert_eq!(logs.lines, vec!["l1"]);
+        assert_eq!(logs.limit, NODE_LOG_DEFAULT_LIMIT);
+        assert!(!logs.has_more);
+
+        let logs = state.node_logs("devbox", 0, 5000).await.unwrap();
+        assert_eq!(logs.limit, NODE_LOG_MAX_LIMIT);
+        assert_eq!(logs.lines.len(), 5);
+
+        let error = state.node_logs("missing", 0, 0).await.unwrap_err();
+        assert_eq!(error.to_string(), "node not found");
     }
 
     /// A joined node plus one environment: the starting point for the command

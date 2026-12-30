@@ -831,6 +831,7 @@ pub async fn run_heartbeat_loop(
     events: tokio::sync::mpsc::Sender<HeartbeatEvent>,
     scan_done: ScanAck,
     interval_duration: Duration,
+    log_dir: std::path::PathBuf,
 ) {
     // The epoch a scan was dispatched for but not answered yet. While it is
     // set no second scan is queued, and a failed scan clears it so the next
@@ -854,6 +855,7 @@ pub async fn run_heartbeat_loop(
         if scan_done.take_upgrade_failed() {
             upgrade_requested = false;
         }
+        request.log_tail = logging::read_tail(&log_dir, logging::MAX_LOG_TAIL_BYTES);
         let url = format!("{hub}{NODE_HEARTBEAT_PATH}");
         // The error is flattened to a string right away: a boxed error is not
         // Send, and this loop runs as a spawned task.
@@ -1148,11 +1150,13 @@ pub async fn run(
             arch: std::env::consts::ARCH.to_string(),
             hostname: local_hostname(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            log_tail: String::new(),
         },
         key.clone(),
         scan_sender,
         scan_done.clone(),
         config.heartbeat_interval,
+        logging::log_dir(&config.base),
     ));
     let tunnel = tokio::spawn(workbench::run_tunnel_loop(config.hub.clone(), key.clone()));
     let mut report_failed = false;
@@ -1216,6 +1220,22 @@ pub async fn run(
                     );
                     let outcome =
                         execute_command(&command, &config, &client, &key, &mut sessions, &decisions).await;
+                    if outcome.ok {
+                        tracing::info!(
+                            node = %config.name,
+                            command = command.id,
+                            kind = %command.kind,
+                            "command completed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            node = %config.name,
+                            command = command.id,
+                            kind = %command.kind,
+                            detail = %outcome.detail,
+                            "command failed"
+                        );
+                    }
                     let result = CommandResultRequest {
                         node_name: config.name.clone(),
                         results: vec![CommandResult {

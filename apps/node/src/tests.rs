@@ -599,6 +599,7 @@ async fn heartbeat_loop_retries_after_hub_errors() {
         scan,
         scan_done(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while calls.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
@@ -1327,6 +1328,7 @@ async fn a_failed_registry_scan_keeps_the_heartbeat_running() {
         scan,
         done.clone(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     ));
     let event = tokio::time::timeout(Duration::from_secs(5), scan_receiver.recv())
         .await
@@ -1363,6 +1365,7 @@ async fn heartbeat_loop_requests_upgrade_when_hub_version_differs() {
         scan,
         scan_done(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     ));
     let event = tokio::time::timeout(Duration::from_secs(5), scan_receiver.recv())
         .await
@@ -1648,6 +1651,7 @@ async fn heartbeat_loop_stops_when_the_upgrade_event_receiver_is_gone() {
         scan,
         scan_done(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     ));
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
@@ -2122,7 +2126,21 @@ done
 async fn heartbeat_loop_reports_in_without_waiting_a_period() {
     // The node must show up as online right after joining; waiting a full
     // interval before the first heartbeat leaves it invisible meanwhile.
-    let (hub, calls) = stub_hub(|_, _body| StubReply::ok("{\"ok\":true,\"scan_epoch\":0}")).await;
+    let log_dir = temp_dir("heartbeat-logs");
+    let _ = std::fs::remove_dir_all(&log_dir);
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(log_dir.join("node.2026-12-30.log"), "tail line\n").unwrap();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let (hub, calls) = stub_hub({
+        let captured = captured.clone();
+        move |path, body| {
+            if path == NODE_HEARTBEAT_PATH {
+                *captured.lock().unwrap() = String::from_utf8_lossy(body).to_string();
+            }
+            StubReply::ok("{\"ok\":true,\"scan_epoch\":0}")
+        }
+    })
+    .await;
     let (scan, _scan_receiver) = tokio::sync::mpsc::channel(1);
     let task = tokio::spawn(run_heartbeat_loop(
         reqwest::Client::new(),
@@ -2137,6 +2155,7 @@ async fn heartbeat_loop_reports_in_without_waiting_a_period() {
         scan,
         scan_done(),
         Duration::from_secs(30),
+        log_dir.clone(),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while calls.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
@@ -2146,6 +2165,7 @@ async fn heartbeat_loop_reports_in_without_waiting_a_period() {
         !calls.lock().unwrap().is_empty(),
         "the first heartbeat waited for a whole interval"
     );
+    assert!(captured.lock().unwrap().contains("tail line"));
     task.abort();
 }
 
@@ -2717,6 +2737,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         scan,
         scan_done(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(calls.lock().unwrap().len() >= 2);
@@ -2747,6 +2768,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         scan,
         scan_done(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     )
     .await;
 
@@ -2771,6 +2793,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
         events,
         scan_done(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     )
     .await;
 }
@@ -3392,6 +3415,7 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
         tx,
         ScanAck::default(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     ));
     let mut seen = Vec::new();
     while seen.len() < 2 {
@@ -5643,6 +5667,7 @@ async fn heartbeat_loop_logs_recovery_after_a_failure() {
         scan,
         scan_done(),
         Duration::from_millis(10),
+        temp_dir("heartbeat-logs"),
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while calls.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {

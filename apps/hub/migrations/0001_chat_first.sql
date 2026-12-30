@@ -182,7 +182,8 @@ CREATE TABLE nodes (
     os TEXT NOT NULL DEFAULT '',
     arch TEXT NOT NULL DEFAULT '',
     hostname TEXT NOT NULL DEFAULT '',
-    version TEXT NOT NULL DEFAULT ''
+    version TEXT NOT NULL DEFAULT '',
+    log_tail TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE registry_entries (

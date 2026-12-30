@@ -5,7 +5,7 @@
 //! most recent [`MAX_LOG_FILES`] files are kept.
 
 use std::fmt;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use tracing::Level;
@@ -22,6 +22,8 @@ pub const MAX_LOG_FILES: usize = 14;
 pub const LOG_DIR_ENV: &str = "FD_LOG_DIR";
 /// Sets the maximum log level (`trace`, `debug`, `info`, `warn`, `error`).
 pub const LOG_LEVEL_ENV: &str = "FD_LOG_LEVEL";
+/// Maximum number of log bytes a node reports back to the Hub.
+pub const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug)]
 pub enum LoggingError {
@@ -87,6 +89,47 @@ pub fn level() -> Level {
         Ok(value) => value.parse().unwrap_or(Level::INFO),
         Err(_) => Level::INFO,
     }
+}
+
+/// Returns the newest `.log` file in `dir`, if any.
+pub fn latest_log_file(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("log"))
+        .max_by(|left, right| left.file_name().cmp(&right.file_name()))
+}
+
+/// Reads at most `max_bytes` from the end of the newest log file in `dir`.
+///
+/// When the file is longer than `max_bytes`, the first (possibly partial)
+/// line is dropped so callers get whole log lines. Failures return an empty
+/// string: log reporting must never take down the caller.
+pub fn read_tail(dir: &Path, max_bytes: u64) -> String {
+    let Some(path) = latest_log_file(dir) else {
+        return String::new();
+    };
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return String::new();
+    };
+    let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = length.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    if start > 0 {
+        return text
+            .split_once('\n')
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default();
+    }
+    text
 }
 
 /// Installs the global subscriber writing to stderr and to a daily-rotated file.
@@ -202,6 +245,29 @@ mod tests {
         assert!(error.to_string().contains("already initialized"));
         assert!(std::error::Error::source(&error).is_none());
 
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn read_tail_reads_the_newest_log_and_keeps_whole_lines() {
+        let data = temp_dir("tail");
+        let _ = std::fs::remove_dir_all(&data);
+        assert_eq!(read_tail(&data, 1024), "");
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(read_tail(&data, 1024), "");
+
+        std::fs::write(data.join("node.2026-12-29.log"), "old\n").unwrap();
+        std::fs::write(data.join("node.2026-12-30.log"), "line1\nline2\n").unwrap();
+        std::fs::write(data.join("node.txt"), "ignored\n").unwrap();
+        assert_eq!(read_tail(&data, 1024), "line1\nline2\n");
+        assert_eq!(read_tail(&data, 8), "line2\n");
+
+        std::fs::write(data.join("node.2026-12-31.log"), "no-newline").unwrap();
+        assert_eq!(read_tail(&data, 100), "no-newline");
+        assert_eq!(read_tail(&data, 2), "");
+
+        std::fs::create_dir(data.join("node.2027-01-01.log")).unwrap();
+        assert_eq!(read_tail(&data, 1024), "");
         std::fs::remove_dir_all(&data).unwrap();
     }
 }
