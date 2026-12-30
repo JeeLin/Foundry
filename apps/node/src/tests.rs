@@ -11,8 +11,26 @@ fn version_flag_is_recognized() {
     assert!(wants_version(["-V"]));
     assert!(!wants_version(["--help"]));
     assert!(!wants_version(Vec::<String>::new()));
-    assert!(version_text().starts_with("fdnode "));
-    assert!(version_text().contains(env!("CARGO_PKG_VERSION")));
+    let text = version_text();
+    assert!(text.starts_with("fdnode "));
+    assert!(text.contains(env!("CARGO_PKG_VERSION")));
+    assert!(text.contains("commit: "));
+    assert!(text.contains("target: "));
+    assert!(text.contains("built: "));
+}
+
+#[test]
+fn build_epoch_is_rendered_or_passed_through() {
+    assert_eq!(format_build_epoch("0"), "1970-01-01T00:00:00+00:00");
+    assert_eq!(format_build_epoch("not-a-number"), "not-a-number");
+}
+
+#[test]
+fn hostname_decoding_handles_success_failure_and_missing_nul() {
+    assert_eq!(decode_hostname(0, b"devbox\0ignored"), "devbox");
+    assert_eq!(decode_hostname(0, b"devbox"), "devbox");
+    assert_eq!(decode_hostname(-1, b"devbox"), "unknown");
+    assert!(!local_hostname().is_empty());
 }
 
 /// The Hub writes these payloads as `json!` while the node reads them, so
@@ -575,6 +593,7 @@ async fn heartbeat_loop_retries_after_hub_errors() {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -1302,6 +1321,7 @@ async fn a_failed_registry_scan_keeps_the_heartbeat_running() {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -1337,6 +1357,7 @@ async fn heartbeat_loop_requests_upgrade_when_hub_version_differs() {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -1621,6 +1642,7 @@ async fn heartbeat_loop_stops_when_the_upgrade_event_receiver_is_gone() {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -2109,6 +2131,7 @@ async fn heartbeat_loop_reports_in_without_waiting_a_period() {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -2688,6 +2711,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -2717,6 +2741,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,
@@ -2740,6 +2765,7 @@ async fn heartbeat_loop_ignores_unchanged_epochs_and_stops_without_a_scan_receiv
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         events,
@@ -3360,6 +3386,7 @@ async fn permission_request_is_relayed_to_hub_and_answered_allow_or_deny() {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: vec![],
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         tx,
@@ -5610,6 +5637,7 @@ async fn heartbeat_loop_logs_recovery_after_a_failure() {
             node_name: "n".to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            ..Default::default()
         },
         KeyPair::from_bytes([1u8; 32]),
         scan,

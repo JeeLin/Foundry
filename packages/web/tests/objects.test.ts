@@ -187,6 +187,8 @@ describe('object pages and inbox', () => {
     expect(wrapper.findAll('[data-test="node-unavailable-summary"]')[1].text()).toContain('1 个 agent 起不来')
     expect(wrapper.get('[data-test="view-nodes"]').text()).toContain('fdnode --hub')
     expect(wrapper.findAll('[data-test="node-row"]').at(0)?.text()).toContain('work')
+    expect(wrapper.findAll('[data-test="node-machine"]').at(0)?.text()).toBe('devbox · linux/x86_64 · fdnode 0.1.15')
+    expect(wrapper.findAll('[data-test="node-machine"]').at(1)?.text()).toBe('mac-mini · macos/aarch64 · fdnode 0.1.14')
 
     await clickTest(wrapper, '[data-test="bin-new"]')
     await wrapper.get('[data-test="bin-input"]').setValue('/usr/local/bin/my-agent')

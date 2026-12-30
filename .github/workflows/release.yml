@@ -322,6 +322,9 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
+      - name: 记录构建 commit（注入 fdnode -V）
+        run: echo "FD_GIT_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
       - name: 读工具链版本（mise.toml [tools] 是唯一出处）
         id: tools
         run: |
@@ -469,6 +472,9 @@ jobs:
         with:
           shared-key: desktop-${{ matrix.target }}
           save-if: true
+
+      - name: 记录构建 commit（注入 fdnode -V）
+        run: echo "FD_GIT_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: 编译 fdnode（release）
         run: cargo build --release -p fdnode --bin fdnode --target ${{ matrix.target }}

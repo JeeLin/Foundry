@@ -68,6 +68,10 @@ export type RuntimeNode = {
   agents: RuntimeAgent[]
   tags: string[]
   current: string
+  os?: string
+  arch?: string
+  hostname?: string
+  version?: string
 }
 export type ChatSession = {
   id: string

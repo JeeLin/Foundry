@@ -1144,6 +1144,10 @@ pub async fn run(
             node_name: config.name.clone(),
             last_scan_epoch: 0,
             tags: config.tags.clone(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            hostname: local_hostname(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
         },
         key.clone(),
         scan_sender,
@@ -1271,7 +1275,41 @@ where
 }
 
 fn version_text() -> String {
-    format!("fdnode {}", env!("CARGO_PKG_VERSION"))
+    format!(
+        "fdnode {}\ncommit: {}\ntarget: {}\nbuilt: {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("FD_BUILD_COMMIT"),
+        env!("FD_BUILD_TARGET"),
+        format_build_epoch(env!("FD_BUILD_EPOCH")),
+    )
+}
+
+fn format_build_epoch(epoch: &str) -> String {
+    epoch
+        .parse::<i64>()
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|time| time.to_rfc3339())
+        .unwrap_or_else(|| epoch.to_string())
+}
+
+fn decode_hostname(result: libc::c_int, buffer: &[u8]) -> String {
+    if result != 0 {
+        return "unknown".to_string();
+    }
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf8_lossy(buffer.get(..end).unwrap_or(buffer)).to_string()
+}
+
+fn local_hostname() -> String {
+    let mut buffer = [0u8; 256];
+    // SAFETY: buffer is valid for writes of its full length and libc does not
+    // retain the pointer after the call.
+    let result = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    decode_hostname(result, &buffer)
 }
 
 #[tokio::main]

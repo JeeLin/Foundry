@@ -178,7 +178,11 @@ CREATE TABLE nodes (
     environment TEXT NOT NULL DEFAULT '',
     agents TEXT NOT NULL DEFAULT '[]',
     sessions TEXT NOT NULL DEFAULT '[]',
-    tags TEXT NOT NULL DEFAULT '[]'
+    tags TEXT NOT NULL DEFAULT '[]',
+    os TEXT NOT NULL DEFAULT '',
+    arch TEXT NOT NULL DEFAULT '',
+    hostname TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE registry_entries (

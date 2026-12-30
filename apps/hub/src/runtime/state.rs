@@ -220,6 +220,14 @@ pub struct NodeProjection {
     /// Current running session label; empty when idle.
     #[serde(default)]
     pub current: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -575,8 +583,14 @@ impl RuntimeState {
     ) -> Result<HeartbeatResponse, AppError> {
         let mut tx = self.verified_tx(fingerprint, &request.node_name).await?;
         let tags_json = serde_json::to_string(&request.tags).map_err(crate::api::internal_error)?;
-        sqlx::query("UPDATE nodes SET tags = ?1 WHERE fingerprint = ?2")
+        sqlx::query(
+            "UPDATE nodes SET tags = ?1, os = ?2, arch = ?3, hostname = ?4, version = ?5 WHERE fingerprint = ?6",
+        )
             .bind(tags_json)
+            .bind(&request.os)
+            .bind(&request.arch)
+            .bind(&request.hostname)
+            .bind(&request.version)
             .bind(fingerprint)
             .execute(&mut *tx)
             .await?;
@@ -1495,6 +1509,10 @@ mod tests {
             node_name: node.to_string(),
             last_scan_epoch: 0,
             tags: Vec::new(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            hostname: "devbox".to_string(),
+            version: "0.1.15".to_string(),
         }
     }
 
@@ -1508,6 +1526,11 @@ mod tests {
         assert!(state.heartbeat(heartbeat("other"), "fp").await.is_err());
         let response = state.heartbeat(heartbeat("devbox"), "fp").await.unwrap();
         assert!(response.ok);
+        let nodes = state.nodes().await.unwrap();
+        assert_eq!(nodes[0].os, "linux");
+        assert_eq!(nodes[0].arch, "x86_64");
+        assert_eq!(nodes[0].hostname, "devbox");
+        assert_eq!(nodes[0].version, "0.1.15");
     }
 
     /// A joined node plus one environment: the starting point for the command

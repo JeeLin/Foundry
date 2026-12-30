@@ -105,7 +105,7 @@ impl RuntimeState {
 
     pub async fn nodes(&self) -> Result<Vec<NodeProjection>, AppError> {
         let rows = sqlx::query(
-            "SELECT n.name, n.fingerprint, n.environment, n.last_seen, n.agents, n.tags, c.id, c.title FROM nodes n LEFT JOIN chat_sessions c ON c.id = (SELECT id FROM chat_sessions WHERE node = n.name AND status = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1) ORDER BY n.name",
+            "SELECT n.name, n.fingerprint, n.environment, n.last_seen, n.agents, n.tags, c.id, c.title, n.os, n.arch, n.hostname, n.version FROM nodes n LEFT JOIN chat_sessions c ON c.id = (SELECT id FROM chat_sessions WHERE node = n.name AND status = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1) ORDER BY n.name",
         )
         .bind(crate::status::TASK_RUNNING)
         .fetch_all(&self.pool)
@@ -141,6 +141,10 @@ impl RuntimeState {
                 agents,
                 tags,
                 current,
+                os: row.get(8),
+                arch: row.get(9),
+                hostname: row.get(10),
+                version: row.get(11),
             });
         }
         Ok(projections)

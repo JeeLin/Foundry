@@ -297,13 +297,21 @@ pub struct JoinRequest {
     pub node_name: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HeartbeatRequest {
     pub node_name: String,
     #[serde(default)]
     pub last_scan_epoch: u64,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -420,6 +428,30 @@ mod tests {
         assert_eq!(PROBE_READY, "能用");
         assert_eq!(PROBE_NOT_FOUND, "没找到");
         assert_eq!(PROBE_FAILED, "起不来");
+    }
+
+    #[test]
+    fn heartbeat_round_trips_host_info_and_accepts_legacy_payloads() {
+        let request = HeartbeatRequest {
+            node_name: "devbox".into(),
+            last_scan_epoch: 7,
+            tags: vec!["linux".into()],
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: "devbox".into(),
+            version: "0.1.15".into(),
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        let decoded: HeartbeatRequest = serde_json::from_str(&text).unwrap();
+        assert_eq!(decoded, request);
+
+        let legacy: HeartbeatRequest =
+            serde_json::from_str(r#"{"node_name":"devbox","last_scan_epoch":1}"#).unwrap();
+        assert!(legacy.tags.is_empty());
+        assert!(legacy.os.is_empty());
+        assert!(legacy.arch.is_empty());
+        assert!(legacy.hostname.is_empty());
+        assert!(legacy.version.is_empty());
     }
 
     #[test]

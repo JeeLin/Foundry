@@ -129,8 +129,8 @@ export function makeStore(overrides: Partial<HubStore> = {}): HubStore {
     ],
     resources: [resourceFixture(1, 'staging-mysql')],
     nodes: [
-      { name: 'devbox', fingerprint: 'fp-devbox', environment: 'work', status: '在线', last_seen: 1_700_000_000, agents: [{ id: 'opencode', name: 'opencode', status: '能用' }, { id: 'missing-agent', name: 'missing-agent', status: '没找到' }], tags: ['linux'], current: '' },
-      { name: 'mac-mini', fingerprint: 'fp-mac', environment: 'lab', status: '离线', last_seen: 1_699_000_000, agents: [{ id: 'goose', name: 'goose', status: '起不来' }], tags: ['gpu'], current: '任务 #1' },
+      { name: 'devbox', fingerprint: 'fp-devbox', environment: 'work', status: '在线', last_seen: 1_700_000_000, agents: [{ id: 'opencode', name: 'opencode', status: '能用' }, { id: 'missing-agent', name: 'missing-agent', status: '没找到' }], tags: ['linux'], current: '', os: 'linux', arch: 'x86_64', hostname: 'devbox', version: '0.1.15' },
+      { name: 'mac-mini', fingerprint: 'fp-mac', environment: 'lab', status: '离线', last_seen: 1_699_000_000, agents: [{ id: 'goose', name: 'goose', status: '起不来' }], tags: ['gpu'], current: '任务 #1', os: 'macos', arch: 'aarch64', hostname: 'mac-mini', version: '0.1.14' },
     ],
     sessions: [],
     importable: [],

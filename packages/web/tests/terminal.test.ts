@@ -55,8 +55,8 @@ describe('terminal controller', () => {
     state.fit.fit.mockClear()
     const observe = vi.fn()
     const disconnect = vi.fn()
-    let notify: ResizeObserverCallback | undefined
-    const FakeResizeObserver = vi.fn(function (callback: ResizeObserverCallback) {
+    let notify: ((entries: unknown[], observer: unknown) => void) | undefined
+    const FakeResizeObserver = vi.fn(function (callback: (entries: unknown[], observer: unknown) => void) {
       notify = callback
       return { observe, disconnect, unobserve: vi.fn() }
     })
