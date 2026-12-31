@@ -1304,7 +1304,8 @@ fn format_build_epoch(epoch: &str) -> String {
         .unwrap_or_else(|| epoch.to_string())
 }
 
-fn decode_hostname(result: libc::c_int, buffer: &[u8]) -> String {
+#[cfg(any(unix, test))]
+fn decode_hostname(result: std::os::raw::c_int, buffer: &[u8]) -> String {
     if result != 0 {
         return "unknown".to_string();
     }
@@ -1315,12 +1316,18 @@ fn decode_hostname(result: libc::c_int, buffer: &[u8]) -> String {
     String::from_utf8_lossy(buffer.get(..end).unwrap_or(buffer)).to_string()
 }
 
+#[cfg(unix)]
 fn local_hostname() -> String {
     let mut buffer = [0u8; 256];
     // SAFETY: buffer is valid for writes of its full length and libc does not
     // retain the pointer after the call.
     let result = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
     decode_hostname(result, &buffer)
+}
+
+#[cfg(windows)]
+fn local_hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_string())
 }
 
 #[tokio::main]
