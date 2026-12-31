@@ -191,6 +191,7 @@ export function useAppState() {
   const prompt = ref('')
   const composeError = ref('')
   const sending = ref(false)
+  const uploading = ref(false)
   const composeAttachments = ref<PendingAttachment[]>([])
 
   const activeSession = ref<ChatSession | null>(null)
@@ -503,13 +504,19 @@ export function useAppState() {
   }
 
   async function uploadAttachments(items: PendingAttachment[]): Promise<string[] | null> {
-    const ids: string[] = []
-    for (const item of items) {
-      const uploaded = await callApi(() => uploadAttachment(item.file))
-      if (uploaded === API_FAILED) return null
-      ids.push(uploaded.id)
+    if (items.length === 0) return []
+    uploading.value = true
+    try {
+      const ids: string[] = []
+      for (const item of items) {
+        const uploaded = await callApi(() => uploadAttachment(item.file))
+        if (uploaded === API_FAILED) return null
+        ids.push(uploaded.id)
+      }
+      return ids
+    } finally {
+      uploading.value = false
     }
-    return ids
   }
 
   function onComposeFiles(event: Event): void {
@@ -898,7 +905,7 @@ export function useAppState() {
   }
 
   function openResourceTab(tabKind: 'sql' | 'term', resource: Resource | null, environment: string, session: ChatSession | null = activeSession.value): void {
-    const targetEnv = environment || session?.environment || ''
+    const targetEnv = resource ? resource.environment : environment || session?.environment || ''
     const fallback = tabKind === 'term' ? session?.node ?? targetEnv : targetEnv
     const title = `${tabKind === 'term' ? 'ssh' : 'sql'}: ${resource?.name || fallback}`
     const key = resource ? `resource-${resource.id}` : `resource-${tabKind}-${targetEnv}-${session?.id ?? 'direct'}`
@@ -1451,29 +1458,26 @@ export function useAppState() {
     }
   }
 
-  function openResourceWorkspace(environment: string, resource: Resource): void {
-    if (!environment) {
-      toast('请先创建环境，再在环境里打开资源', 'error')
-      return
-    }
-    const session = activeSession.value && activeSession.value.environment === environment ? activeSession.value : null
-    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, environment, session)
+  function openResourceWorkspace(resource: Resource): void {
+    const session = resource.environment && activeSession.value?.environment === resource.environment ? activeSession.value : null
+    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, resource.environment, session)
     show('conversation')
   }
 
   async function openResourceInSession(environment: string, resource: Resource): Promise<void> {
-    if (!environment) {
+    const scope = resource.environment || environment
+    if (!scope) {
       toast('请先创建环境，再打开资源', 'error')
       return
     }
-    const session = sessions.value.find((item) => item.environment === environment)
+    const session = sessions.value.find((item) => item.environment === scope)
     if (!session) {
       toast('这个环境还没有会话；先在「新对话」里开始一个会话', 'error')
       return
     }
     if (!activeSession.value || activeSession.value.id !== session.id) await openSession(session)
     else show('conversation')
-    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, environment, session)
+    openResourceTab(resource.fd_kind === 'SSH' ? 'term' : 'sql', resource, scope, session)
     const granted = resource.fd_session_grants.split(',').map((item) => item.trim()).includes(session.id)
     if (granted && resource.mcp) toast(`资源 ${resource.name} 已授权本会话`)
     else toast(`资源 ${resource.name} 仅你可见；agent 不可用`, 'error')
@@ -1625,6 +1629,7 @@ export function useAppState() {
     onDraftDrop,
     removeDraftAttachment,
     sending,
+    uploading,
     activeSession,
     dockOpen,
     panes,

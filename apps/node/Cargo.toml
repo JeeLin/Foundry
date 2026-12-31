@@ -36,6 +36,7 @@ tokio-util.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
 tracing.workspace = true
+fd_workbench.workspace = true
 
 # `logging` is only used by the `cfg(not(test))` entry point, so it looks
 # unused in test builds. `tracing` is not in this case: it is used by code that
@@ -44,3 +45,6 @@ tracing.workspace = true
 [lints.cargo]
 unused_dependencies = "allow"
 
+
+[dev-dependencies]
+fd_workbench = { workspace = true, features = ["test-support"] }

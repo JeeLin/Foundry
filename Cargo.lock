@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "fd-acp"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "fd-identity"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "hex",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "fd-logging"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "tracing",
  "tracing-appender",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "fd-protocol"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fd-acp",
  "serde",
@@ -961,8 +961,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-workbench"
+version = "0.1.15"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "fd-protocol",
+ "futures-util",
+ "hex",
+ "hmac 0.12.1",
+ "quick-xml",
+ "rand 0.8.8",
+ "reqwest",
+ "russh",
+ "russh-sftp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tiberius",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "fdnode"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -971,6 +997,7 @@ dependencies = [
  "fd-identity",
  "fd-logging",
  "fd-protocol",
+ "fd-workbench",
  "futures-util",
  "hex",
  "hmac 0.12.1",
@@ -1060,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-hub"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1068,6 +1095,7 @@ dependencies = [
  "fd-identity",
  "fd-logging",
  "fd-protocol",
+ "fd-workbench",
  "futures-util",
  "hex",
  "include_dir",

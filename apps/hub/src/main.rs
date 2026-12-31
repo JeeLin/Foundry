@@ -182,6 +182,7 @@ fn build_app(
     let runtime_router = Router::new()
         .route("/api/nodes", get(runtime::nodes))
         .route("/api/nodes/:id/logs", get(runtime::node_logs))
+        .route("/api/nodes/:id/activity", get(runtime::node_activity))
         .route(
             "/api/nodes/tokens",
             get(runtime::list_tokens).post(runtime::create_token),
@@ -1119,7 +1120,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        assert_eq!(heartbeat["commands"][0]["kind"], "启动会话");
+        assert_eq!(heartbeat["commands"][0]["kind"], "start_session");
         let command_id = heartbeat["commands"][0]["id"].as_i64().unwrap();
         let results = serde_json::json!({
             "node_name": "devbox",

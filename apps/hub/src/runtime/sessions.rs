@@ -27,6 +27,16 @@ use protocol::{
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 
+const BUILTIN_SKILL_NAME: &str = "foundry";
+const BUILTIN_SKILL_BODY: &str = "你在 Foundry（个人自托管的 agent 调度台）中运行。可用能力与使用时机：\n- 资源 / MCP：会话所在环境的资源由 Foundry 托管；SQL / SSH / S3 / SFTP / Redis 可在工作台直接打开，需要外部数据时说明要用的资源名称。\n- 项目与 Git：会话可绑定项目（Git 仓库与合入方式）；修改代码时在当前工作区分支内提交，合并或开 PR 交给 Foundry 的合入流程。\n- 工作区与附件：用户上传的附件保存在工作目录的 .foundry/attachments，引用附件时读取该目录。\n- 节点：命令在用户选择的节点上执行，需要环境信息时先查看当前工作目录。\n- 流程步骤：Foundry 会把计划步骤展示在会话中，保持步骤状态与实际进度一致。\n只在明确需要时使用这些能力，不要编造不存在的功能。";
+
+fn builtin_skill() -> SkillSettings {
+    SkillSettings {
+        name: BUILTIN_SKILL_NAME.to_string(),
+        body: BUILTIN_SKILL_BODY.to_string(),
+    }
+}
+
 async fn bind_session_attachments(
     connection: &mut sqlx::SqliteConnection,
     root: &std::path::Path,
@@ -37,10 +47,21 @@ async fn bind_session_attachments(
     let attachments = crate::attachments::bind_attachments(connection, session_id, ids).await?;
     let payloads = crate::attachments::load_payloads(connection, root, session_id, ids).await?;
     if !payloads.is_empty() {
-        payload["fd_attachments"] =
-            serde_json::to_value(&payloads).map_err(crate::api::internal_error)?;
+        insert_payload_attachments(payload, &payloads)?;
     }
     Ok(attachments)
+}
+
+fn insert_payload_attachments(
+    payload: &mut serde_json::Value,
+    payloads: &[protocol::SessionAttachmentPayload],
+) -> Result<(), AppError> {
+    let value = serde_json::to_value(payloads).map_err(crate::api::internal_error)?;
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| AppError::Internal("会话载荷不是对象".to_string()))?;
+    object.insert("fd_attachments".to_string(), value);
+    Ok(())
 }
 
 async fn insert_user_event(
@@ -716,7 +737,7 @@ impl RuntimeState {
         agent_session_id: &str,
         git_ctx: &GitCommandContext,
     ) -> Result<serde_json::Value, AppError> {
-        let skills: Vec<SkillSettings> =
+        let mut skills: Vec<SkillSettings> =
             sqlx::query_as::<_, (String, String)>("SELECT name, body FROM skills ORDER BY name")
                 .fetch_all(&self.pool)
                 .await
@@ -724,6 +745,7 @@ impl RuntimeState {
                 .into_iter()
                 .map(|(name, body)| SkillSettings { name, body })
                 .collect();
+        skills.push(builtin_skill());
         let rows = sqlx::query(
             "SELECT name, address, fd_sensitive, fd_session_grants FROM resources WHERE (environment = '' OR environment = ?1) AND mcp = 1 AND NOT EXISTS (SELECT 1 FROM environment_resources er WHERE er.environment = ?1 AND er.resource_id = resources.id AND er.enabled = 0) ORDER BY id",
         )
@@ -1876,6 +1898,7 @@ impl RuntimeState {
                     .bind(&request.session_id)
                     .execute(&self.pool)
                     .await?;
+                tracing::warn!(session = %request.session_id, status = TASK_FAILED, "session status changed");
             }
         }
         Ok(())
@@ -1892,6 +1915,7 @@ impl RuntimeState {
         .bind(session_id)
         .execute(&self.pool)
         .await?;
+        tracing::warn!(session = %session_id, status = TASK_FAILED, "session status changed");
         Ok(())
     }
 
@@ -2041,6 +2065,7 @@ impl RuntimeState {
         .bind(&work.session_id)
         .execute(&self.pool)
         .await?;
+        tracing::info!(session = %work.session_id, status = TASK_DONE, "session status changed");
         let message = if cleaning.is_some() {
             "PR/MR 已合并，正在清理工作目录"
         } else {
@@ -2381,6 +2406,7 @@ impl RuntimeState {
             .bind(&node)
             .execute(&mut *tx)
             .await?;
+        tracing::info!(session = %hub_id, status = TASK_RUNNING, "session status changed");
         let attachments = bind_session_attachments(
             &mut tx,
             &self.attachments_dir,
@@ -2513,6 +2539,7 @@ impl RuntimeState {
             .bind(session_id)
             .execute(&self.pool)
             .await?;
+        tracing::info!(session = %session_id, status = TASK_DONE, "session status changed");
         crate::events::fetch_session(&self.pool, session_id).await
     }
 
@@ -2565,6 +2592,23 @@ async fn find_session_for_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_payload_requires_an_object() {
+        let payloads = vec![protocol::SessionAttachmentPayload {
+            id: "attachment-1".to_string(),
+            name: "a.txt".to_string(),
+            mime: "text/plain".to_string(),
+            size: 2,
+            data_base64: "aGk=".to_string(),
+        }];
+        let mut object = serde_json::json!({});
+        insert_payload_attachments(&mut object, &payloads).unwrap();
+        assert!(object.get("fd_attachments").is_some());
+        let mut scalar = serde_json::json!("not-an-object");
+        let error = insert_payload_attachments(&mut scalar, &payloads).unwrap_err();
+        assert!(error.to_string().contains("会话载荷不是对象"));
+    }
 
     #[test]
     fn pure_helpers_cover_empty_tokens_slugs_and_truncation() {

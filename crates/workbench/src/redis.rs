@@ -1,8 +1,8 @@
 //! Minimal read-only Redis browser over RESP. Only keys and values are
 //! fetched; writes are not exposed by the workbench.
 
-use super::MAX_TRANSFER_BYTES;
-use crate::workbench::ResourceConfig;
+use crate::ResourceConfig;
+use crate::MAX_TRANSFER_BYTES;
 use serde_json::{json, Value};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -218,9 +218,7 @@ pub async fn get(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workbench::test_support::{
-        closed_address, split_host_port, tcp_script_stub, tcp_stub,
-    };
+    use crate::test_support::{closed_address, split_host_port, tcp_script_stub, tcp_stub};
 
     async fn read_from(input: &[u8]) -> Result<Resp, String> {
         let (client, mut server) = tokio::io::duplex(64 * 1024);

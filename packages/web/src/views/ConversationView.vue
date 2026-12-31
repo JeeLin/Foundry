@@ -34,6 +34,7 @@ const {
   removeDraftAttachment,
   sendFollowUpFor,
   sending,
+  uploading,
   toggleBypassFor,
   decidePermissionFor,
   eventsFor,
@@ -397,6 +398,7 @@ watch(() => panes.value.map((pane) => {
                     <button type="button" data-test="remove-draft-attachment" title="移除附件" @click.stop="removeDraftAttachment(tabSessionId(pane), index)">×</button>
                   </span>
                 </div>
+                <p v-if="uploading" class="hint" data-test="draft-uploading">附件上传中…</p>
                 <div class="sel-row">
                   <label class="btn btn-ghost btn-sm attach-label" data-test="draft-attach-file">＋ 附件<input data-test="draft-file-input" type="file" multiple accept="image/*,text/plain,text/markdown,text/csv,application/json,application/pdf" @change="onDraftFiles(tabSessionId(pane), $event)" /></label>
                   <span class="chip">@ 引用资源</span><span class="chip">/ 命令</span><span class="sp"></span>
@@ -436,10 +438,10 @@ watch(() => panes.value.map((pane) => {
             <ResourceWorkbenchPanel
               v-if="resourceTab(pane)?.resource"
               :key="resourceTab(pane)?.key"
-              :environment="resourceTab(pane)?.environment || tabSession(pane)?.environment || ''"
+              :environment="resourceTab(pane)?.resource ? resourceTab(pane)!.environment : (tabSession(pane)?.environment || '')"
               :resource="resourceTab(pane)!.resource!"
               :session-id="tabSession(pane)?.id || ''"
-              :nodes="nodesForEnv(resourceTab(pane)?.environment || tabSession(pane)?.environment)"
+              :nodes="nodesForEnv(resourceTab(pane)?.resource ? resourceTab(pane)!.environment : tabSession(pane)?.environment)"
               embedded
             />
             <div v-else class="term" data-test="dock-term-placeholder">{{ tabSession(pane)?.node || resourceTab(pane)?.environment }} · 会话 {{ tabSession(pane)?.id || '无' }}</div>

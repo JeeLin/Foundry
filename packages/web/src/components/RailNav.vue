@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { injectApp } from '../app-context'
 import { computed, ref } from 'vue'
-import type { Project } from '../api'
+import type { Project, Resource } from '../api'
 
 const {
   view,
@@ -11,6 +11,7 @@ const {
   openSession,
   inboxCount,
   environments,
+  allResources,
   openResourceFromRail,
   projects,
   projectNameOf,
@@ -69,6 +70,16 @@ function archiveProjectMenuAction(project: Project): void {
 }
 
 const unarchivedProjects = computed(() => projects.value.filter((project) => !project.archived))
+
+const globalResources = computed<Resource[]>(() =>
+  allResources.value
+    .filter((resource) => resource.environment === '')
+    .sort((left, right) => left.id - right.id),
+)
+
+function scopedResources(resources: Resource[], environment: string): Resource[] {
+  return resources.filter((resource) => resource.environment === environment)
+}
 </script>
 
 <template>
@@ -119,12 +130,17 @@ const unarchivedProjects = computed(() => projects.value.filter((project) => !pr
       <details class="rail-details" data-test="rail-resources-details">
         <summary data-test="rail-resources-toggle" title="展开 / 收起资源">资源</summary>
         <div class="rail-res-list" data-test="rail-resources-list">
+          <div class="rail-res-env" data-test="rail-resource-env-global">全局</div>
+          <button v-for="res in globalResources" :key="`global-${res.id}`" type="button" class="sess-item rail-res-item" :data-test="`rail-resource-global-${res.id}`" @click="openResourceFromRail('', res)">
+            <span class="ico-mini">{{ res.fd_kind === 'SSH' ? 'S' : res.mcp ? 'M' : 'R' }}</span><span class="t">{{ res.name }}</span><span class="badge">{{ res.fd_kind }}</span>
+          </button>
+          <p v-if="!globalResources.length" class="hint rail-empty" data-test="rail-resource-empty-global">暂无资源</p>
           <template v-for="env in environments" :key="env.name">
-            <div class="rail-res-env">{{ env.name }}</div>
-            <button v-for="res in env.resources" :key="`${env.name}-${res.id}`" type="button" class="sess-item rail-res-item" :data-test="`rail-resource-${res.id}`" @click="openResourceFromRail(env.name, res)">
+            <div class="rail-res-env" :data-test="`rail-resource-env-${env.name}`">{{ env.name }}</div>
+            <button v-for="res in scopedResources(env.resources, env.name)" :key="`${env.name}-${res.id}`" type="button" class="sess-item rail-res-item" :data-test="`rail-resource-${res.id}`" @click="openResourceFromRail(env.name, res)">
               <span class="ico-mini">{{ res.fd_kind === 'SSH' ? 'S' : res.mcp ? 'M' : 'R' }}</span><span class="t">{{ res.name }}</span><span class="badge">{{ res.fd_kind }}</span>
             </button>
-            <p v-if="!env.resources.length" class="hint rail-empty" :data-test="`rail-resource-empty-${env.name}`">暂无资源</p>
+            <p v-if="!scopedResources(env.resources, env.name).length" class="hint rail-empty" :data-test="`rail-resource-empty-${env.name}`">暂无资源</p>
           </template>
           <p v-if="!environments.length" class="hint rail-empty">暂无资源</p>
         </div>

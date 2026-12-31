@@ -5,7 +5,7 @@
 //! dialect's concrete sqlx driver, so column types stay typed instead of going
 //! through sqlx's lossy `Any` driver.
 
-use crate::workbench::{read_response_limited, ResourceConfig, MAX_TRANSFER_BYTES};
+use crate::{read_response_limited, ResourceConfig, MAX_TRANSFER_BYTES};
 use base64::Engine;
 use chrono::Duration as ChronoDuration;
 use futures_util::TryStreamExt;
@@ -326,20 +326,23 @@ fn numeric_from_text(text: &str) -> Option<Value> {
     Some(json!(trimmed))
 }
 
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let first = *bytes.get(offset)?;
+    let second = *bytes.get(offset + 1)?;
+    Some(u16::from_be_bytes([first, second]))
+}
+
 fn numeric_from_pg_binary(bytes: &[u8]) -> Option<Value> {
-    if bytes.len() < 8 {
-        return None;
-    }
-    let ndigits = i16::from_be_bytes([bytes[0], bytes[1]]);
-    let weight = i16::from_be_bytes([bytes[2], bytes[3]]);
-    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
-    let dscale = i16::from_be_bytes([bytes[6], bytes[7]]);
-    if ndigits < 0 || dscale < 0 || bytes.len() < 8 + ndigits as usize * 2 {
+    let ndigits = read_u16(bytes, 0)? as i16;
+    let weight = read_u16(bytes, 2)? as i16;
+    let sign = read_u16(bytes, 4)?;
+    let dscale = read_u16(bytes, 6)? as i16;
+    if ndigits < 0 || dscale < 0 {
         return None;
     }
     let digits: Vec<u16> = (0..ndigits as usize)
-        .map(|index| u16::from_be_bytes([bytes[8 + index * 2], bytes[9 + index * 2]]))
-        .collect();
+        .map(|index| read_u16(bytes, 8 + index * 2))
+        .collect::<Option<Vec<_>>>()?;
     if sign == 0xC000 {
         return Some(json!("NaN"));
     }
@@ -374,7 +377,7 @@ fn numeric_from_pg_binary(bytes: &[u8]) -> Option<Value> {
     for group in 1..=fraction_groups {
         let index = i32::from(weight) + group as i32;
         let digit = if index >= 0 && (index as usize) < digits.len() {
-            digits[index as usize]
+            digits.get(index as usize).copied().unwrap_or(0)
         } else {
             0
         };
@@ -404,7 +407,9 @@ fn numeric_value(bytes: Vec<u8>) -> Option<Value> {
 fn clickhouse_query(sql: &str) -> String {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let tokens = sql_keywords(&strip_literals_and_comments(trimmed));
-    let has_format = tokens.len() >= 2 && tokens[tokens.len() - 2] == "FORMAT";
+    let has_format = tokens
+        .get(tokens.len().saturating_sub(2))
+        .is_some_and(|token| tokens.len() >= 2 && *token == "FORMAT");
     if has_format {
         trimmed.to_string()
     } else {
@@ -873,20 +878,24 @@ async fn execute_mssql_with_encryption(
         .flatten()
         .map(|columns| columns.iter().map(|c| c.name().to_string()).collect())
         .unwrap_or_default();
-    let rows = stream
-        .into_first_result()
-        .await
-        .map_err(|error| format!("MSSQL 结果读取失败: {error}"))?;
-    let data: Vec<Vec<Value>> = rows
-        .into_iter()
-        .take(MAX_ROWS)
-        .map(|row| row.into_iter().map(mssql_value).collect())
-        .collect();
+    let mut row_stream = stream.into_row_stream();
+    let mut data: Vec<Vec<Value>> = Vec::new();
+    while data.len() < MAX_ROWS {
+        let Some(row) = row_stream
+            .try_next()
+            .await
+            .map_err(|error| format!("MSSQL 结果读取失败: {error}"))?
+        else {
+            break;
+        };
+        data.push(row.into_iter().map(mssql_value).collect());
+    }
+    let truncated = data.len() >= MAX_ROWS;
     Ok(json!({
         "columns": columns,
         "rows": data,
         "affected_rows": 0,
-        "truncated": data.len() >= MAX_ROWS,
+        "truncated": truncated,
     }))
 }
 
@@ -902,7 +911,7 @@ fn ensure_document_limit(bytes: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workbench::test_support::{closed_address, http_stub, split_host_port, HttpReply};
+    use crate::test_support::{closed_address, http_stub, split_host_port, HttpReply};
 
     fn config(dialect: &str) -> ResourceConfig {
         ResourceConfig {
@@ -1486,9 +1495,9 @@ mod tests {
         );
 
         let endpoint = http_stub(vec![
-            crate::workbench::test_support::HttpReply::ok("Ok."),
-            crate::workbench::test_support::HttpReply::ok("no"),
-            crate::workbench::test_support::HttpReply::status(500, "no"),
+            crate::test_support::HttpReply::ok("Ok."),
+            crate::test_support::HttpReply::ok("no"),
+            crate::test_support::HttpReply::status(500, "no"),
         ])
         .await;
         let settings = ResourceConfig {

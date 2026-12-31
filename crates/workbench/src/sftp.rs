@@ -59,7 +59,7 @@ pub async fn download(session: &mut SftpSession, path: &str) -> Result<Vec<u8>, 
         if data.len() + read > MAX_TRANSFER_BYTES {
             return Err("SFTP 文件超过 10 MiB 下载上限".to_string());
         }
-        data.extend_from_slice(&buffer[..read]);
+        data.extend(buffer.iter().take(read).copied());
     }
     Ok(data)
 }
@@ -86,8 +86,8 @@ pub async fn upload(session: &mut SftpSession, path: &str, data: Vec<u8>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workbench::ssh;
-    use crate::workbench::ssh_stub::{self, SshStubOptions};
+    use crate::ssh;
+    use crate::ssh_stub::{self, SshStubOptions};
 
     async fn session() -> (russh_sftp::client::SftpSession, ssh_stub::SshStub) {
         let stub = ssh_stub::start(SshStubOptions::default()).await;

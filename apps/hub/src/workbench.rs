@@ -40,6 +40,7 @@ struct ChannelEntry {
     node: String,
     kind: String,
     inbox: Arc<Inbox>,
+    local: Option<mpsc::UnboundedSender<fd_workbench::WorkerMessage>>,
 }
 
 /// Unbounded message queue for one workbench channel. The node tunnel never
@@ -89,6 +90,7 @@ pub struct ChannelHandle {
     pub node: String,
     pub kind: String,
     inbox: Arc<Inbox>,
+    local: Option<mpsc::UnboundedSender<fd_workbench::WorkerMessage>>,
 }
 
 impl TunnelHub {
@@ -192,6 +194,80 @@ impl TunnelHub {
         self.inner.lock().await.tunnels.contains_key(node)
     }
 
+    pub async fn open_local_channel(
+        &self,
+        kind: String,
+        host: String,
+        config: serde_json::Value,
+        username: String,
+        credential: String,
+    ) -> Result<(String, ChannelHandle), AppError> {
+        let parsed: fd_workbench::ResourceConfig = serde_json::from_value(config)
+            .map_err(|error| AppError::InvalidRequest(format!("资源配置无效: {error}")))?;
+        let spec = local_worker_spec(kind.trim(), host, parsed, username, credential)?;
+        let channel_id = hex::encode(rand::random::<[u8; 12]>());
+        let inbox = Arc::new(Inbox::default());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let forward = inbox.clone();
+        tokio::spawn(async move {
+            while let Some(message) = out_rx.recv().await {
+                forward.push(message).await;
+            }
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        {
+            let mut inner = self.inner.lock().await;
+            inner.channels.insert(
+                channel_id.clone(),
+                ChannelEntry {
+                    node: "hub".to_string(),
+                    kind: kind.clone(),
+                    inbox: inbox.clone(),
+                    local: Some(tx.clone()),
+                },
+            );
+        }
+        tokio::spawn(fd_workbench::run_worker(
+            spec,
+            channel_id.clone(),
+            rx,
+            out_tx,
+        ));
+        let outcome = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, inbox.pop()).await;
+        let handle = ChannelHandle {
+            node: "hub".to_string(),
+            kind,
+            inbox,
+            local: Some(tx),
+        };
+        match outcome {
+            Ok(TunnelMessage::Opened { .. }) => Ok((channel_id, handle)),
+            Ok(TunnelMessage::Error { message, .. }) => {
+                self.remove_channel(&channel_id).await;
+                Err(AppError::InvalidRequest(message))
+            }
+            Ok(_) | Err(_) => {
+                self.remove_channel(&channel_id).await;
+                Err(AppError::InvalidRequest("连接器响应超时".to_string()))
+            }
+        }
+    }
+
+    pub async fn send_to_channel(
+        &self,
+        channel: &ChannelHandle,
+        message: TunnelMessage,
+    ) -> Result<(), AppError> {
+        if let Some(sender) = &channel.local {
+            let worker = local_worker_message(message)?;
+            sender
+                .send(worker)
+                .map_err(|_| AppError::InvalidRequest("资源通道已关闭".to_string()))
+        } else {
+            self.send(&channel.node, message).await
+        }
+    }
+
     pub async fn channel(&self, channel_id: &str) -> Option<ChannelHandle> {
         let inner = self.inner.lock().await;
         let channel = inner.channels.get(channel_id)?;
@@ -199,6 +275,7 @@ impl TunnelHub {
             node: channel.node.clone(),
             kind: channel.kind.clone(),
             inbox: channel.inbox.clone(),
+            local: channel.local.clone(),
         })
     }
 
@@ -242,6 +319,7 @@ impl TunnelHub {
                     node: node.clone(),
                     kind: kind.clone(),
                     inbox: inbox.clone(),
+                    local: None,
                 },
             );
         }
@@ -258,7 +336,12 @@ impl TunnelHub {
             return Err(error);
         }
         let outcome = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, inbox.pop()).await;
-        let handle = ChannelHandle { node, kind, inbox };
+        let handle = ChannelHandle {
+            node,
+            kind,
+            inbox,
+            local: None,
+        };
         match outcome {
             Ok(TunnelMessage::Opened { .. }) => Ok((channel_id, handle)),
             Ok(TunnelMessage::Error { message, .. }) => {
@@ -281,7 +364,7 @@ impl TunnelHub {
         channel: &ChannelHandle,
         message: TunnelMessage,
     ) -> Result<TunnelMessage, AppError> {
-        self.send(&channel.node, message).await?;
+        self.send_to_channel(channel, message).await?;
         match tokio::time::timeout(CHANNEL_REQUEST_TIMEOUT, channel.inbox.pop()).await {
             Ok(reply) => Ok(reply),
             Err(_) => Err(AppError::InvalidRequest("节点响应超时".to_string())),
@@ -522,6 +605,42 @@ async fn select_node(
     }
 }
 
+const LOCAL_NODE: &str = "hub";
+
+fn local_worker_spec(
+    kind: &str,
+    host: String,
+    config: fd_workbench::ResourceConfig,
+    username: String,
+    credential: String,
+) -> Result<fd_workbench::WorkerSpec, AppError> {
+    fd_workbench::worker_spec(kind, host, config, username, credential)
+        .map_err(AppError::InvalidRequest)
+}
+
+fn local_worker_message(message: TunnelMessage) -> Result<fd_workbench::WorkerMessage, AppError> {
+    match message {
+        TunnelMessage::Query { sql, .. } => Ok(fd_workbench::WorkerMessage::Query { sql }),
+        TunnelMessage::List { path, token, .. } => {
+            Ok(fd_workbench::WorkerMessage::List { path, token })
+        }
+        TunnelMessage::Download { path, .. } => Ok(fd_workbench::WorkerMessage::Download { path }),
+        TunnelMessage::Upload { path, data, .. } => {
+            Ok(fd_workbench::WorkerMessage::Upload { path, data })
+        }
+        TunnelMessage::RedisKeys { pattern, .. } => {
+            Ok(fd_workbench::WorkerMessage::RedisKeys { pattern })
+        }
+        TunnelMessage::RedisGet { key, .. } => Ok(fd_workbench::WorkerMessage::RedisGet { key }),
+        TunnelMessage::Data { data, .. } => Ok(fd_workbench::WorkerMessage::Data { data }),
+        TunnelMessage::Resize { cols, rows, .. } => {
+            Ok(fd_workbench::WorkerMessage::Resize { cols, rows })
+        }
+        TunnelMessage::Close { .. } => Ok(fd_workbench::WorkerMessage::Close),
+        _ => Err(AppError::InvalidRequest("不支持的工作台请求".to_string())),
+    }
+}
+
 pub async fn open(
     State(state): State<WorkbenchState>,
     Json(request): Json<OpenRequest>,
@@ -532,30 +651,50 @@ pub async fn open(
         .await?;
     let mut config = resource.fd_config.clone();
     let kind = normalize_resource_kind(&resource.fd_kind, &mut config)?;
-    let node = select_node(
-        &state,
-        &request.environment,
-        &resource.fd_node,
-        &request.node,
-        &request.session_id,
-    )
-    .await?;
-    let (channel_id, _) = state
-        .runtime
-        .tunnels()
-        .open_channel(
-            node.clone(),
-            kind.clone(),
-            resource.address.clone(),
-            config,
-            resource.fd_username.clone(),
-            credential,
+    let (channel_id, node) = if request.environment.is_empty() {
+        let (channel_id, _) = state
+            .runtime
+            .tunnels()
+            .open_local_channel(
+                kind.clone(),
+                resource.address.clone(),
+                config,
+                resource.fd_username.clone(),
+                credential,
+            )
+            .await
+            .map_err(|error| {
+                tracing::debug!(%error, "workbench local open failed");
+                error
+            })?;
+        (channel_id, LOCAL_NODE.to_string())
+    } else {
+        let node = select_node(
+            &state,
+            &request.environment,
+            &resource.fd_node,
+            &request.node,
+            &request.session_id,
         )
-        .await
-        .map_err(|error| {
-            tracing::debug!(%error, "workbench open failed");
-            error
-        })?;
+        .await?;
+        let (channel_id, _) = state
+            .runtime
+            .tunnels()
+            .open_channel(
+                node.clone(),
+                kind.clone(),
+                resource.address.clone(),
+                config,
+                resource.fd_username.clone(),
+                credential,
+            )
+            .await
+            .map_err(|error| {
+                tracing::debug!(%error, "workbench open failed");
+                error
+            })?;
+        (channel_id, node)
+    };
     audit(
         &state,
         &resource.name,
@@ -856,8 +995,8 @@ pub async fn close(
         if let Err(error) = state
             .runtime
             .tunnels()
-            .send(
-                &channel.node,
+            .send_to_channel(
+                &channel,
                 TunnelMessage::Close {
                     channel: request.channel_id.clone(),
                 },
@@ -898,8 +1037,8 @@ async fn bridge_ssh(
     socket: WebSocket,
 ) {
     let (mut sink, mut stream) = socket.split();
-    let node = channel.node.clone();
     let tunnels = state.runtime.tunnels().clone();
+    let channel_handle = channel.clone();
     loop {
         tokio::select! {
             message = stream.next() => {
@@ -907,8 +1046,8 @@ async fn bridge_ssh(
                     Some(Ok(Message::Binary(data))) => {
                         let encoded = base64::engine::general_purpose::STANDARD.encode(data);
                         let sent = tunnels
-                            .send(
-                                &node,
+                            .send_to_channel(
+                                &channel_handle,
                                 TunnelMessage::Data {
                                     channel: channel_id.clone(),
                                     data: encoded,
@@ -937,7 +1076,7 @@ async fn bridge_ssh(
                                     true,
                                 ),
                             };
-                            if tunnels.send(&node, message).await.is_err() {
+                            if tunnels.send_to_channel(&channel_handle, message).await.is_err() {
                                 break;
                             }
                             if closing {
@@ -970,8 +1109,8 @@ async fn bridge_ssh(
         }
     }
     if let Err(error) = tunnels
-        .send(
-            &node,
+        .send_to_channel(
+            &channel_handle,
             TunnelMessage::Close {
                 channel: channel_id.clone(),
             },
@@ -1309,6 +1448,7 @@ mod tests {
             node: "node".to_string(),
             kind: "SQL".to_string(),
             inbox: Arc::new(Inbox::default()),
+            local: None,
         };
         let timeout_error = hub
             .request(
@@ -1534,6 +1674,7 @@ mod tests {
                     node: "node".to_string(),
                     kind: "SQL".to_string(),
                     inbox: inbox.clone(),
+                    local: None,
                 },
             );
         }
@@ -1556,6 +1697,7 @@ mod tests {
                     node: "node".to_string(),
                     kind: "SQL".to_string(),
                     inbox: reply_inbox.clone(),
+                    local: None,
                 },
             );
         }
@@ -1768,6 +1910,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "SQL".to_string(),
                 inbox,
+                local: None,
             },
         );
         drop(inner);
@@ -1929,6 +2072,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "S3".to_string(),
                 inbox,
+                local: None,
             },
         );
         let mut query = HashMap::new();
@@ -1955,6 +2099,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "SSH".to_string(),
                 inbox: inbox.clone(),
+                local: None,
             },
         );
         let app = axum::Router::new()
@@ -2052,6 +2197,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "SSH".to_string(),
                 inbox: Arc::new(Inbox::default()),
+                local: None,
             },
         );
         let (mut browser2, _) = tokio_tungstenite::connect_async(format!(
@@ -2085,6 +2231,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "SSH".to_string(),
                 inbox: inbox.clone(),
+                local: None,
             },
         );
         let app = axum::Router::new()
@@ -2124,6 +2271,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "SSH".to_string(),
                 inbox: Arc::new(Inbox::default()),
+                local: None,
             },
         );
         let (mut browser2, _) = tokio_tungstenite::connect_async(format!(
@@ -2142,6 +2290,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "SSH".to_string(),
                 inbox: Arc::new(Inbox::default()),
+                local: None,
             },
         );
         let (mut browser3, _) = tokio_tungstenite::connect_async(format!(
@@ -2164,6 +2313,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "SSH".to_string(),
                 inbox: Arc::new(Inbox::default()),
+                local: None,
             },
         );
         let (mut browser4, _) = tokio_tungstenite::connect_async(format!(
@@ -2195,6 +2345,7 @@ mod tests {
                 node: "node".to_string(),
                 kind: "SQL".to_string(),
                 inbox: Arc::new(Inbox::default()),
+                local: None,
             },
         );
         let app = axum::Router::new()
@@ -2544,5 +2695,202 @@ mod tests {
         ] {
             assert!(!audit_entries(&state, action).await.is_empty(), "{action}");
         }
+    }
+    #[tokio::test]
+    async fn global_resources_open_and_query_inside_the_hub() {
+        let (state, _runtime, environments) = state().await;
+        let id = add_resource(
+            &environments,
+            "",
+            "local-db",
+            "SQL",
+            "",
+            json!({"dialect": "sqlite", "path": ":memory:"}),
+        )
+        .await;
+        let opened = open(State(state.clone()), Json(open_request("", id)))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(opened.node, "hub");
+        assert_eq!(opened.kind, "SQL");
+        let result = sql_query(
+            State(state.clone()),
+            Json(QueryRequest {
+                channel_id: opened.channel_id.clone(),
+                sql: "SELECT 1".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(result["rows"], json!([[1]]));
+        let closed = close(
+            State(state.clone()),
+            Json(ChannelRequest {
+                channel_id: opened.channel_id.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(closed["ok"], json!(true));
+        assert!(state
+            .runtime
+            .tunnels()
+            .channel(&opened.channel_id)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn local_channel_errors_timeouts_and_frames_are_covered() {
+        let (state, _runtime, environments) = state().await;
+        let id = add_resource(
+            &environments,
+            "",
+            "bad-ssh",
+            "SSH",
+            "",
+            json!({"port": 1, "auth_mode": "password"}),
+        )
+        .await;
+        sqlx::query("UPDATE resources SET address = ?1 WHERE id = ?2")
+            .bind("127.0.0.1")
+            .bind(id as i64)
+            .execute(state.runtime.pool())
+            .await
+            .unwrap();
+        let error = open(State(state.clone()), Json(open_request("", id)))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("SSH"), "{error:?}");
+
+        for kind in ["SQL", "S3", "REDIS", "SSH", "SFTP"] {
+            assert!(local_worker_spec(
+                kind,
+                "h".into(),
+                fd_workbench::ResourceConfig::default(),
+                "u".into(),
+                "p".into(),
+            )
+            .is_ok());
+        }
+        assert!(format!(
+            "{:?}",
+            local_worker_spec(
+                "FTP",
+                "h".into(),
+                fd_workbench::ResourceConfig::default(),
+                "u".into(),
+                "p".into(),
+            )
+            .unwrap_err()
+        )
+        .contains("不支持的资源类型"));
+        for message in [
+            TunnelMessage::Query {
+                channel: "c".into(),
+                sql: "SELECT 1".into(),
+            },
+            TunnelMessage::List {
+                channel: "c".into(),
+                path: "/".into(),
+                token: String::new(),
+            },
+            TunnelMessage::Download {
+                channel: "c".into(),
+                path: "a".into(),
+            },
+            TunnelMessage::Upload {
+                channel: "c".into(),
+                path: "a".into(),
+                data: "aGk=".into(),
+            },
+            TunnelMessage::RedisKeys {
+                channel: "c".into(),
+                pattern: "*".into(),
+            },
+            TunnelMessage::RedisGet {
+                channel: "c".into(),
+                key: "k".into(),
+            },
+            TunnelMessage::Data {
+                channel: "c".into(),
+                data: "aGk=".into(),
+            },
+            TunnelMessage::Resize {
+                channel: "c".into(),
+                cols: 80,
+                rows: 24,
+            },
+            TunnelMessage::Close {
+                channel: "c".into(),
+            },
+        ] {
+            assert!(local_worker_message(message).is_ok());
+        }
+        assert!(format!(
+            "{:?}",
+            local_worker_message(TunnelMessage::Opened {
+                channel: "c".into(),
+            })
+            .unwrap_err()
+        )
+        .contains("不支持的工作台请求"));
+
+        let invalid = state
+            .runtime
+            .tunnels()
+            .open_local_channel(
+                "SQL".into(),
+                "h".into(),
+                json!("bad"),
+                "u".into(),
+                "p".into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{invalid:?}").contains("资源配置无效"));
+
+        let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+        drop(closed_rx);
+        let closed = ChannelHandle {
+            node: "hub".to_string(),
+            kind: "SQL".to_string(),
+            inbox: Arc::new(Inbox::default()),
+            local: Some(closed_tx),
+        };
+        let closed_error = state
+            .runtime
+            .tunnels()
+            .send_to_channel(
+                &closed,
+                TunnelMessage::Close {
+                    channel: "c".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{closed_error:?}").contains("资源通道已关闭"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let timeout_error = state
+            .runtime
+            .tunnels()
+            .open_local_channel(
+                "SSH".into(),
+                "127.0.0.1".into(),
+                json!({"port": port, "auth_mode": "password", "host_key_fingerprint": "SHA256:test"}),
+                "user".into(),
+                "secret".into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{timeout_error:?}").contains("连接器响应超时"),
+            "{timeout_error:?}"
+        );
     }
 }

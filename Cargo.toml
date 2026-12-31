@@ -1,9 +1,9 @@
 [workspace]
-members = ["apps/hub", "apps/node", "crates/acp", "crates/identity", "crates/logging", "crates/protocol"]
+members = ["apps/hub", "apps/node", "crates/acp", "crates/identity", "crates/logging", "crates/protocol", "crates/workbench"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.14"
+version = "0.1.15"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.100"
@@ -43,6 +43,7 @@ acp = { package = "fd-acp", path = "crates/acp" }
 identity = { package = "fd-identity", path = "crates/identity" }
 logging = { package = "fd-logging", path = "crates/logging" }
 protocol = { package = "fd-protocol", path = "crates/protocol" }
+fd_workbench = { package = "fd-workbench", path = "crates/workbench" }
 
 [profile.dev]
 incremental = false

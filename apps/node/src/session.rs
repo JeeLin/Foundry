@@ -1155,7 +1155,10 @@ async fn execute_switch_agent_command(
         });
     if request.fd_work_dir.trim().is_empty() {
         if let Some(index) = old_index {
-            request.fd_work_dir = sessions[index].summary.cwd.clone();
+            request.fd_work_dir = sessions
+                .get(index)
+                .map(|session| session.summary.cwd.clone())
+                .unwrap_or_default();
         }
         if request.fd_work_dir.trim().is_empty() {
             return Err("switch_agent requires fd_work_dir".into());

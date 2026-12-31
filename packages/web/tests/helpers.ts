@@ -215,6 +215,17 @@ export function installHub(options: MockOptions = {}): { store: HubStore; calls:
       const start = Math.max(end - limit, 0)
       return json({ node: node.name, lines: lines.slice(start, end), total: lines.length, offset, limit, has_more: start > 0 })
     }
+    if (parts[0] === 'api' && parts[1] === 'nodes' && parts[3] === 'activity' && method === 'GET') {
+      const node = store.nodes.find((item) => item.name === parts[2])
+      if (!node) return json({ error: 'node not found' }, 400)
+      return json({
+        node: node.name,
+        items: [
+          { id: 2, kind: 'git_sync', status: '失败', result: 'fetch failed', created_at: 1700000002, updated_at: 1700000003 },
+          { id: 1, kind: 'start_session', status: '完成', result: '', created_at: 1700000000, updated_at: 1700000001 },
+        ],
+      })
+    }
     if (path === '/api/nodes' && method === 'GET') return json(store.nodes)
     if (path === '/api/nodes/tokens' && method === 'GET') return json(store.tokens)
     if (path === '/api/nodes/tokens' && method === 'POST') {

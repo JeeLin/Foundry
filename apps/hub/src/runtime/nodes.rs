@@ -2,7 +2,8 @@
 //! Split out of `state.rs` so each module owns one area.
 
 use super::state::{
-    online, NodeLogs, NodeProjection, RuntimeState, NODE_LOG_DEFAULT_LIMIT, NODE_LOG_MAX_LIMIT,
+    online, NodeActivity, NodeActivityItem, NodeLogs, NodeProjection, RuntimeState,
+    NODE_LOG_DEFAULT_LIMIT, NODE_LOG_MAX_LIMIT,
 };
 use crate::api::{AppError, OkResponse};
 use crate::auth::unix_seconds;
@@ -186,6 +187,38 @@ impl RuntimeState {
             offset,
             limit,
             has_more: start > 0,
+        })
+    }
+
+    pub async fn node_activity(&self, name: &str) -> Result<NodeActivity, AppError> {
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM nodes WHERE name = ?1")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        if exists.is_none() {
+            return Err(AppError::InvalidRequest("node not found".to_string()));
+        }
+        let rows: Vec<(i64, String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT id, kind, status, result, created_at, updated_at FROM node_commands WHERE node_name = ?1 ORDER BY id DESC LIMIT 200",
+        )
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(NodeActivity {
+            node: name.to_string(),
+            items: rows
+                .into_iter()
+                .map(
+                    |(id, kind, status, result, created_at, updated_at)| NodeActivityItem {
+                        id,
+                        kind,
+                        status,
+                        result,
+                        created_at,
+                        updated_at,
+                    },
+                )
+                .collect(),
         })
     }
 

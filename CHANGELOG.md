@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-31
+
+### Added
+- Session file attachments as conversation input (5 MiB per file, 5 files per message, MIME allowlist, stored under `$FDHUB_DATA_DIR/attachments` and forwarded to the node as ACP `image` / `resource_link` content blocks).
+- Session archive / restore and confirmed deletion; deletion requires the session to be archived first, is rejected while a session is running or waiting on a decision, and cleans Hub records, attachment files, resource grants and the node session directory.
+- Built-in Foundry usage skill injected into every session so agents know the available capabilities and when to use them.
+- Global resources (no environment) execute their SQL / SSH / S3 / SFTP / Redis connectors inside the Hub; environment-scoped resources keep using the node tunnel.
+- Node activity timeline in the nodes page: command / session action kind, status, failure reason and timestamps.
+- Custom context menu for key workspace areas; inputs and text selections keep the native browser menu.
+- Node heartbeats report OS / architecture / hostname / fdnode version, `fdnode -V` includes commit hash, target triple and build time, and the node log viewer supports paging, copying and downloading.
+
+### Fixed
+- Hardened SQL workbench read-only checks (MSSQL `SELECT ... INTO`, read-only CTEs) and added typed decoding for PostgreSQL NUMERIC, MSSQL types and empty result column names; ClickHouse trailing semicolons / FORMAT and response size limits are enforced before buffering.
+- Enforced SFTP download size limits, S3 pagination and custom endpoint path prefixes, SSH / SFTP host key verification, S3 / SQL streaming size caps, SQLite path handling, resource editing and workbench tab reconnection.
+- Guided GitHub OAuth setup in-product, fixed `switch_agent requires fd_work_dir`, git-backed session failures and the missing resource edit entry.
+- The left rail lists global resources once under a dedicated group instead of repeating them under every environment.
+- Hub logs session status transitions (`session status changed`) across command results, permission decisions, merges and manual completion; the web composer shows an explicit uploading state while attachments upload; MSSQL result sets stream up to the 500-row cap instead of buffering everything first.
+
 ## [0.1.14] - 2026-12-30
 
 ### Added

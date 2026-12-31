@@ -109,6 +109,7 @@ async fn finish_request(
     .bind(SESSION_PENDING_DECISION)
     .execute(&mut *tx)
     .await?;
+    tracing::info!(session = %session_id, status = TASK_RUNNING, "session status changed");
     Ok(PermissionView {
         request_id,
         session_id,
@@ -219,6 +220,7 @@ pub(crate) async fn record_request(
             .bind(&session_id)
             .execute(&mut *tx)
             .await?;
+        tracing::info!(session = %session_id, status = SESSION_PENDING_DECISION, "session status changed");
         record_audit(
             &mut tx,
             &session_id,
@@ -337,6 +339,7 @@ pub(crate) async fn set_bypass(
             .bind(SESSION_PENDING_DECISION)
             .execute(&mut *tx)
             .await?;
+        tracing::info!(session = %session_id, status = TASK_RUNNING, "session status changed");
     }
     tx.commit().await?;
     Ok(())

@@ -590,6 +590,21 @@ export function requestRegistryScan(): Promise<unknown> {
   return jsonBody('POST', `${apiPaths.registry}/scan`)
 }
 
+export type NodeActivityItem = {
+  id: number
+  kind: string
+  status: string
+  result: string
+  created_at: number
+  updated_at: number
+}
+export type NodeActivity = {
+  node: string
+  items: NodeActivityItem[]
+}
+export function getNodeActivity(node: string): Promise<NodeActivity> {
+  return request<NodeActivity>(`/api/nodes/${segment(node)}/activity`)
+}
 export function getNodeLogs(name: string, offset = 0, limit = 200): Promise<NodeLogs> {
   const query = new URLSearchParams({ offset: String(offset), limit: String(limit) })
   return request<NodeLogs>(`/api/nodes/${encodeURIComponent(name)}/logs?${query.toString()}`)

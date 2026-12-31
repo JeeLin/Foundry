@@ -20,6 +20,7 @@ const {
   onComposeFiles,
   onComposeDrop,
   removeComposeAttachment,
+  uploading,
 } = injectApp()
 
 const selectedProject = computed(() => sessionOptions.value?.projects.find((project) => project.id === sel.project))
@@ -45,6 +46,7 @@ const showEnvironment = computed(() => environmentCandidates.value.length > 1)
             <button type="button" data-test="remove-compose-attachment" title="移除附件" @click.stop="removeComposeAttachment(index)">×</button>
           </span>
         </div>
+        <p v-if="uploading" class="hint" data-test="compose-uploading">附件上传中…</p>
         <div class="sel-row">
           <div class="sel" :class="{ open: openSel === 'agent' }" data-sel="agent">
             <button type="button" data-test="sel-agent-btn" @click.stop="toggleSel('agent')"><span class="k">Agent</span><b>{{ sel.agent || '未选' }}</b>▾</button>

@@ -6,6 +6,7 @@ import RailNav from './components/RailNav.vue'
 import CommandOverlay from './components/CommandOverlay.vue'
 import AppDialogs from './components/AppDialogs.vue'
 import RailMenuToast from './components/RailMenuToast.vue'
+import ContextMenu from './components/ContextMenu.vue'
 import ChatView from './views/ChatView.vue'
 import ConversationView from './views/ConversationView.vue'
 import InboxView from './views/InboxView.vue'
@@ -23,7 +24,7 @@ import GitPlatformsView from './views/GitPlatformsView.vue'
 
 export default defineComponent({
   name: 'App',
-  components: { AuthScenes, RailNav, CommandOverlay, AppDialogs, RailMenuToast, ChatView, ConversationView, InboxView, ProjectsView, ProjectView, GitPlatformsView, EnvironmentsView, ResourcesView, NodesView, ProvidersView, SkillsView, SettingsView, AuditView, SessionsView },
+  components: { AuthScenes, RailNav, CommandOverlay, AppDialogs, RailMenuToast, ContextMenu, ChatView, ConversationView, InboxView, ProjectsView, ProjectView, GitPlatformsView, EnvironmentsView, ResourcesView, NodesView, ProvidersView, SkillsView, SettingsView, AuditView, SessionsView },
   setup: useAppState,
 })
 </script>
@@ -70,5 +71,6 @@ export default defineComponent({
       <AppDialogs />
     </main>
     <RailMenuToast />
+    <ContextMenu :enabled="scene === 'app'" />
   </div>
 </template>

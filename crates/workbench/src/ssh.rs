@@ -240,8 +240,8 @@ pub async fn connect_sftp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workbench::ssh_stub::{self, Disconnect, SshStubOptions};
-    use crate::workbench::test_support::closed_address;
+    use crate::ssh_stub::{self, Disconnect, SshStubOptions};
+    use crate::test_support::closed_address;
     use std::time::Duration;
 
     const TEST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACCKtRKCK2q2cqTbEasM1BpLK5QW8Di8BolUlmDHJs/t3AAAAJhxuiXOcbol\nzgAAAAtzc2gtZWQyNTUxOQAAACCKtRKCK2q2cqTbEasM1BpLK5QW8Di8BolUlmDHJs/t3A\nAAAEAoBtggKA+zos+8ktIXKN+22v7wO7tK+em6YZCI1rhfPIq1EoIrarZypNsRqwzUGksr\nlBbwOLwGiVSWYMcmz+3cAAAAEnJvb3RAVk0tNC00LWRlYmlhbgECAw==\n-----END OPENSSH PRIVATE KEY-----\n";

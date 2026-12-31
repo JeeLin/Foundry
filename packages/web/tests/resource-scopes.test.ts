@@ -15,6 +15,13 @@ describe('resource scopes and environment availability', () => {
     const { calls } = installHub({ store })
     const wrapper = await mountApp()
 
+    await wrapper.get('[data-test="rail-resources-details"]').element.setAttribute('open', '')
+    expect(wrapper.get('[data-test="rail-resource-env-global"]').text()).toBe('全局')
+    expect(wrapper.get('[data-test="rail-resource-global-9"]').text()).toContain('shared')
+    expect(wrapper.find('[data-test="rail-resource-9"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="rail-resource-1"]').text()).toContain('staging-mysql')
+    await clickTest(wrapper, '[data-test="rail-resource-global-9"]')
+    expect(wrapper.get('[data-test="dock"]').text()).toContain('shared')
     await clickTest(wrapper, '[data-test="rail-resources"]')
     await clickTest(wrapper, '[data-test="resource-tab-global"]')
     expect(wrapper.findAll('[data-test="resource-row"]').length).toBe(1)
@@ -70,7 +77,7 @@ describe('resource scopes and environment availability', () => {
     wrapper.unmount()
   })
 
-  it('requires an environment before opening a global resource', async () => {
+  it('opens a global resource without an environment and keeps session opening gated', async () => {
     const store = makeStore({ environments: [] })
     store.resources = [resourceFixture(9, 'shared', { environment: '' })]
     installHub({ store })
@@ -78,7 +85,10 @@ describe('resource scopes and environment availability', () => {
     await clickTest(wrapper, '[data-test="rail-resources"]')
     await clickTest(wrapper, '[data-test="resource-tab-global"]')
     await clickTest(wrapper, '[data-test="resource-open-9"]')
-    expect(wrapper.get('[data-test="toast"]').text()).toContain('请先创建环境')
+    expect(wrapper.find('[data-test="view-conversation"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="dock"]').text()).toContain('shared')
+    await clickTest(wrapper, '[data-test="rail-resources"]')
+    await clickTest(wrapper, '[data-test="resource-tab-global"]')
     await clickTest(wrapper, '[data-test="resource-session-9"]')
     expect(wrapper.get('[data-test="toast"]').text()).toContain('请先创建环境')
     wrapper.unmount()

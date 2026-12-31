@@ -265,6 +265,22 @@ pub struct NodeLogs {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NodeActivityItem {
+    pub id: i64,
+    pub kind: String,
+    pub status: String,
+    pub result: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NodeActivity {
+    pub node: String,
+    pub items: Vec<NodeActivityItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CreatedSession {
     pub session: crate::events::ChatSession,
     pub event: crate::events::SessionEvent,
@@ -699,6 +715,7 @@ impl RuntimeState {
                     .bind(COMMAND_PENDING)
                     .execute(&mut *tx)
                     .await?;
+                tracing::info!(session = %session_id, status = TASK_RUNNING, "session status changed");
             }
         }
         tx.commit().await?;
@@ -921,6 +938,7 @@ impl RuntimeState {
             .bind(node_name)
             .execute(&mut *connection)
             .await?;
+            tracing::info!(session = %hub_id, status, "session status changed");
             notify(
                 connection,
                 status,
@@ -977,6 +995,7 @@ impl RuntimeState {
                     .bind(&hub_id)
                     .execute(&mut *connection)
                     .await?;
+                    tracing::warn!(session = %hub_id, status = TASK_FAILED, "session status changed");
                     crate::events::insert_event_full(
                         &mut *connection,
                         &hub_id,
@@ -1024,6 +1043,7 @@ impl RuntimeState {
                     .bind(&hub_id)
                     .execute(&mut *connection)
                     .await?;
+                    tracing::warn!(session = %hub_id, status = TASK_FAILED, "session status changed");
                     crate::events::insert_event_full(
                         &mut *connection,
                         &hub_id,
@@ -1066,6 +1086,7 @@ impl RuntimeState {
                     .bind(&hub_id)
                     .execute(&mut *connection)
                     .await?;
+                    tracing::warn!(session = %hub_id, status = TASK_FAILED, "session status changed");
                 }
             }
         } else if kind == protocol::COMMAND_GIT_PUSH_BRANCH {
@@ -1107,6 +1128,7 @@ impl RuntimeState {
                     .bind(&hub_id)
                     .execute(&mut *connection)
                     .await?;
+                    tracing::warn!(session = %hub_id, status = TASK_FAILED, "session status changed");
                 }
             }
         } else if kind == protocol::COMMAND_GIT_LOCAL_MERGE {
@@ -1122,6 +1144,7 @@ impl RuntimeState {
                     .bind(&hub_id)
                     .execute(&mut *connection)
                     .await?;
+                    tracing::info!(session = %hub_id, status = TASK_DONE, "session status changed");
                     crate::events::insert_event_full(
                         &mut *connection,
                         &hub_id,
@@ -1165,6 +1188,7 @@ impl RuntimeState {
                     .bind(&hub_id)
                     .execute(&mut *connection)
                     .await?;
+                    tracing::warn!(session = %hub_id, status = TASK_FAILED, "session status changed");
                 }
             }
         } else if kind == protocol::COMMAND_WORKTREE_CLEANUP {
@@ -1224,6 +1248,7 @@ impl RuntimeState {
                 .bind(crate::status::TASK_RUNNING)
                 .execute(&mut *connection)
                 .await?;
+                tracing::warn!(session = %hub_id, status = TASK_FAILED, "session status changed");
             }
         }
         Ok(())
@@ -1626,6 +1651,32 @@ mod tests {
         assert_eq!(logs.lines.len(), 5);
 
         let error = state.node_logs("missing", 0, 0).await.unwrap_err();
+        assert_eq!(error.to_string(), "node not found");
+    }
+
+    #[tokio::test]
+    async fn node_activity_lists_commands_and_rejects_unknown_nodes() {
+        let state = joined().await;
+        sqlx::query(
+            "INSERT INTO node_commands (node_name, kind, payload, status, result, created_at, updated_at) VALUES ('devbox', 'git_sync', '', '失败', 'fetch failed', 1, 2)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let activity = state.node_activity("devbox").await.unwrap();
+        assert_eq!(activity.node, "devbox");
+        assert_eq!(activity.items.len(), 1);
+        assert_eq!(activity.items[0].kind, "git_sync");
+        assert_eq!(activity.items[0].status, "失败");
+        assert_eq!(activity.items[0].result, "fetch failed");
+        let route = crate::runtime::node_activity(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("devbox".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(route.0.items.len(), 1);
+        let error = state.node_activity("missing").await.unwrap_err();
         assert_eq!(error.to_string(), "node not found");
     }
 
@@ -2494,7 +2545,7 @@ mod session_start_tests {
         assert_eq!(payload["fd_provider"]["name"], "openrouter");
         assert_eq!(payload["fd_provider"]["credential"], "");
         assert_eq!(payload["fd_bypass"], true);
-        assert!(payload.get("fd_skills").is_none());
+        assert_eq!(payload["fd_skills"][0]["name"], "foundry");
         drop(connection);
 
         let options = state
@@ -3296,7 +3347,7 @@ mod coverage_edges {
             .await
             .unwrap();
         let resume_id: i64 = sqlx::query_scalar(
-            "SELECT id FROM node_commands WHERE kind = '恢复会话' ORDER BY id DESC LIMIT 1",
+            "SELECT id FROM node_commands WHERE kind = 'resume_session' ORDER BY id DESC LIMIT 1",
         )
         .fetch_one(&state.pool)
         .await

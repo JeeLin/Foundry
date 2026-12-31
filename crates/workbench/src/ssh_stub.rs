@@ -1,4 +1,4 @@
-#![cfg(test)]
+#![cfg(any(test, feature = "test-support"))]
 //! In-process SSH/SFTP server used by connector tests. It accepts password or
 //! public-key auth, provides a PTY shell that echoes input, and exposes an
 //! in-memory SFTP directory.

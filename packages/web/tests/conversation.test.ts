@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { clickTest, installHub, makeStore, mountApp, resetDom, resourceFixture, sessionFixture } from './helpers'
+import { clickTest, installHub, json, makeStore, mountApp, resetDom, resourceFixture, sessionFixture } from './helpers'
 import type { SessionEvent, SessionStep } from '../src/api'
 import '../src/styles.css'
 
@@ -87,6 +87,37 @@ describe('conversation detail', () => {
     const resume = calls.find((call) => call.method === 'POST' && call.url === '/api/sessions/resume')
     expect(resume?.body.attachments).toEqual(['att-1'])
     expect(wrapper.find('[data-test="draft-attachment"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+
+  it('shows an uploading state while draft attachments upload', async () => {
+    let release: (response: Response) => void = () => {}
+    installHub({
+      store: makeStore({ sessions: [sessionFixture()] }),
+      intercept: (url, method) => {
+        if (url.pathname === '/api/attachments' && method === 'POST') {
+          return new Promise<Response>((resolve) => {
+            release = resolve
+          })
+        }
+        return undefined
+      },
+    })
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-session-s1"]')
+    const file = new File(['abc'], 'slow.txt', { type: 'text/plain' })
+    const input = wrapper.get('[data-test="draft-file-input"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    const sending = clickTest(wrapper, '[data-test="send-draft"]')
+    await flushPromises()
+    expect(wrapper.get('[data-test="draft-uploading"]').text()).toContain('上传中')
+    release(json({ id: 'att-1', name: 'slow.txt', mime: 'text/plain', size: 3 }))
+    await sending
+    await flushPromises()
+    expect(wrapper.find('[data-test="draft-uploading"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

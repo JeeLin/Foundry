@@ -287,6 +287,53 @@ describe('object pages and inbox', () => {
     wrapper.unmount()
   })
 
+  it('shows node activity timeline, empty state and errors', async () => {
+    installHub()
+    const wrapper = await mountApp()
+    await clickTest(wrapper, '[data-test="rail-nodes"]')
+    await clickTest(wrapper, '[data-test="node-activity-open"]')
+    await flushPromises()
+    const rows = wrapper.findAll('[data-test="node-activity-row"]')
+    expect(rows.length).toBe(2)
+    expect(rows[0].text()).toContain('同步 Git')
+    expect(rows[0].text()).toContain('fetch failed')
+    expect(rows[1].text()).toContain('启动会话')
+    await wrapper.get('[data-test="node-activity-dialog"] [data-test="dialog-close"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="node-activity-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    installHub({
+      intercept: (url, method) => {
+        if (url.pathname === '/api/nodes/devbox/activity' && method === 'GET') {
+          return json({ node: 'devbox', items: [] })
+        }
+        return undefined
+      },
+    })
+    const empty = await mountApp()
+    await clickTest(empty, '[data-test="rail-nodes"]')
+    await clickTest(empty, '[data-test="node-activity-open"]')
+    await flushPromises()
+    expect(empty.get('[data-test="node-activity-empty"]').text()).toContain('暂无交互记录')
+    empty.unmount()
+
+    installHub({
+      intercept: (url, method) => {
+        if (url.pathname === '/api/nodes/devbox/activity' && method === 'GET') {
+          return json({ error: '节点活动不可用' }, 500)
+        }
+        return undefined
+      },
+    })
+    const failed = await mountApp()
+    await clickTest(failed, '[data-test="rail-nodes"]')
+    await clickTest(failed, '[data-test="node-activity-open"]')
+    await flushPromises()
+    expect(failed.get('[data-test="node-activity-error"]').text()).toContain('节点活动不可用')
+    failed.unmount()
+  })
+
   it('shows node log errors inside the log dialog', async () => {
     installHub({
       intercept: (url, method) => {

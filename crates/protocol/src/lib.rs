@@ -106,8 +106,8 @@ pub fn signing_payload(method: &str, target: &str, body: &[u8]) -> Vec<u8> {
 
 /// Kinds of work the Hub queues for a node. The strings are the wire
 /// vocabulary, so both sides must read them from here.
-pub const COMMAND_START_SESSION: &str = "启动会话";
-pub const COMMAND_RESUME_SESSION: &str = "恢复会话";
+pub const COMMAND_START_SESSION: &str = "start_session";
+pub const COMMAND_RESUME_SESSION: &str = "resume_session";
 pub const COMMAND_PERMISSION_DECISION: &str = "permission_decision";
 pub const COMMAND_GIT_SYNC: &str = "git_sync";
 pub const COMMAND_GIT_PUSH_BRANCH: &str = "git_push_branch";
@@ -360,7 +360,7 @@ pub struct CommandResult {
     pub ok: bool,
     #[serde(default)]
     pub detail: String,
-    /// The agent's own session id for `启动会话` / `恢复会话`, so the Hub can
+    /// The agent's own session id for `start_session` / `resume_session`, so the Hub can
     /// link streamed events before receiving any event report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fd_agent_session_id: Option<String>,

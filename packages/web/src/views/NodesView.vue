@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { injectApp } from '../app-context'
-import { getNodeLogs } from '../api'
+import { getNodeActivity, getNodeLogs, type NodeActivityItem } from '../api'
 import { copyText } from '../clipboard'
 import AppDialog from '../components/AppDialog.vue'
 import { errorMessage } from '../errors'
-import { PROBE_FAILED, PROBE_NOT_FOUND, PROBE_READY } from '../model'
+import { formatTimestamp, PROBE_FAILED, PROBE_NOT_FOUND, PROBE_READY } from '../model'
 
 const { runtimeNodes, runtimeRegistry, scanRegistry, refreshRegistryAction, addBin, show, toast } = injectApp()
 const binText = ref('')
@@ -18,6 +18,40 @@ const logsOffset = ref(0)
 const logsHasMore = ref(false)
 const logsBusy = ref(false)
 const logsError = ref('')
+const activityOpen = ref(false)
+const activityNode = ref('')
+const activityItems = ref<NodeActivityItem[]>([])
+const activityError = ref('')
+
+const activityLabels: Record<string, string> = {
+  start_session: '启动会话',
+  resume_session: '恢复会话',
+  permission_decision: '权限决定',
+  git_sync: '同步 Git',
+  git_push_branch: '推送分支',
+  git_local_merge: '本地合并',
+  worktree_cleanup: '清理工作树',
+  session_cleanup: '清理会话目录',
+  switch_model: '切换模型',
+  switch_agent: '切换 Agent',
+}
+
+function activityLabel(kind: string): string {
+  return activityLabels[kind] ?? kind
+}
+
+async function openActivity(name: string): Promise<void> {
+  activityNode.value = name
+  activityItems.value = []
+  activityError.value = ''
+  activityOpen.value = true
+  try {
+    const result = await getNodeActivity(name)
+    activityItems.value = result.items
+  } catch (error) {
+    activityError.value = errorMessage(error, '节点活动加载失败')
+  }
+}
 
 function readyAgents(node: (typeof runtimeNodes.value)[number]): string[] {
   return node.agents.filter((agent) => agent.status === PROBE_READY).map((agent) => agent.name)
@@ -108,7 +142,7 @@ function addBinNow() {
         <div class="panel-head"><h2>已接入</h2></div>
         <table class="tbl">
           <thead><tr><th>节点</th><th>环境</th><th>状态</th><th>机器 / 版本</th><th>能跑</th><th>机器标签</th><th>当前执行</th><th>操作</th></tr></thead><tbody>
-            <tr v-for="node in runtimeNodes" :key="node.name" data-test="node-row"><td>{{ node.name }}</td><td>{{ node.environment }}</td><td>{{ node.status }}</td><td class="mono" data-test="node-machine">{{ machineSummary(node) }}</td><td><span data-test="node-ready-agents">{{ readyAgents(node).join(' · ') || '—' }}</span><span v-if="unavailableSummary(node)" class="hint" data-test="node-unavailable-summary">（{{ unavailableSummary(node) }}）</span></td><td>{{ node.tags.join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td><td><button type="button" class="btn btn-sm" data-test="node-logs-open" @click="openLogs(node.name)">日志</button></td></tr>
+            <tr v-for="node in runtimeNodes" :key="node.name" data-test="node-row"><td>{{ node.name }}</td><td>{{ node.environment }}</td><td>{{ node.status }}</td><td class="mono" data-test="node-machine">{{ machineSummary(node) }}</td><td><span data-test="node-ready-agents">{{ readyAgents(node).join(' · ') || '—' }}</span><span v-if="unavailableSummary(node)" class="hint" data-test="node-unavailable-summary">（{{ unavailableSummary(node) }}）</span></td><td>{{ node.tags.join(' · ') || '—' }}</td><td class="mono">{{ node.current || '空闲' }}</td><td><button type="button" class="btn btn-sm" data-test="node-logs-open" @click="openLogs(node.name)">日志</button><button type="button" class="btn btn-sm" data-test="node-activity-open" @click="openActivity(node.name)">活动</button></td></tr>
             <tr v-if="!runtimeNodes.length"><td colspan="8">暂无接入节点；在环境页生成准入令牌后启动 fdnode</td></tr>
           </tbody>
         </table>
@@ -148,6 +182,21 @@ function addBinNow() {
         <pre v-else-if="logsLines.length" class="mono" data-test="node-logs-content" style="max-height:360px;overflow:auto">{{ logsLines.join('\n') }}</pre>
         <p v-else class="hint" data-test="node-logs-empty">{{ logsBusy ? '加载中…' : '暂无日志（节点心跳时上报最近日志）' }}</p>
         <p class="hint" data-test="node-logs-total">共 {{ logsTotal }} 行</p>
+      </AppDialog>
+      <AppDialog :open="activityOpen" :title="`节点活动 · ${activityNode}`" test="node-activity-dialog" @close="activityOpen = false">
+        <p v-if="activityError" class="hint" data-test="node-activity-error">{{ activityError }}</p>
+        <table v-else-if="activityItems.length" class="tbl">
+          <thead><tr><th>时间</th><th>动作</th><th>状态</th><th>结果</th></tr></thead>
+          <tbody>
+            <tr v-for="item in activityItems" :key="item.id" data-test="node-activity-row">
+              <td class="mono">{{ formatTimestamp(item.updated_at || item.created_at) }}</td>
+              <td>{{ activityLabel(item.kind) }}</td>
+              <td>{{ item.status }}</td>
+              <td class="mono">{{ item.result || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="hint" data-test="node-activity-empty">暂无交互记录</p>
       </AppDialog>
     </div>
   </div>

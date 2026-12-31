@@ -161,7 +161,7 @@ check_c2() {
       }
       BEGIN { skip_depth = 0; skip_pending = 0; raw_close = ""; skip_file = 0 }
       {
-        if (FNR == 1 && $0 ~ /^#!\[cfg\(test\)\]/) skip_file = 1
+        if (FNR == 1 && $0 ~ /^#!\[cfg\((any\(test, feature = "test-support"\)|test)\)\]/) skip_file = 1
         if (skip_file) next
         if (skip_depth > 0) {
           skip_depth += code_braces($0)

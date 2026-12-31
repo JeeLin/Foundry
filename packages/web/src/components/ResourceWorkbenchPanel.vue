@@ -39,6 +39,7 @@ const boundNode = computed(() => props.resource.fd_node ?? '')
 const selectedNode = ref('')
 const channelId = ref('')
 const activeNode = ref('')
+const activeNodeLabel = computed(() => (activeNode.value === 'hub' ? 'Hub 本地' : activeNode.value || '未连接'))
 const connecting = ref(false)
 const ready = ref(false)
 const connectError = ref('')
@@ -412,11 +413,11 @@ function formatDate(value: number | string | null | undefined): string {
 <template>
   <div class="resource-panel" :class="{ 'panel-fullscreen': fullscreen, embedded }" data-test="resource-workbench-panel">
     <div class="tag-row">
-      <span class="chip">{{ environment }}</span>
+      <span class="chip">{{ environment || '全局' }}</span>
       <span class="chip">{{ kind }}<template v-if="kind === 'SQL'"> · {{ dialect }}</template></span>
       <span class="chip">{{ resource.mode }}</span>
-      <span class="chip" data-test="workbench-active-node">{{ activeNode || '未连接' }}</span>
-      <label class="hint">执行节点
+      <span class="chip" data-test="workbench-active-node">{{ activeNodeLabel }}</span>
+      <label v-if="environment" class="hint">执行节点
         <select v-model="selectedNode" class="inline-input" data-test="workbench-node-select" :disabled="Boolean(boundNode)">
           <option value="">自动</option>
           <option v-for="node in nodes" :key="node" :value="node">{{ node }}</option>
@@ -427,7 +428,7 @@ function formatDate(value: number | string | null | undefined): string {
       <button type="button" class="btn btn-ghost btn-sm" data-test="workbench-disconnect" @click="disconnect">断开</button>
     </div>
     <p v-if="connectError" class="error-line" data-test="workbench-error">{{ connectError }}</p>
-    <p v-else-if="connecting" class="hint" data-test="workbench-connecting">正在连接节点…</p>
+    <p v-else-if="connecting" class="hint" data-test="workbench-connecting">正在连接…</p>
 
     <template v-if="ready && kind === 'SQL'">
       <div data-test="workbench-pane-sql">

@@ -1823,7 +1823,7 @@ async fn a_failed_event_report_keeps_the_node_running_and_marks_the_exit() {
             NODE_HEARTBEAT_PATH => {
                 let first = heartbeats.fetch_add(1, Ordering::SeqCst) == 0;
                 let commands = if first {
-                    serde_json::json!([{ "id": 9, "kind": "启动会话", "payload": serde_json::json!({"session_id":"s1","title":"新会话","agent":"amp","fd_message":"你好"}).to_string() }])
+                    serde_json::json!([{ "id": 9, "kind": "start_session", "payload": serde_json::json!({"session_id":"s1","title":"新会话","agent":"amp","fd_message":"你好"}).to_string() }])
                 } else {
                     serde_json::json!([])
                 };
@@ -1980,7 +1980,7 @@ async fn a_lost_session_report_after_a_start_keeps_the_node_running() {
             NODE_HEARTBEAT_PATH => {
                 let first = heartbeats.fetch_add(1, Ordering::SeqCst) == 0;
                 let commands = if first {
-                    serde_json::json!([{ "id": 5, "kind": "启动会话", "payload": "{\"title\":\"t\",\"agent\":\"\"}" }])
+                    serde_json::json!([{ "id": 5, "kind": "start_session", "payload": "{\"title\":\"t\",\"agent\":\"\"}" }])
                 } else {
                     serde_json::json!([])
                 };
@@ -2272,8 +2272,8 @@ async fn run_executes_hub_commands() {
                 let first = heartbeats.fetch_add(1, Ordering::Relaxed) == 0;
                 let commands = if first {
                     serde_json::json!([
-                        { "id": 2, "kind": "启动会话", "payload": serde_json::json!({"session_id":"s1","title":"新会话","agent":"amp","fd_message":"你好"}).to_string() },
-                        { "id": 3, "kind": "恢复会话", "payload": serde_json::json!({"session_id":"s1","agent":"amp"}).to_string() },
+                        { "id": 2, "kind": "start_session", "payload": serde_json::json!({"session_id":"s1","title":"新会话","agent":"amp","fd_message":"你好"}).to_string() },
+                        { "id": 3, "kind": "resume_session", "payload": serde_json::json!({"session_id":"s1","agent":"amp"}).to_string() },
                         { "id": 4, "kind": "未知命令", "payload": "{}" },
                     ])
                 } else {
@@ -2428,7 +2428,7 @@ done
     let mut sessions = Vec::new();
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({ "title": "t", "agent": "bad" }).to_string(),
     };
     let outcome = execute_command(
@@ -2448,7 +2448,7 @@ done
     );
     let resume = NodeCommand {
         id: 2,
-        kind: "恢复会话".to_string(),
+        kind: "resume_session".to_string(),
         payload: serde_json::json!({ "session_id": "s1", "agent": "bad" }).to_string(),
     };
     let outcome = execute_command(
@@ -2468,7 +2468,7 @@ done
     );
     let missing = NodeCommand {
         id: 3,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({ "agent": "missing" }).to_string(),
     };
     let outcome = execute_command(
@@ -2485,7 +2485,7 @@ done
     assert!(detail.contains("agent missing not found"));
     let bad_payload = NodeCommand {
         id: 4,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: "not-json".to_string(),
     };
     let outcome = execute_command(
@@ -2503,7 +2503,7 @@ done
     // A reply without a session id is not a started session.
     let empty = NodeCommand {
         id: 5,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({ "title": "t", "agent": "empty" }).to_string(),
     };
     let outcome = execute_command(
@@ -2878,7 +2878,7 @@ async fn events_are_streamed_while_the_session_starts() {
     let mut sessions = Vec::new();
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "title": "t",
             "agent": "agent",
@@ -2960,7 +2960,7 @@ for line in sys.stdin:
     let mut sessions = Vec::new();
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "session_id": "hub-1",
             "title": "t",
@@ -3026,7 +3026,7 @@ for line in sys.stdin:
     let mut sessions = Vec::new();
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "session_id": "hub-1",
             "title": "t",
@@ -3048,7 +3048,7 @@ for line in sys.stdin:
     assert!(outcome.events_failed);
     let failing = NodeCommand {
         id: 2,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "session_id": "hub-2",
             "title": "t",
@@ -3090,7 +3090,7 @@ async fn resume_prompt_error_streams_partial_output_then_fails_the_command() {
     let mut sessions = Vec::new();
     let resume = NodeCommand {
         id: 1,
-        kind: "恢复会话".to_string(),
+        kind: "resume_session".to_string(),
         payload: serde_json::json!({
             "session_id": "s1",
             "agent": "broken",
@@ -3145,7 +3145,7 @@ async fn start_prompt_error_reports_the_stream_then_fails_the_command() {
     let mut sessions = Vec::new();
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "title": "t",
             "agent": "broken",
@@ -3204,7 +3204,7 @@ done
     let mut sessions = Vec::new();
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "title": "t",
             "agent": "quits",
@@ -3249,7 +3249,7 @@ async fn resume_with_a_message_sends_the_prompt_and_reports_events() {
     let mut sessions = Vec::new();
     let resume = NodeCommand {
         id: 1,
-        kind: "恢复会话".to_string(),
+        kind: "resume_session".to_string(),
         payload: serde_json::json!({
             "session_id": "s1",
             "agent": "agent",
@@ -3298,7 +3298,7 @@ async fn resume_prompt_without_updates_reports_no_events() {
     let mut sessions = Vec::new();
     let resume = NodeCommand {
         id: 1,
-        kind: "恢复会话".to_string(),
+        kind: "resume_session".to_string(),
         payload: serde_json::json!({
             "session_id": "s1",
             "agent": "quiet",
@@ -3694,7 +3694,7 @@ done
     let mut sessions = Vec::new();
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "session_id": "s1",
             "title": "t",
@@ -4627,7 +4627,7 @@ done
     let mut sessions = Vec::new();
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "session_id": "hub-s1",
             "title": "t",
@@ -5933,7 +5933,7 @@ for line in sys.stdin:
     let note = base64::engine::general_purpose::STANDARD.encode(b"note");
     let start = NodeCommand {
         id: 1,
-        kind: "启动会话".to_string(),
+        kind: "start_session".to_string(),
         payload: serde_json::json!({
             "session_id": "hub-attach",
             "title": "t",

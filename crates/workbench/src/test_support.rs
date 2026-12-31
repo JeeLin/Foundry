@@ -1,4 +1,4 @@
-#![cfg(test)]
+#![cfg(any(test, feature = "test-support"))]
 //! Local TCP stubs for connector tests. They speak just enough HTTP / RESP to
 //! exercise the real clients without external services.
 

@@ -30,6 +30,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+fd_workbench.workspace = true
 
 [features]
 # Serves the built frontend from the binary. Off by default so the Hub can be
@@ -43,3 +44,4 @@ unused_dependencies = "allow"
 [dev-dependencies]
 tokio-tungstenite.workspace = true
 tower.workspace = true
+fd_workbench = { workspace = true, features = ["test-support"] }
